@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.0 LadyZi
+# ⚡ Crazy Alchemy v3.1.2 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -12,13 +12,13 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.0 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.1.2 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station requiring ultra-low latency, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without degrading system performance.
 
 ---
 
-## 🚀 What's New in Version 3.0 LadyZi
+## 🚀 What's New in Version 3.1.2 LadyZi
 
 - 🛡️ **Zero Unintended Tool Blocking (Developer Safety)**:
   - Permanent kernel-level loopback (`127.0.0.1`, `::1`) allow rules ensure local AI assistants, IDE backends, language servers, and IPC sockets never get severed.
@@ -52,10 +52,10 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
 │ Windows Firewall │    │    Tri-Engine    │            │     TrapNet      │    │  Browser Shield  │
 │  Orchestration   │    │ Antivirus & YARA │            │ Active Deception │    │  & Ad-Block Hub  │
 ├──────────────────┤    ├──────────────────┤            ├──────────────────┤    ├──────────────────┤
-│• netsh Filtering │    │• 500k+ Hash DB   │            │• 9 Decoy Sockets │    │• Chrome/Edge/Brave│
-│• Panic Lockdown  │    │• Shannon Entropy │            │• Canary Baits    │    │• Firefox / Opera │
-│• Socket Monitor  │    │• Encrypted Vault │            │• Auto-Banning    │    │• Telemetry Strip │
-│• 5 Posture Profiles│  │• Offline Cleaner │            │• Payload Sniffer │    │• DNS-Level Drop  │
+│ • netsh & COM   │    │ • Core Hash DB   │            │ • 9 Decoy Sockets │    │ • Chrome/Edge/Brave│
+│ • Panic Lockdown│    │ • Shannon Entropy│            │ • Canary Baits    │    │ • Firefox / Opera  │
+│ • Socket Monitor│    │ • Encrypted Vault│            │ • Auto-Banning    │    │ • Telemetry Strip  │
+│ • 5 Posture Profiles││ • Offline Cleaner│            │ • Payload Sniffer │    │ • DNS-Level Drop   │
 └──────────────────┘    └──────────────────┘            └──────────────────┘    └──────────────────┘
          │                        │                               │                        │
          └────────────────────────┼───────────────────────────────┼────────────────────────┘
@@ -77,38 +77,50 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
 ## 🚀 Key Feature Breakdown
 
 ### 1. Dual-Engine Firewall & Network Orchestration
-- **Native WFP & AdvFirewall Control:** Direct interface with the Windows Advanced Firewall and Windows Filtering Platform (`netsh advfirewall` & native APIs). Programmatically manages inbound and outbound rules, custom port policies, executable permissions, and protocol filtering.
-- **Loopback & Developer Tool Protection:** Automatically reserves loopback traffic (`127.0.0.1`, `::1`) in both directions. Never severs local agent communication or development servers.
+- **Native WFP & AdvFirewall Control:** Direct interface with the Windows Advanced Firewall and Windows Filtering Platform (`netsh advfirewall` & COM APIs). Programmatically manages inbound and outbound rules, custom port policies, executable permissions, and protocol filtering.
+- **Loopback & Developer Tool Protection:** Automatically reserves loopback traffic (`127.0.0.1`, `::1`) in both directions. Never severs local agent communication, IDE backends, or development servers.
 - **Panic Lockdown Protocol (`Alt + P`):** Immediate emergency circuit breaker. Instantly severs network communications across all adapters without crashing active network interfaces.
-- **ICMP Stealth Masking:** One-click suppression of ICMPv4 and ICMPv6 echo requests, rendering your machine invisible to unauthorized reconnaissance scans on local area networks.
-- **Live Socket & Bandwidth Forensics:** High-frequency socket watcher displaying remote IPs, destination ports, connection state (`ESTABLISHED`, `LISTENING`), real-time transfer speeds, and executable paths mapped directly to PID.
+- **ICMP Stealth Masking:** One-click suppression of ICMPv4 and ICMPv6 echo requests, rendering your machine invisible to unauthorized reconnaissance scans.
+- **Live Socket, Service & Bandwidth Forensics:** High-frequency socket watcher (`psutil`) displaying remote IPs, destination ports, connection state (`ESTABLISHED`, `LISTENING`), real-time per-adapter transfer speeds, and executable paths mapped directly to PID, alongside Windows service/daemon discovery.
 
-### 2. Tri-Engine Antivirus & Threat Protection Subsystem
-- **500,000+ Verified Signature SQLite Database:** Local, offline-capable database indexing verified malware hashes (SHA-256 and MD5) compiled from trusted intelligence feeds including Abuse.ch MalwareBazaar.
+### 2. Tri-Engine Antivirus, Real-Time Shield & Offline Remediator
+- **Local Hash Signature SQLite Database + Online Sync:** Offline-capable SQLite database seeded with curated baseline threat hashes (SHA-256 and MD5) and expandable via scheduled incremental live synchronization (every 2, 5, 12, or 24 hours) from Abuse.ch MalwareBazaar, ThreatFox, and URLhaus.
 - **YARA Dynamic Heuristic Scanner:** Embedded YARA v4.3+ ruleset specifically tuned for detecting malicious payloads, process injection tools, ransomware ransom notes, infostealers, Discord token extractors, and cryptocurrency miners.
 - **Shannon Entropy Analysis:** Deep Portable Executable (PE) inspection calculating file section entropy. Flags stealthy, packed, crypted, or obfuscated payloads (entropy score > 7.2) typically missed by standard signature scanning.
-- **Encrypted Quarantine Vault:** Malicious binaries are instantly isolated, neutralized via XOR scrambling, and safely indexed in a secure vault under `.vitorius_quarantine` extensions. Supports deep forensic header viewing, permanent deletion, or verified false-positive restoration with automated whitelist integration.
+- **Real-Time File System Shield:** Monitors critical entry points (Downloads, Temp, Startup, Desktop) using Windows `ReadDirectoryChangesW` filesystem events to intercept and isolate threats instantly.
+- **Encrypted Quarantine Vault:** Malicious binaries are instantly isolated, neutralized via XOR scrambling, and safely indexed in a secure vault. Supports deep forensic header viewing, permanent deletion, or verified false-positive restoration.
 - **Offline Boot Remediator (Defender-Style):** Schedules an isolated, zero-network sanitization routine executed at system reboot via Windows `RunOnce` and Task Scheduler. Force-terminates persistent rootkits, removes malicious autoruns, and executes low-level `MoveFileExW` boot-time purges.
 
-### 3. TrapNet™ Active Deception & HoneyToken Defense
+### 3. Anti-Exploit, Memory & Process Lineage Defenses
+- **Windows Anti-Exploit & Core Isolation (`exploit_shield.py`):** Full management of modern Windows exploit mitigations (DEP, Mandatory/Bottom-Up/High-Entropy ASLR, CFG, SEHOP, ACG, CIG, EAF/EAF+, IAF), Attack Surface Reduction (ASR) rules, and Windows 11 Core Isolation (HVCI, RunAsPPL, Driver Blocklist, CET Shadow Stacks).
+- **GhostGate™ Syscall & Stack Telemetry:** Detects advanced EDR-bypassing evasions in user-mode, including direct syscalls (SysWhispers, Hell's Gate, Halo's Gate, TartarusGate), indirect syscall gadget execution, unbacked dynamic executable memory (`MEM_PRIVATE` / `RWX`), and synthetic stack frame spoofing.
+- **LineageGuard™ & ChainGuard Process Ancestry:** Tracks full process genealogical ancestry (Parent → Grandparent → Root), detects Living-off-the-Land Binaries (LOLBins) and macro weaponization chains (e.g., Office/PDF → PowerShell/Cmd/Mshta), flags unbacked socket threads, and automatically severs hostile process sockets.
+
+### 4. Ransomware Rollback & C2 Neutralization
+- **ChronoVault™ CoW Ransomware Rollback:** Predictive, zero-data-loss ransomware neutralization using an in-memory copy-on-write (CoW) pre-commit ring buffer, real-time sliding-window Shannon entropy derivative analysis ($\Delta H$), sub-millisecond process suspension (`NtSuspendProcess`), micro-rollback restoration from RAM, and an in-RAM synthetic black-hole trap.
+- **BeaconEntropyShaper™ C2 Tarpit:** Mathematical detection and neutralization of covert periodic C2 beacons using Fast Fourier Transform (FFT), Power Spectral Density (PSD), and Coefficient of Variation (CV) modeling on connection inter-arrival deltas ($\Delta t$), trapping hostile C2 communication in zero-window rate-clamps.
+- **AppPrint™ Network DNA Fingerprinting:** Learns the baseline behavioral network DNA of each desktop application over time to spot zero-day anomalies, supply-chain compromises, trojanized updates, and crypto-mining communication.
+
+### 5. Active Cyber Deception: TrapNet™ & MirageNet™
 Instead of merely defending against attacks, Crazy Alchemy actively deceives and entraps network intruders:
-- **Multi-Port Decoy Listeners:** Dynamically binds simulated deception honeypots across high-value attack surfaces (SSH, Telnet, SMB, SQL, RDP, VNC).
-- **Autonomous Threat Neutralization:** Sockets utilize `SO_EXCLUSIVEADDRUSE` to prevent binding conflicts. Intruder packets are sniffed, logged in raw hex/ASCII, and the attacker's IP is automatically blacklisted with immediate Windows Firewall blocking rules.
-- **HoneyToken Canary Baits:** Deploys simulated high-value target files (e.g., `passwords_production_backup.xlsx`, `aws_master_keys.json`, `corporate_vpn_credentials.env`) into sensitive user directories. Constantly monitored by low-level filesystem watchers; any modification, unauthorized read, or ransomware encryption attempt immediately raises a critical incident alarm.
+- **TrapNet™ Multi-Protocol Decoy Listeners:** Dynamically binds simulated deception honeypots across high-value attack surfaces (HTTP, FTP, Telnet, Redis, MySQL, SSH, RDP, SMB) using `SO_EXCLUSIVEADDRUSE`. Sniffs intruder payloads and automatically blacklists attacker IPs with Windows Firewall rules.
+- **HoneyToken Canary Baits:** Deploys simulated high-value target files (e.g., `passwords_production_backup.xlsx`, `aws_master_keys.json`, `corporate_vpn_credentials.env`) into sensitive user directories, triggering immediate critical incident alarms on unauthorized access or encryption.
+- **MirageNet™ Counter-Intelligence:**
+  - **TuringHoneypot:** Interactive virtualized command shell (SSH/Telnet) that emulates Linux/Windows administration terminals without executing real host processes.
+  - **CanaryPoison:** Polymorphic exfiltration tokens (AWS, Stripe, `.env`) with tracking webhooks that capture an attacker's public IP, ISP, and User-Agent when leaked.
+  - **QuantumTarpit:** Procedural infinite HTTP directory maze and rate-clamping labyrinth that exhausts automated vulnerability scanners (Nikto, SQLmap, Gobuster, Nmap).
 
-### 4. Cross-Browser Security Companion & Native Ad Blocker
-A unified, private security bridge linking your desktop security engine directly with all major web browsers:
-- **Broad Browser Ecosystem Support:** Ready-to-deploy, Manifest V3-compatible companions for **Brave**, **Google Chrome**, **Microsoft Edge**, **Opera**, **Mozilla Firefox**, and **Vivaldi**.
-- **Real-Time Malicious URL Filtering:** Browser navigation requests are audited locally against threat feeds to stop phishing campaigns, drive-by downloads, zero-day exploit kits, and malicious redirectors.
-- **Ad & Tracker Blocking:** High-throughput declarative network request filtering stops intrusive video ads, display banners, tracking beacons, cross-site telemetry, and cryptojacking scripts.
+### 6. Browser, Email & Dark Web Protection
+- **Cross-Browser Security Companion & Native Ad Blocker:** Manifest V3-compatible companions for **Brave**, **Google Chrome**, **Microsoft Edge**, **Opera**, **Mozilla Firefox**, and **Vivaldi** with real-time malicious URL filtering and declarative ad/tracker/cryptojacking blocking.
+- **Email Client Antivirus Shield:** Dedicated protection for **Microsoft Outlook**, **Mozilla Thunderbird**, **Windows Mail / New Outlook**, **eM Client**, and **Mailbird** to intercept and neutralize malicious attachments and phishing payloads.
+- **Dark Web & Data Breach Monitor:** Monitors up to 999 user email addresses against continuously updated dark web threat feeds, compromised credential dumps, and breach intelligence sources.
 
-### 5. Calibrated Security Profiles & Disaster Recovery
-Rapidly switch the entire host security posture with a single click:
-- **Home (Private):** Permits local network discovery, trusted file and printer sharing, and home media streaming while maintaining robust inbound protection.
-- **Public (Untrusted Hotspot):** Aggressive drop-all inbound policy; closes NetBIOS, SMB, and discovery ports; enables ICMP ping suppression; arms TrapNet decoy listeners.
-- **Corporate (Strict Compliance):** Aligned with SOC 2, ISO 27001, and NIST guidelines. Zero-trust inbound, verified corporate egress (DNS, HTTPS, HTTP, SSH, Git, NTP, IPSec VPN).
-- **Gaming (Low-Latency Ultra):** Authorizes legitimate multiplayer gaming traffic, pauses background update tasks, suppresses desktop notification popups, and minimizes network jitter while keeping baseline firewall shields active.
-- **Maximum Security (Paranoid / HIPAA):** Complete zero-trust drop-all posture with strict port whitelisting, loopback protection, and full canary baiting.
+### 7. Adaptive Security, Service & Access Control
+- **AegisChameleon™ Adaptive Profiles (`adaptive_profiles.py`):** Context-driven security postures featuring **Financial Bastion Mode** (ephemeral zero-trust hardening for banking/crypto sessions), **Ephemeral Dev-Port Leases** (timed firewall leases for developer ports), **Environmental Adversary Pressure Metric (EAPM)**, and autonomous multi-tier escalation (*Baseline → Stealth → Lockdown → Panic Fortress*).
+- **Calibrated Static Security Profiles (`profiles_win.py`):** One-click posture switching across **Home (Private)**, **Public (Untrusted Hotspot)**, **Corporate (SOC 2 / ISO 27001 / NIST)**, **Gaming (Low-Latency Ultra)**, and **Maximum Security (Paranoid / HIPAA)**.
+- **Multi-User Guest Lock & Admin Auth (`admin_auth.py`):** Enforces Windows Administrator credential verification whenever a Guest or non-Admin account attempts to modify settings, firewall rules, profiles, quarantine, deception decoys, or exit protection.
+- **Windows Defender Coexistence (`defender_manager.py`):** Cleanly manages Windows Defender operating modes (Disabled, Passive/Limited Periodic Scanning, or Co-Active Parallel Operation with mutual exclusions).
+- **Persistent Background Service (`vitorius_service.py`):** Runs under `LocalSystem` to maintain persistent firewall enforcement and real-time file system protection even before any user logs in.
 
 ---
 
@@ -118,7 +130,7 @@ Rapidly switch the entire host security posture with a single click:
 | :--- | :--- |
 | **GUI Framework** | PyQt6 with custom dynamic QSS stylesheet engine |
 | **Target OS** | Windows 11 (21H2, 22H2, 23H2, 24H2) / Windows 10 (64-bit) |
-| **Signature Engine** | SQLite3 indexing 500,000+ SHA-256 & MD5 hashes |
+| **Signature Engine** | SQLite3 indexed SHA-256 & MD5 hash database with Abuse.ch live sync |
 | **Heuristics & Rules** | YARA v4.3+ engine with custom rule compiler |
 | **Filesystem Watcher** | Multi-threaded Windows `ReadDirectoryChangesW` via `watchdog` |
 | **Network Control** | Windows Filtering Platform (WFP) & `netsh advfirewall` CLI |
@@ -148,7 +160,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.0 LadyZi
+# 4. Launch Crazy Alchemy v3.1.2 LadyZi
 python main_win.py
 ```
 
@@ -167,5 +179,5 @@ Run `uninstall.bat` as Administrator or launch uninstaller via Windows Control P
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.0
+- **Edition:** Crazy Alchemy v3.1.2
 - **License:** Released under the [MIT License](LICENSE).
