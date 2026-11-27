@@ -1,0 +1,157 @@
+"""AppsPage module for Crazy Alchemy GUI."""
+
+from ui.pages.common import *
+
+# ── 5. Services & Apps Page ──────────────────────────────────────────
+
+class AppsPage(QScrollArea if HAS_PYQT6 else object):
+    def __init__(self, main_win):
+        if HAS_PYQT6:
+            super().__init__()
+        self.main_win = main_win
+        self.scanner = main_win.scanner
+        self.app_core = main_win.fw_core
+        self._init_ui()
+
+    def _init_ui(self):
+        if not HAS_PYQT6:
+            return
+
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(24, 20, 24, 30)
+        layout.setSpacing(16)
+
+        # Banner Card
+        b_card = QFrame()
+        b_card.setProperty("class", "stat-card")
+        b_lay = QHBoxLayout(b_card)
+        lbl_i = QLabel("💻")
+        lbl_i.setStyleSheet("font-size: 32px;")
+        b_lay.addWidget(lbl_i)
+
+        t_lay = QVBoxLayout()
+        self.lbl_title = QLabel("Auto-Scanned Services & Applications")
+        self.lbl_title.setStyleSheet("font-size: 16px; font-weight: bold;")
+        self.lbl_sub = QLabel("Discovered background services and desktop apps")
+        self.lbl_sub.setProperty("class", "subtitle-text")
+        t_lay.addWidget(self.lbl_title)
+        t_lay.addWidget(self.lbl_sub)
+        b_lay.addLayout(t_lay, stretch=1)
+
+        btn_rescan = QPushButton("Rescan System")
+        btn_rescan.clicked.connect(self._run_scan)
+        b_lay.addWidget(btn_rescan)
+        layout.addWidget(b_card)
+
+        # Search and Filter Toolbar
+        f_card = QFrame()
+        f_card.setProperty("class", "stat-card")
+        f_lay = QHBoxLayout(f_card)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Filter applications or services by name...")
+        self.search_input.textChanged.connect(self.refresh)
+        f_lay.addWidget(self.search_input, stretch=1)
+
+        self.cat_combo = QComboBox()
+        self.cat_combo.addItems(["All Items", "Applications Only", "Services Only"])
+        self.cat_combo.currentIndexChanged.connect(self.refresh)
+        f_lay.addWidget(self.cat_combo)
+
+        layout.addWidget(f_card)
+
+        # Catalog Table
+        c_card = QFrame()
+        c_card.setProperty("class", "stat-card")
+        cc_lay = QVBoxLayout(c_card)
+
+        self.apps_table = QTableWidget(0, 4)
+        self.apps_table.setHorizontalHeaderLabels(["Name", "Category", "State", "Network Permission"])
+        self.apps_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.apps_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.apps_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.apps_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.apps_table.horizontalHeader().setMinimumSectionSize(95)
+        cc_lay.addWidget(self.apps_table)
+        layout.addWidget(c_card)
+
+        self.setWidget(container)
+
+    def _run_scan(self):
+        self.scanner.scan(
+            self.app_core,
+            self.main_win.profiles,
+            self.main_win.monitor,
+            honeypot_mgr=getattr(self.main_win, 'honeypot_mgr', None)
+        )
+        self.refresh()
+
+    def _toggle_app_permission(self, itm, btn):
+        """Toggles Windows Firewall block/allow rule for the selected application or service."""
+        if not self.main_win.authorize_admin_change(f"change network permission for {itm.name}"):
+            return
+        if itm.is_enabled:
+            # Block the application / service
+            target_path = itm.exec_path or itm.exec_name
+            if itm.category == "service" and itm.ports:
+                for port, proto in itm.ports:
+                    self.app_core.add_port_rule(str(port), proto.upper(), action="block", direction="in")
+            elif target_path:
+                self.app_core.block_app(itm.name, target_path)
+
+            itm.is_enabled = False
+            btn.setText("Blocked")
+            btn.setProperty("class", "destructive-action")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            self.main_win.fw_logger.log_event("app_blocked", "warning", f"Blocked network access for {itm.name}")
+        else:
+            # Unblock the application / service
+            if itm.category == "service" and itm.ports:
+                for port, proto in itm.ports:
+                    self.app_core.remove_port_rule(str(port), proto.upper(), direction="in")
+            else:
+                self.app_core.unblock_app(itm.name, itm.exec_path)
+
+            itm.is_enabled = True
+            btn.setText("Allowed")
+            btn.setProperty("class", "")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            self.main_win.fw_logger.log_event("app_allowed", "info", f"Allowed network access for {itm.name}")
+
+    def refresh(self):
+        if not HAS_PYQT6:
+            return
+        items = self.scanner.get_cached_items()
+        search_txt = self.search_input.text().strip().lower()
+        cat_filter = self.cat_combo.currentText()
+
+        filtered = []
+        for itm in items:
+            if cat_filter == "Applications Only" and itm.category != "app":
+                continue
+            if cat_filter == "Services Only" and itm.category != "service":
+                continue
+            if search_txt and search_txt not in itm.name.lower():
+                continue
+            filtered.append(itm)
+
+        self.apps_table.setRowCount(len(filtered))
+        for row, itm in enumerate(filtered):
+            self.apps_table.setItem(row, 0, QTableWidgetItem(itm.name))
+            self.apps_table.setItem(row, 1, QTableWidgetItem(itm.category.capitalize()))
+            self.apps_table.setItem(row, 2, QTableWidgetItem("Active" if itm.is_running else "Inactive"))
+            self.apps_table.setRowHeight(row, 36)
+
+            btn_toggle = QPushButton("Allowed" if itm.is_enabled else "Blocked")
+            if not itm.is_enabled:
+                btn_toggle.setProperty("class", "destructive-action table-action")
+            else:
+                btn_toggle.setProperty("class", "table-action")
+            btn_toggle.clicked.connect(lambda _, item=itm, b=btn_toggle: self._toggle_app_permission(item, b))
+            self.apps_table.setCellWidget(row, 3, btn_toggle)
