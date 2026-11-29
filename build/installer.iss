@@ -3,7 +3,7 @@
 ; Generates standalone setup.exe with Desktop Icon and System Tray Startup
 
 #define MyAppName "Crazy Alchemy"
-#define MyAppVersion "3.1.6"
+#define MyAppVersion "3.1.7"
 #define MyAppCodename "LadyZi"
 #define MyAppPublisher "Crazy Alchemy"
 #define MyAppExeName "CrazyAlchemy.exe"
@@ -72,12 +72,12 @@ Root: HKCR; Subkey: "Directory\shell\CrazyAlchemyScan\command"; ValueType: strin
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--offline-scan --init-only"; Flags: runhidden
 
 ; Register elevated Task Scheduler entries with HighestAvailable privileges (Zero UAC Prompts)
-Filename: "schtasks"; Parameters: "/create /tn ""CrazyAlchemy"" /tr """"{app}\{#MyAppExeName}"""" /sc ONCE /st 00:00 /it /rl HIGHEST /f"; Flags: runhidden
-Filename: "schtasks"; Parameters: "/create /tn ""CrazyAlchemyAutostart"" /tr """"{app}\{#MyAppExeName}"""" --minimized /sc ONLOGON /delay 0000:03 /it /rl HIGHEST /f"; Tasks: autostart; Flags: runhidden
+Filename: "schtasks"; Parameters: "/create /tn ""CrazyAlchemy"" /tr ""{app}\{#MyAppExeName}"" /sc ONCE /st 00:00 /it /rl HIGHEST /f"; Flags: runhidden
+Filename: "schtasks"; Parameters: "/create /tn ""CrazyAlchemyAutostart"" /tr ""\""{app}\{#MyAppExeName}\"" --minimized"" /sc ONLOGON /delay 0000:03 /it /rl HIGHEST /f"; Tasks: autostart; Flags: runhidden
 
 ; Optional Background Service Installation
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--service install"; Tasks: installservice; Flags: runhidden
-Filename: "net"; Parameters: "start CrazyAlchemyService"; Tasks: installservice; Flags: runhidden
+Filename: "net"; Parameters: "start VitoriusFirewallService"; Tasks: installservice; Flags: runhidden
 
 ; Launch Application post-install via silent elevated task
 Filename: "schtasks"; Parameters: "/run /tn ""CrazyAlchemy"""; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
@@ -93,6 +93,8 @@ Filename: "schtasks"; Parameters: "/delete /tn ""CrazyAlchemy_ElevationBypass"" 
 Filename: "schtasks"; Parameters: "/delete /tn ""VitoriusOfflineScan"" /f"; Flags: runhidden
 Filename: "schtasks"; Parameters: "/delete /tn ""VitoriusFirewallWin"" /f"; Flags: runhidden
 ; Gracefully stop and unregister Windows Service if active
+Filename: "net"; Parameters: "stop VitoriusFirewallService"; Flags: runhidden
+Filename: "sc"; Parameters: "delete VitoriusFirewallService"; Flags: runhidden
 Filename: "net"; Parameters: "stop CrazyAlchemyService"; Flags: runhidden
 Filename: "sc"; Parameters: "delete CrazyAlchemyService"; Flags: runhidden
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--service remove"; Flags: runhidden

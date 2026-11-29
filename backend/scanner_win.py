@@ -11,6 +11,7 @@ import subprocess
 import logging
 from dataclasses import dataclass, field, asdict
 from typing import List, Tuple, Dict, Any, Optional, Set
+from backend.core_win import _normalize_exec_path, _app_rule_candidate_names, _is_same_program
 
 logger = logging.getLogger('vitorius.win.scanner')
 
@@ -103,6 +104,56 @@ class WindowsServiceAppScanner:
 
     def get_cached_items(self) -> List[ScannedItem]:
         return list(self._cached_items)
+
+    @staticmethod
+    def _collect_active_block_rules(fw_core) -> Tuple[List[Dict[str, Any]], Set[str]]:
+        """Extracts active VitoriusFW block rules and their rule names."""
+        blocked_rules: List[Dict[str, Any]] = []
+        blocked_names: Set[str] = set()
+        if fw_core and hasattr(fw_core, "list_vitorius_rules"):
+            try:
+                for r in fw_core.list_vitorius_rules():
+                    if r.get("action") == "block" and r.get("enabled", True):
+                        blocked_rules.append(r)
+                        blocked_names.add(r.get("name", ""))
+            except Exception:
+                pass
+        return blocked_rules, blocked_names
+
+    @staticmethod
+    def _is_item_blocked(
+        category: str,
+        name: str,
+        exec_path: str,
+        ports: List[Tuple[str, str]],
+        blocked_rules: List[Dict[str, Any]],
+        blocked_names: Set[str],
+    ) -> bool:
+        """Determines whether an app or service is blocked by name, stem, port, or binary path."""
+        if category == "service" and ports:
+            if any(f"VitoriusFW_Port_{p}_{proto.upper()}_IN" in blocked_names for p, proto in ports):
+                return True
+
+        norm_path = _normalize_exec_path(exec_path)
+        block_cands, _ = _app_rule_candidate_names(name, norm_path)
+        if any(cand in blocked_names for cand in block_cands):
+            return True
+
+        if norm_path:
+            for r in blocked_rules:
+                if _is_same_program(r.get("program", ""), norm_path):
+                    return True
+        return False
+
+    def sync_blocked_states(self, fw_core) -> None:
+        """Synchronizes cached items' is_enabled state with live Windows Firewall rules."""
+        if not self._cached_items or not fw_core:
+            return
+        blocked_rules, blocked_names = self._collect_active_block_rules(fw_core)
+        for itm in self._cached_items:
+            itm.is_enabled = not self._is_item_blocked(
+                itm.category, itm.name, itm.exec_path, itm.ports, blocked_rules, blocked_names
+            )
 
     def scan_registry_installed_apps(self) -> List[ScannedItem]:
         """Scans Windows Registry uninstall keys to enumerate installed software inventory."""
@@ -217,6 +268,8 @@ class WindowsServiceAppScanner:
         """Perform comprehensive system discovery scan on Windows 11."""
         items: List[ScannedItem] = []
         found_ids = set()
+        found_names = set()
+        found_execs = set()
         cur_pid = os.getpid()
         active_trap_ports: Set[int] = set()
         if honeypot_mgr:
@@ -227,14 +280,7 @@ class WindowsServiceAppScanner:
             except Exception:
                 active_trap_ports = set()
 
-        blocked_rule_names: Set[str] = set()
-        if fw_core and hasattr(fw_core, "list_vitorius_rules"):
-            try:
-                for r in fw_core.list_vitorius_rules():
-                    if r.get("action") == "block" and r.get("enabled", True):
-                        blocked_rule_names.add(r.get("name", ""))
-            except Exception:
-                pass
+        blocked_rules, blocked_rule_names = self._collect_active_block_rules(fw_core)
 
         # 1. Discover known Windows services
         for svc_name, meta in KNOWN_WINDOWS_SERVICES.items():
@@ -243,9 +289,8 @@ class WindowsServiceAppScanner:
                 continue
 
             svc_ports = meta.get('ports', [])
-            is_svc_enabled = not any(
-                f"VitoriusFW_Port_{p}_{proto.upper()}_IN" in blocked_rule_names
-                for p, proto in svc_ports
+            is_svc_enabled = not self._is_item_blocked(
+                meta['category'], meta['name'], "", svc_ports, blocked_rules, blocked_rule_names
             )
             item = ScannedItem(
                 id=s_id,
@@ -261,6 +306,7 @@ class WindowsServiceAppScanner:
             )
             items.append(item)
             found_ids.add(s_id)
+            found_names.add(meta['name'].lower())
 
         # 2. Discover running processes with active network sockets
         if monitor:
@@ -296,15 +342,11 @@ class WindowsServiceAppScanner:
                 exe_path = ""
                 if psutil and c.pid:
                     try:
-                        exe_path = psutil.Process(c.pid).exe() or ""
+                        exe_path = _normalize_exec_path(psutil.Process(c.pid).exe() or "")
                     except Exception:
                         exe_path = ""
 
-                safe_name = re.sub(r'[^a-zA-Z0-9_]', '_', name)
-                app_blocked = (
-                    f"VitoriusFW_App_{safe_name}_IN" in blocked_rule_names or
-                    f"VitoriusFW_App_{safe_name}_OUT" in blocked_rule_names
-                )
+                app_blocked = self._is_item_blocked(cat, name, exe_path, ports, blocked_rules, blocked_rule_names)
                 item = ScannedItem(
                     id=s_id,
                     name=name,
@@ -321,19 +363,28 @@ class WindowsServiceAppScanner:
                 )
                 items.append(item)
                 found_ids.add(s_id)
+                found_names.add(name.lower())
+                if exe_path:
+                    found_execs.add(os.path.normcase(exe_path))
 
         # 3. Discover registry installed programs
         registry_apps = self.scan_registry_installed_apps()
         for reg_app in registry_apps:
-            if reg_app.id not in found_ids:
-                safe_name = re.sub(r'[^a-zA-Z0-9_]', '_', reg_app.name)
-                if (
-                    f"VitoriusFW_App_{safe_name}_IN" in blocked_rule_names or
-                    f"VitoriusFW_App_{safe_name}_OUT" in blocked_rule_names
-                ):
-                    reg_app.is_enabled = False
+            reg_norm = os.path.normcase(_normalize_exec_path(reg_app.exec_path)) if reg_app.exec_path else ""
+            if (
+                reg_app.id not in found_ids
+                and reg_app.name.lower() not in found_names
+                and (not reg_norm or reg_norm not in found_execs)
+            ):
+                reg_app.exec_path = _normalize_exec_path(reg_app.exec_path) if reg_app.exec_path else ""
+                reg_app.is_enabled = not self._is_item_blocked(
+                    reg_app.category, reg_app.name, reg_app.exec_path, reg_app.ports, blocked_rules, blocked_rule_names
+                )
                 items.append(reg_app)
                 found_ids.add(reg_app.id)
+                found_names.add(reg_app.name.lower())
+                if reg_app.exec_path:
+                    found_execs.add(os.path.normcase(reg_app.exec_path))
 
         self._cached_items = items
         return items

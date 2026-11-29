@@ -41,7 +41,7 @@ MALWAREBAZAAR_MIRROR_RECENT_URL = "https://raw.githubusercontent.com/romainmarco
 COMMUNITY_SHA256_FEED_URL = "https://raw.githubusercontent.com/romainmarcoux/malicious-hash/main/full-hash-sha256-aa.txt"
 COMMUNITY_SHA256_FEED_PART2_URL = "https://raw.githubusercontent.com/romainmarcoux/malicious-hash/main/full-hash-sha256-ab.txt"
 
-_USER_AGENT = "CrazyAlchemy-AV/3.1.6 (Windows 11 x64)"
+_USER_AGENT = "CrazyAlchemy-AV/3.1.7 (Windows 11 x64)"
 _HEX_CHARS = frozenset("0123456789abcdef")
 
 
@@ -262,7 +262,7 @@ class SignatureUpdater:
         stats: Dict[str, Any] = {
             "total_signatures": 0,
             "last_sync": "Never",
-            "version": "3.1.6",
+            "version": "3.1.7",
             "auto_update_enabled": self._running,
             "interval_hours": self.interval_hours,
             "allowed_intervals": list(ALLOWED_UPDATE_INTERVALS),

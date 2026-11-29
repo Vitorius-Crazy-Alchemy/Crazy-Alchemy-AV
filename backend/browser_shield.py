@@ -298,7 +298,7 @@ class AbuseCHDomainManager:
         try:
             req_data = json.dumps({"query": "get_iocs", "days": 7 if api_key else 3}).encode("utf-8")
             headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.1.6 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.1.7 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if api_key:
@@ -330,7 +330,7 @@ class AbuseCHDomainManager:
         if api_key:
             try:
                 headers = {
-                    "User-Agent": "CrazyAlchemy-AV/3.1.6 (Windows 11 x64)",
+                    "User-Agent": "CrazyAlchemy-AV/3.1.7 (Windows 11 x64)",
                     "Auth-Key": api_key
                 }
                 req = urllib.request.Request(URLHAUS_RECENT_API, headers=headers)
@@ -358,7 +358,7 @@ class AbuseCHDomainManager:
                     req = urllib.request.Request(
                         mirror_url,
                         headers={
-                            "User-Agent": "CrazyAlchemy-AV/3.1.6 (Windows 11 x64)",
+                            "User-Agent": "CrazyAlchemy-AV/3.1.7 (Windows 11 x64)",
                             "Range": "bytes=0-1048576"
                         }
                     )
@@ -794,7 +794,7 @@ class ExtensionDeployer:
         manifest_data = {
             "manifest_version": 3,
             "name": "Crazy Alchemy Web Shield & Crazy AdBlock",
-            "version": "3.1.6",
+            "version": "3.1.7",
             "description": "Real-time malware, phishing, and crypto-drainer defense powered by Crazy Alchemy Desktop Antivirus, with Crazy-style ultra-fast Ad & Tracker blocking.",
             "permissions": [
                 "declarativeNetRequest",
@@ -906,16 +906,27 @@ let stats = {
 };
 
 // Load stats & settings from storage
+function syncRulesets() {
+    if (typeof chrome !== "undefined" && chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateEnabledRulesets) {
+        chrome.declarativeNetRequest.updateEnabledRulesets(
+            settings.adblock_enabled
+                ? { enableRulesetIds: ["adblock_rules"] }
+                : { disableRulesetIds: ["adblock_rules"] }
+        ).catch(() => {});
+    }
+}
+
 chrome.storage.local.get(["settings", "stats"], (res) => {
     if (res.settings) Object.assign(settings, res.settings);
     if (res.stats) Object.assign(stats, res.stats);
+    syncRulesets();
 });
 
 function authHeaders(extra = {}) {
     return Object.assign({ "X-CA-Token": COMPANION_TOKEN }, extra);
 }
 
-// Periodic heartbeat with Crazy Alchemy Desktop
+// Periodic heartbeat & config sync with Crazy Alchemy Desktop
 async function pingCompanion() {
     try {
         const resp = await fetch(`${COMPANION_URL}/api/status`, {
@@ -924,6 +935,32 @@ async function pingCompanion() {
         if (resp.ok) {
             chrome.action.setBadgeText({ text: "ON" });
             chrome.action.setBadgeBackgroundColor({ color: "#2e7d32" }); // Green
+            try {
+                const cfgRes = await fetch(`${COMPANION_URL}/api/config`, { headers: authHeaders() });
+                if (cfgRes.ok) {
+                    const cfg = await cfgRes.json();
+                    let changed = false;
+                    if (typeof cfg.browser_protection === "boolean" && cfg.browser_protection !== settings.malware_protection) {
+                        settings.malware_protection = cfg.browser_protection;
+                        changed = true;
+                    }
+                    if (typeof cfg.adblock_enabled === "boolean" && cfg.adblock_enabled !== settings.adblock_enabled) {
+                        settings.adblock_enabled = cfg.adblock_enabled;
+                        changed = true;
+                    }
+                    if (typeof cfg.miner_protection === "boolean" && cfg.miner_protection !== settings.miner_protection) {
+                        settings.miner_protection = cfg.miner_protection;
+                        changed = true;
+                    }
+                    if (changed) {
+                        chrome.storage.local.set({ settings });
+                        syncRulesets();
+                    }
+                }
+            } catch (e) {}
+        } else {
+            chrome.action.setBadgeText({ text: "LOC" });
+            chrome.action.setBadgeBackgroundColor({ color: "#e65100" });
         }
     } catch (e) {
         chrome.action.setBadgeText({ text: "LOC" });
@@ -1014,6 +1051,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     } else if (msg.type === "UPDATE_SETTINGS") {
         Object.assign(settings, msg.settings);
         chrome.storage.local.set({ settings });
+        syncRulesets();
+        fetch(`${COMPANION_URL}/api/config`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify(msg.settings || {})
+        }).catch(() => {});
         sendResponse({ success: true, settings });
     }
     return true;
@@ -1028,33 +1071,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 (function() {
     'use strict';
 
-    // 1. Inject Crazy-style cosmetic element hiding CSS
-    const style = document.createElement('style');
-    style.id = 'crazy-alchemy-adblock-styles';
-    style.textContent = `
-        .ad-container, .ad-banner, .advertisement, .adsbygoogle,
-        [id*="google_ads"], [class*="google-ad"], [id*="taboola-"],
-        [id*="outbrain_"], [class*="sponsored-post"], [class*="native-ad"],
-        iframe[src*="doubleclick"], iframe[src*="adroll"], iframe[src*="amazon-adsystem"],
-        div[data-ad-unit], div[data-ad-slot], div[class*="ad_wrapper"],
-        div[class*="ad-slot"], div[id*="ad_banner"], div[id*="adv_box"] {
-            display: none !important;
-            visibility: hidden !important;
-            height: 0px !important;
-            width: 0px !important;
-            max-height: 0px !important;
-            pointer-events: none !important;
-            opacity: 0 !important;
-        }
-    `;
-    (document.head || document.documentElement).appendChild(style);
-
-    // 2. Cryptominer Neutralizer (traps WebAssembly mining loops)
-    if (window.CoinHive) window.CoinHive = undefined;
-    if (window.CryptoLoot) window.CryptoLoot = undefined;
-
-    // 3. Scan and count hidden ad elements to report statistics
     let reportedAds = 0;
+    let pollTimer = null;
+
+    function applyCosmeticBlock() {
+        if (document.getElementById('crazy-alchemy-adblock-styles')) return;
+        const style = document.createElement('style');
+        style.id = 'crazy-alchemy-adblock-styles';
+        style.textContent = `
+            .ad-container, .ad-banner, .advertisement, .adsbygoogle,
+            [id*="google_ads"], [class*="google-ad"], [id*="taboola-"],
+            [id*="outbrain_"], [class*="sponsored-post"], [class*="native-ad"],
+            iframe[src*="doubleclick"], iframe[src*="adroll"], iframe[src*="amazon-adsystem"],
+            div[data-ad-unit], div[data-ad-slot], div[class*="ad_wrapper"],
+            div[class*="ad-slot"], div[id*="ad_banner"], div[id*="adv_box"] {
+                display: none !important;
+                visibility: hidden !important;
+                height: 0px !important;
+                width: 0px !important;
+                max-height: 0px !important;
+                pointer-events: none !important;
+                opacity: 0 !important;
+            }
+        `;
+        (document.head || document.documentElement).appendChild(style);
+    }
+
     function scanAndCountAds() {
         const adElements = document.querySelectorAll(
             '.adsbygoogle, [id*="google_ads"], iframe[src*="doubleclick"], [class*="sponsored-post"]'
@@ -1068,12 +1110,38 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
     }
 
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', scanAndCountAds);
-    } else {
-        scanAndCountAds();
+    function initWithSettings(s) {
+        const host = (window.location && window.location.hostname ? window.location.hostname : "").toLowerCase();
+        const whitelist = Array.isArray(s.whitelist) ? s.whitelist : [];
+        if (whitelist.includes(host)) return;
+
+        if (s.miner_protection !== false) {
+            if (window.CoinHive) window.CoinHive = undefined;
+            if (window.CryptoLoot) window.CryptoLoot = undefined;
+        }
+
+        if (s.adblock_enabled !== false) {
+            applyCosmeticBlock();
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', scanAndCountAds);
+            } else {
+                scanAndCountAds();
+            }
+            if (!pollTimer) pollTimer = setInterval(scanAndCountAds, 4000);
+        }
     }
-    setInterval(scanAndCountAds, 4000);
+
+    if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
+        chrome.runtime.sendMessage({ type: "GET_STATUS" }, (resp) => {
+            if (chrome.runtime.lastError || !resp || !resp.settings) {
+                initWithSettings({ adblock_enabled: true, miner_protection: true, whitelist: [] });
+            } else {
+                initWithSettings(resp.settings);
+            }
+        });
+    } else {
+        initWithSettings({ adblock_enabled: true, miner_protection: true, whitelist: [] });
+    }
 })();
 """.strip()
         with open(ext_dir / "content.js", "w", encoding="utf-8") as f:
@@ -1308,7 +1376,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         </label>
     </div>
     <div class="footer">
-        Crazy Alchemy v3.1.6 LadyZi Desktop Suite
+        Crazy Alchemy v3.1.7 LadyZi Desktop Suite
     </div>
     <script src="popup.js"></script>
 </body>
@@ -1518,7 +1586,7 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
         server = getattr(self.server, "app_server", None)
         expected = getattr(server, "auth_token", None) if server else None
         if not expected:
-            return True
+            return False
         provided = (self.headers.get("X-CA-Token") or "").strip()
         if not provided:
             auth_hdr = (self.headers.get("Authorization") or "").strip()
@@ -1540,8 +1608,8 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
             if self._is_authorized():
                 data = {
                     "status": "online",
-                    "version": "3.1.6 LadyZi",
-                    "app": "Crazy Alchemy v3.1.6 LadyZi",
+                    "version": "3.1.7 LadyZi",
+                    "app": "Crazy Alchemy v3.1.7 LadyZi",
                     "threats_blocked": server.threats_blocked if server else 0,
                     "ads_blocked": server.ads_blocked if server else 0,
                     "abuse_ch_domains": server.get_domain_count() if server else 0,
@@ -1549,7 +1617,7 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
                     "active_profile": server.get_active_profile() if server else "Home"
                 }
             else:
-                data = {"status": "online", "version": "3.1.6 LadyZi", "authenticated": False}
+                data = {"status": "online", "version": "3.1.7 LadyZi", "authenticated": False}
             self._send_json(200, data)
         elif not self._is_authorized():
             self._send_json(403, {"error": "Forbidden: missing or invalid companion token"})

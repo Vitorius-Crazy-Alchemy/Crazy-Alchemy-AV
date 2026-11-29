@@ -54,7 +54,7 @@ except (ImportError, AttributeError):
     wintypes = None
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.1.6"
+APP_VERSION = "3.1.7"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
@@ -991,12 +991,28 @@ def configure_tray_and_startup(
 # ── Native Service Installation via sc.exe (Zero VBScript) ───────────
 
 def install_windows_service(install_dir: Path, target_exe: str):
-    """Registers and starts VitoriusFirewallService using Windows native sc.exe."""
+    """Registers and starts VitoriusFirewallService using Windows native sc.exe or pywin32."""
     if sys.platform != "win32":
         return
 
-    binpath = f'"{target_exe}" --service run'
     c_flags = 0x08000000
+    compiled_exe = install_dir / EXE_NAME
+    if compiled_exe.exists():
+        binpath = f'"{compiled_exe}" --service run'
+    elif str(target_exe).lower().endswith(".exe"):
+        binpath = f'"{target_exe}" --service run'
+    else:
+        # Never register a .bat wrapper directly in SCM binPath=; register native pywin32 host or python + script
+        py_exe = find_system_python()
+        main_script = install_dir / "main_win.py"
+        if main_script.exists():
+            subprocess.run(
+                [py_exe, str(main_script), "--service", "--startup", "auto", "install"],
+                capture_output=True, creationflags=c_flags
+            )
+            subprocess.run(['net.exe', 'start', 'VitoriusFirewallService'], capture_output=True, creationflags=c_flags)
+            return
+        binpath = f'"{py_exe}" "{install_dir / "service" / "vitorius_service.py"}" --service run'
 
     logger.info("Configuring Vitorius Firewall & Antivirus Windows Service...")
     subprocess.run([
@@ -1147,10 +1163,14 @@ def run_installation(
     if src_setup_win.exists():
         shutil.copy2(src_setup_win, target_dir / "setup_win.py")
 
-    # If pre-built dist binary exists, copy it
-    dist_bin = source_dir / "dist" / "VitoriusFirewallWin"
-    if dist_bin.exists() and dist_bin.is_dir():
-        shutil.copytree(dist_bin, target_dir, dirs_exist_ok=True)
+    # If pre-built dist binary exists, copy it (preferring unified CrazyAlchemy dist folder)
+    for cand_dir in (source_dir / "dist" / "CrazyAlchemy", source_dir / "dist" / "VitoriusFirewallWin"):
+        if cand_dir.exists() and cand_dir.is_dir():
+            shutil.copytree(cand_dir, target_dir, dirs_exist_ok=True)
+            break
+    # Ensure legacy executable name also maps to CrazyAlchemy.exe if only VitoriusFirewallWin.exe existed
+    if not (target_dir / EXE_NAME).exists() and (target_dir / "VitoriusFirewallWin.exe").exists():
+        shutil.copy2(target_dir / "VitoriusFirewallWin.exe", target_dir / EXE_NAME)
 
     # Initialize Signature Hash Database
     seed_script = target_dir / "data" / "signatures" / "seed_hashes.py"

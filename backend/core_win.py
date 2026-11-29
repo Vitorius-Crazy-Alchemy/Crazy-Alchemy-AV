@@ -8,6 +8,7 @@ import subprocess
 import os
 import re
 import ipaddress
+import hashlib
 import logging
 import time
 import base64
@@ -56,6 +57,14 @@ def _send_service_ipc(payload: dict) -> Optional[dict]:
     try:
         import win32file
         import json
+        try:
+            from backend.admin_auth import get_ipc_auth_token
+            token = get_ipc_auth_token()
+            if token and "auth_token" not in payload:
+                payload = dict(payload)
+                payload["auth_token"] = token
+        except Exception:
+            pass
         pipe_path = r"\\.\pipe\VitoriusFirewallWinIPC"
         handle = win32file.CreateFile(
             pipe_path,
@@ -79,6 +88,56 @@ def _send_service_ipc(payload: dict) -> Optional[dict]:
             except Exception:
                 pass
     return None
+
+
+def _normalize_exec_path(exec_path: str) -> str:
+    """Normalizes a Windows executable path for consistent netsh/WFP matching."""
+    cleaned = (exec_path or "").strip().strip('"')
+    if not cleaned:
+        return ""
+    return os.path.normpath(os.path.expandvars(cleaned))
+
+
+def _safe_app_rule_id(app_name: str, norm_exec_path: str = "") -> str:
+    """Builds a readable, collision-safe rule identifier for an application name."""
+    safe = re.sub(r'[^a-zA-Z0-9_]', '_', (app_name or "").strip())
+    if safe and any(ch.isalnum() for ch in safe):
+        return safe
+    seed = (norm_exec_path or app_name or "unknown").lower().encode("utf-8", errors="ignore")
+    return f"app_{hashlib.sha1(seed).hexdigest()[:12]}"
+
+
+def _is_same_program(rule_program: str, target_exec_path: str) -> bool:
+    """Returns True when a firewall rule program path matches the target executable."""
+    if not target_exec_path:
+        return False
+    rp = (rule_program or "").strip().strip('"')
+    if not rp or rp.lower() in ("any", "*"):
+        return False
+    return os.path.normcase(_normalize_exec_path(rp)) == os.path.normcase(_normalize_exec_path(target_exec_path))
+
+
+def _app_rule_candidate_names(app_name: str, norm_exec_path: str = "") -> Tuple[List[str], List[str]]:
+    """Returns (block_rule_names, allow_rule_names) across UI and scanner naming conventions."""
+    ids: List[str] = [_safe_app_rule_id(app_name, norm_exec_path)]
+    if norm_exec_path:
+        base_name = os.path.basename(norm_exec_path)
+        stem = os.path.splitext(base_name)[0]
+        for cand in (stem, base_name):
+            cid = _safe_app_rule_id(cand, norm_exec_path)
+            if cid not in ids:
+                ids.append(cid)
+        hash_cid = f"app_{hashlib.sha1(norm_exec_path.lower().encode('utf-8', errors='ignore')).hexdigest()[:12]}"
+        if hash_cid not in ids:
+            ids.append(hash_cid)
+
+    block_names: List[str] = []
+    allow_names: List[str] = []
+    for cid in ids:
+        for direction in ("IN", "OUT"):
+            block_names.append(f"{RULE_PREFIX}App_{cid}_{direction}")
+            allow_names.append(f"{RULE_PREFIX}App_Allow_{cid}_{direction}")
+    return block_names, allow_names
 
 
 def _run_cmd_elevated(cmd_str: str, timeout: int = 30) -> bool:
@@ -274,7 +333,7 @@ def _parse_port_spec(p: Any, default_dir: str = "in") -> Optional[Tuple[str, str
 class WindowsFirewallCore:
     """Core firewall interface wrapping Windows Advanced Firewall."""
 
-    def __init__(self):
+    def __init__(self, disabled_rules: Optional[Set[str]] = None):
         self._lock = threading.RLock()
         self._cache: Dict[str, Any] = {}
         self._cache_time: Dict[str, float] = {}
@@ -287,7 +346,7 @@ class WindowsFirewallCore:
         self.beacon_shaper = BeaconEntropyShaper(tarpit_callback=self._tarpit_c2_endpoint)
         self.honeypot_mgr: Optional[Any] = None
 
-        self.ensure_loopback_and_dev_rules()
+        self.ensure_loopback_and_dev_rules(disabled_rules=disabled_rules)
         self._check_firewall_status()
 
     def _rule_exists(self, rule_name: str) -> bool:
@@ -498,6 +557,14 @@ class WindowsFirewallCore:
 
     # ── Rules Management ────────────────────────────────────────────
 
+    def _exec_fw_ipc(self, payload: dict) -> bool:
+        """Executes a fallback command via the elevated background service named pipe."""
+        ipc_resp = _send_service_ipc(payload)
+        if ipc_resp and ipc_resp.get("status") == "ok":
+            self.invalidate_cache()
+            return True
+        return False
+
     def add_port_rule(
         self,
         port: str,
@@ -509,6 +576,7 @@ class WindowsFirewallCore:
         """Add port rule (e.g. 80, 443, 27015-27030) with optional explicit rule name."""
         rule_name = rule_name or f"{RULE_PREFIX}Port_{port}_{protocol.upper()}_{direction.upper()}"
         try:
+            _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_name}'])
             res = _run_cmd([
                 'netsh', 'advfirewall', 'firewall', 'add', 'rule',
                 f'name={rule_name}',
@@ -519,7 +587,16 @@ class WindowsFirewallCore:
                 'profile=any'
             ])
             self.invalidate_cache()
-            return res.returncode == 0
+            if res.returncode == 0:
+                return True
+            return self._exec_fw_ipc({
+                "action": "ADD_PORT_RULE",
+                "port": str(port),
+                "protocol": protocol.upper(),
+                "fw_action": action.lower(),
+                "direction": direction.lower(),
+                "rule_name": rule_name,
+            })
         except Exception as e:
             logger.error(f"Failed to add port rule: {e}")
             return False
@@ -537,7 +614,17 @@ class WindowsFirewallCore:
                 'netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_name}'
             ])
             self.invalidate_cache()
-            return res.returncode == 0
+            if res.returncode == 0:
+                return True
+            if self._rule_exists(rule_name):
+                return self._exec_fw_ipc({
+                    "action": "REMOVE_PORT_RULE",
+                    "port": str(port),
+                    "protocol": protocol.upper(),
+                    "direction": direction.lower(),
+                    "rule_name": rule_name,
+                }) and not self._rule_exists(rule_name)
+            return True
         except Exception as e:
             logger.error(f"Failed to remove port rule: {e}")
             return False
@@ -590,15 +677,11 @@ class WindowsFirewallCore:
                 return True
 
             # 3. Fallback to LocalSystem Background Service IPC if running unelevated
-            ipc_resp = _send_service_ipc({
+            return self._exec_fw_ipc({
                 "action": "TOGGLE_RULE",
                 "rule_name": rule_name,
                 "enabled": bool(enabled)
             })
-            if ipc_resp and ipc_resp.get("status") == "ok":
-                self.invalidate_cache()
-                return True
-            return False
         except Exception as e:
             logger.error(f"Failed to toggle rule {rule_name}: {e}")
             return False
@@ -618,6 +701,8 @@ class WindowsFirewallCore:
         out_rule = f"{RULE_PREFIX}Block_IP_{safe_name}_OUT"
 
         try:
+            _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={in_rule}'])
+            _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={out_rule}'])
             res_in = _run_cmd([
                 'netsh', 'advfirewall', 'firewall', 'add', 'rule',
                 f'name={in_rule}', 'dir=in', 'action=block', f'remoteip={clean_ip}', 'profile=any'
@@ -629,6 +714,13 @@ class WindowsFirewallCore:
             self.invalidate_cache()
             if res_in.returncode == 0 and res_out.returncode == 0:
                 logger.info(f"Blocked IP/Subnet on Windows 11: {clean_ip}")
+                return True
+            if res_in.returncode == 0:
+                _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={in_rule}'])
+            if res_out.returncode == 0:
+                _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={out_rule}'])
+            if self._exec_fw_ipc({"action": "BLOCK_IP", "ip": clean_ip}):
+                logger.info(f"Blocked IP/Subnet via Service IPC: {clean_ip}")
                 return True
             logger.error(f"Failed to block IP {clean_ip}: rc_in={res_in.returncode}, rc_out={res_out.returncode}")
             return False
@@ -649,78 +741,190 @@ class WindowsFirewallCore:
             res_in = _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={in_rule}'])
             res_out = _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={out_rule}'])
             self.invalidate_cache()
-            return res_in.returncode == 0 or res_out.returncode == 0
+            if res_in.returncode == 0 or res_out.returncode == 0:
+                return True
+            if self._rule_exists(in_rule) or self._rule_exists(out_rule):
+                return self._exec_fw_ipc({"action": "UNBLOCK_IP", "ip": clean_ip})
+            return False
         except Exception as e:
             logger.error(f"Failed to unblock IP {clean_ip}: {e}")
             return False
 
+    def _find_matching_app_rules(
+        self,
+        app_name: str,
+        exec_path: str = "",
+        action: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Finds VitoriusFW application rules matching app_name variants or executable path."""
+        norm_path = _normalize_exec_path(exec_path)
+        block_cands, allow_cands = _app_rule_candidate_names(app_name, norm_path)
+        cand_set = set(block_cands if action == "block" else (allow_cands if action == "allow" else block_cands + allow_cands))
+
+        matches: List[Dict[str, Any]] = []
+        for r in self.list_vitorius_rules():
+            r_action = (r.get("action") or "").lower()
+            if action and r_action != action.lower():
+                continue
+            r_name = r.get("name", "")
+            r_prog = r.get("program", "")
+            if r_name in cand_set or (norm_path and _is_same_program(r_prog, norm_path)):
+                matches.append(r)
+        return matches
+
+    def _add_app_rule_pair(self, rule_prefix: str, app_name: str, norm_path: str, action: str) -> bool:
+        """Creates bidirectional (IN + OUT) Windows Firewall rules for a normalized executable."""
+        in_rule = f"{rule_prefix}_IN"
+        out_rule = f"{rule_prefix}_OUT"
+        for rn in (in_rule, out_rule):
+            _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rn}'])
+
+        res_in = _run_cmd([
+            'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+            f'name={in_rule}', 'dir=in', f'action={action}', f'program={norm_path}', 'profile=any'
+        ])
+        res_out = _run_cmd([
+            'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+            f'name={out_rule}', 'dir=out', f'action={action}', f'program={norm_path}', 'profile=any'
+        ])
+        self.invalidate_cache()
+        if res_in.returncode == 0 and res_out.returncode == 0:
+            return True
+
+        # Avoid leaving one direction half-configured on partial failure
+        if res_in.returncode == 0:
+            _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={in_rule}'])
+        if res_out.returncode == 0:
+            _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={out_rule}'])
+        self.invalidate_cache()
+        return False
+
+    def is_app_blocked(self, app_name: str, exec_path: str = "") -> bool:
+        """Returns True if any active Vitorius block rule currently matches app_name or exec_path."""
+        return any(
+            r.get("enabled", True)
+            for r in self._find_matching_app_rules(app_name, exec_path, action="block")
+        )
+
+    def is_outbound_blocked(self) -> bool:
+        """Returns True if Windows Firewall or Panic Mode is currently blocking default outbound traffic."""
+        if self.get_panic_mode():
+            return True
+        now = time.time()
+        with self._lock:
+            if 'outbound_blocked' in self._cache and (now - self._cache_time.get('outbound_blocked', 0)) < 4.0:
+                return bool(self._cache['outbound_blocked'])
+        blocked = False
+        try:
+            res = _run_cmd(['netsh', 'advfirewall', 'show', 'allprofiles', 'firewallpolicy'])
+            if res.returncode == 0 and res.stdout:
+                blocked = "blockoutbound" in res.stdout.lower()
+        except Exception:
+            blocked = False
+        with self._lock:
+            self._cache['outbound_blocked'] = blocked
+            self._cache_time['outbound_blocked'] = now
+        return blocked
+
     def block_app(self, app_name: str, exec_path: str) -> bool:
         """Block application network access by its executable path on Windows."""
-        if not exec_path or not os.path.isfile(exec_path):
+        norm_path = _normalize_exec_path(exec_path)
+        if not norm_path or not os.path.isfile(norm_path):
             logger.warning(f"Executable file path not found: {exec_path}")
             return False
 
-        safe_name = re.sub(r'[^a-zA-Z0-9_]', '_', app_name)
-        in_rule = f"{RULE_PREFIX}App_{safe_name}_IN"
-        out_rule = f"{RULE_PREFIX}App_{safe_name}_OUT"
-
+        rule_id = _safe_app_rule_id(app_name, norm_path)
+        rule_base = f"{RULE_PREFIX}App_{rule_id}"
         try:
-            res_in = _run_cmd([
-                'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                f'name={in_rule}', 'dir=in', 'action=block', f'program={exec_path}', 'profile=any'
-            ])
-            res_out = _run_cmd([
-                'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                f'name={out_rule}', 'dir=out', 'action=block', f'program={exec_path}', 'profile=any'
-            ])
-            self.invalidate_cache()
-            if res_in.returncode == 0 and res_out.returncode == 0:
-                logger.info(f"Blocked app: {app_name} ({exec_path})")
+            # Clear matching Allow rules first so policy state stays unambiguous
+            for r in self._find_matching_app_rules(app_name, norm_path, action="allow"):
+                _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f"name={r['name']}"])
+
+            if self._add_app_rule_pair(rule_base, app_name, norm_path, "block"):
+                logger.info(f"Blocked app: {app_name} ({norm_path})")
                 return True
-            logger.error(f"Failed to block app {app_name}: rc_in={res_in.returncode}, rc_out={res_out.returncode}")
+
+            if self._exec_fw_ipc({"action": "BLOCK_APP", "app_name": app_name, "exec_path": norm_path}):
+                logger.info(f"Blocked app via Service IPC: {app_name} ({norm_path})")
+                return True
+
+            logger.error(f"Failed to block app {app_name} ({norm_path})")
             return False
         except Exception as e:
             logger.error(f"Failed to block app {app_name}: {e}")
             return False
 
     def unblock_app(self, app_name: str, exec_path: str = "") -> bool:
-        safe_name = re.sub(r'[^a-zA-Z0-9_]', '_', app_name)
-        in_rule = f"{RULE_PREFIX}App_{safe_name}_IN"
-        out_rule = f"{RULE_PREFIX}App_{safe_name}_OUT"
-
+        """Removes all Vitorius block rules matching the application name or executable path."""
+        norm_path = _normalize_exec_path(exec_path)
         try:
-            res_in = _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={in_rule}'])
-            res_out = _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={out_rule}'])
+            cand_block, _ = _app_rule_candidate_names(app_name, norm_path)
+            matching_block = self._find_matching_app_rules(app_name, norm_path, action="block")
+
+            names_to_delete: List[str] = []
+            for r in matching_block:
+                rn = r.get("name", "")
+                if rn and rn not in names_to_delete:
+                    names_to_delete.append(rn)
+            for rn in cand_block:
+                if rn not in names_to_delete:
+                    names_to_delete.append(rn)
+
+            for rn in names_to_delete:
+                _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rn}'])
             self.invalidate_cache()
-            return res_in.returncode == 0 or res_out.returncode == 0
+
+            remaining = [
+                r for r in self._find_matching_app_rules(app_name, norm_path, action="block")
+                if r.get("enabled", True)
+            ]
+            if remaining:
+                self._exec_fw_ipc({
+                    "action": "UNBLOCK_APP",
+                    "app_name": app_name,
+                    "exec_path": norm_path,
+                })
+                remaining = [
+                    r for r in self._find_matching_app_rules(app_name, norm_path, action="block")
+                    if r.get("enabled", True)
+                ]
+
+            if not remaining:
+                logger.info(f"Unblocked app: {app_name} ({norm_path or 'name match'})")
+                return True
+            logger.error(
+                f"Failed to unblock app {app_name}; active block rules remain: "
+                f"{[r.get('name') for r in remaining]}"
+            )
+            return False
         except Exception as e:
             logger.error(f"Failed to unblock app {app_name}: {e}")
             return False
 
     def allow_app(self, app_name: str, exec_path: str) -> bool:
-        """Create explicit whitelist allow rules for an application binary."""
-        if not exec_path or not os.path.isfile(exec_path):
+        """Removes conflicting block rules and creates explicit whitelist allow rules for a binary."""
+        norm_path = _normalize_exec_path(exec_path)
+        if not norm_path or not os.path.isfile(norm_path):
             logger.warning(f"Executable file path not found: {exec_path}")
             return False
 
-        safe_name = re.sub(r'[^a-zA-Z0-9_]', '_', app_name)
-        in_rule = f"{RULE_PREFIX}App_Allow_{safe_name}_IN"
-        out_rule = f"{RULE_PREFIX}App_Allow_{safe_name}_OUT"
-
+        rule_id = _safe_app_rule_id(app_name, norm_path)
+        rule_base = f"{RULE_PREFIX}App_Allow_{rule_id}"
         try:
-            res_in = _run_cmd([
-                'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                f'name={in_rule}', 'dir=in', 'action=allow', f'program={exec_path}', 'profile=any'
-            ])
-            res_out = _run_cmd([
-                'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                f'name={out_rule}', 'dir=out', 'action=allow', f'program={exec_path}', 'profile=any'
-            ])
-            self.invalidate_cache()
-            if res_in.returncode == 0 and res_out.returncode == 0:
-                logger.info(f"Allowed app: {app_name} ({exec_path})")
+            # Windows Firewall prioritizes Block over Allow, so all block rules must be removed first
+            if not self.unblock_app(app_name, norm_path):
+                logger.error(f"Cannot allow app {app_name}: conflicting block rule could not be removed.")
+                return False
+
+            if self._add_app_rule_pair(rule_base, app_name, norm_path, "allow"):
+                logger.info(f"Allowed app: {app_name} ({norm_path})")
                 return True
-            logger.error(f"Failed to allow app {app_name}: rc_in={res_in.returncode}, rc_out={res_out.returncode}")
+
+            if self._exec_fw_ipc({"action": "ALLOW_APP", "app_name": app_name, "exec_path": norm_path}):
+                logger.info(f"Allowed app via Service IPC: {app_name} ({norm_path})")
+                return True
+
+            logger.error(f"Failed to allow app {app_name} ({norm_path})")
             return False
         except Exception as e:
             logger.error(f"Failed to allow app {app_name}: {e}")
@@ -907,7 +1111,7 @@ class WindowsFirewallCore:
                             current_rule["protocol"] = val.upper()
                         elif key in ("localport", "local_port", "lokaler_port", "puerto_local", "lokalni_priključak"):
                             current_rule["port"] = val
-                        elif key in ("program", "service", "programm", "programa"):
+                        elif key in ("program", "service", "programm", "programa", "programme", "programma"):
                             current_rule["program"] = val
 
             if current_rule and "name" in current_rule:
@@ -932,7 +1136,11 @@ class WindowsFirewallCore:
         try:
             res = _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_name}'])
             self.invalidate_cache()
-            return res.returncode == 0
+            if res.returncode == 0:
+                return True
+            if self._rule_exists(rule_name):
+                return self._exec_fw_ipc({"action": "DELETE_RULE", "rule_name": rule_name})
+            return False
         except Exception as e:
             logger.error(f"Failed to delete rule {rule_name}: {e}")
             return False
@@ -1079,7 +1287,7 @@ class WindowsFirewallCore:
                     continue
                 port_num, proto, direction = parsed
                 clean_port_id = port_num.replace('-', '_')
-                rule_name = f"{RULE_PREFIX}Prof_BlockPort_{clean_port_id}_{proto}"
+                rule_name = f"{RULE_PREFIX}Prof_BlockPort_{clean_port_id}_{proto}_{direction}"
                 enable_val = "no" if rule_name in disabled_set else "yes"
                 port_arg = f"localport={port_num}" if direction == "in" else f"remoteport={port_num}"
                 _run_cmd([

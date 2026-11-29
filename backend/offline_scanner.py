@@ -21,6 +21,7 @@ from typing import Dict, Any, List, Optional, Tuple
 logger = logging.getLogger('vitorius.win.offline')
 
 from backend.profiles_win import DATA_DIR, CONFIG_DIR, FirewallLogger
+from backend.paths import ensure_seeded_data
 from backend.core_win import WindowsFirewallCore
 from backend.antivirus import (
     AntivirusEngine, ThreatDetection, QuarantineManager,
@@ -116,9 +117,20 @@ class OfflineScanManager:
     """
 
     def __init__(self, data_dir: Optional[Path] = None, fw_core=None, av_engine=None, fw_logger=None):
-        self.data_dir = data_dir or DATA_DIR
+        self.data_dir = Path(data_dir) if data_dir is not None else ensure_seeded_data()
         self.pending_file = self.data_dir / "offline_scan_pending.json"
         self.results_file = self.data_dir / "offline_scan_results.json"
+        if data_dir is None:
+            for fname in ("offline_scan_pending.json", "offline_scan_results.json"):
+                target_f = self.data_dir / fname
+                legacy_f = DATA_DIR / fname
+                if not target_f.exists() and legacy_f.exists():
+                    try:
+                        import shutil
+                        target_f.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(legacy_f, target_f)
+                    except Exception:
+                        pass
         self.fw_core = fw_core or WindowsFirewallCore()
         self.av_engine = av_engine or AntivirusEngine(data_dir=self.data_dir)
         self.fw_logger = fw_logger or FirewallLogger()
@@ -374,15 +386,21 @@ class OfflineScanManager:
     def _create_runner_batch_script(self) -> str:
         """
         Generates an explicit run_offline_scan.bat script in data_dir.
-        This completely eliminates quoting issues, path resolution errors,
-        and ensures the correct working directory and Python environment.
+        Supports both frozen PyInstaller executables and source Python execution.
         """
         runner_path = self.data_dir / "run_offline_scan.bat"
-        project_dir = Path(__file__).resolve().parent.parent
-        main_script = project_dir / "main_win.py"
-        python_exe = sys.executable
-
-        bat_content = f"""@echo off
+        if getattr(sys, "frozen", False):
+            work_dir = Path(sys.executable).resolve().parent
+            bat_content = f"""@echo off
+setlocal
+cd /d "{work_dir}"
+"{sys.executable}" --offline-scan
+"""
+        else:
+            project_dir = Path(__file__).resolve().parent.parent
+            main_script = project_dir / "main_win.py"
+            python_exe = sys.executable
+            bat_content = f"""@echo off
 setlocal
 cd /d "{project_dir}"
 set "PYTHONPATH={project_dir}"

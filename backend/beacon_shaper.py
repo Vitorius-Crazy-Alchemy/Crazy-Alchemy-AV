@@ -111,6 +111,7 @@ class BeaconEntropyShaper:
                         "spectral_peak": round(v.spectral_peak_power, 3),
                         "cv": round(v.coefficient_of_variation, 3),
                         "is_tarpitted": v.is_tarpitted,
+                        "action_taken": "IP Blocked (Firewall)" if v.is_tarpitted else "Monitoring",
                         "samples_count": len(v.intervals)
                     })
             return res

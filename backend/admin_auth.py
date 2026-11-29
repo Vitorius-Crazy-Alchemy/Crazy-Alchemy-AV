@@ -9,10 +9,78 @@ import json
 import logging
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("crazyalchemy.admin_auth")
+
+_IPC_TOKEN_LOCK = threading.Lock()
+_IPC_SESSION_TOKEN: Optional[str] = None
+_IPC_TOKEN_EXPIRY: float = 0.0
+
+
+def set_ipc_auth_token(token: Optional[str], ttl_seconds: int = 900) -> None:
+    """Stores an ephemeral admin IPC token in process memory (never written to disk)."""
+    global _IPC_SESSION_TOKEN, _IPC_TOKEN_EXPIRY
+    with _IPC_TOKEN_LOCK:
+        _IPC_SESSION_TOKEN = (token or "").strip() or None
+        _IPC_TOKEN_EXPIRY = time.time() + max(30, int(ttl_seconds)) if _IPC_SESSION_TOKEN else 0.0
+
+
+def get_ipc_auth_token() -> Optional[str]:
+    """Returns active ephemeral admin IPC token if present and unexpired."""
+    global _IPC_SESSION_TOKEN, _IPC_TOKEN_EXPIRY
+    with _IPC_TOKEN_LOCK:
+        if _IPC_SESSION_TOKEN and time.time() < _IPC_TOKEN_EXPIRY:
+            return _IPC_SESSION_TOKEN
+        _IPC_SESSION_TOKEN = None
+        _IPC_TOKEN_EXPIRY = 0.0
+        return None
+
+
+def clear_ipc_auth_token() -> None:
+    set_ipc_auth_token(None)
+
+
+def authenticate_service_ipc(username: str, password: str) -> bool:
+    """Exchanges verified Windows Admin credentials for an ephemeral IPC service token."""
+    if sys.platform != "win32":
+        return False
+    handle = None
+    try:
+        import win32file
+        pipe_path = r"\\.\pipe\VitoriusFirewallWinIPC"
+        handle = win32file.CreateFile(
+            pipe_path,
+            win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+            0, None,
+            win32file.OPEN_EXISTING,
+            0, None
+        )
+        msg_bytes = json.dumps({
+            "action": "AUTHENTICATE_ADMIN",
+            "username": username,
+            "password": password,
+        }).encode("utf-8")
+        win32file.WriteFile(handle, msg_bytes)
+        resp_data = win32file.ReadFile(handle, 64 * 1024)
+        if resp_data and len(resp_data) > 1:
+            resp = json.loads(resp_data[1].decode("utf-8"))
+            if resp.get("status") == "ok" and resp.get("auth_token"):
+                set_ipc_auth_token(resp["auth_token"], int(resp.get("ttl_seconds", 900)))
+                return True
+    except Exception as e:
+        logger.debug(f"Service IPC admin auth notice: {e}")
+    finally:
+        if handle is not None:
+            try:
+                import win32file
+                win32file.CloseHandle(handle)
+            except Exception:
+                pass
+    return False
 
 REG_POLICY_SUBKEY = r"SOFTWARE\CrazyAlchemy"
 POLICY_JSON_REL = Path("CrazyAlchemy") / "install_policy.json"
@@ -472,6 +540,7 @@ def require_admin_authorization(
         pwd = txt_pass.text()
         ok, msg = verify_windows_admin_credentials(uname, pwd)
         if ok:
+            authenticate_service_ipc(uname, pwd)
             if logger_cb:
                 try:
                     logger_cb(

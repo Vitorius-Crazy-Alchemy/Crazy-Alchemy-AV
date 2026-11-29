@@ -13,16 +13,27 @@ let stats = {
 };
 
 // Load stats & settings from storage
+function syncRulesets() {
+    if (typeof chrome !== "undefined" && chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateEnabledRulesets) {
+        chrome.declarativeNetRequest.updateEnabledRulesets(
+            settings.adblock_enabled
+                ? { enableRulesetIds: ["adblock_rules"] }
+                : { disableRulesetIds: ["adblock_rules"] }
+        ).catch(() => {});
+    }
+}
+
 chrome.storage.local.get(["settings", "stats"], (res) => {
     if (res.settings) Object.assign(settings, res.settings);
     if (res.stats) Object.assign(stats, res.stats);
+    syncRulesets();
 });
 
 function authHeaders(extra = {}) {
     return Object.assign({ "X-CA-Token": COMPANION_TOKEN }, extra);
 }
 
-// Periodic heartbeat with Crazy Alchemy Desktop
+// Periodic heartbeat & config sync with Crazy Alchemy Desktop
 async function pingCompanion() {
     try {
         const resp = await fetch(`${COMPANION_URL}/api/status`, {
@@ -31,6 +42,32 @@ async function pingCompanion() {
         if (resp.ok) {
             chrome.action.setBadgeText({ text: "ON" });
             chrome.action.setBadgeBackgroundColor({ color: "#2e7d32" }); // Green
+            try {
+                const cfgRes = await fetch(`${COMPANION_URL}/api/config`, { headers: authHeaders() });
+                if (cfgRes.ok) {
+                    const cfg = await cfgRes.json();
+                    let changed = false;
+                    if (typeof cfg.browser_protection === "boolean" && cfg.browser_protection !== settings.malware_protection) {
+                        settings.malware_protection = cfg.browser_protection;
+                        changed = true;
+                    }
+                    if (typeof cfg.adblock_enabled === "boolean" && cfg.adblock_enabled !== settings.adblock_enabled) {
+                        settings.adblock_enabled = cfg.adblock_enabled;
+                        changed = true;
+                    }
+                    if (typeof cfg.miner_protection === "boolean" && cfg.miner_protection !== settings.miner_protection) {
+                        settings.miner_protection = cfg.miner_protection;
+                        changed = true;
+                    }
+                    if (changed) {
+                        chrome.storage.local.set({ settings });
+                        syncRulesets();
+                    }
+                }
+            } catch (e) {}
+        } else {
+            chrome.action.setBadgeText({ text: "LOC" });
+            chrome.action.setBadgeBackgroundColor({ color: "#e65100" });
         }
     } catch (e) {
         chrome.action.setBadgeText({ text: "LOC" });
@@ -121,6 +158,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     } else if (msg.type === "UPDATE_SETTINGS") {
         Object.assign(settings, msg.settings);
         chrome.storage.local.set({ settings });
+        syncRulesets();
+        fetch(`${COMPANION_URL}/api/config`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify(msg.settings || {})
+        }).catch(() => {});
         sendResponse({ success: true, settings });
     }
     return true;

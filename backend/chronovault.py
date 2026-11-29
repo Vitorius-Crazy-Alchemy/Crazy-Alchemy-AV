@@ -120,6 +120,8 @@ class ChronoVaultEngine:
 
         # Ring buffer per process: pid -> deque of FileSnapshot
         self._process_snapshots: Dict[int, deque[FileSnapshot]] = {}
+        # Path-indexed snapshots for filesystem-watcher baseline & rollback when PID is unavailable
+        self._path_snapshots: Dict[str, FileSnapshot] = {}
         # Recent rapid write count: pid -> list of timestamps
         self._process_write_bursts: Dict[int, List[float]] = {}
         # In-RAM Black-holed processes: pid -> info
@@ -187,9 +189,10 @@ class ChronoVaultEngine:
 
             entropy = calculate_entropy(header)
             magic = header[:16]
+            resolved_path = str(p.resolve())
 
             snapshot = FileSnapshot(
-                file_path=str(p.resolve()),
+                file_path=resolved_path,
                 original_size=sz,
                 original_entropy=entropy,
                 original_magic=magic,
@@ -198,14 +201,26 @@ class ChronoVaultEngine:
             )
 
             with self._lock:
-                if pid not in self._process_snapshots:
-                    self._process_snapshots[pid] = deque(maxlen=20)
-
                 # Maintain strict RAM ceiling
                 if self._current_buffer_bytes + len(data) > self.max_buffer_bytes:
                     self._evict_oldest_snapshots(len(data))
 
-                self._process_snapshots[pid].append(snapshot)
+                if pid > 4:
+                    if pid not in self._process_snapshots:
+                        self._process_snapshots[pid] = deque(maxlen=20)
+                    self._process_snapshots[pid].append(snapshot)
+                else:
+                    # Keep bounded path-indexed baseline map for filesystem watcher callbacks
+                    path_key = resolved_path.lower()
+                    old_snap = self._path_snapshots.pop(path_key, None)
+                    if old_snap is not None:
+                        self._current_buffer_bytes = max(0, self._current_buffer_bytes - len(old_snap.original_data_chunk))
+                    while len(self._path_snapshots) >= 256:
+                        oldest_k = next(iter(self._path_snapshots))
+                        evicted = self._path_snapshots.pop(oldest_k)
+                        self._current_buffer_bytes = max(0, self._current_buffer_bytes - len(evicted.original_data_chunk))
+                    self._path_snapshots[path_key] = snapshot
+
                 self._current_buffer_bytes += len(data)
                 self._total_interceptions += 1
 
@@ -224,17 +239,18 @@ class ChronoVaultEngine:
         """
         Evaluates a modified file against Shannon entropy derivatives, header corruption,
         and rapid multi-file burst metrics. If ransomware encryption is verified:
-        1. Freezes offending process tree via NtSuspendProcess (<1ms).
-        2. Restores original uncorrupted blocks from RAM with zero data loss.
-        3. Traps the process inside an in-RAM black-hole dummy mirror.
+        1. Freezes offending process tree via NtSuspendProcess (<1ms) when PID > 4.
+        2. Restores original uncorrupted blocks from RAM with zero data loss when available.
+        3. Traps attributed malicious PIDs (>4) inside the in-RAM black-hole set.
         """
         if not self._is_enabled:
             return False, None
 
-        with self._lock:
-            # If process is already blackholed, sink all writes seamlessly
-            if pid in self._blackholed_pids:
-                return True, None
+        if pid > 4:
+            with self._lock:
+                # If attributed process is already blackholed, sink writes cleanly
+                if pid in self._blackholed_pids:
+                    return True, None
 
         try:
             p = Path(file_path)
@@ -243,7 +259,7 @@ class ChronoVaultEngine:
                 return False, None
 
             # Read new written header
-            if written_data:
+            if written_data is not None:
                 new_chunk = written_data[:4096]
             else:
                 if not p.exists():
@@ -253,39 +269,51 @@ class ChronoVaultEngine:
 
             new_entropy = calculate_entropy(new_chunk)
 
-            # Retrieve pre-write snapshot if available
+            # Retrieve pre-write snapshot if available (PID ring first, then path baseline)
             orig_snapshot: Optional[FileSnapshot] = None
             resolved_str = str(p.resolve())
+            path_key = resolved_str.lower()
             with self._lock:
-                if pid in self._process_snapshots:
+                if pid > 4 and pid in self._process_snapshots:
                     for snap in reversed(self._process_snapshots[pid]):
-                        if snap.file_path.lower() == resolved_str.lower():
+                        if snap.file_path.lower() == path_key:
                             orig_snapshot = snap
                             break
+                if orig_snapshot is None:
+                    orig_snapshot = self._path_snapshots.get(path_key)
 
-            orig_entropy = orig_snapshot.original_entropy if orig_snapshot else 4.0
+            expected_magic = STRUCTURED_MAGIC_HEADERS.get(ext)
+            has_valid_magic = bool(expected_magic and new_chunk.startswith(expected_magic))
+
+            # Compressed archives/images/PDFs with valid headers legitimately exceed H=7.5
+            if orig_snapshot is None and has_valid_magic:
+                return False, None
+
+            orig_entropy = orig_snapshot.original_entropy if orig_snapshot else (
+                new_entropy if ext in (".zip", ".gz", ".rar", ".tar", ".7z", ".png", ".jpg", ".jpeg") else 4.0
+            )
             entropy_delta = new_entropy - orig_entropy
 
             # Check Magic Header integrity (e.g. valid DOCX/PDF header replaced with encrypted noise)
             magic_corrupted = False
-            expected_magic = STRUCTURED_MAGIC_HEADERS.get(ext)
-            if expected_magic and not new_chunk.startswith(expected_magic):
+            if expected_magic and not has_valid_magic:
                 if orig_snapshot and orig_snapshot.original_magic.startswith(expected_magic):
                     magic_corrupted = True
 
-            # Track write burst rate for this PID
+            # Track write burst rate only for real attributed PIDs (>4)
             now = time.time()
-            with self._lock:
-                burst_list = self._process_write_bursts.setdefault(pid, [])
-                burst_list.append(now)
-                # Keep last 3 seconds
-                self._process_write_bursts[pid] = [t for t in burst_list if now - t <= 3.0]
-                burst_count = len(self._process_write_bursts[pid])
+            burst_count = 0
+            if pid > 4:
+                with self._lock:
+                    burst_list = self._process_write_bursts.setdefault(pid, [])
+                    burst_list.append(now)
+                    self._process_write_bursts[pid] = [t for t in burst_list if now - t <= 3.0]
+                    burst_count = len(self._process_write_bursts[pid])
 
-            # Threat Detection Thresholds:
-            # 1. Extreme entropy (H >= 7.50) with significant positive derivative (ΔH >= 2.0)
-            # 2. Magic header destroyed on structured document + high entropy (H >= 7.20)
-            # 3. Multi-file burst encryption (burst >= 3 within 3s) with elevated entropy
+            # Avoid false positives on unattributed watcher events (pid<=4) when no baseline exists
+            if pid <= 4 and orig_snapshot is None:
+                return False, None
+
             is_threat = False
             trigger_reason = ""
 
@@ -295,26 +323,37 @@ class ChronoVaultEngine:
             elif magic_corrupted and new_entropy >= 7.20:
                 is_threat = True
                 trigger_reason = f"Header Decapitation + High Entropy: Magic destroyed, H={new_entropy:.2f}"
-            elif burst_count >= 3 and new_entropy >= 7.30 and entropy_delta >= 1.0:
+            elif pid > 4 and burst_count >= 3 and new_entropy >= 7.30 and entropy_delta >= 1.0:
                 is_threat = True
                 trigger_reason = f"Burst Encryption Pattern: {burst_count} docs/3s, H={new_entropy:.2f}"
 
             if is_threat:
-                # ── Step 1: Instantly Freeze Offending Process ──
-                frozen = self._suspend_process(pid)
+                frozen = self._suspend_process(pid) if pid > 4 else False
+                restored_files = self._rollback_process_files(pid) if pid > 4 else []
+                if not restored_files and orig_snapshot is not None:
+                    restored_files = self._rollback_snapshot_file(orig_snapshot)
 
-                # ── Step 2: Instant Zero-Loss Micro-Rollback ──
-                restored_files = self._rollback_process_files(pid)
+                if pid > 4:
+                    with self._lock:
+                        self._blackholed_pids[pid] = {
+                            "process_name": process_name,
+                            "frozen": frozen,
+                            "trapped_at": now,
+                            "reason": trigger_reason
+                        }
 
-                # ── Step 3: Engage In-RAM Black-Hole ──
-                with self._lock:
-                    self._blackholed_pids[pid] = {
-                        "process_name": process_name,
-                        "frozen": frozen,
-                        "trapped_at": now,
-                        "reason": trigger_reason
-                    }
-                    self._total_rollbacks += len(restored_files)
+                if restored_files:
+                    with self._lock:
+                        self._total_rollbacks += len(restored_files)
+
+                if frozen and restored_files:
+                    action_taken = "frozen_and_rolled_back"
+                elif restored_files:
+                    action_taken = "rolled_back_from_ram"
+                elif frozen:
+                    action_taken = "process_frozen"
+                else:
+                    action_taken = "entropy_burst_detected"
 
                 alert = ChronoVaultAlert(
                     process_id=pid,
@@ -322,7 +361,7 @@ class ChronoVaultEngine:
                     target_file=file_path,
                     entropy_delta=entropy_delta,
                     final_entropy=new_entropy,
-                    action_taken="frozen_and_rolled_back",
+                    action_taken=action_taken,
                     rolled_back_files=restored_files,
                     detected_at=now,
                     details={
@@ -337,8 +376,8 @@ class ChronoVaultEngine:
                     self._alerts.append(alert)
 
                 logger.critical(
-                    f"🚨 [ChronoVault] RANSOMWARE NEUTRALIZED! Process '{process_name}' (PID {pid}) "
-                    f"triggered {trigger_reason}. Process frozen, {len(restored_files)} files restored from RAM!"
+                    f"🚨 [ChronoVault] RANSOMWARE DETECTED! Process '{process_name}' (PID {pid}) "
+                    f"triggered {trigger_reason}. Action={action_taken}, restored={len(restored_files)} file(s)."
                 )
 
                 if self.alert_callback:
@@ -396,23 +435,27 @@ class ChronoVaultEngine:
             logger.warning(f"Could not resume PID {pid}: {e}")
             return False
 
+    def _rollback_snapshot_file(self, snap: FileSnapshot) -> List[str]:
+        """Restores a single snapshot file back to disk from RAM."""
+        try:
+            with open(snap.file_path, "wb") as f:
+                f.write(snap.original_data_chunk)
+            with self._lock:
+                self._total_bytes_saved += len(snap.original_data_chunk)
+            logger.info(f"↺ [ChronoVault] Restored clean file from RAM: {snap.file_path}")
+            return [snap.file_path]
+        except Exception as e:
+            logger.error(f"Failed to rollback {snap.file_path}: {e}")
+            return []
+
     def _rollback_process_files(self, pid: int) -> List[str]:
         """Restores all pre-write snapshot files belonging to a PID from RAM ring buffer."""
-        restored = []
+        restored: List[str] = []
         with self._lock:
             snapshots = list(self._process_snapshots.get(pid, []))
 
         for snap in reversed(snapshots):
-            try:
-                # Write original clean buffer back to disk
-                with open(snap.file_path, "wb") as f:
-                    f.write(snap.original_data_chunk)
-                restored.append(snap.file_path)
-                with self._lock:
-                    self._total_bytes_saved += len(snap.original_data_chunk)
-                logger.info(f"↺ [ChronoVault] Restored clean file from RAM: {snap.file_path}")
-            except Exception as e:
-                logger.error(f"Failed to rollback {snap.file_path}: {e}")
+            restored.extend(self._rollback_snapshot_file(snap))
 
         return restored
 
@@ -427,5 +470,12 @@ class ChronoVaultEngine:
                 self._current_buffer_bytes = max(0, self._current_buffer_bytes - sz)
             if not q:
                 self._process_snapshots.pop(pid, None)
+        for path_k in list(self._path_snapshots.keys()):
+            if freed >= needed_bytes:
+                break
+            old = self._path_snapshots.pop(path_k)
+            sz = len(old.original_data_chunk)
+            freed += sz
+            self._current_buffer_bytes = max(0, self._current_buffer_bytes - sz)
             if freed >= needed_bytes:
                 break

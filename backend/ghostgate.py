@@ -134,7 +134,7 @@ class GhostGateEngine:
     ) -> List[GhostGateFinding]:
         """
         Scans thread execution contexts across running user processes.
-        Identifies threads running inside unbacked memory or jumping to indirect syscalls.
+        Identifies threads executing directly inside unbacked private/mapped memory regions.
         """
         if not self._is_enabled or sys.platform != "win32":
             return []

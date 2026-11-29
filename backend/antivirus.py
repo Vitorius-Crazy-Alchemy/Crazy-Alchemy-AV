@@ -7,8 +7,10 @@ and an encrypted quarantine vault.
 import os
 import sys
 import hashlib
+import hmac
 import sqlite3
 import logging
+import secrets
 import time
 import shutil
 import threading
@@ -149,11 +151,11 @@ def verify_file_signature(file_path: str) -> Tuple[bool, str]:
             trust_data = _WINTRUST_DATA()
             trust_data.cbStruct = ctypes.sizeof(_WINTRUST_DATA)
             trust_data.dwUIChoice = 2  # WTD_UI_NONE
-            trust_data.fdwRevocationChecks = 0  # WTD_REVOKE_NONE
+            trust_data.fdwRevocationChecks = 1  # WTD_REVOKE_WHOLECHAIN
             trust_data.dwUnionChoice = 1  # WTD_CHOICE_FILE
             trust_data.pFile = ctypes.pointer(file_info)
             trust_data.dwStateAction = 1  # WTD_STATEACTION_VERIFY
-            trust_data.dwProvFlags = 0x00000080 | 0x00000010  # WTD_USE_DEFAULT_OSVERIF_SETTINGS | WTD_REVOCATION_CHECK_NONE
+            trust_data.dwProvFlags = 0x00000080 | 0x00000040 | 0x00001000  # WTD_USE_DEFAULT_OSVERIF_SETTINGS | WTD_REVOCATION_CHECK_CHAIN | WTD_CACHE_ONLY_URL_RETRIEVAL
 
             ret = _wintrust.WinVerifyTrust(None, ctypes.byref(_WINTRUST_ACTION_GENERIC_VERIFY_V2), ctypes.byref(trust_data))
             trust_data.dwStateAction = 2  # WTD_STATEACTION_CLOSE
@@ -584,18 +586,23 @@ class ThreatDetection:
 class QuarantineManager:
     """Manages secure encrypted isolation of detected malicious files."""
 
-    XOR_KEY = 0x5A  # Reversible encryption key to neutralize binary execution
+    XOR_KEY = 0x5A  # Legacy single-byte XOR fallback for previously quarantined samples
     _XOR_TRANS = bytes.maketrans(bytes(range(256)), bytes(b ^ 0x5A for b in range(256)))
+    _VAULT_MAGIC = b"VFWQ2\x00"
 
     def __init__(self, quarantine_dir: Optional[Path] = None):
         if quarantine_dir is None:
-            if sys.platform == "win32":
-                base = Path(os.environ.get("ProgramData", "C:\\ProgramData")) / "VitoriusFirewallWin"
-            else:
-                base = Path.home() / ".vitorius_firewall_win"
-            self.quarantine_dir = base / "Quarantine"
+            try:
+                from backend.paths import get_runtime_data_dir
+                self.quarantine_dir = get_runtime_data_dir() / "quarantine"
+            except Exception:
+                if sys.platform == "win32":
+                    base = Path(os.environ.get("ProgramData", "C:\\ProgramData")) / "VitoriusFirewallWin"
+                else:
+                    base = Path.home() / ".vitorius_firewall_win"
+                self.quarantine_dir = base / "Quarantine"
         else:
-            self.quarantine_dir = quarantine_dir
+            self.quarantine_dir = Path(quarantine_dir)
 
         try:
             self.quarantine_dir.mkdir(parents=True, exist_ok=True)
@@ -604,12 +611,141 @@ class QuarantineManager:
             self.quarantine_dir = Path(tempfile.gettempdir()) / "vitorius_quarantine"
             self.quarantine_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.quarantine_dir / "quarantine_index.db"
+        self.key_file = self.quarantine_dir / ".vault.key"
+        self._vault_key: Optional[bytes] = None
         self.last_error: str = ""
         self._lock = threading.RLock()
         self.excluded_paths: Set[str] = set()
         self.excluded_hashes: Set[str] = set()
         self._init_db()
         self._load_exclusions()
+
+    @staticmethod
+    def _dpapi_protect(raw_bytes: bytes) -> Optional[bytes]:
+        if sys.platform != "win32":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class DATA_BLOB(ctypes.Structure):
+                _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+            crypt32 = ctypes.windll.crypt32
+            k32 = ctypes.windll.kernel32
+            in_buf = (ctypes.c_ubyte * len(raw_bytes)).from_buffer_copy(raw_bytes)
+            ent_bytes = b"CrazyAlchemyQuarantineVaultV2"
+            ent_buf = (ctypes.c_ubyte * len(ent_bytes)).from_buffer_copy(ent_bytes)
+            blob_in = DATA_BLOB(len(raw_bytes), in_buf)
+            blob_ent = DATA_BLOB(len(ent_bytes), ent_buf)
+            blob_out = DATA_BLOB()
+            # CRYPTPROTECT_UI_FORBIDDEN (0x1) | CRYPTPROTECT_LOCAL_MACHINE (0x4)
+            if crypt32.CryptProtectData(ctypes.byref(blob_in), None, ctypes.byref(blob_ent), None, None, 0x1 | 0x4, ctypes.byref(blob_out)):
+                try:
+                    return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+                finally:
+                    k32.LocalFree(blob_out.pbData)
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _dpapi_unprotect(enc_bytes: bytes) -> Optional[bytes]:
+        if sys.platform != "win32":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class DATA_BLOB(ctypes.Structure):
+                _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+            crypt32 = ctypes.windll.crypt32
+            k32 = ctypes.windll.kernel32
+            in_buf = (ctypes.c_ubyte * len(enc_bytes)).from_buffer_copy(enc_bytes)
+            ent_bytes = b"CrazyAlchemyQuarantineVaultV2"
+            ent_buf = (ctypes.c_ubyte * len(ent_bytes)).from_buffer_copy(ent_bytes)
+            blob_in = DATA_BLOB(len(enc_bytes), in_buf)
+            blob_ent = DATA_BLOB(len(ent_bytes), ent_buf)
+            blob_out = DATA_BLOB()
+            if crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, ctypes.byref(blob_ent), None, None, 0x1, ctypes.byref(blob_out)):
+                try:
+                    return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+                finally:
+                    k32.LocalFree(blob_out.pbData)
+        except Exception:
+            pass
+        return None
+
+    def _get_vault_key(self) -> bytes:
+        with self._lock:
+            if self._vault_key is not None:
+                return self._vault_key
+            if self.key_file.exists():
+                try:
+                    raw = self.key_file.read_text(encoding="utf-8").strip()
+                    if raw.startswith("DPAPI:"):
+                        blob = base64.b64decode(raw[6:])
+                        unp = self._dpapi_unprotect(blob)
+                        if unp and len(unp) == 32:
+                            self._vault_key = unp
+                            return unp
+                    elif raw.startswith("RAW:"):
+                        key_bytes = base64.b64decode(raw[4:])
+                        if len(key_bytes) == 32:
+                            self._vault_key = key_bytes
+                            return key_bytes
+                except Exception as e:
+                    logger.debug(f"Vault key load notice: {e}")
+
+            key_bytes = secrets.token_bytes(32)
+            prot = self._dpapi_protect(key_bytes)
+            stored = f"DPAPI:{base64.b64encode(prot).decode('ascii')}" if prot else f"RAW:{base64.b64encode(key_bytes).decode('ascii')}"
+            try:
+                self.key_file.write_text(stored, encoding="utf-8")
+            except Exception as e:
+                logger.debug(f"Vault key persist notice: {e}")
+            self._vault_key = key_bytes
+            return key_bytes
+
+    @staticmethod
+    def _derive_keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+        out = bytearray()
+        counter = 0
+        while len(out) < length:
+            blk = hashlib.sha256(key + nonce + counter.to_bytes(4, "big")).digest()
+            out.extend(blk)
+            counter += 1
+        return bytes(out[:length])
+
+    @staticmethod
+    def _xor_fast(data: bytes, mask: bytes) -> bytes:
+        if not data:
+            return b""
+        return (int.from_bytes(data, "little") ^ int.from_bytes(mask, "little")).to_bytes(len(data), "little")
+
+    def _encrypt_payload(self, raw_bytes: bytes) -> bytes:
+        key = self._get_vault_key()
+        nonce = secrets.token_bytes(16)
+        ks = self._derive_keystream(key, nonce, len(raw_bytes))
+        cipher = self._xor_fast(raw_bytes, ks)
+        tag = hmac.new(key, nonce + cipher, hashlib.sha256).digest()
+        return self._VAULT_MAGIC + nonce + tag + cipher
+
+    def _decrypt_payload(self, stored_bytes: bytes) -> bytes:
+        if stored_bytes.startswith(self._VAULT_MAGIC) and len(stored_bytes) >= 6 + 16 + 32:
+            offset = len(self._VAULT_MAGIC)
+            nonce = stored_bytes[offset:offset + 16]
+            tag = stored_bytes[offset + 16:offset + 48]
+            cipher = stored_bytes[offset + 48:]
+            key = self._get_vault_key()
+            expected_tag = hmac.new(key, nonce + cipher, hashlib.sha256).digest()
+            if not hmac.compare_digest(tag, expected_tag):
+                raise ValueError("Quarantine vault integrity verification failed")
+            ks = self._derive_keystream(key, nonce, len(cipher))
+            return self._xor_fast(cipher, ks)
+        # Backwards-compatible legacy single-byte XOR decryption
+        return stored_bytes.translate(self._XOR_TRANS)
 
     def _init_db(self):
         conn = sqlite3.connect(str(self.db_path))
@@ -737,8 +873,9 @@ class QuarantineManager:
                     )
                     return False
 
-                # Verify digital signature before quarantining to prevent false positives
-                if not force:
+                # Verify digital signature before quarantining heuristic-only detections
+                engine_src = getattr(threat, "detection_engine", "")
+                if not force and engine_src not in ("hash_db", "yara_rule"):
                     is_signed, sig_info = verify_file_signature(file_path)
                     if is_signed:
                         logger.warning(
@@ -753,7 +890,7 @@ class QuarantineManager:
                 if getattr(threat, "signature_status", None) and threat.signature_status != "Unsigned":
                     sig_status = threat.signature_status
 
-                # Read source bytes and XOR encrypt via high-performance table lookup
+                # Read source bytes and encrypt via vault keystream + HMAC-SHA256
                 with open(src, 'rb') as f_in:
                     raw_bytes = f_in.read()
 
@@ -773,7 +910,7 @@ class QuarantineManager:
                     q_name = f"{sha_hex[:16]}_{int(time.time() * 1000)}_{safe_name}.vitorius_quarantine"
                     dest = self.quarantine_dir / q_name
 
-                encrypted = raw_bytes.translate(self._XOR_TRANS)
+                encrypted = self._encrypt_payload(raw_bytes)
 
                 with open(dest, 'wb') as f_out:
                     f_out.write(encrypted)
@@ -885,7 +1022,7 @@ class QuarantineManager:
             try:
                 with open(q_file, 'rb') as f_in:
                     enc = f_in.read()
-                decrypted = enc.translate(self._XOR_TRANS)
+                decrypted = self._decrypt_payload(enc)
 
                 # Whitelist immediately to prevent Real-time Shield from re-quarantining
                 self.add_exclusion(str(orig_path), sha256, threat_name)
@@ -1105,36 +1242,24 @@ class AntivirusEngine:
             # Validate digital signature to prevent false positives on legitimate software
             is_signed, sig_info = self.get_file_signature_info(file_path)
 
-            # Engine 1: Hash database matching
+            # Engine 1: Hash database matching (never suppress explicit malware/BYOVD signatures)
             match = self.check_hash_database(sha256, md5)
             if match:
-                # If the file has a properly validated signature, suppress hash false positives
-                if is_signed:
-                    logger.info(
-                        f"File {file_path} matched hash '{match[0]}' but has a valid digital signature "
-                        f"({sig_info}). Suppressing false positive."
-                    )
-                else:
-                    return ThreatDetection(
-                        file_path=file_path,
-                        file_name=p.name,
-                        threat_name=match[0],
-                        threat_category=match[1],
-                        severity=match[2],
-                        detection_engine="hash_db",
-                        hash_sha256=sha256,
-                        hash_md5=md5,
-                        detected_at=time.time(),
-                        has_valid_signature=False,
-                        signature_status="Unsigned"
-                    )
+                return ThreatDetection(
+                    file_path=file_path,
+                    file_name=p.name,
+                    threat_name=match[0],
+                    threat_category=match[1],
+                    severity=match[2],
+                    detection_engine="hash_db",
+                    hash_sha256=sha256,
+                    hash_md5=md5,
+                    detected_at=time.time(),
+                    has_valid_signature=is_signed,
+                    signature_status=sig_info
+                )
 
-            # If the file is digitally signed and valid, skip heuristic & entropy inspection
-            # to eliminate false positives on legitimate signed applications, drivers, and libraries
-            if is_signed:
-                return None
-
-            # Engine 2: YARA heuristic rules
+            # Engine 2: YARA heuristic rules (run even on signed binaries to catch abused/revoked malware)
             if self._yara_rules:
                 try:
                     matches = self._yara_rules.match(file_path)
@@ -1152,11 +1277,15 @@ class AntivirusEngine:
                             hash_sha256=sha256,
                             hash_md5=md5,
                             detected_at=time.time(),
-                            has_valid_signature=False,
-                            signature_status="Unsigned"
+                            has_valid_signature=is_signed,
+                            signature_status=sig_info
                         )
                 except Exception as e:
                     logger.debug(f"YARA scan error on {file_path}: {e}")
+
+            # Skip fuzzy pattern/entropy heuristics only for verified signed files to avoid FPs
+            if is_signed:
+                return None
 
             # Engine 3: Native Heuristic Fallback & PE Structural Inspection
             try:
@@ -1353,13 +1482,123 @@ class AntivirusEngine:
 
         return detected
 
+    def _scan_process_memory(self, pid: int, name: str) -> Optional[ThreatDetection]:
+        """Scans committed unbacked executable user-mode memory regions of a running process."""
+        if sys.platform != "win32" or pid <= 4 or pid == os.getpid():
+            return None
+        jit_exempt = {
+            "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
+            "code.exe", "electron.exe", "node.exe", "java.exe", "javaw.exe",
+            "python.exe", "pythonw.exe", "antigravity.exe"
+        }
+        if name.lower() in jit_exempt:
+            return None
+
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class MEMORY_BASIC_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BaseAddress", ctypes.c_void_p),
+                    ("AllocationBase", ctypes.c_void_p),
+                    ("AllocationProtect", wintypes.DWORD),
+                    ("PartitionId", wintypes.WORD),
+                    ("RegionSize", ctypes.c_size_t),
+                    ("State", wintypes.DWORD),
+                    ("Protect", wintypes.DWORD),
+                    ("Type", wintypes.DWORD),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.VirtualQueryEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(MEMORY_BASIC_INFORMATION), ctypes.c_size_t]
+            k32.VirtualQueryEx.restype = ctypes.c_size_t
+            k32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+            k32.ReadProcessMemory.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+            h_proc = k32.OpenProcess(0x0400 | 0x0010, False, int(pid))
+            if not h_proc:
+                return None
+
+            MEM_COMMIT = 0x1000
+            MEM_PRIVATE = 0x20000
+            MEM_MAPPED = 0x40000
+            EXEC_PROTS = {0x10, 0x20, 0x40, 0x80}
+            addr = 0x10000
+            max_addr = 0x7FFFFFFEFFFF if ctypes.sizeof(ctypes.c_void_p) == 8 else 0x7FFEFFFF
+            total_read = 0
+            try:
+                while addr < max_addr and total_read < 16 * 1024 * 1024:
+                    mbi = MEMORY_BASIC_INFORMATION()
+                    if not k32.VirtualQueryEx(h_proc, ctypes.c_void_p(addr), ctypes.byref(mbi), ctypes.sizeof(mbi)):
+                        break
+                    region_size = mbi.RegionSize or 0x1000
+                    base_prot = mbi.Protect & 0xFF
+                    if (
+                        mbi.State == MEM_COMMIT
+                        and mbi.Type in (MEM_PRIVATE, MEM_MAPPED)
+                        and base_prot in EXEC_PROTS
+                        and not (mbi.Protect & 0x100)  # ignore PAGE_GUARD
+                    ):
+                        to_read = min(region_size, 2 * 1024 * 1024)
+                        buf = ctypes.create_string_buffer(to_read)
+                        bytes_read = ctypes.c_size_t(0)
+                        if k32.ReadProcessMemory(h_proc, ctypes.c_void_p(mbi.BaseAddress), buf, to_read, ctypes.byref(bytes_read)) and bytes_read.value > 0:
+                            chunk = buf.raw[:bytes_read.value]
+                            total_read += len(chunk)
+                            if self._yara_rules:
+                                try:
+                                    matches = self._yara_rules.match(data=chunk)
+                                    if matches:
+                                        top_rule = matches[0]
+                                        return ThreatDetection(
+                                            file_path=f"Memory://PID_{pid}/0x{int(mbi.BaseAddress or 0):X}",
+                                            file_name=f"{name} (PID {pid})",
+                                            threat_name=f"Memory.{top_rule.rule}",
+                                            threat_category=top_rule.meta.get("threat_type", "Memory.Injection"),
+                                            severity=top_rule.meta.get("severity", "critical"),
+                                            detection_engine="memory_yara",
+                                            hash_sha256="",
+                                            hash_md5="",
+                                            detected_at=time.time(),
+                                            pid=pid,
+                                        )
+                                except Exception:
+                                    pass
+                            for pat, threat_label, sev in HEURISTIC_PATTERNS:
+                                if pat in chunk:
+                                    return ThreatDetection(
+                                        file_path=f"Memory://PID_{pid}/0x{int(mbi.BaseAddress or 0):X}",
+                                        file_name=f"{name} (PID {pid})",
+                                        threat_name=f"Memory.{threat_label}",
+                                        threat_category="Memory.Injection",
+                                        severity=sev,
+                                        detection_engine="memory_heuristic",
+                                        hash_sha256="",
+                                        hash_md5="",
+                                        detected_at=time.time(),
+                                        pid=pid,
+                                    )
+                    next_addr = (mbi.BaseAddress or addr) + region_size
+                    if next_addr <= addr:
+                        break
+                    addr = next_addr
+            finally:
+                k32.CloseHandle(h_proc)
+        except Exception as e:
+            logger.debug(f"Process memory scan notice for PID {pid}: {e}")
+        return None
+
     def scan_running_processes(
         self,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
         threat_cb: Optional[Callable[[ThreatDetection], None]] = None,
         cancel_event: Optional[threading.Event] = None
     ) -> List[ThreatDetection]:
-        """Scans binaries and memory images of all active running processes."""
+        """Scans binaries and unbacked executable memory regions of active running processes."""
         detected = []
         try:
             import psutil
@@ -1381,20 +1620,23 @@ class AntivirusEngine:
                 if is_antivirus_process(p):
                     continue
 
+                threat = None
                 if exe and os.path.isfile(exe):
                     if is_antivirus_program_file(exe):
                         continue
                     threat = self.scan_file(exe)
-                    if threat:
-                        threat.pid = p.pid
-                        detected.append(threat)
-                        if threat_cb:
-                            threat_cb(threat)
+                if not threat:
+                    threat = self._scan_process_memory(p.pid, name)
+                if threat:
+                    threat.pid = p.pid
+                    detected.append(threat)
+                    if threat_cb:
+                        threat_cb(threat)
             except Exception:
                 continue
 
         if progress_cb:
-            progress_cb(total, total, "Process memory scan complete")
+            progress_cb(total, total, "Process binary & memory scan complete")
         return detected
 
     def get_quick_scan_hotspots(self) -> List[str]:
@@ -1488,7 +1730,7 @@ class AntivirusEngine:
         try:
             mb_data = f"query=get_info&hash={clean}".encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.1.6 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.1.7 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -1521,7 +1763,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.1.6 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.1.7 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -1555,7 +1797,7 @@ class AntivirusEngine:
         try:
             uh_payload = f"sha256_hash={clean}".encode('utf-8') if len(clean) == 64 else f"md5_hash={clean}".encode('utf-8')
             uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.1.6 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.1.7 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:

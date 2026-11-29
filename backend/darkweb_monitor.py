@@ -22,6 +22,7 @@ from typing import Dict, Any, List, Optional, Tuple
 logger = logging.getLogger('vitorius.win.darkweb')
 
 from backend.profiles_win import DATA_DIR, FirewallLogger
+from backend.paths import ensure_seeded_data
 
 MAX_MONITORED_EMAILS = 999
 
@@ -45,9 +46,17 @@ class DarkWebMonitor:
         check_interval_hours: int = 6,
         alert_callback=None
     ):
-        self.data_dir = Path(data_dir) if data_dir is not None else DATA_DIR
+        self.data_dir = Path(data_dir) if data_dir is not None else ensure_seeded_data()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "darkweb_monitor.db"
+        if data_dir is None and not self.db_path.exists():
+            legacy_db = DATA_DIR / "darkweb_monitor.db"
+            if legacy_db.exists():
+                try:
+                    import shutil
+                    shutil.copy2(legacy_db, self.db_path)
+                except Exception as e:
+                    logger.debug(f"Legacy DarkWeb DB migration notice: {e}")
         self.fw_logger = fw_logger or FirewallLogger()
         self.check_interval_sec = max(3600, check_interval_hours * 3600)
         self.alert_callback = alert_callback
@@ -262,7 +271,7 @@ class DarkWebMonitor:
         try:
             req = urllib.request.Request(
                 XPOSEDORNOT_BREACHES_API,
-                headers={"User-Agent": "Crazy-Alchemy-Enterprise/3.1.6"}
+                headers={"User-Agent": "Crazy-Alchemy-Enterprise/3.1.7"}
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
@@ -320,7 +329,7 @@ class DarkWebMonitor:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Crazy-Alchemy-Enterprise/3.1.6",
+                "User-Agent": "Crazy-Alchemy-Enterprise/3.1.7",
                 "Accept": "application/json"
             }
         )

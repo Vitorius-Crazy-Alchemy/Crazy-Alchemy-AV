@@ -107,6 +107,9 @@ class ShieldEventHandler:
                     self.av_engine.quarantine.quarantine_file(file_path, threat)
                     if self.on_threat_cb:
                         self.on_threat_cb(threat)
+                elif hasattr(self.av_engine, "chronovault") and self.av_engine.chronovault.is_enabled():
+                    # Refresh clean pre-write snapshot so subsequent in-place encryption can be detected and rolled back
+                    self.av_engine.chronovault.record_pre_write_snapshot(0, file_path)
                 break
             except (PermissionError, OSError):
                 if attempt == 0:
@@ -222,6 +225,25 @@ class RealtimeShield:
         if not watch_dirs:
             logger.warning("No directories found to watch for real-time shield.")
             return
+
+        # Pre-seed ChronoVault baseline snapshots asynchronously for existing protected docs
+        if hasattr(self.av_engine, "chronovault") and self.av_engine.chronovault.is_enabled():
+            def _seed_snapshots():
+                seeded = 0
+                for d in watch_dirs:
+                    if seeded >= 120:
+                        break
+                    try:
+                        with os.scandir(d) as it:
+                            for entry in it:
+                                if seeded >= 120:
+                                    break
+                                if entry.is_file(follow_symlinks=False):
+                                    if self.av_engine.chronovault.record_pre_write_snapshot(0, entry.path):
+                                        seeded += 1
+                    except OSError:
+                        continue
+            threading.Thread(target=_seed_snapshots, daemon=True, name="chronovault-seed").start()
 
         if HAS_WATCHDOG:
             self._observer = Observer()
