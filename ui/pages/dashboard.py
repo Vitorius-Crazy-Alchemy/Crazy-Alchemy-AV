@@ -182,15 +182,19 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
         btn_monitor.clicked.connect(lambda: self.main_win.navigate_to("monitor"))
         btns_grid.addWidget(btn_monitor, 1, 2)
 
-        btn_manage_apps = QPushButton("💻 App Permissions")
-        btn_manage_apps.setProperty("class", "suggested-action action-card-btn")
-        btn_manage_apps.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        btn_manage_apps.setToolTip("Manage per-application network permissions and listeners")
-        btn_manage_apps.clicked.connect(lambda: self.main_win.navigate_to("apps"))
-        btns_grid.addWidget(btn_manage_apps, 1, 3)
+        btn_quick_apps = QPushButton("💻 App Permissions")
+        btn_quick_apps.setProperty("class", "suggested-action action-card-btn")
+        btn_quick_apps.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        btn_quick_apps.setToolTip("Manage per-application network permissions and listeners")
+        btn_quick_apps.clicked.connect(lambda: self.main_win.navigate_to("apps"))
+        btns_grid.addWidget(btn_quick_apps, 1, 3)
 
         act_lay.addLayout(btns_grid)
         layout.addWidget(actions_card)
+
+        btn_manage_apps = QPushButton("Manage Apps & Services")
+        btn_manage_apps.setProperty("class", "suggested-action")
+        btn_manage_apps.clicked.connect(lambda: self.main_win.navigate_to("apps"))
 
         # ── Scanned Services & Applications Card (Like Linux GUI) ──
         apps_card = create_antivirus_option_row(

@@ -524,14 +524,16 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         theme_val = self.combo_theme.currentData()
         if not theme_val:
             return
-        if not self.main_win.authorize_admin_change("change visual theme"):
-            self.refresh()
-            return
         if hasattr(self.main_win, "apply_theme"):
-            self.main_win.apply_theme(theme_val, save_preference=True)
+            if not self.main_win.apply_theme(theme_val, save_preference=True):
+                self.refresh()
+                return
         else:
+            if not self.main_win.authorize_admin_change("change visual theme"):
+                self.refresh()
+                return
             self.profiles.update_settings({"theme": theme_val})
-        self.main_win.fw_logger.log_event("theme_changed", "info", f"Visual theme set to: {theme_val}")
+            self.main_win.fw_logger.log_event("theme_changed", "info", f"Visual theme set to: {theme_val}")
 
     def _on_setting_changed(self, key: str, val: Any) -> bool:
         if not self.main_win.authorize_admin_change(f"change setting '{key}'"):
@@ -1238,9 +1240,14 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
                 m._refresh_darkweb()
 
     def _on_exploit_shield_toggled(self, checked: bool):
+        sync_active = (
+            self.profiles.get_setting("sync_settings_with_windows", True)
+            and hasattr(self.main_win, 'defender_mgr')
+            and self.main_win.defender_mgr is not None
+        )
         if not self._on_setting_changed("anti_exploit_enabled", checked):
             return
-        if hasattr(self.main_win, 'exploit_shield') and self.main_win.exploit_shield:
+        if not sync_active and hasattr(self.main_win, 'exploit_shield') and self.main_win.exploit_shield:
             if checked:
                 self.main_win.exploit_shield.start()
             else:
@@ -1353,9 +1360,20 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             )
 
     def _on_icmp_toggled(self, checked: bool):
+        sync_active = (
+            self.profiles.get_setting("sync_settings_with_windows", True)
+            and hasattr(self.main_win, 'defender_mgr')
+            and self.main_win.defender_mgr is not None
+        )
         if not self._on_setting_changed("block_icmp", checked):
             return
-        self.main_win.fw_core.block_icmp(checked)
+        active_prof = self.profiles.get_active_profile()
+        prof_data = self.profiles.get_profile(active_prof)
+        if isinstance(prof_data, dict):
+            prof_data["icmp_block"] = bool(checked)
+            self.profiles.save_config()
+        if not sync_active:
+            self.main_win.fw_core.block_icmp(checked)
         status_str = "dropped" if checked else "allowed"
         self.main_win.fw_logger.log_event("icmp_status", "warning" if checked else "info", f"Inbound ICMP ping requests are now {status_str}")
 
@@ -1460,7 +1478,8 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         self.chk_chainguard.setChecked(self.profiles.get_setting("chainguard_enabled", True))
         self.chk_appprint.setChecked(self.profiles.get_setting("appprint_enabled", True))
         self.chk_darkweb.setChecked(self.profiles.get_setting("darkweb_monitoring_enabled", True))
-        self.chk_icmp.setChecked(self.profiles.get_setting("block_icmp", False))
+        active_prof_data = self.profiles.get_profile(self.profiles.get_active_profile()) or {}
+        self.chk_icmp.setChecked(bool(active_prof_data.get("icmp_block", self.profiles.get_setting("block_icmp", False))))
         try:
             from backend.admin_auth import is_all_users_guest_lock_enabled
             self.chk_guest_lock.setChecked(is_all_users_guest_lock_enabled())

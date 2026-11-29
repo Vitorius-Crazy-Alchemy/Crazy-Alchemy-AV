@@ -627,18 +627,25 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         self.table_beacon.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         tb_lay.addWidget(self.table_beacon)
         self.tabs.addTab(tab_beacon, "📡 C2 Beacon FFT Shaper")
+        self.tabs.currentChanged.connect(lambda _: self.refresh())
 
         layout.addWidget(self.tabs)
 
     def refresh(self):
-        self._refresh_sockets()
-        self._refresh_trapnet()
-        self._refresh_chainguard()
-        self._refresh_appprint()
-        self._refresh_darkweb()
-        self._refresh_exploit_shield()
-        self._refresh_lineage_guard()
-        self._refresh_beacon_shaper()
+        if not HAS_PYQT6 or not hasattr(self, "tabs"):
+            return
+        refreshers = {
+            0: self._refresh_sockets,
+            1: self._refresh_trapnet,
+            2: self._refresh_chainguard,
+            3: self._refresh_appprint,
+            4: self._refresh_darkweb,
+            5: self._refresh_exploit_shield,
+            6: self._refresh_lineage_guard,
+            7: self._refresh_beacon_shaper,
+        }
+        fn = refreshers.get(self.tabs.currentIndex(), self._refresh_sockets)
+        fn()
 
     def _refresh_lineage_guard(self):
         if not HAS_PYQT6 or not hasattr(self, "app_core") or not hasattr(self.app_core, "lineage_guard"):
@@ -678,7 +685,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             self.table_beacon.setItem(r, 2, QTableWidgetItem(f"{b.get('spectral_peak', 0):.2f}"))
             self.table_beacon.setItem(r, 3, QTableWidgetItem(f"{b.get('cv', 0):.2f}"))
             self.table_beacon.setItem(r, 4, QTableWidgetItem("TARPITTED" if b.get("is_tarpitted") else "Confirmed"))
-            self.table_beacon.setItem(r, 5, QTableWidgetItem("Bandwidth Clamped (1B/s)"))
+            self.table_beacon.setItem(r, 5, QTableWidgetItem(str(b.get("action_taken") or "IP Blocked (Firewall)")))
 
     def _dialog_miragenet_hub(self):
         if not HAS_PYQT6 or not hasattr(self.main_win, "honeypot_mgr") or not hasattr(self.main_win.honeypot_mgr, "miragenet"):

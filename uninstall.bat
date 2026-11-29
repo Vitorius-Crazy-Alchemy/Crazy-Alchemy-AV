@@ -4,7 +4,7 @@ title Crazy Alchemy - Local Uninstaller
 color 0C
 
 echo ===============================================================================
-echo   Crazy Alchemy v3.1.6 LadyZi - Local Uninstaller
+echo   Crazy Alchemy v3.1.7 LadyZi - Local Uninstaller
 echo   Cleanly Remove Windows Service, Firewall Rules, Shortcuts, and Program Files
 echo ===============================================================================
 echo.

@@ -332,12 +332,12 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             logger.debug(f"Admin authorization check notice: {e}")
             return True
 
-    def apply_theme(self, theme_name: str = "dark", save_preference: bool = True):
+    def apply_theme(self, theme_name: str = "dark", save_preference: bool = True) -> bool:
         """Applies High-Contrast Dark or Fluent Light theme dynamically across all UI components."""
         if not HAS_PYQT6:
-            return
+            return False
         if save_preference and not self.authorize_admin_change("change application theme"):
-            return
+            return False
         theme_name = str(theme_name).lower().strip()
         if theme_name not in ["dark", "light", "system"]:
             theme_name = "dark"
@@ -361,6 +361,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                         page.on_theme_changed(theme_name)
                     except Exception as e:
                         logger.debug(f"Page theme notice ({p_id}): {e}")
+        return True
 
     def toggle_panic_mode(self):
         if not self.authorize_admin_change("toggle Panic Lockdown"):
@@ -416,10 +417,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v3.1.6 LadyZi</h2>"
+            "<h2>Crazy Alchemy v3.1.7 LadyZi</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
             "<p>Featuring TrapNet Deception Decoy Ports, ChainGuard Ancestry Validation, and AppPrint Network DNA.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.1.6 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.1.7 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
@@ -438,6 +439,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         if self.profiles.set_active_profile(name):
             prof_data = self.profiles.get_profiles().get(name, {})
             disabled_rules = self.profiles.get_setting("disabled_firewall_rules", [])
+            self.profiles.update_settings({"block_icmp": bool(prof_data.get("icmp_block", False))})
             self.fw_core.apply_profile_rules(name, prof_data, disabled_rules=disabled_rules)
 
             # Synchronize exploit shield hardening profile with profile posture

@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.1.6 LadyZi
+# ⚡ Crazy Alchemy v3.1.7 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,29 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.1.6 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.1.7 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station requiring ultra-low latency, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without degrading system performance.
 
 ---
 
-## 🚀 What's New in Version 3.1.6 LadyZi
+## 🚀 What's New in Version 3.1.7 LadyZi
+
+- 🧱 **Application Allow / Block Reliability & Live Scanner Synchronization**:
+  - Fixed the bug where allowing a previously blocked application could leave Windows Firewall Block rules active while displaying **Allowed** in the UI: [`AppsPage._toggle_app_permission`](ui/pages/apps.py) now verifies `unblock_app()` / `remove_port_rule()` success before updating status, enables explicit Allow rules automatically under Block-Outbound postures, and syncs cached scanner states directly with live Windows Firewall rules.
+  - Upgraded [`WindowsFirewallCore`](backend/core_win.py) (`allow_app`, `unblock_app`, `block_app`) with Windows path normalization (`C:/` → `C:\`), collision-safe Unicode rule IDs, automatic Block-rule cleanup before creating Allow rules (preventing Windows Block > Allow precedence conflicts), partial-direction rollback on failures, full binary-path/stem matching, and Background Service IPC fallbacks across rule/port/IP operations.
+  - Fixed `RulesPage` **Port / Program** column display so application rules show their executable path instead of `"any"`, and guarded rule dialogs on backend return status.
+- 🔐 **Service IPC Authorization, Vault Security & Shared Storage**:
+  - Secured `VitoriusFirewallService` (`\\.\pipe\VitoriusFirewallWinIPC`) with Win32 named-pipe client impersonation (`ImpersonateNamedPipeClient` verifying `BUILTIN\Administrators` / `LocalSystem`) plus rate-limited ephemeral admin tokens (`AUTHENTICATE_ADMIN`), preventing unauthorized privileged mutations from non-admin/Guest sessions.
+  - Upgraded `QuarantineManager` to per-sample nonce + HMAC-SHA256 authenticated encryption backed by a Windows DPAPI-protected vault key (`VFWQ2`, with seamless backward-compatible restoration for legacy XOR samples), and unified `DarkWebMonitor`, `OfflineScanManager`, and `QuarantineManager` onto `ensure_seeded_data()` with automatic legacy migration.
+- 🛡️ **Antivirus Signature Trust, ChronoVault™ Rollback & Memory Scanning**:
+  - Enabled certificate chain revocation checks (`WTD_REVOKE_WHOLECHAIN`) in `verify_file_signature()` and prevented signed malicious hashes/YARA hits (such as abused signed BYOVD drivers) from being suppressed.
+  - Fixed ChronoVault `pid=0` blackhole trapping, seeded real in-RAM pre-write baselines from `RealtimeShield`, excluded valid-header compressed formats from single-write false positives, added unbacked user-mode memory YARA/heuristic scanning in `scan_running_processes()`, and verified `ExploitShield` OS exit status before reporting enforcement.
+- 🖥️ **UI Performance, Web Shield Sync & Build / Installer Alignment**:
+  - Eliminated 4-second inactive-tab table rebuild stalls in `MonitorPage` and button reparenting in `DashboardPage`, removed duplicate Admin auth prompts and duplicate OS propagation calls in `SettingsPage`, wired `declarativeNetRequest` ruleset toggling and `/api/config` sync into the Manifest V3 Web Shield extension, and aligned `build_win.spec` (`CrazyAlchemy.exe`), `installer.iss` (`VitoriusFirewallService` + `/tr` `--minimized` quoting), `setup_win.py`, and `--offline-scan --init-only` handling.
+
+<details>
+<summary>📋 Earlier Highlights from v3.1.6 LadyZi</summary>
 
 - 🍯 **TrapNet™ Decoy Listener Opt-In Startup & Manual Controls**:
   - Disabled automatic startup of TrapNet decoy listener emulators by default (`honeypot_autostart: false`) and added **🚀 Auto-Start Decoy Listener Emulators on App Startup** in **Settings**.
@@ -25,6 +41,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
 - 🔑 **Abuse.ch / MalwareBazaar / ThreatFox / URLhaus Hash & Domain Sync Fixes**:
   - Fixed Abuse.ch CSV export parsing (`skipinitialspace=True` + quote stripping for `, ` delimited exports) and added streamed `.zip` archive ingestion for `ThreatFox` (`full.csv.zip`) and `MalwareBazaar` (`full.csv.zip`) so authenticated updates fetch **significantly more** signatures than keyless mirror mode while still merging verified community mirrors.
   - Added Windows `ROOT`/`CA` certificate store loading & origin-only Schannel AIA warming (`urlopen_with_windows_ca`) so `urlhaus-api.abuse.ch` payload/URL feeds succeed reliably on Windows, and replaced retired HTTP 410 URLhaus download links with active mirrors.
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v3.1.5 LadyZi</summary>
@@ -111,7 +129,7 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
 - **YARA Dynamic Heuristic Scanner:** Embedded YARA v4.3+ ruleset specifically tuned for detecting malicious payloads, process injection tools, ransomware ransom notes, infostealers, Discord token extractors, and cryptocurrency miners.
 - **Shannon Entropy Analysis:** Deep Portable Executable (PE) inspection calculating file section entropy. Flags stealthy, packed, crypted, or obfuscated payloads (entropy score > 7.2) typically missed by standard signature scanning.
 - **Real-Time File System Shield:** Monitors critical entry points (Downloads, Temp, Startup, Desktop) using Windows `ReadDirectoryChangesW` filesystem events to intercept and isolate threats instantly.
-- **Encrypted Quarantine Vault:** Malicious binaries are instantly isolated, neutralized via XOR scrambling, and safely indexed in a secure vault. Supports deep forensic header viewing, permanent deletion, or verified false-positive restoration.
+- **Encrypted Quarantine Vault:** Malicious binaries are isolated, encrypted with per-file nonces, HMAC-SHA256 integrity tags, and Windows DPAPI-protected vault keys (`VFWQ2`), and indexed safely. Supports forensic inspection, permanent deletion, or verified false-positive restoration.
 - **Offline Boot Remediator (Defender-Style):** Schedules an isolated, zero-network sanitization routine executed at system reboot via Windows `RunOnce` and Task Scheduler. Force-terminates persistent rootkits, removes malicious autoruns, and executes low-level `MoveFileExW` boot-time purges.
 
 ### 3. Anti-Exploit, Memory & Process Lineage Defenses
@@ -183,7 +201,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.1.6 LadyZi
+# 4. Launch Crazy Alchemy v3.1.7 LadyZi
 python main_win.py
 ```
 
@@ -195,12 +213,12 @@ Run `uninstall.bat` as Administrator or launch uninstaller via Windows Control P
 ## 🔒 Security & Privacy Guarantee
 
 - **Zero Cloud Data Telemetry:** Crazy Alchemy collects zero personal files, browsing histories, or user identifiers. All hash lookups, entropy analyses, and firewall decisions execute 100% locally on your machine.
-- **Open-Source Transparency:** Every component—from quarantine vault XOR routines to deception decoy listeners—is fully auditable in pure Python and Win32 APIs.
+- **Open-Source Transparency:** Every component—from DPAPI/HMAC-authenticated quarantine vault routines to deception decoy listeners—is fully auditable in pure Python and Win32 APIs.
 
 ---
 
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.1.6
+- **Edition:** Crazy Alchemy v3.1.7
 - **License:** Released under the [MIT License](LICENSE).

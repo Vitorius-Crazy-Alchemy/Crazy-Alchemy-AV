@@ -113,37 +113,45 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
     def _toggle_icmp(self):
         if not self.main_win.authorize_admin_change("block ICMP (ping) requests"):
             return
-        self.app_core.block_icmp(True)
-        self.main_win.fw_logger.log_event("icmp_blocked", "warning", "Inbound ICMP echo requests (Ping) blocked on Windows 11")
-        QMessageBox.information(self, "ICMP Blocked", "Inbound ICMP echo requests (Ping) are now dropped across all network profiles.")
-        self.refresh()
+        if self.app_core.block_icmp(True):
+            self.main_win.fw_logger.log_event("icmp_blocked", "warning", "Inbound ICMP echo requests (Ping) blocked on Windows 11")
+            QMessageBox.information(self, "ICMP Blocked", "Inbound ICMP echo requests (Ping) are now dropped across all network profiles.")
+            self.refresh()
+        else:
+            QMessageBox.warning(self, "ICMP Block Failed", "Could not add ICMP block rule. Verify Administrator elevation or Background Service.")
 
     def _dialog_add_port(self):
         if not self.main_win.authorize_admin_change("add an inbound firewall allow port rule"):
             return
         port, ok = QInputDialog.getText(self, "Allow Inbound Port", "Enter Port Number to Allow (e.g. 443, 8080, 27015):")
         if ok and port.strip():
-            self.app_core.add_port_rule(port.strip(), "TCP", "allow", "in")
-            self.main_win.fw_logger.log_event("port_allowed", "info", f"Opened inbound TCP port: {port.strip()}")
-            self.refresh()
+            if self.app_core.add_port_rule(port.strip(), "TCP", "allow", "in"):
+                self.main_win.fw_logger.log_event("port_allowed", "info", f"Opened inbound TCP port: {port.strip()}")
+                self.refresh()
+            else:
+                QMessageBox.warning(self, "Rule Creation Failed", f"Could not allow port {port.strip()}. Verify Administrator privileges.")
 
     def _dialog_block_port(self):
         if not self.main_win.authorize_admin_change("add an inbound firewall block port rule"):
             return
         port, ok = QInputDialog.getText(self, "Block Inbound Port", "Enter Port Number to Block (e.g. 21, 23, 445):")
         if ok and port.strip():
-            self.app_core.block_port(port.strip(), "TCP", "in")
-            self.main_win.fw_logger.log_event("port_blocked", "warning", f"Blocked inbound TCP port: {port.strip()}")
-            self.refresh()
+            if self.app_core.block_port(port.strip(), "TCP", "in"):
+                self.main_win.fw_logger.log_event("port_blocked", "warning", f"Blocked inbound TCP port: {port.strip()}")
+                self.refresh()
+            else:
+                QMessageBox.warning(self, "Rule Creation Failed", f"Could not block port {port.strip()}. Verify Administrator privileges.")
 
     def _dialog_block_ip(self):
         if not self.main_win.authorize_admin_change("block an IP address"):
             return
         ip, ok = QInputDialog.getText(self, "Block IP Address", "Enter IP address or CIDR range to drop immediately (e.g. 192.168.1.50):")
         if ok and ip.strip():
-            self.app_core.block_ip(ip.strip())
-            self.main_win.fw_logger.log_event("ip_blocked", "warning", f"Dropped traffic for IP: {ip.strip()}")
-            self.refresh()
+            if self.app_core.block_ip(ip.strip()):
+                self.main_win.fw_logger.log_event("ip_blocked", "warning", f"Dropped traffic for IP: {ip.strip()}")
+                self.refresh()
+            else:
+                QMessageBox.warning(self, "IP Block Failed", f"Could not block '{ip.strip()}'. Verify valid non-loopback IP and Administrator privileges.")
 
     def _dialog_app_rule(self):
         if not self.main_win.authorize_admin_change("create an application firewall rule"):
@@ -151,6 +159,7 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
         file_path, _ = QFileDialog.getOpenFileName(self, "Select Application Executable", "", "Executables (*.exe);;All Files (*.*)")
         if not file_path:
             return
+        file_path = os.path.normpath(file_path)
         app_name = os.path.splitext(os.path.basename(file_path))[0]
         choice = QMessageBox.question(
             self, "Application Policy",
@@ -158,15 +167,31 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel
         )
         if choice == QMessageBox.StandardButton.Yes:
-            self.app_core.allow_app(app_name, file_path)
-            self.main_win.fw_logger.log_event("app_allowed", "info", f"Allowed application outbound: {file_path}")
-            QMessageBox.information(self, "Application Allowed", f"Traffic permitted for {app_name}.")
-            self.refresh()
+            if self.app_core.allow_app(app_name, file_path):
+                self.main_win.fw_logger.log_event("app_allowed", "info", f"Allowed application network access: {file_path}")
+                QMessageBox.information(self, "Application Allowed", f"Traffic permitted for {app_name}.")
+                if hasattr(self.main_win, "scanner") and self.main_win.scanner:
+                    self.main_win.scanner.sync_blocked_states(self.app_core)
+                self.refresh()
+            else:
+                QMessageBox.warning(
+                    self, "Unable to Allow Application",
+                    f"Could not allow '{app_name}' or clear existing block rules.\n"
+                    "Verify Administrator elevation or Background Service access."
+                )
         elif choice == QMessageBox.StandardButton.No:
-            self.app_core.block_app(app_name, file_path)
-            self.main_win.fw_logger.log_event("app_blocked", "warning", f"Blocked application outbound: {file_path}")
-            QMessageBox.information(self, "Application Blocked", f"Traffic blocked for {app_name}.")
-            self.refresh()
+            if self.app_core.block_app(app_name, file_path):
+                self.main_win.fw_logger.log_event("app_blocked", "warning", f"Blocked application network access: {file_path}")
+                QMessageBox.information(self, "Application Blocked", f"Traffic blocked for {app_name}.")
+                if hasattr(self.main_win, "scanner") and self.main_win.scanner:
+                    self.main_win.scanner.sync_blocked_states(self.app_core)
+                self.refresh()
+            else:
+                QMessageBox.warning(
+                    self, "Unable to Block Application",
+                    f"Could not create block rule for '{app_name}'.\n"
+                    "Verify Administrator elevation or Background Service access."
+                )
 
     def _dialog_export_policy(self):
         backup_path = self.main_win.profiles.backup_rules()
@@ -208,6 +233,8 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
             self._persist_rule_disabled_state(rule_name, new_state)
             status_str = "Enabled" if new_state else "Disabled"
             self.main_win.fw_logger.log_event("rule_toggled", "info", f"Rule '{rule_name}' state changed to {status_str}")
+            if hasattr(self.main_win, "scanner") and self.main_win.scanner:
+                self.main_win.scanner.sync_blocked_states(self.app_core)
             self.refresh()
         else:
             QMessageBox.warning(
@@ -230,6 +257,8 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
                 self._persist_rule_disabled_state(rule_name, True)
                 self.main_win.fw_logger.log_event("rule_deleted", "warning", f"Deleted firewall rule: {rule_name}")
                 QMessageBox.information(self, "Rule Deleted", f"Successfully removed '{rule_name}'.")
+                if hasattr(self.main_win, "scanner") and self.main_win.scanner:
+                    self.main_win.scanner.sync_blocked_states(self.app_core)
                 self.refresh()
             else:
                 QMessageBox.warning(self, "Delete Failed", f"Could not remove '{rule_name}'.")
@@ -271,7 +300,9 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
             direction = r.get("direction", "").upper()
             action = r.get("action", "").upper()
             proto = r.get("protocol", "").upper()
-            port = r.get("port", r.get("program", "any"))
+            port_val = str(r.get("port", "") or "").strip()
+            prog_val = str(r.get("program", "") or "").strip()
+            target_display = prog_val if (port_val.lower() in ("", "any", "*") and prog_val.lower() not in ("", "any", "*")) else (port_val or prog_val or "any")
             is_enabled = r.get("enabled", True)
             if is_enabled:
                 active_cnt += 1
@@ -282,7 +313,7 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
             self.rules_table.setItem(row, 1, QTableWidgetItem(direction))
             self.rules_table.setItem(row, 2, QTableWidgetItem(action))
             self.rules_table.setItem(row, 3, QTableWidgetItem(proto))
-            self.rules_table.setItem(row, 4, QTableWidgetItem(port))
+            self.rules_table.setItem(row, 4, QTableWidgetItem(target_display))
             self.rules_table.setRowHeight(row, 36)
 
             # Column 5: Enabled toggle button

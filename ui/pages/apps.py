@@ -14,6 +14,7 @@ class AppsPage(QScrollArea if HAS_PYQT6 else object):
         self.scanner = main_win.scanner
         self.app_core = main_win.fw_core
         self._initial_scan_started = False
+        self._last_render_signature = None
         if HAS_PYQT6 and self.scan_completed:
             self.scan_completed.connect(self._on_scan_completed)
         self._init_ui()
@@ -103,6 +104,7 @@ class AppsPage(QScrollArea if HAS_PYQT6 else object):
         threading.Thread(target=worker, daemon=True, name="apps-system-scan").start()
 
     def _on_scan_completed(self):
+        self._last_render_signature = None
         self.refresh()
 
     def _toggle_app_permission(self, itm, btn):
@@ -118,6 +120,8 @@ class AppsPage(QScrollArea if HAS_PYQT6 else object):
                     self.app_core.add_port_rule(str(port), proto.upper(), action="block", direction="in")
                     for port, proto in itm.ports
                 )
+                if ok and target_path:
+                    ok = self.app_core.block_app(itm.name, target_path)
             elif target_path:
                 ok = self.app_core.block_app(itm.name, target_path)
 
@@ -131,28 +135,54 @@ class AppsPage(QScrollArea if HAS_PYQT6 else object):
                 return
 
             itm.is_enabled = False
+            if hasattr(self.scanner, "sync_blocked_states"):
+                self.scanner.sync_blocked_states(self.app_core)
             btn.setText("Blocked")
             repolish_widget(btn, "destructive-action table-action")
             self.main_win.fw_logger.log_event("app_blocked", "warning", f"Blocked network access for {itm.name}")
+            self._last_render_signature = None
         else:
-            # Unblock the application / service
+            # Unblock / Allow the application or service
             ok = False
             if itm.category == "service" and itm.ports:
-                ok = any(
+                ports_ok = all(
                     self.app_core.remove_port_rule(str(port), proto.upper(), direction="in")
                     for port, proto in itm.ports
                 )
+                app_ok = self.app_core.unblock_app(itm.name, itm.exec_path) if itm.exec_path else True
+                ok = ports_ok and app_ok
             else:
                 ok = self.app_core.unblock_app(itm.name, itm.exec_path)
 
+            if ok and itm.exec_path and hasattr(self.app_core, "is_outbound_blocked") and self.app_core.is_outbound_blocked():
+                ok = self.app_core.allow_app(itm.name, itm.exec_path)
+
+            if not ok:
+                QMessageBox.warning(
+                    self,
+                    "Unable to Allow Application",
+                    f"Could not remove Windows Firewall block rule(s) for '{itm.name}'.\n"
+                    "Verify Administrator elevation or Background Service access."
+                )
+                if hasattr(self.scanner, "sync_blocked_states"):
+                    self.scanner.sync_blocked_states(self.app_core)
+                self._last_render_signature = None
+                self.refresh()
+                return
+
             itm.is_enabled = True
+            if hasattr(self.scanner, "sync_blocked_states"):
+                self.scanner.sync_blocked_states(self.app_core)
             btn.setText("Allowed")
             repolish_widget(btn, "table-action")
             self.main_win.fw_logger.log_event("app_allowed", "info", f"Allowed network access for {itm.name}")
+            self._last_render_signature = None
 
     def refresh(self):
         if not HAS_PYQT6:
             return
+        if hasattr(self.scanner, "sync_blocked_states"):
+            self.scanner.sync_blocked_states(self.app_core)
         items = self.scanner.get_cached_items()
         if not items and not self._initial_scan_started:
             self._run_scan()
@@ -170,6 +200,17 @@ class AppsPage(QScrollArea if HAS_PYQT6 else object):
                 continue
             filtered.append(itm)
 
+        sig = tuple(
+            (itm.id, itm.name, itm.category, itm.is_running, itm.is_enabled)
+            for itm in filtered
+        )
+        if sig == self._last_render_signature:
+            return
+        self._last_render_signature = sig
+
+        vbar = self.apps_table.verticalScrollBar()
+        scroll_pos = vbar.value() if vbar else 0
+
         self.apps_table.setRowCount(len(filtered))
         for row, itm in enumerate(filtered):
             self.apps_table.setItem(row, 0, QTableWidgetItem(itm.name))
@@ -184,3 +225,6 @@ class AppsPage(QScrollArea if HAS_PYQT6 else object):
                 btn_toggle.setProperty("class", "table-action")
             btn_toggle.clicked.connect(lambda _, item=itm, b=btn_toggle: self._toggle_app_permission(item, b))
             self.apps_table.setCellWidget(row, 3, btn_toggle)
+
+        if vbar:
+            vbar.setValue(scroll_pos)

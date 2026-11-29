@@ -7,11 +7,13 @@ real-time file system protection even before any user logs in.
 import sys
 import os
 import time
+import hmac
+import secrets
 import logging
 import threading
 import json
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 # Add project root to sys.path
 from backend.paths import get_resource_dir, ensure_seeded_data
@@ -43,6 +45,20 @@ except ImportError:
 class CoreServiceDaemon:
     """Core logic of the persistent background service."""
 
+    _PRIVILEGED_ACTIONS = {
+        "SET_PANIC",
+        "TOGGLE_RULE",
+        "BLOCK_APP",
+        "UNBLOCK_APP",
+        "ALLOW_APP",
+        "ADD_PORT_RULE",
+        "REMOVE_PORT_RULE",
+        "BLOCK_IP",
+        "UNBLOCK_IP",
+        "DELETE_RULE",
+        "SET_ICMP",
+    }
+
     def __init__(self):
         self.running = False
         self.fw_core = WindowsFirewallCore()
@@ -50,6 +66,9 @@ class CoreServiceDaemon:
         self.shield = RealtimeShield(self.av_engine, on_threat_cb=self._on_threat)
         self._pipe_thread = None
         self._stop_pipe_event = win32event.CreateEvent(None, 1, 0, None) if HAS_WIN32SERVICE else None
+        self._auth_lock = threading.Lock()
+        self._auth_tokens: Dict[str, float] = {}
+        self._failed_auth_times: list[float] = []
 
     def _on_threat(self, threat):
         logger.critical(f"SERVICE DETECTED THREAT: {threat.threat_name} in {threat.file_path}")
@@ -215,11 +234,12 @@ class CoreServiceDaemon:
                 if not self.running:
                     break
 
+                caller_is_admin = self._is_pipe_caller_admin(pipe)
                 raw_req = self._overlapped_read(pipe, 64 * 1024)
                 if raw_req is None:
                     break
                 req_text = raw_req.decode('utf-8', errors='replace').strip()
-                resp = self._handle_ipc_request(req_text)
+                resp = self._handle_ipc_request(req_text, caller_is_admin=caller_is_admin)
                 self._overlapped_write(pipe, json.dumps(resp).encode('utf-8'))
                 win32file.FlushFileBuffers(pipe)
                 win32pipe.DisconnectNamedPipe(pipe)
@@ -239,18 +259,102 @@ class CoreServiceDaemon:
                     except Exception:
                         pass
 
-    def _handle_ipc_request(self, request_str: str) -> dict:
+    @staticmethod
+    def _is_pipe_caller_admin(pipe) -> bool:
+        """Verifies via Win32 pipe client impersonation whether caller holds an elevated Admin/System token."""
+        if not HAS_WIN32SERVICE or pipe is None:
+            return False
+        impersonating = False
+        try:
+            import win32security
+            import win32api
+            import win32con
+            win32pipe.ImpersonateNamedPipeClient(pipe)
+            impersonating = True
+            h_tok = win32security.OpenThreadToken(
+                win32api.GetCurrentThread(),
+                win32con.TOKEN_QUERY,
+                True,
+            )
+            try:
+                for sid_str in ("S-1-5-32-544", "S-1-5-18"):
+                    sid = win32security.ConvertStringSidToSid(sid_str)
+                    if win32security.CheckTokenMembership(h_tok, sid):
+                        return True
+                return False
+            finally:
+                win32api.CloseHandle(h_tok)
+        except Exception as e:
+            logger.debug(f"IPC caller admin check notice: {e}")
+            return False
+        finally:
+            if impersonating:
+                try:
+                    import win32security
+                    win32security.RevertToSelf()
+                except Exception:
+                    pass
+
+    def _validate_auth_token(self, token: str) -> bool:
+        """Checks whether an ephemeral IPC session token matches an active non-expired token."""
+        tok = (token or "").strip()
+        if not tok:
+            return False
+        now = time.time()
+        with self._auth_lock:
+            expired = [k for k, exp in self._auth_tokens.items() if exp <= now]
+            for k in expired:
+                del self._auth_tokens[k]
+            for active_tok in self._auth_tokens:
+                if hmac.compare_digest(tok, active_tok):
+                    return True
+        return False
+
+    def _authenticate_admin_credentials(self, username: str, password: str) -> dict:
+        """Validates Windows Administrator credentials with brute-force throttling and issues an ephemeral token."""
+        now = time.time()
+        with self._auth_lock:
+            self._failed_auth_times = [t for t in self._failed_auth_times if now - t <= 60.0]
+            if len(self._failed_auth_times) >= 5:
+                return {"status": "rate_limited", "message": "Too many failed authentication attempts. Wait 60 seconds."}
+
+        from backend.admin_auth import verify_windows_admin_credentials
+        ok, msg = verify_windows_admin_credentials(username, password)
+        if not ok:
+            with self._auth_lock:
+                self._failed_auth_times.append(time.time())
+            return {"status": "unauthorized", "message": msg}
+
+        token = secrets.token_hex(32)
+        ttl_sec = 900
+        with self._auth_lock:
+            self._auth_tokens[token] = time.time() + ttl_sec
+        return {"status": "ok", "auth_token": token, "ttl_seconds": ttl_sec}
+
+    def _handle_ipc_request(self, request_str: str, caller_is_admin: bool = False) -> dict:
         try:
             req = json.loads(request_str)
-            action = req.get("action")
+            action = str(req.get("action") or "").strip().upper()
             if action == "GET_STATUS":
                 return {
                     "status": "ok",
                     "panic_mode": self.fw_core.get_panic_mode(),
                     "shield_active": self.shield.is_running
                 }
-            elif action == "SET_PANIC":
-                enable = req.get("enable", False)
+            if action == "AUTHENTICATE_ADMIN":
+                return self._authenticate_admin_credentials(
+                    str(req.get("username", "")),
+                    str(req.get("password", "")),
+                )
+
+            if action in self._PRIVILEGED_ACTIONS:
+                token_valid = self._validate_auth_token(str(req.get("auth_token", "")))
+                if not caller_is_admin and not token_valid:
+                    logger.warning(f"Rejected unauthorized service IPC action '{action}' from non-admin caller.")
+                    return {"status": "unauthorized", "message": "Administrator privilege or verified token required."}
+
+            if action == "SET_PANIC":
+                enable = bool(req.get("enable", False))
                 ok = self.fw_core.set_panic_mode(enable)
                 return {"status": "ok" if ok else "error", "panic_mode": enable}
             elif action == "TOGGLE_RULE":
@@ -258,6 +362,52 @@ class CoreServiceDaemon:
                 enable = bool(req.get("enabled", True))
                 ok = bool(rule_name) and self.fw_core.toggle_rule_enabled(rule_name, enable)
                 return {"status": "ok" if ok else "error", "rule_name": rule_name, "enabled": enable}
+            elif action == "BLOCK_APP":
+                app_name = str(req.get("app_name", "")).strip()
+                exec_path = str(req.get("exec_path", "")).strip()
+                ok = bool(app_name and exec_path) and self.fw_core.block_app(app_name, exec_path)
+                return {"status": "ok" if ok else "error"}
+            elif action == "UNBLOCK_APP":
+                app_name = str(req.get("app_name", "")).strip()
+                exec_path = str(req.get("exec_path", "")).strip()
+                ok = bool(app_name or exec_path) and self.fw_core.unblock_app(app_name, exec_path)
+                return {"status": "ok" if ok else "error"}
+            elif action == "ALLOW_APP":
+                app_name = str(req.get("app_name", "")).strip()
+                exec_path = str(req.get("exec_path", "")).strip()
+                ok = bool(app_name and exec_path) and self.fw_core.allow_app(app_name, exec_path)
+                return {"status": "ok" if ok else "error"}
+            elif action == "ADD_PORT_RULE":
+                ok = self.fw_core.add_port_rule(
+                    port=str(req.get("port", "")).strip(),
+                    protocol=str(req.get("protocol", "TCP")).strip(),
+                    action=str(req.get("fw_action", "allow")).strip(),
+                    direction=str(req.get("direction", "in")).strip(),
+                    rule_name=req.get("rule_name"),
+                )
+                return {"status": "ok" if ok else "error"}
+            elif action == "REMOVE_PORT_RULE":
+                ok = self.fw_core.remove_port_rule(
+                    port=str(req.get("port", "")).strip(),
+                    protocol=str(req.get("protocol", "TCP")).strip(),
+                    direction=str(req.get("direction", "in")).strip(),
+                    rule_name=req.get("rule_name"),
+                )
+                return {"status": "ok" if ok else "error"}
+            elif action == "BLOCK_IP":
+                ok = self.fw_core.block_ip(str(req.get("ip", "")).strip())
+                return {"status": "ok" if ok else "error"}
+            elif action == "UNBLOCK_IP":
+                ok = self.fw_core.unblock_ip(str(req.get("ip", "")).strip())
+                return {"status": "ok" if ok else "error"}
+            elif action == "DELETE_RULE":
+                rule_name = str(req.get("rule_name", "")).strip()
+                ok = bool(rule_name) and self.fw_core.delete_rule_by_name(rule_name)
+                return {"status": "ok" if ok else "error"}
+            elif action == "SET_ICMP":
+                enable = bool(req.get("block", True))
+                ok = self.fw_core.block_icmp(enable)
+                return {"status": "ok" if ok else "error"}
             return {"status": "unknown_action"}
         except Exception as e:
             return {"status": "error", "message": str(e)}

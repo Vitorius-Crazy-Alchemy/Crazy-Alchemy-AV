@@ -11,12 +11,12 @@ import os
 from pathlib import Path
 import logging
 
-__version__ = '3.1.6'
+__version__ = '3.1.7'
 __codename__ = 'LadyZi'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.1.6 LadyZi'
+__full_title__ = 'Crazy Alchemy v3.1.7 LadyZi'
 
 # Ensure project root is in sys.path
 from backend.paths import get_resource_dir, ensure_seeded_data
@@ -182,8 +182,11 @@ def main():
         handle_service_cli()
         return 0
 
-    # Handle offline reboot scanner
+    # Handle offline reboot scanner (and lightweight --init-only seed hook for installers)
     if '--offline-scan' in sys.argv:
+        if '--init-only' in sys.argv:
+            ensure_seeded_data()
+            return 0
         from backend.offline_scanner import run_offline_scan_cli
         return run_offline_scan_cli()
 
@@ -230,7 +233,7 @@ def main():
     if startup_offline_mgr.is_pending() and '--offline-scan' not in sys.argv and '--no-offline-scan' not in sys.argv:
         logger.info("Detected pending offline scan scheduled prior to reboot. Launching offline scan now...")
         from backend.offline_scanner import run_offline_scan_cli
-        run_offline_scan_cli()
+        return run_offline_scan_cli()
 
     # Enforce single instance for GUI
     has_lock, mutex_handle = acquire_single_instance_mutex()
@@ -251,11 +254,12 @@ def main():
 
     # Initialize Backend Subsystems
     default_config = PROJECT_DIR / "data" / "default_config_win.json"
-    fw_core = WindowsFirewallCore()
+    profiles = WindowsProfileManager(str(default_config))
+    startup_disabled_rules = set(profiles.get_setting("disabled_firewall_rules", []) or ())
+    fw_core = WindowsFirewallCore(disabled_rules=startup_disabled_rules)
     av_engine = AntivirusEngine(data_dir=runtime_data_dir)
     monitor = WindowsNetworkMonitor(fw_core=fw_core)
     scanner = WindowsServiceAppScanner()
-    profiles = WindowsProfileManager(str(default_config))
     fw_logger = FirewallLogger()
 
     # Wire Novel Pillars into Logger and Profiles
@@ -267,11 +271,10 @@ def main():
     import threading
     startup_prof_name = profiles.get_active_profile()
     startup_prof_data = profiles.get_profile(startup_prof_name) or {}
-    startup_disabled_rules = profiles.get_setting("disabled_firewall_rules", [])
     def _apply_startup_posture():
         try:
             fw_core.ensure_loopback_and_dev_rules(disabled_rules=startup_disabled_rules)
-            fw_core.apply_profile_rules(startup_prof_name, startup_prof_data, disabled_rules=startup_disabled_rules)
+            fw_core.apply_profile_rules(startup_prof_name, startup_prof_data, disabled_rules=list(startup_disabled_rules))
         except Exception as exc:
             logger.debug(f"Startup firewall posture notice: {exc}")
     threading.Thread(target=_apply_startup_posture, daemon=True, name="startup-fw-posture").start()
