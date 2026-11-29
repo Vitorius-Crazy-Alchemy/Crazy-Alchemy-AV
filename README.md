@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.1.2 LadyZi
+# ⚡ Crazy Alchemy v3.1.4 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -12,13 +12,13 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.1.2 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.1.4 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station requiring ultra-low latency, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without degrading system performance.
 
 ---
 
-## 🚀 What's New in Version 3.1.2 LadyZi
+## 🚀 What's New in Version 3.1.4 LadyZi
 
 - 🛡️ **Zero Unintended Tool Blocking (Developer Safety)**:
   - Permanent kernel-level loopback (`127.0.0.1`, `::1`) allow rules ensure local AI assistants, IDE backends, language servers, and IPC sockets never get severed.
@@ -160,7 +160,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.1.2 LadyZi
+# 4. Launch Crazy Alchemy v3.1.4 LadyZi
 python main_win.py
 ```
 
@@ -179,5 +179,5 @@ Run `uninstall.bat` as Administrator or launch uninstaller via Windows Control P
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.1.2
+- **Edition:** Crazy Alchemy v3.1.4
 - **License:** Released under the [MIT License](LICENSE).
