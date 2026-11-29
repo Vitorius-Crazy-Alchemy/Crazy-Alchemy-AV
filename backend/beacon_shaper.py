@@ -1,0 +1,271 @@
+"""
+Crazy Alchemy - BeaconEntropyShaper™
+Fast Fourier Transform (FFT) Inter-Packet Interval Analyzer & Phantom C2 Tarpit.
+
+Provides mathematical detection and neutralization of covert periodic C2 beacons:
+1. Tracks connection inter-arrival deltas (Δt) per remote destination host/domain.
+2. Fast Fourier Transform (FFT) & Power Spectral Density (PSD) analysis to identify synthetic beacon jitter.
+3. Coefficient of Variation (CV) modeling distinguishing human traffic from automated heartbeats.
+4. Phantom Tarpit Active Defense: traps hostile C2 communication in zero-window rate-clamps.
+"""
+
+import math
+import time
+import logging
+import threading
+from typing import Dict, List, Optional, Tuple, Any, Set
+from dataclasses import dataclass, field
+
+logger = logging.getLogger('crazyalchemy.firewall.beaconshaper')
+
+TRUSTED_BEACON_PROCESSES: Set[str] = {
+    "antigravity.exe", "code.exe", "cursor.exe", "python.exe", "pythonw.exe",
+    "node.exe", "git.exe", "steam.exe", "steamwebhelper.exe", "discord.exe",
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe",
+    "epicgameslauncher.exe", "battle.net.exe", "riotclientservices.exe", "system",
+    "svchost.exe", "devenv.exe", "idea64.exe", "pycharm64.exe", "clion64.exe",
+    "rider64.exe", "webstorm64.exe", "rust-analyzer.exe",
+    "onedrive.exe", "teams.exe", "ms-teams.exe", "outlook.exe", "thunderbird.exe",
+    "slack.exe", "dropbox.exe", "spotify.exe", "zoom.exe"
+}
+
+
+@dataclass
+class BeaconTargetTelemetry:
+    remote_host: str
+    connection_timestamps: List[float] = field(default_factory=list)
+    intervals: List[float] = field(default_factory=list)
+    dominant_frequency_hz: float = 0.0
+    estimated_beacon_interval_sec: float = 0.0
+    spectral_peak_power: float = 0.0
+    coefficient_of_variation: float = 1.0
+    is_beacon_confirmed: bool = False
+    is_tarpitted: bool = False
+    last_seen: float = 0.0
+
+
+@dataclass
+class BeaconAlert:
+    remote_host: str
+    process_name: str
+    estimated_interval_sec: float
+    confidence_score: float
+    action_taken: str  # "TARPITTED", "BLOCKED", "ALERT"
+    spectral_power: float
+    timestamp: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "remote_host": self.remote_host,
+            "process_name": self.process_name,
+            "estimated_interval_sec": round(self.estimated_interval_sec, 2),
+            "confidence_score": round(self.confidence_score, 3),
+            "action_taken": self.action_taken,
+            "spectral_power": round(self.spectral_power, 3),
+            "timestamp": self.timestamp,
+            "timestamp_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.timestamp))
+        }
+
+
+class BeaconEntropyShaper:
+    """
+    Mathematical C2 Beacon Frequency Shaper & Phantom Tarpit Engine.
+    Examines packet arrival intervals to unmask covert TLS/HTTPS heartbeats.
+    """
+
+    def __init__(self, tarpit_callback: Optional[Any] = None):
+        self._lock = threading.RLock()
+        self.tarpit_callback = tarpit_callback
+
+        # Host telemetry: "remote_ip:port" -> BeaconTargetTelemetry
+        self._targets: Dict[str, BeaconTargetTelemetry] = {}
+        self._alerts: List[BeaconAlert] = []
+        self._total_beacons_trapped = 0
+        self._is_enabled = True
+
+    def is_enabled(self) -> bool:
+        return self._is_enabled
+
+    def set_enabled(self, enabled: bool):
+        with self._lock:
+            self._is_enabled = enabled
+
+    def get_stats(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "is_enabled": self._is_enabled,
+                "monitored_endpoints": len(self._targets),
+                "total_beacons_trapped": self._total_beacons_trapped,
+                "active_tarpits_count": sum(1 for t in self._targets.values() if t.is_tarpitted),
+                "recent_alerts_count": len(self._alerts)
+            }
+
+    def get_active_beacons(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            res = []
+            for k, v in self._targets.items():
+                if v.is_beacon_confirmed:
+                    res.append({
+                        "endpoint": k,
+                        "interval_sec": round(v.estimated_beacon_interval_sec, 2),
+                        "spectral_peak": round(v.spectral_peak_power, 3),
+                        "cv": round(v.coefficient_of_variation, 3),
+                        "is_tarpitted": v.is_tarpitted,
+                        "samples_count": len(v.intervals)
+                    })
+            return res
+
+    def get_recent_alerts(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [a.to_dict() for a in self._alerts[-limit:][::-1]]
+
+    def record_connection_event(
+        self,
+        remote_ip: str,
+        remote_port: int,
+        process_name: str = "Unknown"
+    ) -> Tuple[bool, Optional[BeaconAlert]]:
+        """
+        Records an outbound socket connection timestamp and re-computes
+        interval Discrete Fourier Transform (DFT) to detect periodic C2 check-ins.
+        """
+        if not self._is_enabled or not remote_ip or remote_ip in ("127.0.0.1", "::1", "0.0.0.0"):
+            return False, None
+
+        # Ignore loopback and protected developer/system/browser processes
+        proc_clean = (process_name or "").lower()
+        if proc_clean in TRUSTED_BEACON_PROCESSES:
+            return False, None
+
+        # Ignore private LAN subnets
+        if (remote_ip.startswith("10.") or remote_ip.startswith("192.168.") or
+            remote_ip.startswith("127.") or remote_ip.startswith("fe80:") or
+            (remote_ip.startswith("172.") and any(remote_ip.startswith(f"172.{o}.") for o in range(16, 32)))):
+            return False, None
+
+        endpoint_key = f"{remote_ip}:{remote_port}"
+        now = time.time()
+
+        with self._lock:
+            if endpoint_key not in self._targets:
+                self._targets[endpoint_key] = BeaconTargetTelemetry(remote_host=endpoint_key)
+
+            target = self._targets[endpoint_key]
+            # If seen recently (e.g. within 1.5s), don't record duplicate timestamp
+            if target.connection_timestamps and (now - target.connection_timestamps[-1]) < 1.5:
+                return False, None
+
+            target.last_seen = now
+            target.connection_timestamps.append(now)
+
+            # Keep window of last 24 timestamps
+            if len(target.connection_timestamps) > 24:
+                target.connection_timestamps.pop(0)
+
+            # Calculate intervals
+            if len(target.connection_timestamps) >= 2:
+                ts = target.connection_timestamps
+                target.intervals = [ts[i] - ts[i - 1] for i in range(1, len(ts))]
+
+            # Need at least 6 connection interval samples to compute spectral variance
+            if len(target.intervals) < 6:
+                return False, None
+
+            # Calculate mean and standard deviation
+            intervals = target.intervals
+            n = len(intervals)
+            mean_int = sum(intervals) / n
+            if mean_int < 0.5:  # Ignore ultra-rapid connection bursts (e.g. web page asset downloads)
+                return False, None
+
+            variance = sum((x - mean_int) ** 2 for x in intervals) / n
+            std_dev = math.sqrt(variance)
+            cv = std_dev / mean_int if mean_int > 0 else 1.0
+            target.coefficient_of_variation = cv
+
+            # Coherent Periodicity / Discrete Fourier Analysis over connection arrival times
+            peak_power, dom_freq = self._compute_spectral_peak(target.connection_timestamps)
+            target.spectral_peak_power = peak_power
+            target.dominant_frequency_hz = dom_freq
+
+            # Detection Criteria:
+            # Low coefficient of variation (CV < 0.32) AND/OR high coherent spectral power (>= 0.72)
+            # over >= 6 intervals with realistic beacon cadence (mean >= 2.0s)
+            if mean_int >= 2.0 and (cv < 0.32 or peak_power >= 0.72) and not target.is_beacon_confirmed:
+                target.is_beacon_confirmed = True
+                target.estimated_beacon_interval_sec = mean_int
+                target.is_tarpitted = True
+                self._total_beacons_trapped += 1
+
+                alert = BeaconAlert(
+                    remote_host=endpoint_key,
+                    process_name=process_name,
+                    estimated_interval_sec=mean_int,
+                    confidence_score=min(0.99, max(0.60, 1.0 - cv + (peak_power * 0.3))),
+                    action_taken="TARPITTED",
+                    spectral_power=peak_power,
+                    timestamp=now
+                )
+                self._alerts.append(alert)
+
+                logger.critical(
+                    f"📡 [BeaconShaper] COVERT C2 BEACON DETECTED! Endpoint '{endpoint_key}' ({process_name}) "
+                    f"exhibits periodic check-ins every ~{mean_int:.1f}s (CV={cv:.2f}, SpectralPower={peak_power:.2f}). "
+                    f"Engaging Phantom Tarpit Active Defense!"
+                )
+
+                if self.tarpit_callback:
+                    try:
+                        self.tarpit_callback(remote_ip, remote_port, process_name)
+                    except Exception as e:
+                        logger.error(f"Tarpit callback error: {e}")
+
+                return True, alert
+
+        return False, None
+
+    def _compute_spectral_peak(self, timestamps: List[float]) -> Tuple[float, float]:
+        """
+        Computes coherent phase spectral power (Rayleigh Z / DFT) over connection
+        arrival times t_k relative to t_0, avoiding subharmonic aliasing on constant periods.
+        Returns (normalized_peak_power, dominant_frequency_hz).
+        """
+        m = len(timestamps)
+        if m < 5:
+            return 0.0, 0.0
+
+        t0 = timestamps[0]
+        rel_times = [t - t0 for t in timestamps]
+        intervals = [timestamps[i] - timestamps[i - 1] for i in range(1, m)]
+        sorted_int = sorted(intervals)
+        median_int = sorted_int[len(sorted_int) // 2]
+        if median_int < 1.0:
+            return 0.0, 0.0
+
+        # Search candidate fundamental periods near observed inter-arrival cadence (0.65x..1.5x median)
+        min_period = max(2.0, median_int * 0.65)
+        max_period = min(300.0, max(min_period + 2.0, median_int * 1.5))
+        step = max(0.5, (max_period - min_period) / 60.0)
+
+        candidate_periods: List[float] = []
+        p = min_period
+        while p <= max_period + 1e-6:
+            candidate_periods.append(p)
+            p += step
+        if median_int >= 2.0:
+            candidate_periods.append(median_int)
+
+        max_power = 0.0
+        dom_f = 0.0
+        m_sq = float(m * m)
+
+        for period in candidate_periods:
+            f = 1.0 / period
+            real_sum = sum(math.cos(2.0 * math.pi * f * dt) for dt in rel_times)
+            imag_sum = sum(math.sin(2.0 * math.pi * f * dt) for dt in rel_times)
+            power = (real_sum * real_sum + imag_sum * imag_sum) / m_sq
+            if power > max_power + 1e-9 or (abs(power - max_power) <= 1e-9 and period > (1.0 / dom_f if dom_f > 0 else 0.0)):
+                max_power = power
+                dom_f = f
+
+        return min(1.0, max_power), dom_f
