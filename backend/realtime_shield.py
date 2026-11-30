@@ -104,8 +104,11 @@ class ShieldEventHandler:
                 if threat:
                     logger.critical(f"REAL-TIME SHIELD TRIGGERED: {threat.threat_name} in {file_path}")
                     # Auto quarantine
-                    self.av_engine.quarantine.quarantine_file(file_path, threat)
-                    if self.on_threat_cb:
+                    q_ok = self.av_engine.quarantine.quarantine_file(file_path, threat)
+                    if not q_ok:
+                        q_err = getattr(self.av_engine.quarantine, "last_error", "")
+                        logger.warning(f"REAL-TIME SHIELD could not quarantine {file_path}: {q_err}")
+                    elif self.on_threat_cb:
                         self.on_threat_cb(threat)
                 elif hasattr(self.av_engine, "chronovault") and self.av_engine.chronovault.is_enabled():
                     # Refresh clean pre-write snapshot so subsequent in-place encryption can be detected and rolled back

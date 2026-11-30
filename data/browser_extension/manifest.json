@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Crazy Alchemy Web Shield & Crazy AdBlock",
-  "version": "3.1.7",
+  "version": "3.2.1",
   "description": "Real-time malware, phishing, and crypto-drainer defense powered by Crazy Alchemy Desktop Antivirus, with Crazy-style ultra-fast Ad & Tracker blocking.",
   "permissions": [
     "declarativeNetRequest",

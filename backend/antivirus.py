@@ -6,6 +6,7 @@ and an encrypted quarantine vault.
 
 import os
 import sys
+import stat
 import hashlib
 import hmac
 import sqlite3
@@ -33,6 +34,7 @@ logger = logging.getLogger('vitorius.win.av')
 
 if sys.platform == "win32":
     import ctypes
+    import msvcrt
     from ctypes import wintypes
 
     class _WINTRUST_FILE_INFO(ctypes.Structure):
@@ -169,10 +171,10 @@ def verify_file_signature(file_path: str) -> Tuple[bool, str]:
         # 2. Windows Catalog Signed Check (OS binaries and system drivers)
         try:
             GENERIC_READ = 0x80000000
-            FILE_SHARE_READ = 1 | 2  # Read and write sharing
+            FILE_SHARE_ALL = 1 | 2 | 4  # Read, write, and delete sharing so scans never block quarantine deletion
             OPEN_EXISTING = 3
             INVALID_HANDLE_VALUE = (1 << (8 * ctypes.sizeof(ctypes.c_void_p))) - 1
-            hFile = _kernel32.CreateFileW(resolved_path, GENERIC_READ, FILE_SHARE_READ, None, OPEN_EXISTING, 0, None)
+            hFile = _kernel32.CreateFileW(resolved_path, GENERIC_READ, FILE_SHARE_ALL, None, OPEN_EXISTING, 0, None)
             if hFile not in (None, 0, -1, INVALID_HANDLE_VALUE):
                 hCatAdmin = wintypes.HANDLE(0)
                 try:
@@ -296,6 +298,44 @@ _CACHED_AV_ROOTS: Optional[Set[Path]] = None
 _CACHED_AV_ROOTS_STR: Optional[List[str]] = None
 
 
+def _open_read_shared(file_path: Any):
+    """
+    Opens a file for binary reading while permitting concurrent delete/rename on Windows
+    (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE), preventing scanner reads
+    from blocking quarantine deletion.
+    """
+    path_str = str(file_path)
+    if sys.platform == "win32":
+        try:
+            GENERIC_READ = 0x80000000
+            FILE_SHARE_ALL = 1 | 2 | 4
+            OPEN_EXISTING = 3
+            FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000
+            INVALID_HANDLE_VALUE = (1 << (8 * ctypes.sizeof(ctypes.c_void_p))) - 1
+            k32 = _kernel32 if _HAS_WINTRUST else ctypes.windll.kernel32
+            h_file = k32.CreateFileW(
+                path_str,
+                GENERIC_READ,
+                FILE_SHARE_ALL,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_SEQUENTIAL_SCAN,
+                None,
+            )
+            if h_file not in (None, 0, -1, INVALID_HANDLE_VALUE):
+                try:
+                    fd = msvcrt.open_osfhandle(int(h_file), os.O_RDONLY | os.O_BINARY)
+                    return os.fdopen(fd, "rb")
+                except Exception:
+                    try:
+                        k32.CloseHandle(h_file)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    return open(path_str, "rb")
+
+
 def get_antivirus_roots() -> Set[Path]:
     """Resolves all root directory paths belonging to the Crazy Alchemy / Vitorius Firewall suite."""
     global _CACHED_AV_ROOTS, _CACHED_AV_ROOTS_STR
@@ -320,6 +360,31 @@ def get_antivirus_roots() -> Set[Path]:
             roots.add(p_base / "CrazyAlchemy")
             roots.add(p_base / "Vitorius Firewall Win")
             roots.add(p_base / "VitoriusFirewallWin")
+
+    # 2b. Runtime data & fallback quarantine/signature directories
+    try:
+        import tempfile
+        roots.add(Path.home() / ".crazyalchemy")
+        roots.add(Path.home() / ".vitorius_firewall_win")
+        tmp_dir = Path(tempfile.gettempdir())
+        roots.add(tmp_dir / "crazyalchemy_data")
+        roots.add(tmp_dir / "vitorius_quarantine")
+        roots.add(tmp_dir / "vitorius_firewall_win")
+    except Exception:
+        pass
+
+    override = (os.environ.get("CRAZYALCHEMY_DATA_DIR") or "").strip()
+    if override:
+        try:
+            roots.add(Path(override))
+        except Exception:
+            pass
+
+    try:
+        from backend.paths import get_runtime_data_dir
+        roots.add(get_runtime_data_dir())
+    except Exception:
+        pass
 
     # 3. Executable & PyInstaller _MEIPASS directory (when frozen)
     if getattr(sys, "frozen", False):
@@ -431,9 +496,12 @@ def is_antivirus_program_file(file_path: Any) -> bool:
         scoped_dir_markers = (
             "\\crazy alchemy\\",
             "\\crazyalchemy\\",
+            "\\.crazyalchemy\\",
+            "\\crazyalchemy_data\\",
             "\\vitorius firewall win\\",
             "\\vitoriusfirewallwin\\",
             "\\vitorius_firewall_win\\",
+            "\\vitorius_quarantine\\",
             "\\windows defender\\",
             "\\microsoft\\windows defender\\",
             "\\.gemini\\antigravity\\",
@@ -443,9 +511,17 @@ def is_antivirus_program_file(file_path: Any) -> bool:
         if any(marker in padded for marker in scoped_dir_markers):
             return True
 
-        # 4. Known suite filenames ONLY if inside an app/suite subfolder
+        # Protect Quarantine Vault encrypted containers and index/key artifacts
         slash_idx = orig_norm.rfind("\\")
         name_lower = orig_norm[slash_idx + 1:] if slash_idx != -1 else orig_norm
+        if "\\quarantine\\" in padded and (
+            name_lower.endswith(".vitorius_quarantine")
+            or name_lower.startswith(".tomb_")
+            or name_lower in (".vault.key", "quarantine_index.db", "quarantine_index.db-wal", "quarantine_index.db-shm")
+        ):
+            return True
+
+        # 4. Known suite filenames ONLY if inside an app/suite subfolder
         if name_lower in ANTIVIRUS_KNOWN_FILENAMES:
             parts_set = set(orig_norm.split("\\"))
             if parts_set & ANTIVIRUS_SUITE_FOLDERS:
@@ -614,11 +690,37 @@ class QuarantineManager:
         self.key_file = self.quarantine_dir / ".vault.key"
         self._vault_key: Optional[bytes] = None
         self.last_error: str = ""
+        self.last_removal_mode: str = ""
         self._lock = threading.RLock()
+        self._active_paths_lock = threading.Lock()
+        self._active_paths: Set[str] = set()
         self.excluded_paths: Set[str] = set()
         self.excluded_hashes: Set[str] = set()
         self._init_db()
         self._load_exclusions()
+        self._cleanup_stale_tombs()
+
+    def _connect_db(self, timeout: float = 15.0) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=timeout)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=10000")
+        except Exception:
+            pass
+        return conn
+
+    def _cleanup_stale_tombs(self):
+        """Best-effort cleanup of any leftover moved-to-vault tomb files from prior sessions."""
+        try:
+            for tomb in self.quarantine_dir.glob(".tomb_*"):
+                try:
+                    if tomb.is_file():
+                        self._clear_windows_attributes(tomb)
+                        tomb.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     @staticmethod
     def _dpapi_protect(raw_bytes: bytes) -> Optional[bytes]:
@@ -709,12 +811,14 @@ class QuarantineManager:
             return key_bytes
 
     @staticmethod
-    def _derive_keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    def _derive_keystream(key: bytes, nonce: bytes, length: int, start_counter: int = 0) -> bytes:
+        sha256 = hashlib.sha256
+        prefix = key + nonce
         out = bytearray()
-        counter = 0
+        extend = out.extend
+        counter = start_counter
         while len(out) < length:
-            blk = hashlib.sha256(key + nonce + counter.to_bytes(4, "big")).digest()
-            out.extend(blk)
+            extend(sha256(prefix + counter.to_bytes(4, "big")).digest())
             counter += 1
         return bytes(out[:length])
 
@@ -732,6 +836,58 @@ class QuarantineManager:
         tag = hmac.new(key, nonce + cipher, hashlib.sha256).digest()
         return self._VAULT_MAGIC + nonce + tag + cipher
 
+    def _encrypt_file_to_vault(self, src_path: Path, dest_path: Path) -> str:
+        """
+        Streams source file into an authenticated encrypted vault file in 64KB chunks
+        while simultaneously computing its SHA-256 hash. Produces the exact VFWQ2 format
+        compatible with _decrypt_payload().
+        Returns lowercase SHA-256 hex digest of the plaintext file.
+        """
+        key = self._get_vault_key()
+        nonce = secrets.token_bytes(16)
+        file_hash = hashlib.sha256()
+        mac = hmac.new(key, nonce, hashlib.sha256)
+        chunk_size = 65536  # Multiple of 32 bytes so counter aligns exactly across chunks
+        blocks_per_chunk = chunk_size // 32
+        counter = 0
+
+        tmp_dest = dest_path.with_name(f"{dest_path.name}.tmp")
+        try:
+            with _open_read_shared(src_path) as f_in, open(tmp_dest, "wb") as f_out:
+                f_out.write(self._VAULT_MAGIC)
+                f_out.write(nonce)
+                tag_offset = len(self._VAULT_MAGIC) + len(nonce)
+                f_out.write(b"\x00" * 32)  # Placeholder for HMAC-SHA256 tag
+
+                while True:
+                    plain_chunk = f_in.read(chunk_size)
+                    if not plain_chunk:
+                        break
+                    file_hash.update(plain_chunk)
+                    ks = self._derive_keystream(key, nonce, len(plain_chunk), start_counter=counter)
+                    counter += blocks_per_chunk
+                    cipher_chunk = self._xor_fast(plain_chunk, ks)
+                    mac.update(cipher_chunk)
+                    f_out.write(cipher_chunk)
+
+                tag = mac.digest()
+                f_out.seek(tag_offset)
+                f_out.write(tag)
+                f_out.flush()
+                try:
+                    os.fsync(f_out.fileno())
+                except OSError:
+                    pass
+
+            os.replace(tmp_dest, dest_path)
+            return file_hash.hexdigest().lower()
+        except Exception:
+            try:
+                tmp_dest.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
+
     def _decrypt_payload(self, stored_bytes: bytes) -> bytes:
         if stored_bytes.startswith(self._VAULT_MAGIC) and len(stored_bytes) >= 6 + 16 + 32:
             offset = len(self._VAULT_MAGIC)
@@ -748,7 +904,7 @@ class QuarantineManager:
         return stored_bytes.translate(self._XOR_TRANS)
 
     def _init_db(self):
-        conn = sqlite3.connect(str(self.db_path))
+        conn = self._connect_db()
         conn.execute("""
             CREATE TABLE IF NOT EXISTS quarantined_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -760,11 +916,15 @@ class QuarantineManager:
                 quarantined_at TEXT NOT NULL
             )
         """)
-        # Migration: ensure signature_status column exists
-        try:
-            conn.execute("ALTER TABLE quarantined_items ADD COLUMN signature_status TEXT DEFAULT 'Unsigned'")
-        except sqlite3.OperationalError:
-            pass
+        # Migrations: ensure signature_status and removal_status columns exist
+        for alter_sql in (
+            "ALTER TABLE quarantined_items ADD COLUMN signature_status TEXT DEFAULT 'Unsigned'",
+            "ALTER TABLE quarantined_items ADD COLUMN removal_status TEXT DEFAULT 'isolated'",
+        ):
+            try:
+                conn.execute(alter_sql)
+            except sqlite3.OperationalError:
+                pass
 
         # Exclusions table for restored files to prevent re-quarantine loops
         conn.execute("""
@@ -781,7 +941,7 @@ class QuarantineManager:
 
     def _load_exclusions(self):
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = self._connect_db()
             cur = conn.cursor()
             rows = cur.execute("SELECT original_path, sha256 FROM restored_exclusions").fetchall()
             for r in rows:
@@ -800,7 +960,7 @@ class QuarantineManager:
             if sha256:
                 self.excluded_hashes.add(sha256.lower())
             try:
-                conn = sqlite3.connect(str(self.db_path))
+                conn = self._connect_db()
                 conn.execute(
                     "INSERT OR REPLACE INTO restored_exclusions (original_path, sha256, threat_name, restored_at) VALUES (?, ?, ?, datetime('now'))",
                     (str(original_path), sha256.lower(), threat_name)
@@ -813,6 +973,13 @@ class QuarantineManager:
     def is_excluded(self, file_path: str, sha256: Optional[str] = None) -> bool:
         if not file_path:
             return False
+        try:
+            norm_check = str(file_path).lower().replace("/", "\\").rstrip("\\")
+            q_root = str(self.quarantine_dir).lower().replace("/", "\\").rstrip("\\")
+            if norm_check == q_root or norm_check.startswith(q_root + "\\"):
+                return True
+        except Exception:
+            pass
         if is_antivirus_program_file(file_path):
             return True
         norm = str(file_path).lower().replace("/", "\\")
@@ -823,167 +990,466 @@ class QuarantineManager:
                 return True
         return False
 
+    @staticmethod
+    def _clear_windows_attributes(path: Path):
+        """Strips Read-Only, Hidden, and System attributes on Windows before deletion."""
+        if sys.platform == "win32":
+            try:
+                k32 = _kernel32 if _HAS_WINTRUST else ctypes.windll.kernel32
+                k32.SetFileAttributesW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+                k32.SetFileAttributesW.restype = wintypes.BOOL
+                k32.SetFileAttributesW(str(path), 0x80)  # FILE_ATTRIBUTE_NORMAL
+            except Exception:
+                pass
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _find_locking_pids_restart_manager(file_path: str) -> Set[int]:
+        """Uses Windows Restart Manager (rstrtmgr.dll) to identify PIDs locking a file."""
+        pids: Set[int] = set()
+        if sys.platform != "win32":
+            return pids
+        try:
+            rm = ctypes.WinDLL("rstrtmgr")
+            CCH_RM_SESSION_KEY = 32
+            RM_MAX_APP_NAME = 255
+            RM_MAX_SVC_NAME = 63
+
+            class RM_UNIQUE_PROCESS(ctypes.Structure):
+                _fields_ = [
+                    ("dwProcessId", wintypes.DWORD),
+                    ("ProcessStartTime", wintypes.FILETIME),
+                ]
+
+            class RM_PROCESS_INFO(ctypes.Structure):
+                _fields_ = [
+                    ("Process", RM_UNIQUE_PROCESS),
+                    ("strAppName", wintypes.WCHAR * (RM_MAX_APP_NAME + 1)),
+                    ("strServiceShortName", wintypes.WCHAR * (RM_MAX_SVC_NAME + 1)),
+                    ("ApplicationType", wintypes.DWORD),
+                    ("AppStatus", wintypes.DWORD),
+                    ("TSSessionId", wintypes.DWORD),
+                    ("bRestartable", wintypes.BOOL),
+                ]
+
+            rm.RmStartSession.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, wintypes.LPWSTR]
+            rm.RmStartSession.restype = wintypes.DWORD
+            rm.RmRegisterResources.argtypes = [
+                wintypes.DWORD, wintypes.UINT, ctypes.POINTER(wintypes.LPCWSTR),
+                wintypes.UINT, ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p
+            ]
+            rm.RmRegisterResources.restype = wintypes.DWORD
+            rm.RmGetList.argtypes = [
+                wintypes.DWORD, ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT),
+                ctypes.POINTER(RM_PROCESS_INFO), ctypes.POINTER(wintypes.DWORD)
+            ]
+            rm.RmGetList.restype = wintypes.DWORD
+            rm.RmEndSession.argtypes = [wintypes.DWORD]
+            rm.RmEndSession.restype = wintypes.DWORD
+
+            session = wintypes.DWORD(0)
+            session_key = ctypes.create_unicode_buffer(CCH_RM_SESSION_KEY + 1)
+            if rm.RmStartSession(ctypes.byref(session), 0, session_key) != 0:
+                return pids
+            try:
+                files = (wintypes.LPCWSTR * 1)(str(file_path))
+                if rm.RmRegisterResources(session, 1, files, 0, None, 0, None) == 0:
+                    needed = wintypes.UINT(0)
+                    count = wintypes.UINT(0)
+                    reason = wintypes.DWORD(0)
+                    rc = rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), None, ctypes.byref(reason))
+                    if rc == 234 and needed.value > 0:  # ERROR_MORE_DATA
+                        buf = (RM_PROCESS_INFO * needed.value)()
+                        count = wintypes.UINT(needed.value)
+                        if rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), buf, ctypes.byref(reason)) == 0:
+                            for i in range(count.value):
+                                pid = int(buf[i].Process.dwProcessId)
+                                if pid > 4:
+                                    pids.add(pid)
+            finally:
+                rm.RmEndSession(session)
+        except Exception:
+            pass
+        return pids
+
     def _terminate_locking_process(self, file_path: str, target_pid: Optional[int] = None):
-        """Terminates a non-antivirus process locking a malicious binary so it can be quarantined."""
+        """Terminates non-antivirus, non-critical processes locking a malicious file so it can be quarantined."""
         if not HAS_PSUTIL:
             return
+
+        protected_os_names = {
+            "system", "registry", "idle", "system idle process",
+            "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe",
+            "services.exe", "lsass.exe", "svchost.exe", "dwm.exe",
+            "sihost.exe", "fontdrvhost.exe", "explorer.exe",
+            "searchindexer.exe", "msmpeng.exe", "nissrv.exe",
+            "mpcmdrun.exe", "securityhealthservice.exe", "smartscreen.exe",
+        }
+
         try:
-            target_norm = os.path.abspath(file_path).lower()
+            abs_norm = os.path.normcase(os.path.abspath(file_path))
         except Exception:
-            target_norm = str(file_path).lower()
+            abs_norm = str(file_path).lower()
         try:
-            if target_pid:
-                try:
-                    p = psutil.Process(int(target_pid))
-                    if not is_antivirus_process(p):
-                        p.kill()
-                        p.wait(timeout=2.0)
-                except Exception:
-                    pass
-            for proc in psutil.process_iter(['pid', 'name', 'exe']):
-                if is_antivirus_process(proc):
+            real_norm = os.path.normcase(os.path.realpath(file_path))
+        except Exception:
+            real_norm = abs_norm
+        target_norms = {abs_norm, real_norm}
+
+        candidate_pids: Set[int] = set()
+        if target_pid and int(target_pid) > 4:
+            candidate_pids.add(int(target_pid))
+
+        # 1. Restart Manager open-handle lookup on Windows
+        candidate_pids.update(self._find_locking_pids_restart_manager(file_path))
+
+        # 2. psutil inspection for matching exe, mapped DLLs, open file handles, or script cmdline
+        for proc in psutil.process_iter(['pid', 'name', 'exe']):
+            if is_antivirus_process(proc):
+                continue
+            try:
+                pid = int(proc.info.get('pid') or 0)
+                if pid <= 4:
                     continue
-                try:
+                p_name = (proc.info.get('name') or "").lower()
+                if p_name in protected_os_names:
+                    continue
+
+                matched = pid in candidate_pids
+                if not matched:
                     exe = proc.info.get('exe') or ''
-                    if exe and os.path.abspath(exe).lower() == target_norm:
-                        proc.kill()
-                        proc.wait(timeout=2.0)
-                except Exception:
-                    pass
-        except Exception as e:
-            logger.debug(f"Locking process termination notice for {file_path}: {e}")
+                    if exe:
+                        exe_abs = os.path.normcase(os.path.abspath(exe))
+                        if exe_abs in target_norms:
+                            matched = True
+                if not matched:
+                    try:
+                        for of in proc.open_files():
+                            if os.path.normcase(os.path.abspath(of.path)) in target_norms:
+                                matched = True
+                                break
+                    except Exception:
+                        pass
+                if not matched:
+                    try:
+                        for mm in proc.memory_maps():
+                            if mm.path and os.path.normcase(os.path.abspath(mm.path)) in target_norms:
+                                matched = True
+                                break
+                    except Exception:
+                        pass
+                if not matched:
+                    try:
+                        cmdline = proc.cmdline() or []
+                        for arg in cmdline[1:]:
+                            if arg and os.path.normcase(os.path.abspath(arg)) in target_norms:
+                                matched = True
+                                break
+                    except Exception:
+                        pass
+
+                if matched:
+                    candidate_pids.add(pid)
+            except Exception:
+                continue
+
+        for pid in list(candidate_pids):
+            try:
+                p = psutil.Process(pid)
+                if is_antivirus_process(p):
+                    continue
+                if (p.name() or "").lower() in protected_os_names:
+                    continue
+                for child in p.children(recursive=True):
+                    if not is_antivirus_process(child) and (child.name() or "").lower() not in protected_os_names:
+                        try:
+                            child.kill()
+                        except Exception:
+                            pass
+                p.kill()
+                p.wait(timeout=2.0)
+            except Exception as e:
+                logger.debug(f"Locking process termination notice for PID {pid} ({file_path}): {e}")
+
+    @staticmethod
+    def _move_file_ex(src_path: str, dst_path: Optional[str], flags: int) -> bool:
+        """Calls Win32 MoveFileExW safely with explicit argtypes/restype and returns True iff Win32 succeeded."""
+        if sys.platform != "win32":
+            return False
+        try:
+            k32 = _kernel32 if _HAS_WINTRUST else ctypes.windll.kernel32
+            k32.MoveFileExW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+            k32.MoveFileExW.restype = wintypes.BOOL
+            return bool(k32.MoveFileExW(str(src_path), str(dst_path) if dst_path is not None else None, flags))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _try_unlink_and_wait(src: Path, wait_sec: float = 0.5) -> bool:
+        """Unlinks src and waits briefly if Windows holds a DELETE_PENDING handle."""
+        try:
+            src.unlink(missing_ok=True)
+        except (PermissionError, OSError):
+            return False
+        if not src.exists():
+            return True
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+            if not src.exists():
+                return True
+        return not src.exists()
+
+    def _remove_or_isolate_source(self, src: Path, threat: ThreatDetection, sha_hex: str) -> Tuple[bool, str]:
+        """
+        Ensures the original infected file is genuinely removed, moved into a hidden vault tomb,
+        or truncated/scheduled so subsequent scans never re-detect a live copy.
+        Returns (success, mode) where mode in:
+          'deleted', 'moved_to_tomb', 'truncated_pending_reboot', 'pending_reboot', 'failed'.
+        """
+        # 1. Clear Read-Only / Hidden / System attributes and unlink immediately
+        self._clear_windows_attributes(src)
+        if self._try_unlink_and_wait(src, wait_sec=0.4):
+            return True, "deleted"
+
+        # 2. Terminate locking processes (exe, DLL maps, open handles, Restart Manager) and retry
+        self._terminate_locking_process(str(src), getattr(threat, "pid", None))
+        for delay in (0.1, 0.2, 0.25, 0.35):
+            time.sleep(delay)
+            self._clear_windows_attributes(src)
+            if self._try_unlink_and_wait(src, wait_sec=0.4):
+                return True, "deleted"
+
+        # 3. Repair restrictive NTFS ACLs on regular files (not ADS streams) if Windows denies DELETE
+        if sys.platform == "win32" and src.exists() and ":" not in src.name:
+            try:
+                kw = {"capture_output": True, "timeout": 5, "creationflags": 0x08000000}
+                subprocess.run(["takeown", "/F", str(src)], **kw)
+                subprocess.run(["icacls", str(src), "/grant", "*S-1-5-32-544:F", "/Q"], **kw)
+                user = (os.environ.get("USERNAME") or "").strip()
+                if user:
+                    subprocess.run(["icacls", str(src), "/grant", f"{user}:F", "/Q"], **kw)
+                self._clear_windows_attributes(src)
+                if self._try_unlink_and_wait(src, wait_sec=0.4):
+                    return True, "deleted"
+            except Exception:
+                pass
+
+        # 4. Attempt same-volume NTFS rename/move out of original directory into vault tomb
+        if sys.platform == "win32" and src.exists() and ":" not in src.name:
+            tomb = self.quarantine_dir / f".tomb_{sha_hex[:12]}_{int(time.time() * 1000)}.tmp"
+            if self._move_file_ex(str(src), str(tomb), 0x1):  # MOVEFILE_REPLACE_EXISTING
+                if not src.exists():
+                    if not self._try_unlink_and_wait(tomb, wait_sec=0.2):
+                        self._move_file_ex(str(tomb), None, 0x4)  # Cleanup tomb on reboot
+                    return True, "moved_to_tomb"
+
+        # 5. Neutralize in-place (overwrite & truncate to 0 bytes) if writable, and schedule reboot deletion
+        if src.exists():
+            truncated = False
+            try:
+                self._clear_windows_attributes(src)
+                with open(src, "r+b") as f_wipe:
+                    f_wipe.seek(0)
+                    f_wipe.truncate(0)
+                    f_wipe.flush()
+                    try:
+                        os.fsync(f_wipe.fileno())
+                    except OSError:
+                        pass
+                truncated = src.exists() and src.stat().st_size == 0
+            except Exception:
+                truncated = False
+
+            reboot_scheduled = self._move_file_ex(str(src), None, 0x4) if sys.platform == "win32" else False
+            if truncated:
+                logger.warning(f"Locked threat truncated to 0 bytes; reboot cleanup scheduled={reboot_scheduled}: {src}")
+                return True, "truncated_pending_reboot"
+            if reboot_scheduled:
+                logger.warning(f"File locked by OS; scheduled reboot deletion for quarantined threat: {src}")
+                return True, "pending_reboot"
+
+        return False, "failed"
 
     def quarantine_file(self, file_path: str, threat: ThreatDetection, force: bool = False) -> bool:
         """Encrypts and isolates a file into the quarantine vault."""
-        with self._lock:
-            try:
-                self.last_error = ""
-                if not file_path or str(file_path).startswith(("Memory://", r"\\.\PhysicalDrive")):
-                    return False
+        self.last_error = ""
+        self.last_removal_mode = ""
+        if not file_path or str(file_path).startswith(("Memory://", r"\\.\PhysicalDrive")):
+            self.last_error = "Non-file or virtual target cannot be quarantined on disk."
+            return False
 
-                src = Path(file_path)
-                if not src.exists():
-                    return False
+        src = Path(file_path)
+        try:
+            canon = os.path.normcase(os.path.abspath(str(src)))
+        except Exception:
+            canon = str(src).lower()
 
-                # Never quarantine security signature or rule definition assets or antivirus suite files
-                if not force and is_antivirus_program_file(file_path):
+        # Coordinate concurrent threads trying to quarantine the exact same file path
+        while True:
+            with self._active_paths_lock:
+                if canon not in self._active_paths:
+                    self._active_paths.add(canon)
+                    break
+            time.sleep(0.05)
+
+        try:
+            if not src.exists():
+                self.last_error = "Source file no longer exists on disk."
+                return False
+
+            # Never quarantine security signature or rule definition assets, antivirus suite files, or whitelisted files
+            if not force and is_antivirus_program_file(file_path):
+                self.last_error = "File belongs to the antivirus program suite or detection definitions."
+                logger.warning(
+                    f"Quarantine aborted for '{file_path}': File belongs to the antivirus program suite or detection definitions. "
+                    "Suppressed to prevent false-positive quarantine."
+                )
+                return False
+            if not force and self.is_excluded(file_path):
+                self.last_error = "File is whitelisted in the restoration exclusion list."
+                logger.info(f"Quarantine skipped for '{file_path}': File is excluded/whitelisted.")
+                return False
+
+            # Verify digital signature before quarantining heuristic-only detections
+            engine_src = getattr(threat, "detection_engine", "")
+            if not force and engine_src not in ("hash_db", "yara_rule"):
+                is_signed, sig_info = verify_file_signature(file_path)
+                if is_signed:
+                    self.last_error = f"File protected by valid digital signature ({sig_info})."
                     logger.warning(
-                        f"Quarantine aborted for '{file_path}': File belongs to the antivirus program suite or detection definitions. "
-                        "Suppressed to prevent false-positive quarantine."
+                        f"Quarantine aborted for '{file_path}': File has a valid, properly validated "
+                        f"digital signature ({sig_info}). Suppressed to prevent false-positive quarantine."
                     )
                     return False
+                sig_status = sig_info
+            else:
+                _, sig_status = verify_file_signature(file_path)
 
-                # Verify digital signature before quarantining heuristic-only detections
-                engine_src = getattr(threat, "detection_engine", "")
-                if not force and engine_src not in ("hash_db", "yara_rule"):
-                    is_signed, sig_info = verify_file_signature(file_path)
-                    if is_signed:
-                        logger.warning(
-                            f"Quarantine aborted for '{file_path}': File has a valid, properly validated "
-                            f"digital signature ({sig_info}). Suppressed to prevent false-positive quarantine."
-                        )
-                        return False
-                    sig_status = sig_info
-                else:
-                    _, sig_status = verify_file_signature(file_path)
+            if getattr(threat, "signature_status", None) and threat.signature_status != "Unsigned":
+                sig_status = threat.signature_status
 
-                if getattr(threat, "signature_status", None) and threat.signature_status != "Unsigned":
-                    sig_status = threat.signature_status
-
-                # Read source bytes and encrypt via vault keystream + HMAC-SHA256
-                with open(src, 'rb') as f_in:
-                    raw_bytes = f_in.read()
-
-                # Ensure SHA-256 hash is populated even for heuristic/rootkit/chronostasis detections
-                sha_hex = (getattr(threat, "hash_sha256", "") or "").strip().lower()
-                if not sha_hex:
-                    sha_hex = hashlib.sha256(raw_bytes).hexdigest().lower()
+            # Check if this exact locked file is already scheduled as pending_reboot to avoid duplicate entries
+            pre_sha = (getattr(threat, "hash_sha256", "") or "").strip().lower()
+            if pre_sha:
+                with self._lock:
+                    conn_chk = self._connect_db()
                     try:
-                        threat.hash_sha256 = sha_hex
-                    except Exception:
-                        pass
+                        existing = conn_chk.execute(
+                            "SELECT id FROM quarantined_items WHERE original_path = ? AND sha256 = ? AND removal_status = 'pending_reboot' LIMIT 1",
+                            (str(src), pre_sha)
+                        ).fetchone()
+                    finally:
+                        conn_chk.close()
+                    if existing:
+                        self.last_removal_mode = "pending_reboot"
+                        self.last_error = "Already quarantined and awaiting Windows reboot to delete OS-locked original file."
+                        return True
 
-                safe_name = re.sub(r'[<>:"/\\|?*]', '_', src.name)
-                q_name = f"{sha_hex[:16]}_{safe_name}.vitorius_quarantine"
+            # Stream source bytes into encrypted vault container and compute SHA-256
+            safe_name = re.sub(r'[<>:"/\\|?*]', '_', src.name)
+            seed_prefix = pre_sha[:16] if pre_sha else f"{int(time.time() * 1000):x}"
+            q_name = f"{seed_prefix}_{safe_name}.vitorius_quarantine"
+            dest = self.quarantine_dir / q_name
+            if dest.exists():
+                q_name = f"{seed_prefix}_{int(time.time() * 1000)}_{safe_name}.vitorius_quarantine"
                 dest = self.quarantine_dir / q_name
-                if dest.exists():
-                    q_name = f"{sha_hex[:16]}_{int(time.time() * 1000)}_{safe_name}.vitorius_quarantine"
-                    dest = self.quarantine_dir / q_name
 
-                encrypted = self._encrypt_payload(raw_bytes)
-
-                with open(dest, 'wb') as f_out:
-                    f_out.write(encrypted)
-
-                # Clear read-only flag if set and remove original infected file
+            computed_sha = self._encrypt_file_to_vault(src, dest)
+            sha_hex = pre_sha or computed_sha
+            if not pre_sha:
                 try:
-                    import stat
-                    os.chmod(src, stat.S_IWRITE)
+                    threat.hash_sha256 = sha_hex
+                except Exception:
+                    pass
+                # Rename vault file to canonical hash prefix if we started with timestamp prefix
+                canon_q = f"{sha_hex[:16]}_{safe_name}.vitorius_quarantine"
+                canon_dest = self.quarantine_dir / canon_q
+                if canon_dest.exists():
+                    canon_q = f"{sha_hex[:16]}_{int(time.time() * 1000)}_{safe_name}.vitorius_quarantine"
+                    canon_dest = self.quarantine_dir / canon_q
+                try:
+                    os.replace(dest, canon_dest)
+                    dest = canon_dest
+                    q_name = canon_q
                 except Exception:
                     pass
 
-                removed = False
-                try:
-                    src.unlink(missing_ok=True)
-                    removed = not src.exists()
-                except (PermissionError, OSError):
-                    # File may be locked by an active malicious process; terminate it and retry
-                    self._terminate_locking_process(str(src), getattr(threat, "pid", None))
-                    try:
-                        os.chmod(src, 0o666)
-                    except Exception:
-                        pass
-                    try:
-                        src.unlink(missing_ok=True)
-                        removed = not src.exists()
-                    except (PermissionError, OSError) as unlink_err:
-                        if sys.platform == "win32":
-                            try:
-                                MOVEFILE_DELAY_UNTIL_REBOOT = 0x4
-                                ctypes.windll.kernel32.MoveFileExW(str(src), None, MOVEFILE_DELAY_UNTIL_REBOOT)
-                                logger.warning(f"File locked by OS; scheduled reboot deletion for quarantined threat: {file_path}")
-                                removed = True
-                            except Exception:
-                                raise unlink_err
-                        else:
-                            raise unlink_err
-
-                if not removed and src.exists():
-                    if sys.platform == "win32":
-                        try:
-                            ctypes.windll.kernel32.MoveFileExW(str(src), None, 0x4)
-                        except Exception:
-                            pass
-
-                # Record in quarantine index
-                conn = sqlite3.connect(str(self.db_path))
-                conn.execute(
-                    "INSERT INTO quarantined_items (original_path, quarantine_filename, threat_name, severity, sha256, quarantined_at, signature_status) VALUES (?, ?, ?, ?, ?, datetime('now'), ?)",
-                    (str(src), q_name, threat.threat_name, threat.severity, sha_hex, sig_status)
-                )
-                conn.commit()
-                conn.close()
-
-                logger.critical(f"QUARANTINED malicious file: {file_path} as {threat.threat_name}")
-                return True
-            except Exception as e:
-                self.last_error = str(e)
-                logger.error(f"Failed to quarantine {file_path}: {e}")
+            if not dest.exists() or dest.stat().st_size < len(self._VAULT_MAGIC) + 48:
+                dest.unlink(missing_ok=True)
+                self.last_error = "Failed to verify encrypted backup inside Quarantine Vault."
                 return False
+
+            # Remove or isolate the original infected file from disk
+            removed_ok, removal_mode = self._remove_or_isolate_source(src, threat, sha_hex)
+            self.last_removal_mode = removal_mode
+
+            if not removed_ok:
+                # Never report success when the infected file remains live and un-scheduled on disk
+                dest.unlink(missing_ok=True)
+                self.last_error = (
+                    f"Could not delete or move locked file '{file_path}' "
+                    "(insufficient permissions or locked by an active process). "
+                    "Run Crazy Alchemy as Administrator or use Offline Reboot Scan."
+                )
+                logger.error(self.last_error)
+                return False
+
+            # Record in quarantine index
+            with self._lock:
+                conn = self._connect_db()
+                try:
+                    conn.execute(
+                        "INSERT INTO quarantined_items (original_path, quarantine_filename, threat_name, severity, sha256, quarantined_at, signature_status, removal_status) "
+                        "VALUES (?, ?, ?, ?, ?, datetime('now'), ?, ?)",
+                        (str(src), q_name, threat.threat_name, threat.severity, sha_hex, sig_status, removal_mode)
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+            logger.critical(f"QUARANTINED malicious file ({removal_mode}): {file_path} as {threat.threat_name}")
+            return True
+        except Exception as e:
+            self.last_error = str(e)
+            logger.error(f"Failed to quarantine {file_path}: {e}")
+            return False
+        finally:
+            with self._active_paths_lock:
+                self._active_paths.discard(canon)
 
     def list_quarantined(self) -> List[Dict]:
         with self._lock:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = self._connect_db()
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             rows = cur.execute("SELECT * FROM quarantined_items ORDER BY id DESC").fetchall()
             result = [dict(r) for r in rows]
+            reconciled_ids = []
+            for itm in result:
+                if itm.get("removal_status") == "pending_reboot":
+                    orig = itm.get("original_path") or ""
+                    if orig and not os.path.exists(orig):
+                        itm["removal_status"] = "isolated"
+                        reconciled_ids.append((itm["id"],))
+            if reconciled_ids:
+                try:
+                    cur.executemany(
+                        "UPDATE quarantined_items SET removal_status = 'isolated' WHERE id = ?",
+                        reconciled_ids
+                    )
+                    conn.commit()
+                except Exception:
+                    pass
             conn.close()
             return result
 
     def delete_permanently(self, item_id: int) -> bool:
         with self._lock:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = self._connect_db()
             cur = conn.cursor()
             row = cur.execute("SELECT quarantine_filename FROM quarantined_items WHERE id = ?", (int(item_id),)).fetchone()
             if row:
@@ -998,7 +1464,7 @@ class QuarantineManager:
 
     def restore_file(self, item_id: int) -> bool:
         with self._lock:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = self._connect_db()
             cur = conn.cursor()
             row = cur.execute(
                 "SELECT original_path, quarantine_filename, sha256, threat_name FROM quarantined_items WHERE id = ?",
@@ -1034,8 +1500,7 @@ class QuarantineManager:
                 orig_path.parent.mkdir(parents=True, exist_ok=True)
                 if orig_path.exists():
                     try:
-                        import stat
-                        orig_path.chmod(stat.S_IWRITE)
+                        self._clear_windows_attributes(orig_path)
                         orig_path.unlink()
                     except Exception as e:
                         logger.debug(f"Could not remove existing destination before restore: {e}")
@@ -1153,10 +1618,10 @@ class AntivirusEngine:
             logger.error(f"Failed to compile YARA rules: {e}")
 
     def compute_hashes(self, file_path: str) -> tuple[str, str]:
-        """Compute SHA256 and MD5 hashes of a file in 64KB stream chunks."""
+        """Compute SHA256 and MD5 hashes of a file in 64KB stream chunks without blocking deletes."""
         sha256 = hashlib.sha256()
         md5 = hashlib.md5()
-        with open(file_path, 'rb') as f:
+        with _open_read_shared(file_path) as f:
             while chunk := f.read(65536):
                 sha256.update(chunk)
                 md5.update(chunk)
@@ -1173,7 +1638,11 @@ class AntivirusEngine:
 
         conn = None
         try:
-            conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+            try:
+                conn.execute("PRAGMA busy_timeout=10000")
+            except Exception:
+                pass
             cur = conn.cursor()
             try:
                 cur.execute(
@@ -1262,7 +1731,12 @@ class AntivirusEngine:
             # Engine 2: YARA heuristic rules (run even on signed binaries to catch abused/revoked malware)
             if self._yara_rules:
                 try:
-                    matches = self._yara_rules.match(file_path)
+                    file_size = p.stat().st_size
+                    if file_size <= 50 * 1024 * 1024:
+                        with _open_read_shared(file_path) as f_yar:
+                            matches = self._yara_rules.match(data=f_yar.read())
+                    else:
+                        matches = self._yara_rules.match(file_path)
                     if matches:
                         top_rule = matches[0]
                         threat_type = top_rule.meta.get('threat_type', 'Malware.Generic')
@@ -1289,7 +1763,7 @@ class AntivirusEngine:
 
             # Engine 3: Native Heuristic Fallback & PE Structural Inspection
             try:
-                with open(file_path, 'rb') as f:
+                with _open_read_shared(file_path) as f:
                     header = f.read(min(1048576, p.stat().st_size))
 
                 # Check heuristic binary patterns (skip non-executable plain text documents/data)
@@ -1369,7 +1843,7 @@ class AntivirusEngine:
         if os.path.isfile(folder_path):
             if progress_cb:
                 progress_cb(0, 1, folder_path)
-            if not is_antivirus_program_file(folder_path):
+            if not is_antivirus_program_file(folder_path) and not self.is_excluded(folder_path):
                 threat = self.scan_file(folder_path)
                 if threat:
                     detected.append(threat)
@@ -1384,6 +1858,13 @@ class AntivirusEngine:
         skip_sys_dirs = {"winsxs", "servicing", "assembly", "package_cache", "msocache", "$recycle.bin", "system volume information"}
         sys_root = os.environ.get("SystemRoot", "C:\\Windows")
         sys_root_norm = os.path.abspath(sys_root).lower().replace("/", "\\")
+        q_root_norm = str(self.quarantine.quarantine_dir).lower().replace("/", "\\").rstrip("\\")
+        explicit_norms = {
+            os.path.abspath(t).lower().replace("/", "\\").rstrip("\\")
+            for t in getattr(self, "_active_explicit_targets", [])
+            if t
+        }
+        explicit_norms.discard(folder_norm.rstrip("\\"))
 
         # Notify caller immediately of folder scan commencement
         if progress_cb:
@@ -1399,25 +1880,39 @@ class AntivirusEngine:
                 last_walk_notify = now
                 progress_cb(0, 0, root)
 
-            root_norm = os.path.abspath(root).lower().replace("/", "\\")
+            root_norm = os.path.abspath(root).lower().replace("/", "\\").rstrip("\\")
+            if root_norm == q_root_norm or root_norm.startswith(q_root_norm + "\\"):
+                dirs[:] = []
+                continue
+
             if is_windows_tree:
                 dirs[:] = [d for d in dirs if d.lower() not in skip_sys_dirs]
                 # When scanning root C:\Windows, prevent re-scanning System32 & SysWOW64 if System32 was an explicit target
-                if root_norm == sys_root_norm and hasattr(self, '_active_explicit_targets') and any("system32" in t.lower() for t in getattr(self, '_active_explicit_targets', [])):
+                if root_norm == sys_root_norm and any("system32" in t for t in explicit_norms):
                     dirs[:] = [d for d in dirs if d.lower() not in {"system32", "syswow64"}]
 
-            if root_norm != folder_norm:
-                dirs[:] = [
-                    d for d in dirs
-                    if d.lower() not in SIGNATURE_RULE_DIR_NAMES
-                    and not is_signature_or_rule_file(os.path.join(root, d))
-                    and not is_antivirus_program_file(os.path.join(root, d))
-                ]
+            filtered_dirs = []
+            for d in dirs:
+                sub_path = os.path.join(root, d)
+                sub_norm = os.path.abspath(sub_path).lower().replace("/", "\\").rstrip("\\")
+                if sub_norm == q_root_norm or sub_norm.startswith(q_root_norm + "\\"):
+                    continue
+                if sub_norm in explicit_norms:
+                    continue
+                if root_norm != folder_norm.rstrip("\\"):
+                    if (
+                        d.lower() in SIGNATURE_RULE_DIR_NAMES
+                        or is_signature_or_rule_file(sub_path)
+                        or is_antivirus_program_file(sub_path)
+                    ):
+                        continue
+                filtered_dirs.append(d)
+            dirs[:] = filtered_dirs
 
             for f in files:
                 f_path = os.path.join(root, f)
-                # Omit signature, rules, and antivirus suite files from candidate scan list
-                if not is_antivirus_program_file(f_path):
+                # Omit signature, rules, quarantine vault, and antivirus suite files from candidate scan list
+                if not is_antivirus_program_file(f_path) and not self.is_excluded(f_path):
                     all_files.append(f_path)
 
         total = len(all_files)
@@ -1690,7 +2185,11 @@ class AntivirusEngine:
         # 1. Fast Path: Local database query
         if self.db_path.exists():
             try:
-                conn = sqlite3.connect(str(self.db_path))
+                conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+                try:
+                    conn.execute("PRAGMA busy_timeout=10000")
+                except Exception:
+                    pass
                 cur = conn.cursor()
                 try:
                     cur.execute(
@@ -1730,7 +2229,7 @@ class AntivirusEngine:
         try:
             mb_data = f"query=get_info&hash={clean}".encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.1.7 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.2.1 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -1763,7 +2262,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.1.7 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.2.1 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -1797,7 +2296,7 @@ class AntivirusEngine:
         try:
             uh_payload = f"sha256_hash={clean}".encode('utf-8') if len(clean) == 64 else f"md5_hash={clean}".encode('utf-8')
             uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.1.7 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.2.1 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -2199,7 +2698,7 @@ class AntivirusEngine:
                 for f in p_dir.glob("*.exe"):
                     if cancel_event and cancel_event.is_set():
                         break
-                    if is_antivirus_program_file(f):
+                    if is_antivirus_program_file(f) or self.is_excluded(str(f)):
                         continue
                     try:
                         f_stat = f.stat()
@@ -2209,7 +2708,7 @@ class AntivirusEngine:
                             (f_stat.st_ctime < (dir_ctime - 86400 * 365) and f_stat.st_mtime >= dir_ctime) or
                             (f_stat.st_mtime - f_stat.st_ctime > 86400 * 365 * 2)
                         )
-                        if is_timestomped:
+                        if is_timestomped and not self.is_file_signed_and_valid(str(f)):
                             t = ThreatDetection(
                                 file_path=str(f),
                                 file_name=f.name,
@@ -2245,14 +2744,14 @@ class AntivirusEngine:
                     for f in p_dir.glob(ext):
                         if cancel_event and cancel_event.is_set():
                             break
-                        if is_antivirus_program_file(f):
+                        if is_antivirus_program_file(f) or self.is_excluded(str(f)):
                             continue
                         try:
                             f_size = f.stat().st_size
                             if f_size < 32 or f_size > 100 * 1024 * 1024:
                                 continue
 
-                            with open(f, "rb") as fp:
+                            with _open_read_shared(f) as fp:
                                 data = fp.read()
 
                             f_lower = f.name.lower()
