@@ -80,14 +80,24 @@ class LineageGuardEngine:
         self._events: List[LineageEvent] = []
         self._blocked_chains_count = 0
         self._inspected_connections_count = 0
+        self._recent_violations: Dict[Tuple[int, str, str], float] = {}
         self._is_enabled = True
 
     def is_enabled(self) -> bool:
-        return self._is_enabled
+        with self._lock:
+            return self._is_enabled
 
     def set_enabled(self, enabled: bool):
         with self._lock:
-            self._is_enabled = enabled
+            self._is_enabled = bool(enabled)
+
+    def clear_events(self):
+        """Clears recorded lineage events and resets telemetry counters."""
+        with self._lock:
+            self._events.clear()
+            self._recent_violations.clear()
+            self._blocked_chains_count = 0
+            self._inspected_connections_count = 0
 
     def get_stats(self) -> Dict[str, Any]:
         with self._lock:
@@ -133,12 +143,14 @@ class LineageGuardEngine:
                 proc_name = (p.name() or "").lower()
             ancestry.append(proc_name)
 
-            # Traverse process tree upward to boot parent
+            # Traverse process tree upward to boot parent (with cycle protection)
             curr = p
+            visited_pids = {pid}
             for _ in range(6):  # max 6 generations
                 parent = curr.parent()
-                if not parent:
+                if not parent or parent.pid in visited_pids:
                     break
+                visited_pids.add(parent.pid)
                 p_pname = (parent.name() or "").lower()
                 ancestry.append(p_pname)
                 if not parent_pid:
@@ -148,25 +160,41 @@ class LineageGuardEngine:
         except Exception:
             pass
 
+        formatted_target = f"[{remote_ip}]:{remote_port}" if ":" in remote_ip else f"{remote_ip}:{remote_port}"
+
         # ── Check 1: Document Reader -> LOLBin Macro Chain ──
         ancestry_lower = [a.lower() for a in ancestry]
         has_doc_parent = any(dp in ancestry_lower[1:] for dp in DOCUMENT_READER_PARENTS)
         is_lolbin = (proc_name in SUSPICIOUS_CHILD_LOLBINS)
 
         if has_doc_parent and is_lolbin:
-            reason = f"Malicious Macro LOLBin Chain: {' -> '.join(ancestry)} attempting outbound socket to {remote_ip}:{remote_port}"
-            self._record_violation(pid, proc_name, parent_pid, parent_name, ancestry, f"{remote_ip}:{remote_port}", reason)
+            reason = f"Malicious Macro LOLBin Chain: {' -> '.join(ancestry)} attempting outbound socket to {formatted_target}"
+            if self._is_recent_violation(pid, remote_ip, "macro_lolbin"):
+                return True, reason
+            self._record_violation(pid, proc_name, parent_pid, parent_name, ancestry, remote_ip, formatted_target, "macro_lolbin", reason)
             return True, reason
 
         # ── Check 2: Legitimate Process Injected Socket Verification ──
         if proc_name in LEGIT_IMAGE_ONLY_PROCESSES:
+            if self._is_recent_violation(pid, remote_ip, "injected_thread"):
+                return True, f"Process Injection Previously Flagged: '{proc_name}' -> {formatted_target}"
             is_injected, mem_info = self._check_unbacked_socket_threads(pid)
             if is_injected:
                 reason = f"Process Injection Detected: '{proc_name}' has socket-initiating thread in unbacked memory ({mem_info})"
-                self._record_violation(pid, proc_name, parent_pid, parent_name, ancestry, f"{remote_ip}:{remote_port}", reason)
+                self._record_violation(pid, proc_name, parent_pid, parent_name, ancestry, remote_ip, formatted_target, "injected_thread", reason)
                 return True, reason
 
         return False, "Approved"
+
+    def _is_recent_violation(self, pid: int, remote_ip: str, kind: str, ttl_sec: float = 60.0) -> bool:
+        now = time.time()
+        with self._lock:
+            if len(self._recent_violations) > 512:
+                self._recent_violations = {
+                    k: ts for k, ts in self._recent_violations.items() if (now - ts) < ttl_sec
+                }
+            ts = self._recent_violations.get((pid, remote_ip, kind))
+            return bool(ts and (now - ts) < ttl_sec)
 
     def _check_unbacked_socket_threads(self, pid: int) -> Tuple[bool, str]:
         """Inspects if threads in a process originate from unbacked private executable memory."""
@@ -265,10 +293,27 @@ class LineageGuardEngine:
         parent_pid: int,
         parent_name: str,
         ancestry: List[str],
+        remote_ip: str,
         remote_target: str,
+        kind: str,
         reason: str
     ):
+        logger.critical(f"🛑 [LineageGuard] OUTBOUND CONNECTION VIOLATION! {reason}")
+
+        action_taken = "DETECTED (Monitor Only)"
+        if self.firewall_block_cb:
+            try:
+                cb_res = self.firewall_block_cb(remote_ip)
+                if cb_res is False:
+                    action_taken = "DETECTED (Block Failed)"
+                else:
+                    action_taken = "BLOCKED"
+            except Exception as e:
+                action_taken = "DETECTED (Block Error)"
+                logger.error(f"Firewall callback error: {e}")
+
         with self._lock:
+            self._recent_violations[(pid, remote_ip, kind)] = time.time()
             self._blocked_chains_count += 1
             evt = LineageEvent(
                 process_id=pid,
@@ -277,18 +322,11 @@ class LineageGuardEngine:
                 parent_name=parent_name,
                 ancestry_chain=ancestry,
                 remote_target=remote_target,
-                action_taken="BLOCKED",
+                action_taken=action_taken,
                 threat_reason=reason,
                 timestamp=time.time(),
                 details={"blocked_by": "LineageGuard"}
             )
             self._events.append(evt)
-
-        logger.critical(f"🛑 [LineageGuard] OUTBOUND CONNECTION BLOCKED! {reason}")
-
-        if self.firewall_block_cb:
-            try:
-                ip_only = remote_target.split(":")[0]
-                self.firewall_block_cb(ip_only)
-            except Exception as e:
-                logger.error(f"Firewall callback error: {e}")
+            if len(self._events) > 500:
+                self._events = self._events[-500:]

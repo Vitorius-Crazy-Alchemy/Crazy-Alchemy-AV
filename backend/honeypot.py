@@ -566,7 +566,7 @@ class HoneyTokenManager:
         self.alert_callback = alert_callback
         self._running = False
         self._watch_thread: Optional[threading.Thread] = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
         # Default bait directory
         from backend.paths import get_runtime_data_dir
@@ -610,161 +610,166 @@ class HoneyTokenManager:
         out_dir.mkdir(parents=True, exist_ok=True)
         file_path = out_dir / template["filename"]
 
-        try:
-            content = template["content"]
-            file_path.write_bytes(content)
-            sha256 = hashlib.sha256(content).hexdigest()
-            size = len(content)
+        with self._lock:
+            try:
+                content = template["content"]
+                file_path.write_bytes(content)
+                sha256 = hashlib.sha256(content).hexdigest()
+                size = len(content)
 
-            token = HoneyToken(
-                token_id=f"token_{template_id}_{int(time.time())}",
-                token_name=template["name"],
-                lure_type=template["lure_type"],
-                file_path=str(file_path),
-                deployed_at=time.time(),
-                status="ACTIVE",
-                sha256_hash=sha256,
-                file_size=size,
-                details=template["description"]
-            )
+                token = HoneyToken(
+                    token_id=f"token_{template_id}_{int(time.time())}",
+                    token_name=template["name"],
+                    lure_type=template["lure_type"],
+                    file_path=str(file_path),
+                    deployed_at=time.time(),
+                    status="ACTIVE",
+                    sha256_hash=sha256,
+                    file_size=size,
+                    details=template["description"]
+                )
 
-            conn = sqlite3.connect(str(self.db_path))
-            cur = conn.cursor()
-            cur.execute("DELETE FROM honey_tokens WHERE token_name = ? OR file_path = ?", (token.token_name, token.file_path))
-            cur.execute("""
-                INSERT INTO honey_tokens
-                (token_id, token_name, lure_type, file_path, deployed_at, tripped_at, status, sha256_hash, file_size, details)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                token.token_id, token.token_name, token.lure_type, token.file_path,
-                token.deployed_at, None, token.status, token.sha256_hash, token.file_size, token.details
-            ))
-            conn.commit()
-            conn.close()
+                conn = _connect_honeypot_db(self.db_path)
+                cur = conn.cursor()
+                cur.execute("DELETE FROM honey_tokens WHERE token_name = ? OR file_path = ?", (token.token_name, token.file_path))
+                cur.execute("""
+                    INSERT INTO honey_tokens
+                    (token_id, token_name, lure_type, file_path, deployed_at, tripped_at, status, sha256_hash, file_size, details)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    token.token_id, token.token_name, token.lure_type, token.file_path,
+                    token.deployed_at, None, token.status, token.sha256_hash, token.file_size, token.details
+                ))
+                conn.commit()
+                conn.close()
 
-            logger.info(f"HoneyToken Canary deployed: {file_path}")
-            return token
-        except Exception as e:
-            logger.error(f"Failed to deploy canary {template_id}: {e}")
-            return None
+                logger.info(f"HoneyToken Canary deployed: {file_path}")
+                return token
+            except Exception as e:
+                logger.error(f"Failed to deploy canary {template_id}: {e}")
+                return None
 
     def deploy_all_canaries(self, target_dir: Optional[Path] = None) -> List[HoneyToken]:
         """Deploys all available canary lures in one click."""
-        deployed = []
-        for t in self.TEMPLATES:
-            tok = self.deploy_canary(t["id"], target_dir=target_dir)
-            if tok:
-                deployed.append(tok)
-        return deployed
+        with self._lock:
+            deployed = []
+            for t in self.TEMPLATES:
+                tok = self.deploy_canary(t["id"], target_dir=target_dir)
+                if tok:
+                    deployed.append(tok)
+            return deployed
 
     def remove_canary(self, identifier: str) -> bool:
         """Safely removes a deployed canary file and deletes its tripwire from database."""
-        tokens = self.get_canaries()
-        target = None
-        for tok in tokens:
-            if tok.get("token_id") == identifier or tok.get("token_name") == identifier:
-                target = tok
-                break
+        with self._lock:
+            tokens = self.get_canaries()
+            target = None
+            for tok in tokens:
+                if tok.get("token_id") == identifier or tok.get("token_name") == identifier:
+                    target = tok
+                    break
 
-        if not target:
-            template = next((t for t in self.TEMPLATES if t["id"] == identifier or t["name"] == identifier), None)
-            if template:
-                for tok in tokens:
-                    if tok.get("token_name") == template["name"]:
-                        target = tok
-                        break
+            if not target:
+                template = next((t for t in self.TEMPLATES if t["id"] == identifier or t["name"] == identifier), None)
+                if template:
+                    for tok in tokens:
+                        if tok.get("token_name") == template["name"]:
+                            target = tok
+                            break
 
-        if target:
-            file_path = target.get("file_path")
-            if file_path:
-                p = Path(file_path)
-                try:
-                    if p.exists():
-                        p.unlink()
-                except Exception as e:
-                    logger.debug(f"Could not delete canary file {p}: {e}")
-
-            try:
-                conn = sqlite3.connect(str(self.db_path))
-                cur = conn.cursor()
-                cur.execute("DELETE FROM honey_tokens WHERE token_id = ? OR token_name = ?", (target["token_id"], target["token_name"]))
-                conn.commit()
-                conn.close()
-                logger.info(f"HoneyToken Canary removed: {target.get('token_name')}")
-                return True
-            except Exception as e:
-                logger.error(f"Failed to delete canary from DB: {e}")
-                return False
-        else:
-            # Fallback: remove template file if on disk
-            template = next((t for t in self.TEMPLATES if t["id"] == identifier or t["name"] == identifier), None)
-            if template:
-                fpath = self.default_bait_dir / template["filename"]
-                if fpath.exists():
+            if target:
+                file_path = target.get("file_path")
+                if file_path:
+                    p = Path(file_path)
                     try:
-                        fpath.unlink()
-                    except Exception:
-                        pass
+                        if p.exists():
+                            p.unlink()
+                    except Exception as e:
+                        logger.debug(f"Could not delete canary file {p}: {e}")
+
                 try:
-                    conn = sqlite3.connect(str(self.db_path))
+                    conn = _connect_honeypot_db(self.db_path)
                     cur = conn.cursor()
-                    cur.execute("DELETE FROM honey_tokens WHERE token_name = ?", (template["name"],))
+                    cur.execute("DELETE FROM honey_tokens WHERE token_id = ? OR token_name = ?", (target["token_id"], target["token_name"]))
                     conn.commit()
                     conn.close()
+                    logger.info(f"HoneyToken Canary removed: {target.get('token_name')}")
                     return True
-                except Exception:
-                    pass
-            return False
+                except Exception as e:
+                    logger.error(f"Failed to delete canary from DB: {e}")
+                    return False
+            else:
+                # Fallback: remove template file if on disk
+                template = next((t for t in self.TEMPLATES if t["id"] == identifier or t["name"] == identifier), None)
+                if template:
+                    fpath = self.default_bait_dir / template["filename"]
+                    if fpath.exists():
+                        try:
+                            fpath.unlink()
+                        except Exception:
+                            pass
+                    try:
+                        conn = _connect_honeypot_db(self.db_path)
+                        cur = conn.cursor()
+                        cur.execute("DELETE FROM honey_tokens WHERE token_name = ?", (template["name"],))
+                        conn.commit()
+                        conn.close()
+                        return True
+                    except Exception:
+                        pass
+                return False
 
     def disarm_all_canaries(self, clear_db: bool = True) -> int:
         """Safely removes all deployed canary files and disarms their tripwires."""
-        tokens = self.get_canaries()
-        removed_count = 0
-        for tok in tokens:
-            p = Path(tok["file_path"])
-            if p.exists():
-                try:
-                    p.unlink()
-                    removed_count += 1
-                except Exception as e:
-                    logger.debug(f"Could not delete canary file {p}: {e}")
+        with self._lock:
+            tokens = self.get_canaries()
+            removed_count = 0
+            for tok in tokens:
+                p = Path(tok["file_path"])
+                if p.exists():
+                    try:
+                        p.unlink()
+                        removed_count += 1
+                    except Exception as e:
+                        logger.debug(f"Could not delete canary file {p}: {e}")
 
-        for t in self.TEMPLATES:
-            tp = self.default_bait_dir / t["filename"]
-            if tp.exists():
-                try:
-                    tp.unlink()
-                except Exception:
-                    pass
+            for t in self.TEMPLATES:
+                tp = self.default_bait_dir / t["filename"]
+                if tp.exists():
+                    try:
+                        tp.unlink()
+                    except Exception:
+                        pass
 
-        try:
-            conn = sqlite3.connect(str(self.db_path))
-            cur = conn.cursor()
-            if clear_db:
-                cur.execute("DELETE FROM honey_tokens")
-            else:
-                cur.execute("UPDATE honey_tokens SET status = 'DISARMED'")
-            conn.commit()
-            conn.close()
-        except Exception:
-            pass
+            try:
+                conn = _connect_honeypot_db(self.db_path)
+                cur = conn.cursor()
+                if clear_db:
+                    cur.execute("DELETE FROM honey_tokens")
+                else:
+                    cur.execute("UPDATE honey_tokens SET status = 'DISARMED'")
+                conn.commit()
+                conn.close()
+            except Exception:
+                pass
 
-        logger.info(f"Disarmed and removed {removed_count} HoneyToken canaries.")
-        return removed_count
+            logger.info(f"Disarmed and removed {removed_count} HoneyToken canaries.")
+            return removed_count
 
     def get_canaries(self) -> List[Dict]:
         """Retrieves list of all registered HoneyToken canaries."""
-        try:
-            conn = sqlite3.connect(str(self.db_path))
-            conn.row_factory = sqlite3.Row
-            cur = conn.cursor()
-            rows = cur.execute("SELECT * FROM honey_tokens ORDER BY deployed_at DESC").fetchall()
-            canaries = [dict(r) for r in rows]
-            conn.close()
-            return canaries
-        except Exception as e:
-            logger.error(f"Failed to fetch canaries: {e}")
-            return []
+        with self._lock:
+            try:
+                conn = _connect_honeypot_db(self.db_path)
+                conn.row_factory = sqlite3.Row
+                cur = conn.cursor()
+                rows = cur.execute("SELECT * FROM honey_tokens ORDER BY deployed_at DESC").fetchall()
+                canaries = [dict(r) for r in rows]
+                conn.close()
+                return canaries
+            except Exception as e:
+                logger.error(f"Failed to fetch canaries: {e}")
+                return []
 
     def check_canaries(self) -> List[Dict]:
         """
@@ -772,58 +777,61 @@ class HoneyTokenManager:
         If a file was modified, truncated, deleted, or its hash changed, trips the wire!
         """
         tripped = []
-        tokens = self.get_canaries()
-        for tok in tokens:
-            if tok["status"] != "ACTIVE":
-                continue
+        with self._lock:
+            tokens = self.get_canaries()
+            for tok in tokens:
+                if tok["status"] != "ACTIVE":
+                    continue
 
-            p = Path(tok["file_path"])
-            is_tripped = False
-            trip_reason = ""
+                p = Path(tok["file_path"])
+                is_tripped = False
+                trip_reason = ""
 
-            if not p.exists():
-                is_tripped = True
-                trip_reason = "Canary bait file was deleted or moved by an unauthorized actor/ransomware!"
-            else:
-                try:
-                    cur_bytes = p.read_bytes()
-                    cur_hash = hashlib.sha256(cur_bytes).hexdigest()
-                    if cur_hash != tok["sha256_hash"] or len(cur_bytes) != tok["file_size"]:
-                        is_tripped = True
-                        trip_reason = "Canary bait file content was modified or encrypted (potential ransomware attack)!"
-                except Exception as e:
+                if not p.exists():
                     is_tripped = True
-                    trip_reason = f"Canary bait file access error (locked or quarantined): {e}"
-
-            if is_tripped:
-                tok["status"] = "TRIPPED"
-                tok["tripped_at"] = time.time()
-                tok["details"] = trip_reason
-                tripped.append(tok)
-                self._mark_tripped(tok["token_id"], trip_reason)
-
-                logger.critical(f"HONEYTOKEN CANARY TRIPPED! File: {tok['file_path']} Reason: {trip_reason}")
-                if self.alert_callback:
+                    trip_reason = "Canary bait file was deleted or moved by an unauthorized actor/ransomware!"
+                else:
                     try:
-                        self.alert_callback(tok)
-                    except Exception:
-                        pass
+                        cur_bytes = p.read_bytes()
+                        cur_hash = hashlib.sha256(cur_bytes).hexdigest()
+                        if cur_hash != tok["sha256_hash"] or len(cur_bytes) != tok["file_size"]:
+                            is_tripped = True
+                            trip_reason = "Canary bait file content was modified or encrypted (potential ransomware attack)!"
+                    except Exception as e:
+                        is_tripped = True
+                        trip_reason = f"Canary bait file access error (locked or quarantined): {e}"
+
+                if is_tripped:
+                    tok["status"] = "TRIPPED"
+                    tok["tripped_at"] = time.time()
+                    tok["details"] = trip_reason
+                    tripped.append(tok)
+                    self._mark_tripped(tok["token_id"], trip_reason)
+
+        for tok in tripped:
+            logger.critical(f"HONEYTOKEN CANARY TRIPPED! File: {tok['file_path']} Reason: {tok['details']}")
+            if self.alert_callback:
+                try:
+                    self.alert_callback(tok)
+                except Exception:
+                    pass
 
         return tripped
 
     def _mark_tripped(self, token_id: str, reason: str):
-        try:
-            conn = sqlite3.connect(str(self.db_path))
-            cur = conn.cursor()
-            cur.execute("""
-                UPDATE honey_tokens
-                SET status = 'TRIPPED', tripped_at = ?, details = ?
-                WHERE token_id = ?
-            """, (time.time(), reason, token_id))
-            conn.commit()
-            conn.close()
-        except Exception as e:
-            logger.error(f"Failed to update tripped canary {token_id}: {e}")
+        with self._lock:
+            try:
+                conn = _connect_honeypot_db(self.db_path)
+                cur = conn.cursor()
+                cur.execute("""
+                    UPDATE honey_tokens
+                    SET status = 'TRIPPED', tripped_at = ?, details = ?
+                    WHERE token_id = ?
+                """, (time.time(), reason, token_id))
+                conn.commit()
+                conn.close()
+            except Exception as e:
+                logger.error(f"Failed to update tripped canary {token_id}: {e}")
 
     def start_watchdog(self):
         """Starts background tripwire polling loop."""
@@ -1120,15 +1128,16 @@ class HoneypotManager:
             return True
         return False
 
-    def _spawn_listener(self, port: int, service_name: str, proto: str):
+    def _spawn_listener(self, port: int, service_name: str, proto: str, ready_event: Optional[threading.Event] = None):
         """Spawns a background listener thread for a single decoy port."""
         t = threading.Thread(
             target=self._listener_worker,
-            args=(port, service_name, proto),
+            args=(port, service_name, proto, ready_event),
             daemon=True,
             name=f"trapnet-{port}"
         )
         with self._lock:
+            self._threads = [th for th in self._threads if th.is_alive()]
             self._threads.append(t)
         t.start()
 
@@ -1240,18 +1249,41 @@ class HoneypotManager:
         self._disarm_firewall_rule(port)
 
     def add_trap_port(self, port: int, service_name: str, protocol: Optional[str] = None) -> bool:
-        """Dynamically arms and starts a deception trap listener."""
+        """Dynamically arms, binds, and starts a deception trap listener. Returns True only if bound."""
+        if not isinstance(port, int) or not (1 <= port <= 65535):
+            return False
+
+        ready_event = threading.Event()
         with self._lock:
             if port in self._active_trapped_ports or port in self._starting_ports:
                 return False
+            was_configured = port in self.trap_ports
+            prev_service = self.trap_ports.get(port)
+            prev_proto = self.trap_protocols.get(port)
             self.trap_ports[port] = service_name
             proto = protocol or self._infer_protocol(port)
             self.trap_protocols[port] = proto
             self._running = True
             self._starting_ports.add(port)
 
-        self._spawn_listener(port, service_name, proto)
-        return True
+        self._spawn_listener(port, service_name, proto, ready_event=ready_event)
+        ready_event.wait(timeout=2.5)
+
+        with self._lock:
+            if port in self._active_trapped_ports:
+                return True
+            self._starting_ports.discard(port)
+            if not self._active_trapped_ports and not self._starting_ports:
+                self._running = False
+            if was_configured:
+                if prev_service is not None:
+                    self.trap_ports[port] = prev_service
+                if prev_proto is not None:
+                    self.trap_protocols[port] = prev_proto
+            else:
+                self.trap_ports.pop(port, None)
+                self.trap_protocols.pop(port, None)
+            return False
 
     def arm_trap_port(self, port: int) -> bool:
         """Starts an already-configured offline deception trap listener."""
@@ -1284,7 +1316,7 @@ class HoneypotManager:
     def apply_preset(self, preset_key: str) -> Dict[str, Any]:
         """
         Applies a pre-configured defensive deception profile.
-        Safely detects port conflicts before arming.
+        Safely detects port conflicts and verifies actual socket binds before arming.
         """
         preset = DECEPTION_PRESETS.get(preset_key)
         if not preset:
@@ -1294,9 +1326,15 @@ class HoneypotManager:
         conflicts = []
 
         for port, (label, proto) in preset["ports"].items():
-            # Check if port is already active in our own trapnet
-            if port in self._active_trapped_ports:
+            # Check if port is already active or starting in our own trapnet
+            with self._lock:
+                already_armed = port in self._active_trapped_ports
+                currently_starting = port in self._starting_ports
+            if already_armed:
                 armed_ports.append(port)
+                continue
+            if currently_starting:
+                conflicts.append(port)
                 continue
 
             # Check if an external legitimate service is listening
@@ -1309,8 +1347,12 @@ class HoneypotManager:
             else:
                 conflicts.append(port)
 
+        if hasattr(self, 'honey_token_mgr') and self.honey_token_mgr and armed_ports:
+            self.honey_token_mgr.start_watchdog()
+
         return {
-            "success": True,
+            "success": len(armed_ports) > 0,
+            "error": "" if armed_ports else f"All ports in preset '{preset['title']}' conflicted or failed to bind",
             "preset": preset["title"],
             "armed_count": len(armed_ports),
             "armed_ports": armed_ports,
@@ -1324,8 +1366,10 @@ class HoneypotManager:
             return {"success": False, "error": f"Unknown preset: {preset_key}"}
 
         disarmed_ports = []
+        with self._lock:
+            configured = set(self.trap_ports.keys()) | set(self._active_trapped_ports)
         for port in preset["ports"].keys():
-            if port in list(self.trap_ports.keys()):
+            if port in configured:
                 if self.remove_trap_port(port):
                     disarmed_ports.append(port)
 
@@ -1342,9 +1386,14 @@ class HoneypotManager:
         stats = self.get_trap_stats()
         counts_by_port = {item["port"]: item["count"] for item in stats.get("port_breakdown", [])}
 
-        for port, label in self.trap_ports.items():
-            is_active = port in self._active_trapped_ports
-            proto = self.trap_protocols.get(port, self._infer_protocol(port))
+        with self._lock:
+            trap_snapshot = list(self.trap_ports.items())
+            active_snapshot = set(self._active_trapped_ports)
+            proto_snapshot = dict(self.trap_protocols)
+
+        for port, label in trap_snapshot:
+            is_active = port in active_snapshot
+            proto = proto_snapshot.get(port, self._infer_protocol(port))
 
             # Match category and risk from catalog
             cat = "Custom Decoy"
@@ -1371,51 +1420,55 @@ class HoneypotManager:
 
         return sorted(traps, key=lambda x: (not x["is_active"], x["port"]))
 
-    def _listener_worker(self, port: int, service_name: str, protocol: str = "raw"):
+    def _listener_worker(self, port: int, service_name: str, protocol: str = "raw", ready_event: Optional[threading.Event] = None):
         bind_addrs = self._get_bind_addresses()
         bound_socks: List[socket.socket] = []
 
-        for bind_ip in bind_addrs:
-            server_sock = None
-            try:
-                server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                # Use SO_EXCLUSIVEADDRUSE on Windows to prevent socket port hijacking
-                if hasattr(socket, 'SO_EXCLUSIVEADDRUSE') and sys.platform == "win32":
-                    try:
-                        server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                    except Exception:
+        try:
+            for bind_ip in bind_addrs:
+                server_sock = None
+                try:
+                    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    # Use SO_EXCLUSIVEADDRUSE on Windows to prevent socket port hijacking
+                    if hasattr(socket, 'SO_EXCLUSIVEADDRUSE') and sys.platform == "win32":
+                        try:
+                            server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                        except Exception:
+                            server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    else:
                         server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                else:
-                    server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
-                server_sock.settimeout(1.0)
-                server_sock.bind((bind_ip, port))
-                server_sock.listen(5)
-                bound_socks.append(server_sock)
-            except OSError as e:
-                logger.warning(f"Could not bind trap port {port} on {bind_ip} ({service_name}) - occupied: {e}")
-                if server_sock:
-                    try:
-                        server_sock.close()
-                    except Exception:
-                        pass
+                    server_sock.settimeout(1.0)
+                    server_sock.bind((bind_ip, port))
+                    server_sock.listen(5)
+                    bound_socks.append(server_sock)
+                except OSError as e:
+                    logger.warning(f"Could not bind trap port {port} on {bind_ip} ({service_name}) - occupied: {e}")
+                    if server_sock:
+                        try:
+                            server_sock.close()
+                        except Exception:
+                            pass
 
-        if not bound_socks:
+            if not bound_socks:
+                with self._lock:
+                    self._starting_ports.discard(port)
+                    if not self._active_trapped_ports and not self._starting_ports:
+                        self._running = False
+                return
+
             with self._lock:
                 self._starting_ports.discard(port)
-                if not self._active_trapped_ports and not self._starting_ports:
-                    self._running = False
-            return
-
-        with self._lock:
-            self._starting_ports.discard(port)
-            if not self._running:
-                should_abort = True
-            else:
-                should_abort = False
-                self._sockets.extend(bound_socks)
-                self._port_sockets[port] = list(bound_socks)
-                self._active_trapped_ports.add(port)
+                if not self._running:
+                    should_abort = True
+                else:
+                    should_abort = False
+                    self._sockets.extend(bound_socks)
+                    self._port_sockets[port] = list(bound_socks)
+                    self._active_trapped_ports.add(port)
+        finally:
+            if ready_event is not None:
+                ready_event.set()
 
         if should_abort:
             for s in bound_socks:
@@ -1765,8 +1818,10 @@ class HoneypotManager:
 
     def get_trap_stats(self) -> Dict:
         """Returns statistical overview of trapped intruders and honeytokens."""
+        with self._lock:
+            active_ports = list(self._active_trapped_ports)
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = _connect_honeypot_db(self.db_path)
             cur = conn.cursor()
             total_traps = cur.execute("SELECT COUNT(*) FROM trap_events").fetchone()[0]
             unique_ips = cur.execute("SELECT COUNT(DISTINCT source_ip) FROM trap_events WHERE source_ip != 'LOCAL_PROCESS_TRIPWIRE'").fetchone()[0]
@@ -1799,7 +1854,7 @@ class HoneypotManager:
                 "unique_ips": unique_ips,
                 "traps_24h": traps_24h,
                 "auto_blocked_count": auto_blocked_count,
-                "active_trap_ports": list(self._active_trapped_ports),
+                "active_trap_ports": active_ports,
                 "port_breakdown": [{"port": r[0], "service": r[1], "count": r[2]} for r in port_breakdown],
                 "attack_breakdown": [{"attack_type": r[0], "count": r[1]} for r in attack_breakdown],
                 "canaries_deployed": canaries_deployed,
@@ -1812,7 +1867,7 @@ class HoneypotManager:
                 "unique_ips": 0,
                 "traps_24h": 0,
                 "auto_blocked_count": 0,
-                "active_trap_ports": list(self._active_trapped_ports),
+                "active_trap_ports": active_ports,
                 "port_breakdown": [],
                 "attack_breakdown": [],
                 "canaries_deployed": 0,
@@ -1822,7 +1877,7 @@ class HoneypotManager:
     def get_recent_events(self, limit: int = 50) -> List[Dict]:
         """Returns recent trap events ordered chronologically descending."""
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = _connect_honeypot_db(self.db_path)
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             rows = cur.execute("""
@@ -1869,7 +1924,7 @@ class HoneypotManager:
     def clear_events(self):
         """Clears logged intruder events."""
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = _connect_honeypot_db(self.db_path)
             cur = conn.cursor()
             cur.execute("DELETE FROM trap_events")
             conn.commit()

@@ -23,10 +23,54 @@ from backend.beacon_shaper import BeaconEntropyShaper
 logger = logging.getLogger('vitorius.win.core')
 
 RULE_PREFIX = "VitoriusFW_"
+PANIC_RULE_NAMES: Tuple[str, ...] = (
+    f"{RULE_PREFIX}PANIC_IN",
+    f"{RULE_PREFIX}PANIC_OUT",
+    "VFW_PANIC_IN",
+    "VFW_PANIC_OUT",
+)
 RULE_NAME_KEYS = {
     "rule_name", "regelname", "nombre_de_regla", "nom_de_la_règle",
     "nome_regola", "reglename", "имя_правила"
 }
+_NETSH_ENABLED_KEYS = {
+    "enabled", "aktiviert", "habilitado", "habilitada", "activé",
+    "activado", "omogućeno", "włączone", "ativado", "включено",
+    "abilitato", "ingeschakeld"
+}
+_NETSH_DISABLED_VALS = {
+    "no", "nein", "non", "ne", "nie", "não", "nao",
+    "false", "0", "off", "aus", "нет", "disabilitato"
+}
+
+
+def _is_process_elevated() -> bool:
+    """Returns True when the current process holds Administrator / LocalSystem privileges."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+    return os.geteuid() == 0 if hasattr(os, "geteuid") else False
+
+
+def _is_netsh_rule_output_active(stdout: str, rule_name: str) -> bool:
+    """Returns True when netsh 'show rule' output reports at least one enabled matching rule."""
+    if not stdout or rule_name not in stdout:
+        return False
+    enabled_flags: List[bool] = []
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        k_norm = key.strip().lower().replace(" ", "_")
+        if k_norm in _NETSH_ENABLED_KEYS:
+            enabled_flags.append(val.strip().lower() not in _NETSH_DISABLED_VALS)
+    if enabled_flags:
+        return any(enabled_flags)
+    return True
 
 
 def _run_cmd(cmd: List[str], timeout: int = 15) -> subprocess.CompletedProcess:
@@ -49,45 +93,29 @@ def _run_cmd(cmd: List[str], timeout: int = 15) -> subprocess.CompletedProcess:
         raise
 
 
+def _safe_run_cmd(cmd: List[str], timeout: int = 15) -> subprocess.CompletedProcess:
+    """Runs a shell command and converts timeouts/OS errors into a failed CompletedProcess."""
+    try:
+        return _run_cmd(cmd, timeout=timeout)
+    except Exception as e:
+        logger.warning(f"Command execution notice ({' '.join(cmd)}): {e}")
+        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr=str(e))
+
+
 def _send_service_ipc(payload: dict) -> Optional[dict]:
     """Sends JSON command to the Vitorius Background Service named pipe if active."""
     if sys.platform != "win32":
         return None
-    handle = None
     try:
-        import win32file
-        import json
-        try:
-            from backend.admin_auth import get_ipc_auth_token
-            token = get_ipc_auth_token()
-            if token and "auth_token" not in payload:
-                payload = dict(payload)
-                payload["auth_token"] = token
-        except Exception:
-            pass
-        pipe_path = r"\\.\pipe\VitoriusFirewallWinIPC"
-        handle = win32file.CreateFile(
-            pipe_path,
-            win32file.GENERIC_READ | win32file.GENERIC_WRITE,
-            0, None,
-            win32file.OPEN_EXISTING,
-            0, None
-        )
-        msg_bytes = json.dumps(payload).encode('utf-8')
-        win32file.WriteFile(handle, msg_bytes)
-        resp_data = win32file.ReadFile(handle, 64 * 1024)
-        if resp_data and len(resp_data) > 1:
-            return json.loads(resp_data[1].decode('utf-8'))
+        from backend.admin_auth import get_ipc_auth_token, send_service_ipc_request
+        token = get_ipc_auth_token()
+        if token and "auth_token" not in payload:
+            payload = dict(payload)
+            payload["auth_token"] = token
+        return send_service_ipc_request(payload)
     except Exception as e:
         logger.debug(f"Service IPC unavailable: {e}")
-    finally:
-        if handle is not None:
-            try:
-                import win32file
-                win32file.CloseHandle(handle)
-            except Exception:
-                pass
-    return None
+        return None
 
 
 def _normalize_exec_path(exec_path: str) -> str:
@@ -146,7 +174,11 @@ def _run_cmd_elevated(cmd_str: str, timeout: int = 30) -> bool:
         return False
     try:
         escaped_cmd = cmd_str.replace("'", "''")
-        ps_script = f"Start-Process cmd.exe -ArgumentList '/c {escaped_cmd}' -Verb RunAs -WindowStyle Hidden -Wait"
+        ps_script = (
+            "$ErrorActionPreference = 'Stop'; "
+            f"$p = Start-Process cmd.exe -ArgumentList '/c {escaped_cmd}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; "
+            "if ($null -eq $p) { exit 1 }; exit $p.ExitCode"
+        )
         encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
         res = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
@@ -335,9 +367,12 @@ class WindowsFirewallCore:
 
     def __init__(self, disabled_rules: Optional[Set[str]] = None):
         self._lock = threading.RLock()
+        self._panic_op_lock = threading.RLock()
         self._cache: Dict[str, Any] = {}
         self._cache_time: Dict[str, float] = {}
+        self._cache_epoch: int = 0
         self._panic_active: bool = False
+        self._running_in_service: bool = False
         self._active_profile: str = "Private"
         self._active_profile_rules: List[str] = []
 
@@ -382,29 +417,47 @@ class WindowsFirewallCore:
         except Exception as e:
             logger.debug(f"Loopback rules verification notice: {e}")
 
-    def _tarpit_c2_endpoint(self, remote_ip: str, remote_port: int, process_name: str = ""):
+    def _tarpit_c2_endpoint(self, remote_ip: str, remote_port: int, process_name: str = "") -> bool:
         """Tarpits suspected C2 endpoints with safety safeguards for protected IPs/tools."""
         try:
             if is_protected_ip(remote_ip):
                 logger.debug(f"Skipping tarpit on protected IP {remote_ip}")
-                return
+                return False
             p_lower = (process_name or "").lower()
             if p_lower in PROTECTED_DEV_PROCESSES:
                 logger.info(f"Skipping tarpit for protected developer process: {p_lower}")
-                return
+                return False
             logger.critical(f"🛑 [Phantom Tarpit] Quarantining C2 Beacon destination {remote_ip}:{remote_port} ({process_name})")
-            self.block_ip(remote_ip)
+            return bool(self.block_ip(remote_ip))
         except Exception as e:
             logger.error(f"Failed to apply tarpit block on {remote_ip}: {e}")
+            return False
 
     def invalidate_cache(self):
         """Invalidate all cached firewall responses."""
         with self._lock:
+            self._cache_epoch += 1
             self._cache.clear()
             self._cache_time.clear()
 
+    def _set_cached_panic_state(self, state: bool):
+        """Invalidates derived caches and records the verified panic state atomically."""
+        with self._lock:
+            self._cache_epoch += 1
+            self._cache.clear()
+            self._cache_time.clear()
+            self._panic_active = bool(state)
+            self._cache['panic_mode'] = bool(state)
+            self._cache_time['panic_mode'] = time.time()
+
+    def _is_elevated_or_service(self) -> bool:
+        """Returns True if running inside the LocalSystem service or an elevated process."""
+        return bool(self._running_in_service or _is_process_elevated())
+
     def _check_firewall_status(self) -> bool:
         """Check if Windows Firewall service is running across English and localized Windows editions."""
+        with self._lock:
+            epoch = self._cache_epoch
         try:
             res = _run_cmd(['netsh', 'advfirewall', 'show', 'allprofiles', 'state'])
             if res.returncode == 0 and res.stdout:
@@ -413,8 +466,10 @@ class WindowsFirewallCore:
                 is_running = has_active or ("State" in res.stdout and "OFF" not in res.stdout)
             else:
                 is_running = False
-            self._cache['is_running'] = is_running
-            self._cache_time['is_running'] = time.time()
+            with self._lock:
+                if self._cache_epoch == epoch:
+                    self._cache['is_running'] = is_running
+                    self._cache_time['is_running'] = time.time()
             return is_running
         except Exception as e:
             logger.warning(f"Could not query firewall status: {e}")
@@ -422,132 +477,312 @@ class WindowsFirewallCore:
 
     def is_running(self, force_refresh: bool = False) -> bool:
         now = time.time()
-        if not force_refresh and 'is_running' in self._cache and (now - self._cache_time.get('is_running', 0)) < 10.0:
-            return self._cache['is_running']
+        with self._lock:
+            if not force_refresh and 'is_running' in self._cache and (now - self._cache_time.get('is_running', 0)) < 10.0:
+                return self._cache['is_running']
         return self._check_firewall_status()
 
     # ── Panic Mode ──────────────────────────────────────────────────
 
+    @staticmethod
+    def _get_com_outbound_blocked(policy) -> Optional[bool]:
+        """Reads DefaultOutboundAction for active COM firewall profiles; returns None if unreadable."""
+        try:
+            if hasattr(policy, "_FlagAsMethod"):
+                policy._FlagAsMethod("DefaultOutboundAction")
+        except Exception:
+            pass
+        try:
+            cur_mask = int(policy.CurrentProfileTypes)
+        except Exception:
+            cur_mask = 0
+        profile_bits = [b for b in (1, 2, 4) if (cur_mask & b)] if cur_mask else [1, 2, 4]
+        if not profile_bits:
+            profile_bits = [1, 2, 4]
+        blocked_flags: List[bool] = []
+        for bit in profile_bits:
+            try:
+                # NET_FW_ACTION_BLOCK = 0, NET_FW_ACTION_ALLOW = 1
+                blocked_flags.append(int(policy.DefaultOutboundAction(bit)) == 0)
+            except Exception:
+                continue
+        if not blocked_flags:
+            return None
+        return all(blocked_flags)
+
+    def _check_panic_state_com(self) -> Optional[Tuple[bool, bool]]:
+        """
+        Inspects panic rules and active-profile outbound default policy via HNetCfg.FwPolicy2 COM.
+        Returns (rule_exists, policy_blocked) or None if COM is unavailable.
+        """
+        if sys.platform != "win32":
+            return None
+        coinit = False
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            coinit = True
+            policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
+
+            panic_names = set(PANIC_RULE_NAMES)
+            rule_exists = False
+            has_essential_out = False
+            for r in policy.Rules:
+                try:
+                    name = str(r.Name or "")
+                    if name in panic_names:
+                        if bool(r.Enabled):
+                            rule_exists = True
+                    elif name.startswith(f"{RULE_PREFIX}Prof_Essential_") and bool(r.Enabled):
+                        has_essential_out = True
+                except Exception:
+                    continue
+
+            policy_blocked = False
+            if not rule_exists and not has_essential_out:
+                com_blocked = self._get_com_outbound_blocked(policy)
+                if com_blocked is None:
+                    return None
+                policy_blocked = com_blocked
+
+            return rule_exists, policy_blocked
+        except Exception as e:
+            logger.debug(f"COM panic state fallback to netsh: {e}")
+            return None
+        finally:
+            if coinit:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+    def _check_panic_state_netsh(self) -> Optional[Tuple[bool, bool]]:
+        """
+        Inspects all panic rules and current firewall policy via netsh.
+        Returns (rule_exists, policy_blocked) or None if netsh queries fail entirely.
+        """
+        rule_exists = False
+        for r_name in PANIC_RULE_NAMES:
+            res = _safe_run_cmd(['netsh', 'advfirewall', 'firewall', 'show', 'rule', f'name={r_name}'])
+            if res.returncode == 0 and _is_netsh_rule_output_active(res.stdout or "", r_name):
+                rule_exists = True
+                break
+
+        used_allprofiles = False
+        res_pol = _safe_run_cmd(['netsh', 'advfirewall', 'show', 'currentprofile', 'firewallpolicy'])
+        if res_pol.returncode != 0:
+            used_allprofiles = True
+            res_pol = _safe_run_cmd(['netsh', 'advfirewall', 'show', 'allprofiles', 'firewallpolicy'])
+
+        if res_pol.returncode != 0 and not rule_exists:
+            return None
+
+        policy_blocked = False
+        if res_pol.returncode == 0 and res_pol.stdout:
+            out_low = res_pol.stdout.lower()
+            if used_allprofiles:
+                # Avoid false positives from an inactive Domain profile GPO when Private/Public allow outbound
+                policy_blocked = ("blockoutbound" in out_low and "allowoutbound" not in out_low)
+            else:
+                policy_blocked = ("blockoutbound" in out_low)
+
+        if policy_blocked and not rule_exists:
+            if self._rule_exists(f"{RULE_PREFIX}Prof_Essential_DNS_UDP"):
+                policy_blocked = False
+
+        return rule_exists, policy_blocked
+
+    def _remove_panic_rules_com(self) -> bool:
+        """Removes all panic block rules (including duplicates) via HNetCfg.FwPolicy2 COM."""
+        if sys.platform != "win32":
+            return False
+        coinit = False
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            coinit = True
+            policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
+            panic_names = set(PANIC_RULE_NAMES)
+            to_remove: List[str] = []
+            for r in policy.Rules:
+                try:
+                    name = str(r.Name or "")
+                    if name in panic_names:
+                        to_remove.append(name)
+                except Exception:
+                    continue
+            for name in to_remove:
+                policy.Rules.Remove(name)
+            for r in policy.Rules:
+                try:
+                    if str(r.Name or "") in panic_names:
+                        return False
+                except Exception:
+                    continue
+            return True
+        except Exception as e:
+            logger.debug(f"COM panic rule removal fallback to netsh: {e}")
+            return False
+        finally:
+            if coinit:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+    def _restore_default_firewall_policy_netsh(self) -> bool:
+        """Restores BlockInbound,AllowOutbound across profiles, falling back per-profile if needed."""
+        res_all = _safe_run_cmd([
+            'netsh', 'advfirewall', 'set', 'allprofiles', 'firewallpolicy', 'blockinbound,allowoutbound'
+        ])
+        if res_all.returncode == 0:
+            return True
+        ok_any = False
+        for prof in ("privateprofile", "publicprofile", "domainprofile"):
+            res_p = _safe_run_cmd([
+                'netsh', 'advfirewall', 'set', prof, 'firewallpolicy', 'blockinbound,allowoutbound'
+            ])
+            if res_p.returncode == 0:
+                ok_any = True
+        return ok_any
+
+    def _attempt_enable_panic_direct(self):
+        """Applies panic block policy and rules directly in the current process context."""
+        res_pol = _safe_run_cmd([
+            'netsh', 'advfirewall', 'set', 'allprofiles', 'firewallpolicy', 'blockinbound,blockoutbound'
+        ])
+        if res_pol.returncode != 0:
+            for prof in ("privateprofile", "publicprofile", "domainprofile"):
+                _safe_run_cmd([
+                    'netsh', 'advfirewall', 'set', prof, 'firewallpolicy', 'blockinbound,blockoutbound'
+                ])
+        for r_name in (f"{RULE_PREFIX}PANIC_IN", f"{RULE_PREFIX}PANIC_OUT"):
+            _safe_run_cmd([
+                'netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={r_name}'
+            ])
+        _safe_run_cmd([
+            'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+            f'name={RULE_PREFIX}PANIC_IN', 'dir=in', 'action=block', 'profile=any'
+        ])
+        _safe_run_cmd([
+            'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+            f'name={RULE_PREFIX}PANIC_OUT', 'dir=out', 'action=block', 'profile=any'
+        ])
+
+    def _attempt_lift_panic_direct(self, force_netsh: bool = False):
+        """Removes all panic rules and restores outbound traffic directly in the current process context."""
+        com_removed = False if force_netsh else self._remove_panic_rules_com()
+        if not com_removed or force_netsh:
+            for r_name in PANIC_RULE_NAMES:
+                _safe_run_cmd([
+                    'netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={r_name}'
+                ])
+        self._restore_default_firewall_policy_netsh()
+
     def get_panic_mode(self, force_refresh: bool = False) -> bool:
         now = time.time()
-        if not force_refresh and 'panic_mode' in self._cache and (now - self._cache_time.get('panic_mode', 0)) < 3.0:
-            return self._cache['panic_mode']
+        with self._lock:
+            if not force_refresh and 'panic_mode' in self._cache and (now - self._cache_time.get('panic_mode', 0)) < 3.0:
+                return self._cache['panic_mode']
+            epoch = self._cache_epoch
 
-        # Check if panic rule exists by checking for rule identifier directly (language-agnostic)
         try:
-            # 1. Check if Panic block rule exists (both prefix variants)
-            res1 = _run_cmd(['netsh', 'advfirewall', 'firewall', 'show', 'rule', f'name={RULE_PREFIX}PANIC_IN'])
-            rule_exists = (res1.returncode == 0 and f"{RULE_PREFIX}PANIC_IN" in res1.stdout)
-            if not rule_exists:
-                res1_alt = _run_cmd(['netsh', 'advfirewall', 'firewall', 'show', 'rule', 'name=VFW_PANIC_IN'])
-                rule_exists = (res1_alt.returncode == 0 and "VFW_PANIC_IN" in res1_alt.stdout)
+            state_pair = self._check_panic_state_com()
+            if state_pair is None:
+                state_pair = self._check_panic_state_netsh()
+            if state_pair is None:
+                return self._panic_active
 
-            # 2. Check if allprofiles policy is set to block outbound
-            res2 = _run_cmd(['netsh', 'advfirewall', 'show', 'allprofiles', 'firewallpolicy'])
-            policy_blocked = False
-            if res2.returncode == 0:
-                policy_blocked = "blockoutbound" in res2.stdout.lower()
-
-            is_panic = rule_exists or policy_blocked
-            self._panic_active = is_panic
-            self._cache['panic_mode'] = is_panic
-            self._cache_time['panic_mode'] = now
+            rule_exists, policy_blocked = state_pair
+            is_panic = bool(rule_exists or policy_blocked)
+            with self._lock:
+                self._panic_active = is_panic
+                if self._cache_epoch == epoch:
+                    self._cache['panic_mode'] = is_panic
+                    self._cache_time['panic_mode'] = time.time()
             return is_panic
         except Exception:
             return self._panic_active
 
     def set_panic_mode(self, enabled: bool) -> bool:
         """Enable or disable emergency Panic Lockdown mode on Windows 11."""
-        try:
-            if enabled:
-                # 1. Enforce strict block on inbound and outbound across all profiles
-                res_pol = _run_cmd([
-                    'netsh', 'advfirewall', 'set', 'allprofiles', 'firewallpolicy', 'blockinbound,blockoutbound'
-                ])
-                # 2. Add high-priority catch-all block rules
-                res_in = _run_cmd([
-                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                    f'name={RULE_PREFIX}PANIC_IN', 'dir=in', 'action=block', 'profile=any'
-                ])
-                res_out = _run_cmd([
-                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                    f'name={RULE_PREFIX}PANIC_OUT', 'dir=out', 'action=block', 'profile=any'
-                ])
+        enabled = bool(enabled)
+        with self._panic_op_lock:
+            try:
+                if enabled:
+                    self._attempt_enable_panic_direct()
+                    current_state = self.get_panic_mode(force_refresh=True)
 
-                direct_ok = (res_pol.returncode == 0 or res_in.returncode == 0 or res_out.returncode == 0)
-                if not direct_ok:
-                    # Attempt via IPC named pipe to LocalSystem background service if active
-                    ipc_resp = _send_service_ipc({"action": "SET_PANIC", "enable": True})
-                    if ipc_resp and ipc_resp.get("status") == "ok":
-                        direct_ok = True
-                    else:
-                        # Attempt elevated execution via PowerShell RunAs
-                        elev_cmd = (
-                            f'netsh advfirewall set allprofiles firewallpolicy blockinbound,blockoutbound & '
-                            f'netsh advfirewall firewall add rule name={RULE_PREFIX}PANIC_IN dir=in action=block profile=any & '
-                            f'netsh advfirewall firewall add rule name={RULE_PREFIX}PANIC_OUT dir=out action=block profile=any'
+                    if not current_state:
+                        if not self._is_elevated_or_service():
+                            ipc_resp = _send_service_ipc({"action": "SET_PANIC", "enable": True})
+                            if ipc_resp and ipc_resp.get("status") == "ok":
+                                current_state = self.get_panic_mode(force_refresh=True)
+                            if not current_state:
+                                elev_cmd = (
+                                    f'netsh advfirewall firewall delete rule name={RULE_PREFIX}PANIC_IN & '
+                                    f'netsh advfirewall firewall delete rule name={RULE_PREFIX}PANIC_OUT & '
+                                    f'netsh advfirewall firewall add rule name={RULE_PREFIX}PANIC_IN dir=in action=block profile=any & '
+                                    f'netsh advfirewall firewall add rule name={RULE_PREFIX}PANIC_OUT dir=out action=block profile=any & '
+                                    f'netsh advfirewall set allprofiles firewallpolicy blockinbound,blockoutbound'
+                                )
+                                _run_cmd_elevated(elev_cmd)
+                                current_state = self.get_panic_mode(force_refresh=True)
+                        else:
+                            time.sleep(0.15)
+                            self._attempt_enable_panic_direct()
+                            current_state = self.get_panic_mode(force_refresh=True)
+
+                    self._set_cached_panic_state(current_state)
+                    if not current_state:
+                        logger.error("Failed to enable Windows Panic Lockdown: Administrator privileges required.")
+                        return False
+
+                    logger.critical("PANIC LOCKDOWN ACTIVATED on Windows 11 — ALL NETWORK TRAFFIC SEVERED.")
+                    return True
+                else:
+                    self._attempt_lift_panic_direct()
+                    current_state = self.get_panic_mode(force_refresh=True)
+
+                    if current_state:
+                        if not self._is_elevated_or_service():
+                            ipc_resp = _send_service_ipc({"action": "SET_PANIC", "enable": False})
+                            if ipc_resp and ipc_resp.get("status") == "ok":
+                                current_state = self.get_panic_mode(force_refresh=True)
+                            if current_state:
+                                elev_cmd = (
+                                    f'netsh advfirewall firewall delete rule name={RULE_PREFIX}PANIC_IN & '
+                                    f'netsh advfirewall firewall delete rule name={RULE_PREFIX}PANIC_OUT & '
+                                    f'netsh advfirewall firewall delete rule name=VFW_PANIC_IN & '
+                                    f'netsh advfirewall firewall delete rule name=VFW_PANIC_OUT & '
+                                    f'netsh advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound & '
+                                    f'netsh advfirewall set domainprofile firewallpolicy blockinbound,allowoutbound & '
+                                    f'netsh advfirewall set privateprofile firewallpolicy blockinbound,allowoutbound & '
+                                    f'netsh advfirewall set publicprofile firewallpolicy blockinbound,allowoutbound'
+                                )
+                                _run_cmd_elevated(elev_cmd)
+                                current_state = self.get_panic_mode(force_refresh=True)
+                        else:
+                            time.sleep(0.15)
+                            self._attempt_lift_panic_direct(force_netsh=True)
+                            current_state = self.get_panic_mode(force_refresh=True)
+
+                    self._set_cached_panic_state(current_state)
+                    if current_state:
+                        logger.error(
+                            "Failed to lift Windows Panic Lockdown: panic rules or outbound block remain active."
                         )
-                        direct_ok = _run_cmd_elevated(elev_cmd)
+                        return False
 
-                # Verify actual panic status if direct command failed
-                current_state = self.get_panic_mode(force_refresh=True)
-                if not direct_ok and not current_state:
-                    logger.error("Failed to enable Windows Panic Lockdown: Administrator privileges required.")
-                    return False
-
-                self._panic_active = True
-                logger.critical("PANIC LOCKDOWN ACTIVATED on Windows 11 — ALL NETWORK TRAFFIC SEVERED.")
-            else:
-                # Remove panic block rules (both prefix variants)
-                res_del1 = _run_cmd([
-                    'netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={RULE_PREFIX}PANIC_IN'
-                ])
-                res_del2 = _run_cmd([
-                    'netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={RULE_PREFIX}PANIC_OUT'
-                ])
-                _run_cmd([
-                    'netsh', 'advfirewall', 'firewall', 'delete', 'rule', 'name=VFW_PANIC_IN'
-                ])
-                _run_cmd([
-                    'netsh', 'advfirewall', 'firewall', 'delete', 'rule', 'name=VFW_PANIC_OUT'
-                ])
-                # Restore default profile policy (Block Inbound, Allow Outbound)
-                res_pol = _run_cmd([
-                    'netsh', 'advfirewall', 'set', 'allprofiles', 'firewallpolicy', 'blockinbound,allowoutbound'
-                ])
-
-                direct_ok = (res_pol.returncode == 0 or res_del1.returncode == 0 or res_del2.returncode == 0)
-                if not direct_ok:
-                    # Attempt via IPC named pipe to LocalSystem background service
-                    ipc_resp = _send_service_ipc({"action": "SET_PANIC", "enable": False})
-                    if ipc_resp and ipc_resp.get("status") == "ok":
-                        direct_ok = True
-                    else:
-                        # Attempt elevated execution via PowerShell RunAs
-                        elev_cmd = (
-                            f'netsh advfirewall firewall delete rule name={RULE_PREFIX}PANIC_IN & '
-                            f'netsh advfirewall firewall delete rule name={RULE_PREFIX}PANIC_OUT & '
-                            f'netsh advfirewall firewall delete rule name=VFW_PANIC_IN & '
-                            f'netsh advfirewall firewall delete rule name=VFW_PANIC_OUT & '
-                            f'netsh advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound'
-                        )
-                        direct_ok = _run_cmd_elevated(elev_cmd)
-
-                current_state = self.get_panic_mode(force_refresh=True)
-                if not direct_ok and current_state:
-                    logger.error("Failed to lift Windows Panic Lockdown: Administrator privileges required.")
-                    return False
-
-                self._panic_active = False
-                logger.info("Panic lockdown lifted on Windows 11 — Network traffic restored.")
-
-            self.invalidate_cache()
-            self._cache['panic_mode'] = enabled
-            self._cache_time['panic_mode'] = time.time()
-            return True
-        except Exception as e:
-            logger.error(f"Failed to set panic mode ({enabled}): {e}")
-            return False
+                    logger.info("Panic lockdown lifted on Windows 11 — Network traffic restored.")
+                    return True
+            except Exception as e:
+                logger.error(f"Failed to set panic mode ({enabled}): {e}")
+                return False
 
     def enable_panic_mode(self) -> bool:
         return self.set_panic_mode(True)
@@ -814,16 +1049,43 @@ class WindowsFirewallCore:
         with self._lock:
             if 'outbound_blocked' in self._cache and (now - self._cache_time.get('outbound_blocked', 0)) < 4.0:
                 return bool(self._cache['outbound_blocked'])
+            epoch = self._cache_epoch
         blocked = False
         try:
-            res = _run_cmd(['netsh', 'advfirewall', 'show', 'allprofiles', 'firewallpolicy'])
-            if res.returncode == 0 and res.stdout:
-                blocked = "blockoutbound" in res.stdout.lower()
+            com_blocked: Optional[bool] = None
+            if sys.platform == "win32":
+                coinit = False
+                try:
+                    import pythoncom
+                    import win32com.client
+                    pythoncom.CoInitialize()
+                    coinit = True
+                    policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
+                    com_blocked = self._get_com_outbound_blocked(policy)
+                except Exception:
+                    com_blocked = None
+                finally:
+                    if coinit:
+                        try:
+                            import pythoncom
+                            pythoncom.CoUninitialize()
+                        except Exception:
+                            pass
+            if com_blocked is not None:
+                blocked = com_blocked
+            else:
+                res = _safe_run_cmd(['netsh', 'advfirewall', 'show', 'currentprofile', 'firewallpolicy'])
+                if res.returncode != 0:
+                    res = _safe_run_cmd(['netsh', 'advfirewall', 'show', 'allprofiles', 'firewallpolicy'])
+                if res.returncode == 0 and res.stdout:
+                    out_low = res.stdout.lower()
+                    blocked = "blockoutbound" in out_low and "allowoutbound" not in out_low
         except Exception:
             blocked = False
         with self._lock:
-            self._cache['outbound_blocked'] = blocked
-            self._cache_time['outbound_blocked'] = now
+            if self._cache_epoch == epoch:
+                self._cache['outbound_blocked'] = blocked
+                self._cache_time['outbound_blocked'] = time.time()
         return blocked
 
     def block_app(self, app_name: str, exec_path: str) -> bool:
@@ -953,6 +1215,7 @@ class WindowsFirewallCore:
         with self._lock:
             if 'summary' in self._cache and (now - self._cache_time.get('summary', 0)) < 3.0:
                 return self._cache['summary']
+            epoch = self._cache_epoch
 
         is_run = self.is_running()
         is_panic = self.get_panic_mode()
@@ -980,8 +1243,9 @@ class WindowsFirewallCore:
         }
 
         with self._lock:
-            self._cache['summary'] = summary
-            self._cache_time['summary'] = now
+            if self._cache_epoch == epoch:
+                self._cache['summary'] = summary
+                self._cache_time['summary'] = time.time()
         return summary
 
     # ── Rule Enumeration & Management ────────────────────────────────
@@ -1045,12 +1309,14 @@ class WindowsFirewallCore:
         with self._lock:
             if cache_key in self._cache and (now - self._cache_time.get(cache_key, 0)) < 4.0:
                 return self._cache[cache_key]
+            epoch = self._cache_epoch
 
         com_rules = self._list_rules_com(vitorius_only=vitorius_only)
         if com_rules is not None:
             with self._lock:
-                self._cache[cache_key] = com_rules
-                self._cache_time[cache_key] = now
+                if self._cache_epoch == epoch:
+                    self._cache[cache_key] = com_rules
+                    self._cache_time[cache_key] = time.time()
             return com_rules
 
         rules: List[Dict[str, Any]] = []
@@ -1120,8 +1386,9 @@ class WindowsFirewallCore:
                     rules.append(current_rule)
 
             with self._lock:
-                self._cache[cache_key] = rules
-                self._cache_time[cache_key] = now
+                if self._cache_epoch == epoch:
+                    self._cache[cache_key] = rules
+                    self._cache_time[cache_key] = time.time()
             return rules
         except Exception as e:
             logger.error(f"Failed to enumerate Windows firewall rules: {e}")
@@ -1315,7 +1582,8 @@ class WindowsFirewallCore:
 
             in_action = "blockinbound" if block_inbound else "allowinbound"
             out_action = "allowoutbound" if allow_outbound else "blockoutbound"
-            _run_cmd(['netsh', 'advfirewall', 'set', 'allprofiles', 'firewallpolicy', f'{in_action},{out_action}'])
+            if not self.get_panic_mode(force_refresh=True):
+                _run_cmd(['netsh', 'advfirewall', 'set', 'allprofiles', 'firewallpolicy', f'{in_action},{out_action}'])
 
             if not allow_outbound:
                 # Essential outbound rules when outbound is restricted

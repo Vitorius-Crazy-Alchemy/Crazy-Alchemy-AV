@@ -62,11 +62,22 @@ class DarkWebMonitor:
         self.alert_callback = alert_callback
 
         self._lock = threading.Lock()
+        self._sync_lock = threading.Lock()
+        self._sync_in_progress = False
+        self._last_check_status: Dict[str, Any] = {}
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._breach_catalog_cache: Dict[str, Dict[str, Any]] = {}
 
         self._init_db()
+
+    def is_syncing(self) -> bool:
+        with self._lock:
+            return self._sync_in_progress
+
+    def get_last_check_status(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._last_check_status)
 
     def _init_db(self):
         """Initializes SQLite database schemas for dark web monitoring."""
@@ -271,7 +282,7 @@ class DarkWebMonitor:
         try:
             req = urllib.request.Request(
                 XPOSEDORNOT_BREACHES_API,
-                headers={"User-Agent": "Crazy-Alchemy-Enterprise/3.2.1"}
+                headers={"User-Agent": "Crazy-Alchemy-Enterprise/3.2.2"}
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
@@ -324,12 +335,13 @@ class DarkWebMonitor:
 
         discovered_breaches = []
         lookup_ok = False
+        last_error = ""
         encoded_email = urllib.parse.quote(clean_email, safe="")
         url = XPOSEDORNOT_CHECK_API.format(email=encoded_email)
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Crazy-Alchemy-Enterprise/3.2.1",
+                "User-Agent": "Crazy-Alchemy-Enterprise/3.2.2",
                 "Accept": "application/json"
             }
         )
@@ -365,9 +377,19 @@ class DarkWebMonitor:
                 lookup_ok = True
                 logger.info(f"Email {clean_email} is clean (no exposures found in live feeds).")
             else:
+                last_error = f"HTTP {e.code}"
                 logger.warning(f"Live breach check HTTP {e.code} for {clean_email}")
         except Exception as e:
+            last_error = str(e)
             logger.warning(f"Live breach check network error for {clean_email}: {e}")
+
+        with self._lock:
+            self._last_check_status = {
+                "email": clean_email,
+                "ok": lookup_ok,
+                "error": last_error,
+                "breaches_found": len(discovered_breaches) if lookup_ok else None,
+            }
 
         # Preserve prior compromised/breach state when remote API lookup failed
         if not lookup_ok:
@@ -378,6 +400,15 @@ class DarkWebMonitor:
         try:
             conn = sqlite3.connect(str(self.db_path), timeout=15.0)
             cur = conn.cursor()
+
+            # Guard against concurrent email removal while live HTTP query ran
+            still_monitored = cur.execute(
+                "SELECT 1 FROM monitored_emails WHERE email = ?", (clean_email,)
+            ).fetchone()
+            if not still_monitored:
+                conn.close()
+                logger.debug(f"Skipping DarkWeb persistence for {clean_email}: removed during lookup")
+                return discovered_breaches
 
             new_breaches_count = 0
             for b in discovered_breaches:
@@ -419,29 +450,42 @@ class DarkWebMonitor:
     def check_all_monitored_live(self) -> Dict[str, Any]:
         """
         Synchronizes all monitored emails (up to 999) against live updated sources.
+        Serialized to avoid overlapping API scans.
         """
-        emails = self.get_monitored_emails()
-        logger.info(f"Performing DarkWeb live sync across {len(emails)} monitored accounts...")
+        with self._sync_lock:
+            with self._lock:
+                self._sync_in_progress = True
+            try:
+                emails = self.get_monitored_emails()
+                logger.info(f"Performing DarkWeb live sync across {len(emails)} monitored accounts...")
 
-        # Update breach catalog first
-        self._sync_breach_catalog(timeout=10)
+                # Update breach catalog first
+                self._sync_breach_catalog(timeout=10)
 
-        total_checked = 0
-        total_breaches = 0
+                total_checked = 0
+                total_breaches = 0
+                failed_lookups = 0
 
-        for e in emails:
-            target = e["email"]
-            found = self.check_email_live(target)
-            total_checked += 1
-            total_breaches += len(found)
-            # Polite rate-limiting between API calls
-            time.sleep(0.4)
+                for e in emails:
+                    target = e["email"]
+                    found = self.check_email_live(target)
+                    status = self.get_last_check_status()
+                    if status.get("email") == target.lower() and not status.get("ok"):
+                        failed_lookups += 1
+                    total_checked += 1
+                    total_breaches += len(found)
+                    # Polite rate-limiting between API calls
+                    time.sleep(0.4)
 
-        return {
-            "emails_checked": total_checked,
-            "total_breaches": total_breaches,
-            "synced_at": datetime.now(timezone.utc).isoformat()
-        }
+                return {
+                    "emails_checked": total_checked,
+                    "total_breaches": total_breaches,
+                    "failed_lookups": failed_lookups,
+                    "synced_at": datetime.now(timezone.utc).isoformat()
+                }
+            finally:
+                with self._lock:
+                    self._sync_in_progress = False
 
     def start(self):
         """Starts background periodic dark web synchronization thread."""

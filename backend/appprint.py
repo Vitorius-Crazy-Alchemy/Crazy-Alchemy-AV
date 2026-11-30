@@ -401,7 +401,7 @@ class AppPrintEngine:
         with self._lock:
             self._fingerprints.pop(app_name, None)
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
             cur = conn.cursor()
             cur.execute("DELETE FROM fingerprints WHERE app_name = ?", (app_name,))
             conn.commit()
@@ -416,7 +416,7 @@ class AppPrintEngine:
         with self._lock:
             self._recent_anomalies.clear()
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
             cur = conn.cursor()
             cur.execute("DELETE FROM anomalies")
             conn.commit()
@@ -428,7 +428,7 @@ class AppPrintEngine:
 
     def get_anomalies(self, limit: int = 50) -> List[Dict]:
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             rows = cur.execute("SELECT * FROM anomalies ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
@@ -446,7 +446,7 @@ class AppPrintEngine:
             trained_apps = sum(1 for fp in self._fingerprints.values() if fp.confidence_score >= 0.5)
 
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
             cur = conn.cursor()
             total_anomalies = cur.execute("SELECT COUNT(*) FROM anomalies").fetchone()[0]
             critical_24h = cur.execute(
@@ -455,8 +455,9 @@ class AppPrintEngine:
             ).fetchone()[0]
             conn.close()
         except Exception:
-            total_anomalies = len(self._recent_anomalies)
-            critical_24h = 0
+            with self._lock:
+                total_anomalies = len(self._recent_anomalies)
+                critical_24h = sum(1 for a in self._recent_anomalies if a.severity == 'critical')
 
         return {
             "total_apps_profiled": total_apps,

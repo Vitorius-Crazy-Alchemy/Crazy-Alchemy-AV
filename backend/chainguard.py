@@ -189,6 +189,10 @@ class ChainGuardEngine:
             logger.error(f"Failed to un-whitelist chain {chain_hash}: {e}")
             return False
 
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._running
+
     def start(self):
         with self._lock:
             if self._running:
@@ -218,14 +222,15 @@ class ChainGuardEngine:
         if not HAS_PSUTIL:
             return
 
-        self._total_scans += 1
+        with self._lock:
+            self._total_scans += 1
         active_pids: Dict[int, List[str]] = {}
 
         try:
             conns = psutil.net_connections(kind='inet')
             for c in conns:
                 if c.pid and c.raddr:
-                    endpoint = f"{c.raddr.ip}:{c.raddr.port}"
+                    endpoint = f"[{c.raddr.ip}]:{c.raddr.port}" if ":" in c.raddr.ip else f"{c.raddr.ip}:{c.raddr.port}"
                     active_pids.setdefault(c.pid, []).append(endpoint)
         except Exception as e:
             logger.debug(f"Failed to fetch net_connections: {e}")
@@ -238,8 +243,8 @@ class ChainGuardEngine:
             if chain and chain.is_suspicious:
                 current_suspicious[pid] = chain
 
-                # Alert if this is a newly discovered chain instance
-                dedup_key = f"{chain.chain_hash}:{','.join(sorted(endpoints[:3]))}"
+                # Alert if this is a newly discovered chain instance (deterministic sorted endpoints)
+                dedup_key = f"{chain.chain_hash}:{','.join(sorted(set(endpoints))[:3])}"
                 with self._lock:
                     is_new = dedup_key not in self._seen_chain_alerts
                     if is_new:
@@ -383,8 +388,14 @@ class ChainGuardEngine:
 
     def get_stats(self) -> Dict:
         """Returns statistical telemetry for dashboard and monitor."""
+        with self._lock:
+            active_suspicious_count = len(self._suspicious_active)
+            total_scans = self._total_scans
+            whitelisted_count = len(self._whitelisted_hashes)
+            is_running = self._running
+
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
             cur = conn.cursor()
             total_events = cur.execute("SELECT COUNT(*) FROM ancestry_events").fetchone()[0]
             unique_chains = cur.execute("SELECT COUNT(DISTINCT chain_hash) FROM ancestry_events").fetchone()[0]
@@ -395,30 +406,48 @@ class ChainGuardEngine:
             """).fetchall()
             conn.close()
 
-            with self._lock:
-                active_suspicious_count = len(self._suspicious_active)
-
             return {
+                "is_running": is_running,
                 "active_suspicious_count": active_suspicious_count,
                 "total_historical_events": total_events,
                 "unique_suspicious_chains": unique_chains,
                 "events_24h": events_24h,
+                "total_scans": total_scans,
+                "whitelisted_count": whitelisted_count,
                 "top_culprits": [{"process": r[0], "count": r[1]} for r in top_culprits]
             }
         except Exception as e:
             logger.error(f"Error querying ChainGuard stats: {e}")
             return {
-                "active_suspicious_count": 0,
+                "is_running": is_running,
+                "active_suspicious_count": active_suspicious_count,
                 "total_historical_events": 0,
                 "unique_suspicious_chains": 0,
                 "events_24h": 0,
+                "total_scans": total_scans,
+                "whitelisted_count": whitelisted_count,
                 "top_culprits": []
             }
+
+    def clear_events(self) -> bool:
+        """Clears historical suspicious process lineage logs."""
+        with self._lock:
+            self._seen_chain_alerts.clear()
+        try:
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+            cur = conn.cursor()
+            cur.execute("DELETE FROM ancestry_events")
+            conn.commit()
+            conn.close()
+            return True
+        except Exception as e:
+            logger.error(f"Failed to clear ChainGuard events: {e}")
+            return False
 
     def get_recent_events(self, limit: int = 50) -> List[Dict]:
         """Fetches historical anomaly logs."""
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             rows = cur.execute("SELECT * FROM ancestry_events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()

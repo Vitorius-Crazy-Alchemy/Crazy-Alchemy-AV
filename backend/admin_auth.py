@@ -44,42 +44,71 @@ def clear_ipc_auth_token() -> None:
     set_ipc_auth_token(None)
 
 
-def authenticate_service_ipc(username: str, password: str) -> bool:
-    """Exchanges verified Windows Admin credentials for an ephemeral IPC service token."""
+def send_service_ipc_request(payload: dict) -> Optional[dict]:
+    """Sends a JSON payload to the Vitorius Background Service named pipe with transient retry."""
     if sys.platform != "win32":
-        return False
-    handle = None
+        return None
     try:
         import win32file
-        pipe_path = r"\\.\pipe\VitoriusFirewallWinIPC"
-        handle = win32file.CreateFile(
-            pipe_path,
-            win32file.GENERIC_READ | win32file.GENERIC_WRITE,
-            0, None,
-            win32file.OPEN_EXISTING,
-            0, None
-        )
-        msg_bytes = json.dumps({
-            "action": "AUTHENTICATE_ADMIN",
-            "username": username,
-            "password": password,
-        }).encode("utf-8")
-        win32file.WriteFile(handle, msg_bytes)
-        resp_data = win32file.ReadFile(handle, 64 * 1024)
-        if resp_data and len(resp_data) > 1:
-            resp = json.loads(resp_data[1].decode("utf-8"))
-            if resp.get("status") == "ok" and resp.get("auth_token"):
-                set_ipc_auth_token(resp["auth_token"], int(resp.get("ttl_seconds", 900)))
-                return True
+        import win32pipe
+        import pywintypes
     except Exception as e:
-        logger.debug(f"Service IPC admin auth notice: {e}")
-    finally:
-        if handle is not None:
-            try:
-                import win32file
-                win32file.CloseHandle(handle)
-            except Exception:
-                pass
+        logger.debug(f"Service IPC imports unavailable: {e}")
+        return None
+
+    pipe_path = r"\\.\pipe\VitoriusFirewallWinIPC"
+    msg_bytes = json.dumps(payload).encode("utf-8")
+
+    for attempt in range(3):
+        handle = None
+        try:
+            handle = win32file.CreateFile(
+                pipe_path,
+                win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+                0, None,
+                win32file.OPEN_EXISTING,
+                0, None
+            )
+            win32file.WriteFile(handle, msg_bytes)
+            resp_data = win32file.ReadFile(handle, 64 * 1024)
+            if resp_data and len(resp_data) > 1:
+                return json.loads(resp_data[1].decode("utf-8"))
+            return None
+        except pywintypes.error as e:
+            err = getattr(e, "winerror", None)
+            if err == 231 and attempt < 2:  # ERROR_PIPE_BUSY
+                try:
+                    win32pipe.WaitNamedPipe(pipe_path, 500)
+                except Exception:
+                    time.sleep(0.05)
+                continue
+            if err == 2 and attempt < 2:  # ERROR_FILE_NOT_FOUND during pipe recreate gap
+                time.sleep(0.04)
+                continue
+            logger.debug(f"Service IPC unavailable: {e}")
+            return None
+        except Exception as e:
+            logger.debug(f"Service IPC unavailable: {e}")
+            return None
+        finally:
+            if handle is not None:
+                try:
+                    win32file.CloseHandle(handle)
+                except Exception:
+                    pass
+    return None
+
+
+def authenticate_service_ipc(username: str, password: str) -> bool:
+    """Exchanges verified Windows Admin credentials for an ephemeral IPC service token."""
+    resp = send_service_ipc_request({
+        "action": "AUTHENTICATE_ADMIN",
+        "username": username,
+        "password": password,
+    })
+    if resp and resp.get("status") == "ok" and resp.get("auth_token"):
+        set_ipc_auth_token(resp["auth_token"], int(resp.get("ttl_seconds", 900)))
+        return True
     return False
 
 REG_POLICY_SUBKEY = r"SOFTWARE\CrazyAlchemy"

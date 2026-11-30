@@ -107,11 +107,19 @@ class MirageNetEngine:
         self._is_enabled = True
 
     def is_enabled(self) -> bool:
-        return self._is_enabled
+        with self._lock:
+            return self._is_enabled
 
     def set_enabled(self, enabled: bool):
         with self._lock:
-            self._is_enabled = enabled
+            self._is_enabled = bool(enabled)
+
+    def clear_telemetry(self):
+        """Clears captured shell sessions, de-anonymized attacker hits, and tarpit counters."""
+        with self._lock:
+            self._shell_sessions.clear()
+            self._deanonymized_attackers.clear()
+            self._tarpit_requests_trapped = 0
 
     def get_stats(self) -> Dict[str, Any]:
         with self._lock:
@@ -271,10 +279,11 @@ CANARY_TRIPWIRE_ENDPOINT=https://canary.vitorius.io/api/v1/ping/{canary_uuid}
         """
         with self._lock:
             self._tarpit_requests_trapped += 1
+            req_num = self._tarpit_requests_trapped
 
         clean_path = path.strip("/")
         # Synthesize next recursive labyrinth level
-        next_depth = f"{clean_path}/node_{self._tarpit_requests_trapped}"
+        next_depth = f"{clean_path}/node_{req_num}"
 
         html = f"""<!DOCTYPE html>
 <html>

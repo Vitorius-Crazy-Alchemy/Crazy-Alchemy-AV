@@ -84,11 +84,19 @@ class BeaconEntropyShaper:
         self._is_enabled = True
 
     def is_enabled(self) -> bool:
-        return self._is_enabled
+        with self._lock:
+            return self._is_enabled
 
     def set_enabled(self, enabled: bool):
         with self._lock:
-            self._is_enabled = enabled
+            self._is_enabled = bool(enabled)
+
+    def clear_telemetry(self):
+        """Clears tracked endpoint telemetry, beacon alerts, and trap counters."""
+        with self._lock:
+            self._targets.clear()
+            self._alerts.clear()
+            self._total_beacons_trapped = 0
 
     def get_stats(self) -> Dict[str, Any]:
         with self._lock:
@@ -130,7 +138,7 @@ class BeaconEntropyShaper:
         Records an outbound socket connection timestamp and re-computes
         interval Discrete Fourier Transform (DFT) to detect periodic C2 check-ins.
         """
-        if not self._is_enabled or not remote_ip or remote_ip in ("127.0.0.1", "::1", "0.0.0.0"):
+        if not self._is_enabled or not remote_ip or remote_ip in ("127.0.0.1", "::1", "0.0.0.0", "::"):
             return False, None
 
         # Ignore loopback and protected developer/system/browser processes
@@ -138,17 +146,27 @@ class BeaconEntropyShaper:
         if proc_clean in TRUSTED_BEACON_PROCESSES:
             return False, None
 
-        # Ignore private LAN subnets
+        # Ignore private LAN / link-local / ULA subnets
+        ip_lower = remote_ip.lower()
         if (remote_ip.startswith("10.") or remote_ip.startswith("192.168.") or
-            remote_ip.startswith("127.") or remote_ip.startswith("fe80:") or
+            remote_ip.startswith("127.") or ip_lower.startswith("fe80:") or
+            (":" in ip_lower and ip_lower.startswith(("fc", "fd"))) or
             (remote_ip.startswith("172.") and any(remote_ip.startswith(f"172.{o}.") for o in range(16, 32)))):
             return False, None
 
-        endpoint_key = f"{remote_ip}:{remote_port}"
+        endpoint_key = f"[{remote_ip}]:{remote_port}" if ":" in remote_ip else f"{remote_ip}:{remote_port}"
         now = time.time()
 
         with self._lock:
             if endpoint_key not in self._targets:
+                if len(self._targets) >= 512:
+                    # Evict oldest unconfirmed target first, or oldest overall
+                    evict_candidates = [
+                        (t.last_seen, k) for k, t in self._targets.items() if not t.is_beacon_confirmed
+                    ] or [(t.last_seen, k) for k, t in self._targets.items()]
+                    evict_candidates.sort()
+                    for _, k_old in evict_candidates[:max(1, len(self._targets) - 480)]:
+                        self._targets.pop(k_old, None)
                 self._targets[endpoint_key] = BeaconTargetTelemetry(remote_host=endpoint_key)
 
             target = self._targets[endpoint_key]
@@ -195,35 +213,48 @@ class BeaconEntropyShaper:
             if mean_int >= 2.0 and (cv < 0.32 or peak_power >= 0.72) and not target.is_beacon_confirmed:
                 target.is_beacon_confirmed = True
                 target.estimated_beacon_interval_sec = mean_int
-                target.is_tarpitted = True
+                tarpit_cb = self.tarpit_callback
+            else:
+                return False, None
+
+        tarpitted = False
+        action_taken = "DETECTED (Monitor Only)"
+        if tarpit_cb:
+            try:
+                cb_res = tarpit_cb(remote_ip, remote_port, process_name)
+                tarpitted = True if cb_res is None else bool(cb_res)
+                action_taken = "TARPITTED" if tarpitted else "DETECTED (Protected/Unblocked)"
+            except Exception as e:
+                action_taken = "DETECTED (Tarpit Error)"
+                logger.error(f"Tarpit callback error: {e}")
+
+        alert = BeaconAlert(
+            remote_host=endpoint_key,
+            process_name=process_name,
+            estimated_interval_sec=mean_int,
+            confidence_score=min(0.99, max(0.60, 1.0 - cv + (peak_power * 0.3))),
+            action_taken=action_taken,
+            spectral_power=peak_power,
+            timestamp=now
+        )
+
+        with self._lock:
+            t_obj = self._targets.get(endpoint_key)
+            if t_obj is not None:
+                t_obj.is_tarpitted = tarpitted
+            if tarpitted:
                 self._total_beacons_trapped += 1
+            self._alerts.append(alert)
+            if len(self._alerts) > 500:
+                self._alerts = self._alerts[-500:]
 
-                alert = BeaconAlert(
-                    remote_host=endpoint_key,
-                    process_name=process_name,
-                    estimated_interval_sec=mean_int,
-                    confidence_score=min(0.99, max(0.60, 1.0 - cv + (peak_power * 0.3))),
-                    action_taken="TARPITTED",
-                    spectral_power=peak_power,
-                    timestamp=now
-                )
-                self._alerts.append(alert)
+        logger.critical(
+            f"📡 [BeaconShaper] COVERT C2 BEACON DETECTED! Endpoint '{endpoint_key}' ({process_name}) "
+            f"exhibits periodic check-ins every ~{mean_int:.1f}s (CV={cv:.2f}, SpectralPower={peak_power:.2f}). "
+            f"Action: {action_taken}"
+        )
 
-                logger.critical(
-                    f"📡 [BeaconShaper] COVERT C2 BEACON DETECTED! Endpoint '{endpoint_key}' ({process_name}) "
-                    f"exhibits periodic check-ins every ~{mean_int:.1f}s (CV={cv:.2f}, SpectralPower={peak_power:.2f}). "
-                    f"Engaging Phantom Tarpit Active Defense!"
-                )
-
-                if self.tarpit_callback:
-                    try:
-                        self.tarpit_callback(remote_ip, remote_port, process_name)
-                    except Exception as e:
-                        logger.error(f"Tarpit callback error: {e}")
-
-                return True, alert
-
-        return False, None
+        return True, alert
 
     def _compute_spectral_peak(self, timestamps: List[float]) -> Tuple[float, float]:
         """

@@ -52,8 +52,9 @@ class WindowsBandwidthTracker:
     """Tracks upload and download rates per network adapter on Windows 11."""
 
     def __init__(self):
+        self._lock = threading.Lock()
         self._prev_stats = {}
-        self._prev_time = 0
+        self._prev_time = 0.0
         self._rates = {}
 
     def update(self) -> dict:
@@ -61,32 +62,41 @@ class WindowsBandwidthTracker:
             return {}
 
         current_time = time.time()
+        with self._lock:
+            if self._prev_stats and self._prev_time and (current_time - self._prev_time) < 0.5:
+                return {k: dict(v) for k, v in self._rates.items()}
+
         try:
             current_stats = psutil.net_io_counters(pernic=True)
         except Exception:
-            return self._rates
+            with self._lock:
+                return {k: dict(v) for k, v in self._rates.items()}
 
-        if self._prev_stats and self._prev_time:
-            dt = current_time - self._prev_time
-            if dt > 0:
-                for iface, stats in current_stats.items():
-                    # Skip loopback or pseudo interfaces
-                    if "Loopback" in iface:
-                        continue
-                    prev = self._prev_stats.get(iface)
-                    if prev:
-                        rx_rate = (stats.bytes_recv - prev.bytes_recv) / dt
-                        tx_rate = (stats.bytes_sent - prev.bytes_sent) / dt
-                        self._rates[iface] = {
-                            'rx_bytes_sec': max(0.0, rx_rate),
-                            'tx_bytes_sec': max(0.0, tx_rate),
-                            'rx_total': stats.bytes_recv,
-                            'tx_total': stats.bytes_sent,
-                        }
+        with self._lock:
+            if self._prev_stats and self._prev_time:
+                dt = current_time - self._prev_time
+                if dt >= 0.5:
+                    for iface, stats in current_stats.items():
+                        # Skip loopback or pseudo interfaces
+                        if "Loopback" in iface:
+                            continue
+                        prev = self._prev_stats.get(iface)
+                        if prev:
+                            rx_rate = (stats.bytes_recv - prev.bytes_recv) / dt
+                            tx_rate = (stats.bytes_sent - prev.bytes_sent) / dt
+                            self._rates[iface] = {
+                                'rx_bytes_sec': max(0.0, rx_rate),
+                                'tx_bytes_sec': max(0.0, tx_rate),
+                                'rx_total': stats.bytes_recv,
+                                'tx_total': stats.bytes_sent,
+                            }
+                    self._prev_stats = current_stats
+                    self._prev_time = current_time
+            else:
+                self._prev_stats = current_stats
+                self._prev_time = current_time
 
-        self._prev_stats = current_stats
-        self._prev_time = current_time
-        return self._rates
+            return {k: dict(v) for k, v in self._rates.items()}
 
 
 class WindowsNetworkMonitor:
@@ -99,6 +109,7 @@ class WindowsNetworkMonitor:
         self._connections: List[ConnectionInfo] = []
         self._bandwidth = WindowsBandwidthTracker()
         self._lock = threading.Lock()
+        self._collect_lock = threading.Lock()
         self._refresh_interval = 2.0
         self._pid_name_cache: Dict[int, str] = {}
         self._known_conn_tuples: Set[Tuple[int, str, str, int, str, int]] = set()
@@ -169,7 +180,7 @@ class WindowsNetworkMonitor:
 
                 # Real-time Pillar 2: LineageGuard & BeaconEntropyShaper evaluation on new connections
                 if conn_tuple not in self._known_conn_tuples:
-                    if self.fw_core and r_ip and r_ip not in ("0.0.0.0", "127.0.0.1", "::1"):
+                    if self.fw_core and r_ip and r_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1"):
                         try:
                             if hasattr(self.fw_core, "lineage_guard") and self.fw_core.lineage_guard.is_enabled():
                                 self.fw_core.lineage_guard.evaluate_socket_attempt(
@@ -187,13 +198,19 @@ class WindowsNetworkMonitor:
 
         return results
 
+    def refresh_now(self) -> List[ConnectionInfo]:
+        """Synchronously refreshes connection and bandwidth snapshots."""
+        with self._collect_lock:
+            conns = self._collect_connections()
+            self._bandwidth.update()
+            with self._lock:
+                self._connections = conns
+            return list(conns)
+
     def _monitor_loop(self):
         while self._running:
             try:
-                conns = self._collect_connections()
-                bw = self._bandwidth.update()
-                with self._lock:
-                    self._connections = conns
+                self.refresh_now()
             except Exception as e:
                 logger.debug(f"Monitor loop error: {e}")
             time.sleep(self._refresh_interval)
