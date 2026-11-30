@@ -1,6 +1,6 @@
 @echo off
 rem ===============================================================================
-rem Crazy Alchemy v3.1.7 LadyZi - 1-Click Silent Elevated Launcher (Zero UAC Prompt)
+rem Crazy Alchemy v3.2.1 LadyZi - 1-Click Silent Elevated Launcher (Zero UAC Prompt)
 rem ===============================================================================
 
 schtasks /run /tn "CrazyAlchemy" >nul 2>nul
