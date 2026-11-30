@@ -4,6 +4,9 @@ from ui.pages.common import *
 
 # ── 4. Network Monitor Page (with TrapNet, ChainGuard, AppPrint) ─────
 
+_UNSET = object()
+
+
 class MonitorPage(QWidget if HAS_PYQT6 else object):
     dw_single_finished = pyqtSignal(str, object) if HAS_PYQT6 else None
     dw_single_error = pyqtSignal(str, str) if HAS_PYQT6 else None
@@ -16,12 +19,39 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         self.main_win = main_win
         self.monitor = main_win.monitor
         self.app_core = main_win.fw_core
+        self._render_sigs: Dict[str, Any] = {}
+        self._dw_filter_email: Optional[str] = None
+        self._dw_single_checking = False
+        self._trap_events_cache: List[Dict[str, Any]] = []
         if HAS_PYQT6:
             self.dw_single_finished.connect(self._on_single_check_finished)
             self.dw_single_error.connect(self._on_single_check_error)
             self.dw_sync_finished.connect(self._on_sync_finished)
             self.dw_sync_error.connect(self._on_sync_error)
         self._init_ui()
+
+    def _should_render(self, key: str, sig: Any) -> bool:
+        prev = self._render_sigs.get(key)
+        if prev == sig:
+            return False
+        self._render_sigs[key] = sig
+        return True
+
+    def _invalidate_render(self, *keys: str):
+        for k in keys:
+            self._render_sigs.pop(k, None)
+
+    @staticmethod
+    def _with_preserved_scroll(table, populate_fn):
+        vbar = table.verticalScrollBar() if hasattr(table, "verticalScrollBar") else None
+        hbar = table.horizontalScrollBar() if hasattr(table, "horizontalScrollBar") else None
+        vpos = vbar.value() if vbar else 0
+        hpos = hbar.value() if hbar else 0
+        populate_fn()
+        if vbar:
+            vbar.setValue(min(vpos, vbar.maximum()))
+        if hbar:
+            hbar.setValue(min(hpos, hbar.maximum()))
 
     def _init_ui(self):
         if not HAS_PYQT6:
@@ -56,7 +86,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         top_bar.addWidget(self.chk_hide_trapnet)
 
         btn_refresh = QPushButton("Refresh")
-        btn_refresh.clicked.connect(self._refresh_sockets)
+        btn_refresh.clicked.connect(lambda: self._refresh_sockets(force_poll=True))
         top_bar.addWidget(btn_refresh)
         ts_lay.addLayout(top_bar)
 
@@ -301,15 +331,26 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         self.lbl_cg_title.setStyleSheet("font-size: 14px; font-weight: bold;")
         self.lbl_cg_sub = QLabel("Validates process ancestry trees to prevent macro weaponization & living-off-the-land proxies")
         self.lbl_cg_sub.setProperty("class", "subtitle-text")
+        self.lbl_cg_stats = QLabel("Status: Active • Scans: 0 • Active Suspicious: 0 • Historical Events: 0 • Whitelisted: 0")
+        self.lbl_cg_stats.setStyleSheet("color: #388bfd; font-size: 11px; font-weight: bold;")
         cgt_lay.addWidget(self.lbl_cg_title)
         cgt_lay.addWidget(self.lbl_cg_sub)
+        cgt_lay.addWidget(self.lbl_cg_stats)
         cgb_lay.addLayout(cgt_lay, stretch=1)
+
+        btn_clear_cg = QPushButton("Clear History")
+        btn_clear_cg.clicked.connect(self._clear_chainguard_history)
+        cgb_lay.addWidget(btn_clear_cg)
 
         btn_refresh_cg = QPushButton("Refresh Lineage")
         btn_refresh_cg.clicked.connect(self._refresh_chainguard)
         cgb_lay.addWidget(btn_refresh_cg)
         tcg_lay.addWidget(cg_banner)
 
+        self.cg_subtabs = QTabWidget()
+
+        cg_active_tab = QWidget()
+        cga_lay = QVBoxLayout(cg_active_tab)
         self.table_cg = QTableWidget(0, 5)
         self.table_cg.setHorizontalHeaderLabels(["PID / Process", "Parent Lineage", "Violation Reason", "Remote Sockets", "Action"])
         self.table_cg.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
@@ -321,8 +362,25 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         self.table_cg.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         self.table_cg.horizontalHeader().resizeSection(4, 185)
         self.table_cg.horizontalHeader().setMinimumSectionSize(80)
-        tcg_lay.addWidget(self.table_cg)
+        cga_lay.addWidget(self.table_cg)
+        self.cg_subtabs.addTab(cg_active_tab, "⚡ Active Suspicious Processes")
 
+        cg_hist_tab = QWidget()
+        cgh_lay = QVBoxLayout(cg_hist_tab)
+        self.table_cg_history = QTableWidget(0, 5)
+        self.table_cg_history.setHorizontalHeaderLabels(["Timestamp", "Process (PID)", "Full Process Lineage", "Detection Reasons", "Action"])
+        self.table_cg_history.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table_cg_history.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        self.table_cg_history.horizontalHeader().resizeSection(1, 150)
+        self.table_cg_history.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        self.table_cg_history.horizontalHeader().resizeSection(2, 200)
+        self.table_cg_history.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table_cg_history.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.table_cg_history.horizontalHeader().setMinimumSectionSize(80)
+        cgh_lay.addWidget(self.table_cg_history)
+        self.cg_subtabs.addTab(cg_hist_tab, "📜 Historical Lineage Events")
+
+        tcg_lay.addWidget(self.cg_subtabs)
         self.tabs.addTab(tab_chainguard, "🧠 ChainGuard Lineage")
 
         # ── Tab 4: AppPrint Network DNA ──
@@ -341,8 +399,11 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         self.lbl_ap_title.setStyleSheet("font-size: 14px; font-weight: bold;")
         self.lbl_ap_sub = QLabel("Per-application statistical behavioral baselines — alerts on unauthorized ports or C2 beaconing")
         self.lbl_ap_sub.setProperty("class", "subtitle-text")
+        self.lbl_ap_stats = QLabel("Apps Profiled: 0 • Learned: 0 • Training: 0 • Anomalies: 0")
+        self.lbl_ap_stats.setStyleSheet("color: #388bfd; font-size: 11px; font-weight: bold;")
         apt_lay.addWidget(self.lbl_ap_title)
         apt_lay.addWidget(self.lbl_ap_sub)
+        apt_lay.addWidget(self.lbl_ap_stats)
         apb_lay.addLayout(apt_lay, stretch=1)
 
         btn_clear_anomalies = QPushButton("Clear Anomalies")
@@ -354,6 +415,10 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         apb_lay.addWidget(btn_refresh_ap)
         tap_lay.addWidget(ap_banner)
 
+        self.ap_subtabs = QTabWidget()
+
+        ap_dna_tab = QWidget()
+        apd_lay = QVBoxLayout(ap_dna_tab)
         self.table_ap = QTableWidget(0, 7)
         self.table_ap.setHorizontalHeaderLabels(["App Name", "Confidence", "Learned Remote Ports", "Learned Subnets", "Avg Conns", "Status", "Actions"])
         self.table_ap.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -366,8 +431,25 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         self.table_ap.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         self.table_ap.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         self.table_ap.horizontalHeader().setMinimumSectionSize(75)
-        tap_lay.addWidget(self.table_ap)
+        apd_lay.addWidget(self.table_ap)
+        self.ap_subtabs.addTab(ap_dna_tab, "🧬 Learned Behavioral DNA")
 
+        ap_anom_tab = QWidget()
+        apa_lay = QVBoxLayout(ap_anom_tab)
+        self.table_ap_anomalies = QTableWidget(0, 6)
+        self.table_ap_anomalies.setHorizontalHeaderLabels(["Detected At", "App Name", "Anomaly Type", "Severity", "Details", "Action"])
+        self.table_ap_anomalies.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table_ap_anomalies.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        self.table_ap_anomalies.horizontalHeader().resizeSection(1, 140)
+        self.table_ap_anomalies.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.table_ap_anomalies.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.table_ap_anomalies.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.table_ap_anomalies.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self.table_ap_anomalies.horizontalHeader().setMinimumSectionSize(75)
+        apa_lay.addWidget(self.table_ap_anomalies)
+        self.ap_subtabs.addTab(ap_anom_tab, "🚨 Behavioral Drift Alerts")
+
+        tap_lay.addWidget(self.ap_subtabs)
         self.tabs.addTab(tab_appprint, "🧬 AppPrint Network DNA")
 
         # ── Tab 5: DarkWeb Exposure & Threat Intelligence ──
@@ -395,10 +477,10 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         dwt_lay.addWidget(self.lbl_dw_stats)
         dwb_lay.addLayout(dwt_lay, stretch=1)
 
-        btn_sync_now = QPushButton("🔄 Check Live Feeds Now")
-        btn_sync_now.setToolTip("Pull latest breach updates from XposedOrNot & dark web threat intelligence")
-        btn_sync_now.clicked.connect(self._sync_darkweb_live)
-        dwb_lay.addWidget(btn_sync_now)
+        self.btn_dw_sync = QPushButton("🔄 Check Live Feeds Now")
+        self.btn_dw_sync.setToolTip("Pull latest breach updates from XposedOrNot & dark web threat intelligence")
+        self.btn_dw_sync.clicked.connect(self._sync_darkweb_live)
+        dwb_lay.addWidget(self.btn_dw_sync)
         tdw_lay.addWidget(dw_banner)
 
         # Action bar to add new email
@@ -547,12 +629,14 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         # Subtab C: System Mitigations & Core Isolation
         sub_sys = QWidget()
         ssys_lay = QVBoxLayout(sub_sys)
-        self.table_sys_mit = QTableWidget(0, 4)
-        self.table_sys_mit.setHorizontalHeaderLabels(["Mitigation / Feature", "Type", "Status", "Description"])
+        self.table_sys_mit = QTableWidget(0, 5)
+        self.table_sys_mit.setHorizontalHeaderLabels(["Mitigation / Feature", "Type", "Status", "Description", "Toggle Action"])
         self.table_sys_mit.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.table_sys_mit.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.table_sys_mit.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.table_sys_mit.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table_sys_mit.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        self.table_sys_mit.horizontalHeader().resizeSection(4, 120)
         self.table_sys_mit.horizontalHeader().setMinimumSectionSize(75)
         ssys_lay.addWidget(self.table_sys_mit)
         self.ex_tabs.addTab(sub_sys, "🧠 System Mitigations & Core Isolation")
@@ -575,11 +659,19 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         lgt_lay = QVBoxLayout()
         lbl_lg_title = QLabel("LineageGuard™ Process Lineage & Memory Backing Attestation")
         lbl_lg_title.setStyleSheet("font-size: 14px; font-weight: bold; color: #58a6ff;")
-        self.lbl_lg_stats = QLabel("Inspected Sockets: 0 • Blocked LOLBin Macro Chains: 0 • Injected Sockets Severed: 0")
+        self.lbl_lg_stats = QLabel("Inspected Sockets: 0 • Blocked LOLBin Macro Chains: 0 • Active Policy: Enforced")
         self.lbl_lg_stats.setProperty("class", "subtitle-text")
         lgt_lay.addWidget(lbl_lg_title)
         lgt_lay.addWidget(self.lbl_lg_stats)
         lgh_lay.addLayout(lgt_lay, stretch=1)
+
+        self.btn_lg_toggle = QPushButton("Pause Guard")
+        self.btn_lg_toggle.clicked.connect(self._toggle_lineage_guard)
+        lgh_lay.addWidget(self.btn_lg_toggle)
+
+        btn_lg_clear = QPushButton("Clear Events")
+        btn_lg_clear.clicked.connect(self._clear_lineage_guard_events)
+        lgh_lay.addWidget(btn_lg_clear)
 
         btn_lg_refresh = QPushButton("Refresh")
         btn_lg_refresh.clicked.connect(self._refresh_lineage_guard)
@@ -615,6 +707,14 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         bst_lay.addWidget(self.lbl_bs_stats)
         bsh_lay.addLayout(bst_lay, stretch=1)
 
+        self.btn_bs_toggle = QPushButton("Pause Shaper")
+        self.btn_bs_toggle.clicked.connect(self._toggle_beacon_shaper)
+        bsh_lay.addWidget(self.btn_bs_toggle)
+
+        btn_bs_clear = QPushButton("Reset Telemetry")
+        btn_bs_clear.clicked.connect(self._clear_beacon_telemetry)
+        bsh_lay.addWidget(btn_bs_clear)
+
         btn_bs_refresh = QPushButton("Refresh")
         btn_bs_refresh.clicked.connect(self._refresh_beacon_shaper)
         bsh_lay.addWidget(btn_bs_refresh)
@@ -647,110 +747,270 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         fn = refreshers.get(self.tabs.currentIndex(), self._refresh_sockets)
         fn()
 
+    def _toggle_lineage_guard(self):
+        if not HAS_PYQT6 or not hasattr(self.app_core, "lineage_guard"):
+            return
+        lg = self.app_core.lineage_guard
+        new_state = not lg.is_enabled()
+        action = "enable" if new_state else "pause"
+        if not self.main_win.authorize_admin_change(f"{action} LineageGuard™ socket enforcement"):
+            return
+        lg.set_enabled(new_state)
+        self.main_win.fw_logger.log_event(
+            "lineage_guard_toggled", "info",
+            f"LineageGuard™ Socket Protection {'Enabled' if new_state else 'Paused'}"
+        )
+        self._invalidate_render("lineage_guard")
+        self._refresh_lineage_guard()
+
+    def _clear_lineage_guard_events(self):
+        if not HAS_PYQT6 or not hasattr(self.app_core, "lineage_guard"):
+            return
+        if not self.main_win.authorize_admin_change("clear LineageGuard™ event log"):
+            return
+        self.app_core.lineage_guard.clear_events()
+        self._invalidate_render("lineage_guard")
+        self._refresh_lineage_guard()
+
     def _refresh_lineage_guard(self):
         if not HAS_PYQT6 or not hasattr(self, "app_core") or not hasattr(self.app_core, "lineage_guard"):
             return
         lg = self.app_core.lineage_guard
         st = lg.get_stats()
+        enabled = bool(st.get("is_enabled", True))
+        policy_str = "Enforced" if enabled else "Paused (Monitoring Disabled)"
         self.lbl_lg_stats.setText(
             f"Inspected Sockets: {st.get('inspected_connections', 0):,} • "
             f"Blocked LOLBin Macro Chains: {st.get('blocked_chains', 0):,} • "
-            f"Active Policy: Enforced"
+            f"Active Policy: {policy_str}"
         )
+        if hasattr(self, "btn_lg_toggle"):
+            self.btn_lg_toggle.setText("Pause Guard" if enabled else "Enable Guard")
+
         evts = lg.get_recent_events(limit=50)
-        self.table_lineage.setRowCount(len(evts))
-        for r, e in enumerate(evts):
-            self.table_lineage.setItem(r, 0, QTableWidgetItem(e.get("timestamp_str", "")))
-            self.table_lineage.setItem(r, 1, QTableWidgetItem(f"{e.get('process_name')} ({e.get('process_id')})"))
-            self.table_lineage.setItem(r, 2, QTableWidgetItem(f"{e.get('parent_name')} ({e.get('parent_pid')})"))
-            self.table_lineage.setItem(r, 3, QTableWidgetItem(str(e.get("ancestry_chain", ""))))
-            self.table_lineage.setItem(r, 4, QTableWidgetItem(str(e.get("remote_target", ""))))
-            self.table_lineage.setItem(r, 5, QTableWidgetItem(str(e.get("action_taken", ""))))
+        sig = tuple(
+            (e.get("timestamp", 0), e.get("process_id"), e.get("remote_target"), e.get("action_taken"))
+            for e in evts
+        )
+        if not self._should_render("lineage_guard", sig):
+            return
+
+        def _populate():
+            self.table_lineage.setRowCount(len(evts))
+            for r, e in enumerate(evts):
+                self.table_lineage.setItem(r, 0, QTableWidgetItem(e.get("timestamp_str", "")))
+                self.table_lineage.setItem(r, 1, QTableWidgetItem(f"{e.get('process_name')} ({e.get('process_id')})"))
+                self.table_lineage.setItem(r, 2, QTableWidgetItem(f"{e.get('parent_name')} ({e.get('parent_pid')})"))
+                self.table_lineage.setItem(r, 3, QTableWidgetItem(str(e.get("ancestry_chain", ""))))
+                self.table_lineage.setItem(r, 4, QTableWidgetItem(str(e.get("remote_target", ""))))
+                self.table_lineage.setItem(r, 5, QTableWidgetItem(str(e.get("action_taken", ""))))
+
+        self._with_preserved_scroll(self.table_lineage, _populate)
+
+    def _toggle_beacon_shaper(self):
+        if not HAS_PYQT6 or not hasattr(self.app_core, "beacon_shaper"):
+            return
+        bs = self.app_core.beacon_shaper
+        new_state = not bs.is_enabled()
+        action = "enable" if new_state else "pause"
+        if not self.main_win.authorize_admin_change(f"{action} C2 Beacon FFT Shaper"):
+            return
+        bs.set_enabled(new_state)
+        self.main_win.fw_logger.log_event(
+            "beacon_shaper_toggled", "info",
+            f"BeaconEntropyShaper™ {'Enabled' if new_state else 'Paused'}"
+        )
+        self._invalidate_render("beacon_shaper")
+        self._refresh_beacon_shaper()
+
+    def _clear_beacon_telemetry(self):
+        if not HAS_PYQT6 or not hasattr(self.app_core, "beacon_shaper"):
+            return
+        if not self.main_win.authorize_admin_change("reset C2 Beacon telemetry"):
+            return
+        self.app_core.beacon_shaper.clear_telemetry()
+        self._invalidate_render("beacon_shaper")
+        self._refresh_beacon_shaper()
 
     def _refresh_beacon_shaper(self):
         if not HAS_PYQT6 or not hasattr(self, "app_core") or not hasattr(self.app_core, "beacon_shaper"):
             return
         bs = self.app_core.beacon_shaper
         st = bs.get_stats()
+        enabled = bool(st.get("is_enabled", True))
+        state_str = "Active" if enabled else "Paused"
         self.lbl_bs_stats.setText(
+            f"State: {state_str} • "
             f"Monitored Outbound Destinations: {st.get('monitored_endpoints', 0):,} • "
             f"Detected Periodic C2 Beacons: {st.get('total_beacons_trapped', 0):,} • "
             f"Active Phantom Tarpits: {st.get('active_tarpits_count', 0)}"
         )
+        if hasattr(self, "btn_bs_toggle"):
+            self.btn_bs_toggle.setText("Pause Shaper" if enabled else "Enable Shaper")
+
         beacons = bs.get_active_beacons()
-        self.table_beacon.setRowCount(len(beacons))
-        for r, b in enumerate(beacons):
-            self.table_beacon.setItem(r, 0, QTableWidgetItem(str(b.get("endpoint", ""))))
-            self.table_beacon.setItem(r, 1, QTableWidgetItem(f"~{b.get('interval_sec', 0)}s"))
-            self.table_beacon.setItem(r, 2, QTableWidgetItem(f"{b.get('spectral_peak', 0):.2f}"))
-            self.table_beacon.setItem(r, 3, QTableWidgetItem(f"{b.get('cv', 0):.2f}"))
-            self.table_beacon.setItem(r, 4, QTableWidgetItem("TARPITTED" if b.get("is_tarpitted") else "Confirmed"))
-            self.table_beacon.setItem(r, 5, QTableWidgetItem(str(b.get("action_taken") or "IP Blocked (Firewall)")))
+        sig = tuple(
+            (b.get("endpoint"), b.get("interval_sec"), b.get("spectral_peak"), b.get("is_tarpitted"), b.get("samples_count"))
+            for b in beacons
+        )
+        if not self._should_render("beacon_shaper", sig):
+            return
+
+        def _populate():
+            self.table_beacon.setRowCount(len(beacons))
+            for r, b in enumerate(beacons):
+                self.table_beacon.setItem(r, 0, QTableWidgetItem(str(b.get("endpoint", ""))))
+                self.table_beacon.setItem(r, 1, QTableWidgetItem(f"~{b.get('interval_sec', 0)}s"))
+                self.table_beacon.setItem(r, 2, QTableWidgetItem(f"{b.get('spectral_peak', 0):.2f}"))
+                self.table_beacon.setItem(r, 3, QTableWidgetItem(f"{b.get('cv', 0):.2f}"))
+                self.table_beacon.setItem(r, 4, QTableWidgetItem("TARPITTED" if b.get("is_tarpitted") else "Confirmed"))
+                self.table_beacon.setItem(r, 5, QTableWidgetItem(str(b.get("action_taken") or "Monitoring")))
+
+        self._with_preserved_scroll(self.table_beacon, _populate)
 
     def _dialog_miragenet_hub(self):
         if not HAS_PYQT6 or not hasattr(self.main_win, "honeypot_mgr") or not hasattr(self.main_win.honeypot_mgr, "miragenet"):
             return
+        mirage = self.main_win.honeypot_mgr.miragenet
         dialog = QDialog(self)
         dialog.setWindowTitle("MirageNet™ Active Counter-Intelligence Deception Hub")
-        dialog.setMinimumSize(800, 480)
+        dialog.setMinimumSize(820, 520)
         lay = QVBoxLayout(dialog)
         lay.setContentsMargins(16, 16, 16, 16)
-        lay.setSpacing(12)
+        lay.setSpacing(10)
+
+        ctrl_bar = QHBoxLayout()
+        lbl_m_status = QLabel()
+        lbl_m_status.setStyleSheet("font-weight: bold;")
+        ctrl_bar.addWidget(lbl_m_status, stretch=1)
+
+        btn_toggle_mirage = QPushButton()
+        btn_clear_mirage = QPushButton("Clear Telemetry")
+        btn_refresh_mirage = QPushButton("Refresh")
+        ctrl_bar.addWidget(btn_toggle_mirage)
+        ctrl_bar.addWidget(btn_clear_mirage)
+        ctrl_bar.addWidget(btn_refresh_mirage)
+        lay.addLayout(ctrl_bar)
 
         m_tabs = QTabWidget()
 
         # Subtab 1: TuringHoneypot Virtual Interactive Shell Sessions
         sub1 = QWidget()
         s1_lay = QVBoxLayout(sub1)
-        sessions = self.main_win.honeypot_mgr.miragenet.get_shell_sessions()
-        lbl_s1 = QLabel(f"TuringHoneypot Virtual Shells: {len(sessions)} interactive sessions logged. Zero host execution.")
+        lbl_s1 = QLabel()
         lbl_s1.setStyleSheet("font-weight: bold; color: #58a6ff;")
         s1_lay.addWidget(lbl_s1)
 
-        tbl_s1 = QTableWidget(len(sessions), 5)
+        tbl_s1 = QTableWidget(0, 5)
         tbl_s1.setHorizontalHeaderLabels(["Connected At", "Attacker IP:Port", "Credentials Used", "Commands Captured", "Duration"])
         tbl_s1.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        for r, s in enumerate(sessions):
-            tbl_s1.setItem(r, 0, QTableWidgetItem(s.get("connected_time_str", "")))
-            tbl_s1.setItem(r, 1, QTableWidgetItem(f"{s.get('remote_ip')}:{s.get('remote_port')}"))
-            tbl_s1.setItem(r, 2, QTableWidgetItem(", ".join(s.get("captured_credentials", [])) or "None"))
-            tbl_s1.setItem(r, 3, QTableWidgetItem(" | ".join(s.get("commands_executed", [])) or "Idle"))
-            tbl_s1.setItem(r, 4, QTableWidgetItem(f"{s.get('duration_sec', 0)}s"))
         s1_lay.addWidget(tbl_s1)
         m_tabs.addTab(sub1, "🖥️ TuringHoneypot Terminal Sessions")
 
-        # Subtab 2: CanaryPoison Intruder De-Anonymization
+        # Subtab 2: CanaryPoison Intruder De-Anonymization & Token Generator
         sub2 = QWidget()
         s2_lay = QVBoxLayout(sub2)
-        attackers = self.main_win.honeypot_mgr.miragenet.get_deanonymized_attackers()
-        lbl_s2 = QLabel(f"CanaryPoison De-Anonymized Intruders: {len(attackers)} exfiltrated token trips worldwide.")
-        lbl_s2.setStyleSheet("font-weight: bold; color: #f85149;" if attackers else "font-weight: bold; color: #3fb950;")
-        s2_lay.addWidget(lbl_s2)
+        s2_top = QHBoxLayout()
+        lbl_s2 = QLabel()
+        s2_top.addWidget(lbl_s2, stretch=1)
+        btn_gen_tokens = QPushButton("🧪 Generate Polymorphic CanaryPoison Tokens")
+        btn_gen_tokens.setProperty("class", "suggested-action")
+        s2_top.addWidget(btn_gen_tokens)
+        s2_lay.addLayout(s2_top)
 
-        tbl_s2 = QTableWidget(len(attackers), 5)
+        tbl_s2 = QTableWidget(0, 5)
         tbl_s2.setHorizontalHeaderLabels(["Triggered At", "Token Name", "Attacker Public IP", "ISP / Cloud Provider", "Geolocation / UA"])
         tbl_s2.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        for r, a in enumerate(attackers):
-            tbl_s2.setItem(r, 0, QTableWidgetItem(a.get("timestamp_str", "")))
-            tbl_s2.setItem(r, 1, QTableWidgetItem(str(a.get("token_name", ""))))
-            tbl_s2.setItem(r, 2, QTableWidgetItem(str(a.get("attacker_ip", ""))))
-            tbl_s2.setItem(r, 3, QTableWidgetItem(str(a.get("isp_organization", ""))))
-            tbl_s2.setItem(r, 4, QTableWidgetItem(f"{a.get('geolocation')} [{a.get('user_agent')}]"))
         s2_lay.addWidget(tbl_s2)
+
+        txt_canary_tokens = QTextEdit()
+        txt_canary_tokens.setReadOnly(True)
+        txt_canary_tokens.setMaximumHeight(130)
+        txt_canary_tokens.setPlaceholderText("Click 'Generate Polymorphic CanaryPoison Tokens' to mint tracked .aws/credentials & .env lures...")
+        s2_lay.addWidget(txt_canary_tokens)
         m_tabs.addTab(sub2, "🌍 CanaryPoison De-Anonymization Map")
 
         # Subtab 3: QuantumTarpit Scanner Defense
         sub3 = QWidget()
         s3_lay = QVBoxLayout(sub3)
-        tp_s = self.main_win.honeypot_mgr.miragenet.get_stats()
-        lbl_s3 = QLabel(f"QuantumTarpit Labyrinth: {tp_s.get('tarpit_requests_trapped', 0)} automated scanner probes trapped in infinite procedural maze.")
+        lbl_s3 = QLabel()
         lbl_s3.setStyleSheet("font-weight: bold; color: #d29922;")
         s3_lay.addWidget(lbl_s3)
-        lbl_desc = QLabel("Automated scanners (Nikto, SQLmap, Gobuster, Nmap) are trapped in an endless procedural directory hierarchy with 1-byte/sec rate clamps, completely exhausting their thread pools.")
+        lbl_desc = QLabel(
+            "Automated scanners (Nikto, SQLmap, Gobuster, Nmap) are trapped in an endless procedural directory hierarchy "
+            "with 1-byte/sec rate clamps, completely exhausting their thread pools."
+        )
         lbl_desc.setWordWrap(True)
         s3_lay.addWidget(lbl_desc)
         s3_lay.addStretch()
         m_tabs.addTab(sub3, "🌀 QuantumTarpit Scanner Defense")
+
+        def refresh_mirage():
+            st = mirage.get_stats()
+            enabled = bool(st.get("is_enabled", True))
+            lbl_m_status.setText(
+                f"MirageNet™ Engine: {'🟢 ENABLED (Active)' if enabled else '⚪ PAUSED (Disabled)'} • "
+                f"Shells: {st.get('total_shell_sessions', 0)} • "
+                f"Commands: {st.get('total_commands_captured', 0)} • "
+                f"Tarpit Probes: {st.get('tarpit_requests_trapped', 0)}"
+            )
+            btn_toggle_mirage.setText("Pause MirageNet™" if enabled else "Enable MirageNet™")
+
+            sessions = mirage.get_shell_sessions()
+            lbl_s1.setText(f"TuringHoneypot Virtual Shells: {len(sessions)} interactive sessions logged. Zero host execution.")
+            tbl_s1.setRowCount(len(sessions))
+            for r, s in enumerate(sessions):
+                tbl_s1.setItem(r, 0, QTableWidgetItem(s.get("connected_time_str", "")))
+                tbl_s1.setItem(r, 1, QTableWidgetItem(f"{s.get('remote_ip')}:{s.get('remote_port')}"))
+                tbl_s1.setItem(r, 2, QTableWidgetItem(", ".join(s.get("captured_credentials", [])) or "None"))
+                tbl_s1.setItem(r, 3, QTableWidgetItem(" | ".join(s.get("commands_executed", [])) or "Idle"))
+                tbl_s1.setItem(r, 4, QTableWidgetItem(f"{s.get('duration_sec', 0)}s"))
+
+            attackers = mirage.get_deanonymized_attackers()
+            lbl_s2.setText(f"CanaryPoison De-Anonymized Intruders: {len(attackers)} exfiltrated token trips worldwide.")
+            lbl_s2.setStyleSheet("font-weight: bold; color: #f85149;" if attackers else "font-weight: bold; color: #3fb950;")
+            tbl_s2.setRowCount(len(attackers))
+            for r, a in enumerate(attackers):
+                tbl_s2.setItem(r, 0, QTableWidgetItem(a.get("timestamp_str", "")))
+                tbl_s2.setItem(r, 1, QTableWidgetItem(str(a.get("token_name", ""))))
+                tbl_s2.setItem(r, 2, QTableWidgetItem(str(a.get("attacker_ip", ""))))
+                tbl_s2.setItem(r, 3, QTableWidgetItem(str(a.get("isp_organization", ""))))
+                tbl_s2.setItem(r, 4, QTableWidgetItem(f"{a.get('geolocation')} [{a.get('user_agent')}]"))
+
+            lbl_s3.setText(
+                f"QuantumTarpit Labyrinth: {st.get('tarpit_requests_trapped', 0)} automated scanner probes trapped in infinite procedural maze."
+            )
+
+        def toggle_mirage():
+            new_state = not mirage.is_enabled()
+            action = "enable" if new_state else "pause"
+            if not self.main_win.authorize_admin_change(f"{action} MirageNet™ Counter-Intelligence"):
+                return
+            mirage.set_enabled(new_state)
+            self.main_win.fw_logger.log_event(
+                "miragenet_toggled", "info",
+                f"MirageNet™ Engine {'Enabled' if new_state else 'Paused'}"
+            )
+            refresh_mirage()
+
+        def clear_mirage():
+            if not self.main_win.authorize_admin_change("clear MirageNet™ telemetry"):
+                return
+            mirage.clear_telemetry()
+            refresh_mirage()
+
+        def generate_poison_tokens():
+            tokens = mirage.generate_canary_poison_tokens()
+            preview = []
+            for k, val in tokens.items():
+                preview.append(f"=== {k} ===\n{val.strip()}")
+            txt_canary_tokens.setText("\n\n".join(preview))
+
+        btn_toggle_mirage.clicked.connect(toggle_mirage)
+        btn_clear_mirage.clicked.connect(clear_mirage)
+        btn_refresh_mirage.clicked.connect(refresh_mirage)
+        btn_gen_tokens.clicked.connect(generate_poison_tokens)
+        refresh_mirage()
 
         lay.addWidget(m_tabs)
         btn_close = QPushButton("Close")
@@ -758,9 +1018,15 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         lay.addWidget(btn_close)
         dialog.exec()
 
-    def _refresh_sockets(self):
+    def _refresh_sockets(self, force_poll: bool = False):
         if not HAS_PYQT6:
             return
+
+        if force_poll and hasattr(self.monitor, "refresh_now"):
+            try:
+                self.monitor.refresh_now()
+            except Exception:
+                pass
 
         conns = self.monitor.get_connections()
         search_txt = self.search_input.text().strip().lower()
@@ -770,7 +1036,8 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         active_trap_ports = set()
         hp = getattr(self.main_win, 'honeypot_mgr', None)
         if hp:
-            active_trap_ports = set(getattr(hp, '_active_trapped_ports', set()) or set())
+            with hp._lock:
+                active_trap_ports = set(getattr(hp, '_active_trapped_ports', set()) or set())
 
         filtered = []
         hidden_trap_count = 0
@@ -782,42 +1049,61 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             if selected_proto != "All Protocols" and c.protocol != selected_proto:
                 continue
             if search_txt:
-                match = (search_txt in c.program.lower() or
-                         search_txt in c.remote_ip or
-                         search_txt in str(c.remote_port) or
-                         search_txt in str(c.local_port))
+                match = (
+                    search_txt in c.program.lower() or
+                    search_txt in c.protocol.lower() or
+                    search_txt in c.local_ip.lower() or
+                    search_txt in str(c.local_port) or
+                    search_txt in c.remote_ip.lower() or
+                    search_txt in str(c.remote_port) or
+                    search_txt in str(c.pid) or
+                    search_txt in c.state.lower()
+                )
                 if not match:
                     continue
             filtered.append((c, is_trap_sock))
 
-        self.table_sockets.setRowCount(len(filtered))
-        for row, (c, is_trap_sock) in enumerate(filtered):
-            self.table_sockets.setItem(row, 0, QTableWidgetItem(c.protocol))
-            prog_label = f"{c.program} ({c.pid}) [TrapNet Decoy]" if is_trap_sock else f"{c.program} ({c.pid})"
-            self.table_sockets.setItem(row, 1, QTableWidgetItem(prog_label))
-            self.table_sockets.setItem(row, 2, QTableWidgetItem(f"{c.local_ip}:{c.local_port}"))
-            self.table_sockets.setItem(row, 3, QTableWidgetItem(f"{c.remote_ip}:{c.remote_port}"))
-            self.table_sockets.setItem(row, 4, QTableWidgetItem(c.state))
-            self.table_sockets.setRowHeight(row, 36)
+        sig = (
+            search_txt,
+            selected_proto,
+            bool(hide_trapnet),
+            tuple(
+                (c.protocol, c.pid, c.program, c.local_ip, c.local_port, c.remote_ip, c.remote_port, c.state, is_trap)
+                for c, is_trap in filtered
+            ),
+        )
+        if self._should_render("sockets", sig):
+            def _populate():
+                self.table_sockets.setRowCount(len(filtered))
+                for row, (c, is_trap_sock) in enumerate(filtered):
+                    self.table_sockets.setItem(row, 0, QTableWidgetItem(c.protocol))
+                    prog_label = f"{c.program} ({c.pid}) [TrapNet Decoy]" if is_trap_sock else f"{c.program} ({c.pid})"
+                    self.table_sockets.setItem(row, 1, QTableWidgetItem(prog_label))
+                    self.table_sockets.setItem(row, 2, QTableWidgetItem(f"{c.local_ip}:{c.local_port}"))
+                    self.table_sockets.setItem(row, 3, QTableWidgetItem(f"{c.remote_ip}:{c.remote_port}"))
+                    self.table_sockets.setItem(row, 4, QTableWidgetItem(c.state))
+                    self.table_sockets.setRowHeight(row, 36)
 
-            act_cell = QWidget()
-            act_lay = QHBoxLayout(act_cell)
-            act_lay.setContentsMargins(2, 2, 2, 2)
-            act_lay.setSpacing(4)
+                    act_cell = QWidget()
+                    act_lay = QHBoxLayout(act_cell)
+                    act_lay.setContentsMargins(2, 2, 2, 2)
+                    act_lay.setSpacing(4)
 
-            if c.remote_ip and c.remote_ip not in ("0.0.0.0", "127.0.0.1", "::1", "*"):
-                btn_block = QPushButton("Block IP")
-                btn_block.setProperty("class", "destructive-action table-action")
-                btn_block.clicked.connect(lambda _, ip=c.remote_ip: self._quick_block(ip))
-                act_lay.addWidget(btn_block)
+                    if c.remote_ip and c.remote_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1", "*"):
+                        btn_block = QPushButton("Block IP")
+                        btn_block.setProperty("class", "destructive-action table-action")
+                        btn_block.clicked.connect(lambda _, ip=c.remote_ip: self._quick_block(ip))
+                        act_lay.addWidget(btn_block)
 
-            if c.pid and c.pid > 4 and c.pid != cur_pid:
-                btn_kill = QPushButton("Kill PID")
-                btn_kill.setProperty("class", "destructive-action table-action")
-                btn_kill.clicked.connect(lambda _, p=c.pid: self._kill_pid(p))
-                act_lay.addWidget(btn_kill)
+                    if c.pid and c.pid > 4 and c.pid != cur_pid:
+                        btn_kill = QPushButton("Kill PID")
+                        btn_kill.setProperty("class", "destructive-action table-action")
+                        btn_kill.clicked.connect(lambda _, p=c.pid: self._kill_pid(p))
+                        act_lay.addWidget(btn_kill)
 
-            self.table_sockets.setCellWidget(row, 5, act_cell)
+                    self.table_sockets.setCellWidget(row, 5, act_cell)
+
+            self._with_preserved_scroll(self.table_sockets, _populate)
 
         bw = self.monitor.get_bandwidth()
         total_rx = sum(v.get('rx_bytes_sec', 0) for v in bw.values()) / 1024
@@ -833,7 +1119,13 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         if self.app_core.block_ip(ip):
             self.main_win.fw_logger.log_event("ip_blocked", "warning", f"Blocked remote IP: {ip}")
             QMessageBox.information(self, "IP Blocked", f"Successfully blocked remote IP {ip}")
-            self.refresh()
+            self._invalidate_render("sockets")
+            self._refresh_sockets(force_poll=True)
+        else:
+            QMessageBox.warning(
+                self, "Block Failed",
+                f"Could not block remote IP {ip}.\nVerify IP validity, protected-IP rules, and Administrator privileges."
+            )
 
     def _apply_trap_preset(self):
         if not self.main_win.authorize_admin_change("deploy a TrapNet deception preset"):
@@ -849,6 +1141,20 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         armed = res.get("armed_ports", [])
         conflicts = res.get("conflicts", [])
 
+        self._invalidate_render("trap_decoys", "sockets")
+        self._refresh_trapnet()
+
+        if not res.get("success", False) and not armed:
+            msg = f"Could not deploy preset '{preset_title}'.\n\n"
+            if conflicts:
+                msg += f"All {len(conflicts)} port(s) conflicted or could not bind:\n"
+                for p in conflicts:
+                    msg += f"  • Port {p}\n"
+            elif res.get("error"):
+                msg += str(res.get("error"))
+            QMessageBox.warning(self, "Deception Preset Conflict", msg)
+            return
+
         msg = f"Applied Defensive Preset: {preset_title}\n\n"
         msg += f"✅ Successfully armed {len(armed)} decoy port(s):\n"
         for p in armed:
@@ -858,11 +1164,10 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         if conflicts:
             msg += f"\n⚠️ Skipped {len(conflicts)} port(s) in conflict with legitimate host services:\n"
             for p in conflicts:
-                msg += f"  • Port {p} (Occupied by local Windows service)\n"
+                msg += f"  • Port {p} (Occupied or bind failed)\n"
 
         self.main_win.fw_logger.log_event("trap_preset_applied", "info", f"Applied TrapNet preset: {preset_title}")
         QMessageBox.information(self, "Deception Preset Applied", msg)
-        self._refresh_trapnet()
         QTimer.singleShot(250, self._refresh_trapnet)
 
     def _disarm_trap_preset(self):
@@ -961,10 +1266,13 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                             continue
                     items.append(item)
 
+            hp = self.main_win.honeypot_mgr
+            with hp._lock:
+                active_set = set(hp._active_trapped_ports)
             table_cat.setRowCount(len(items))
             for row, item in enumerate(items):
                 p = item["default_port"]
-                is_armed = p in self.main_win.honeypot_mgr._active_trapped_ports
+                is_armed = p in active_set
 
                 name_lbl = f"{item.get('icon', '🍯')} {item['name']}"
                 table_cat.setItem(row, 0, QTableWidgetItem(name_lbl))
@@ -995,7 +1303,10 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             p = item["default_port"]
             lbl = f"{item['name']} ({item['category']})"
             proto = item["protocol"]
-            if is_port_in_use(p) and p not in self.main_win.honeypot_mgr._active_trapped_ports:
+            hp = self.main_win.honeypot_mgr
+            with hp._lock:
+                already_armed = p in hp._active_trapped_ports
+            if is_port_in_use(p) and not already_armed:
                 QMessageBox.warning(
                     dialog, "Port In Use",
                     f"Cannot arm Port {p} because a real host Windows service is currently running on this port."
@@ -1185,6 +1496,25 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             except ValueError:
                 QMessageBox.warning(self, "Invalid Port", "Port number must be a valid integer between 1 and 65535.")
 
+    def _ban_trap_intruder(self, src_ip: str, parent_widget=None):
+        clean_ip = (src_ip or "").strip()
+        if not clean_ip or clean_ip in ("LOCAL_PROCESS_TRIPWIRE", "0.0.0.0", "::", "127.0.0.1", "::1"):
+            QMessageBox.warning(
+                parent_widget or self, "Cannot Ban Source",
+                f"Source '{clean_ip or 'Unknown'}' is not a routable remote attacker IP."
+            )
+            return
+        if not self.main_win.authorize_admin_change(f"ban intruder IP {clean_ip}"):
+            return
+        if self.app_core.block_ip(clean_ip):
+            self.main_win.fw_logger.log_event("trap_ip_banned", "warning", f"Manually banned TrapNet intruder IP: {clean_ip}")
+            QMessageBox.information(parent_widget or self, "IP Banned", f"Remote IP {clean_ip} blocked in firewall.")
+        else:
+            QMessageBox.warning(
+                parent_widget or self, "Ban Failed",
+                f"Could not block remote IP {clean_ip}.\nVerify protected-IP rules and Administrator privileges."
+            )
+
     def _inspect_trap_payload(self, row: Optional[int] = None):
         if not hasattr(self.main_win, 'honeypot_mgr') or not self.main_win.honeypot_mgr:
             return
@@ -1194,11 +1524,17 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             QMessageBox.information(self, "Inspect Intrusion", "Please select an intrusion event from the table to inspect.")
             return
 
-        events = self.main_win.honeypot_mgr.get_recent_events(limit=60)
-        if row >= len(events):
-            return
+        item0 = self.table_traps.item(row, 0)
+        evt_id = item0.data(Qt.ItemDataRole.UserRole) if item0 else None
+        events = list(self._trap_events_cache or self.main_win.honeypot_mgr.get_recent_events(limit=60))
+        e = None
+        if evt_id is not None:
+            e = next((ev for ev in events if ev.get("id") == evt_id), None)
+        if e is None:
+            if row >= len(events):
+                return
+            e = events[row]
 
-        e = events[row]
         t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e.get("timestamp", 0)))
         src_ip = e.get("source_ip", "")
 
@@ -1260,7 +1596,11 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         b_box = QHBoxLayout()
         btn_ban = QPushButton("🚫 Block Attacker IP")
         btn_ban.setProperty("class", "destructive-action")
-        btn_ban.clicked.connect(lambda: (self.main_win.fw_core.block_ip(src_ip), QMessageBox.information(dialog, "IP Banned", f"Remote IP {src_ip} blocked in firewall.")))
+        is_bannable = bool(src_ip and src_ip not in ("LOCAL_PROCESS_TRIPWIRE", "0.0.0.0", "::", "127.0.0.1", "::1"))
+        btn_ban.setEnabled(is_bannable)
+        if not is_bannable:
+            btn_ban.setToolTip("Local tripwire or non-routable source cannot be firewall-banned")
+        btn_ban.clicked.connect(lambda: self._ban_trap_intruder(src_ip, dialog))
         b_box.addWidget(btn_ban)
 
         btn_copy = QPushButton("📋 Copy Telemetry")
@@ -1281,18 +1621,31 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         if not self.main_win.authorize_admin_change(f"start TrapNet decoy port {port}"):
             return
         hp = getattr(self.main_win, 'honeypot_mgr', None)
-        if hp and hp.arm_trap_port(port):
+        if not hp:
+            return
+        if hp.arm_trap_port(port):
             self.main_win.fw_logger.log_event("trap_started", "info", f"Started decoy listener on port {port}")
+            self._invalidate_render("trap_decoys", "sockets")
             self._refresh_trapnet()
             QTimer.singleShot(250, self._refresh_trapnet)
+        else:
+            QMessageBox.warning(
+                self, "Decoy Start Failed",
+                f"Could not start decoy listener on Port {port}. Another service may already occupy that port."
+            )
 
     def _stop_decoy_listener(self, port: int):
         if not self.main_win.authorize_admin_change(f"stop TrapNet decoy port {port}"):
             return
         hp = getattr(self.main_win, 'honeypot_mgr', None)
-        if hp and hp.stop_trap_port(port):
+        if not hp:
+            return
+        if hp.stop_trap_port(port):
             self.main_win.fw_logger.log_event("trap_stopped", "info", f"Stopped decoy listener on port {port}")
+            self._invalidate_render("trap_decoys", "sockets")
             self._refresh_trapnet()
+        else:
+            QMessageBox.warning(self, "Stop Failed", f"Decoy listener on Port {port} could not be stopped.")
 
     def _start_all_decoy_listeners(self):
         if not self.main_win.authorize_admin_change("start all configured TrapNet decoy listeners"):
@@ -1300,16 +1653,21 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         hp = getattr(self.main_win, 'honeypot_mgr', None)
         if not hp:
             return
-        if not getattr(hp, 'trap_ports', None):
+        with hp._lock:
+            has_traps = bool(hp.trap_ports)
+            trap_count = len(hp.trap_ports)
+        if not has_traps:
             QMessageBox.information(
                 self, "No Decoy Ports Configured",
                 "No decoy listener ports are configured. Use 'Deploy Preset', 'Browse Full Decoy Catalog', or '+ Custom Port...' to add decoys."
             )
             return
         hp.start()
-        self.main_win.fw_logger.log_event("trap_started_all", "info", f"Started all {len(hp.trap_ports)} configured TrapNet decoy listeners")
+        self.main_win.fw_logger.log_event("trap_started_all", "info", f"Started all {trap_count} configured TrapNet decoy listeners")
+        self._invalidate_render("trap_decoys", "sockets")
         self._refresh_trapnet()
-        QTimer.singleShot(250, self._refresh_trapnet)
+        QTimer.singleShot(300, self._refresh_trapnet)
+        QTimer.singleShot(750, self._refresh_trapnet)
 
     def _stop_all_decoy_listeners(self):
         if not self.main_win.authorize_admin_change("stop all active TrapNet decoy listeners"):
@@ -1318,15 +1676,19 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         if hp:
             hp.stop()
             self.main_win.fw_logger.log_event("trap_stopped_all", "info", "Stopped all active TrapNet decoy listeners")
+            self._invalidate_render("trap_decoys", "sockets")
             self._refresh_trapnet()
 
     def _disarm_decoy_listener(self, port: int):
         if not self.main_win.authorize_admin_change(f"disarm TrapNet decoy port {port}"):
             return
         if hasattr(self.main_win, 'honeypot_mgr') and self.main_win.honeypot_mgr:
-            self.main_win.honeypot_mgr.remove_trap_port(port)
-            self.main_win.fw_logger.log_event("trap_disarmed", "info", f"Disarmed decoy port {port}")
-            self._refresh_trapnet()
+            if self.main_win.honeypot_mgr.remove_trap_port(port):
+                self.main_win.fw_logger.log_event("trap_disarmed", "info", f"Disarmed decoy port {port}")
+                self._invalidate_render("trap_decoys", "sockets")
+                self._refresh_trapnet()
+            else:
+                QMessageBox.warning(self, "Remove Failed", f"Could not remove decoy listener on port {port}.")
 
     def _disarm_all_decoy_listeners(self):
         if not self.main_win.authorize_admin_change("disarm all TrapNet decoy listeners"):
@@ -1337,9 +1699,14 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No
             )
             if confirm == QMessageBox.StandardButton.Yes:
-                self.main_win.honeypot_mgr.stop()
-                for p in list(self.main_win.honeypot_mgr.trap_ports.keys()):
-                    self.main_win.honeypot_mgr.remove_trap_port(p)
+                hp = self.main_win.honeypot_mgr
+                hp.stop()
+                with hp._lock:
+                    ports = list(hp.trap_ports.keys())
+                for p in ports:
+                    hp.remove_trap_port(p)
+                self.main_win.fw_logger.log_event("trap_disarmed_all", "info", "Disarmed and removed all decoy listeners")
+                self._invalidate_render("trap_decoys", "sockets")
                 self._refresh_trapnet()
 
     def _deploy_all_canary_lures(self):
@@ -1348,18 +1715,28 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         if hasattr(self.main_win, 'honeypot_mgr') and self.main_win.honeypot_mgr:
             mgr = self.main_win.honeypot_mgr.honey_token_mgr
             deployed = mgr.deploy_all_canaries()
+            self._invalidate_render("trap_canaries")
             self._refresh_trapnet()
-            QMessageBox.information(
-                self, "HoneyTokens Deployed",
-                f"Successfully deployed {len(deployed)} HoneyToken canary lures with real-time file tripwires."
-            )
+            if deployed:
+                QMessageBox.information(
+                    self, "HoneyTokens Deployed",
+                    f"Successfully deployed {len(deployed)} HoneyToken canary lures with real-time file tripwires."
+                )
+            else:
+                QMessageBox.warning(
+                    self, "Deployment Failed",
+                    "Could not deploy HoneyToken canary lures to disk. Verify write permissions to the HoneyTokens folder."
+                )
 
     def _disarm_single_canary(self, token_id_or_name: str):
         if not self.main_win.authorize_admin_change(f"remove HoneyToken canary '{token_id_or_name}'"):
             return
         if hasattr(self.main_win, 'honeypot_mgr') and self.main_win.honeypot_mgr:
-            self.main_win.honeypot_mgr.honey_token_mgr.remove_canary(token_id_or_name)
+            ok = self.main_win.honeypot_mgr.honey_token_mgr.remove_canary(token_id_or_name)
+            self._invalidate_render("trap_canaries")
             self._refresh_trapnet()
+            if not ok:
+                QMessageBox.warning(self, "Canary Removal Failed", f"Could not remove HoneyToken canary '{token_id_or_name}'.")
 
     def _rearm_single_canary(self, token_name: str):
         if not self.main_win.authorize_admin_change(f"re-arm HoneyToken canary '{token_name}'"):
@@ -1367,15 +1744,18 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         if hasattr(self.main_win, 'honeypot_mgr') and self.main_win.honeypot_mgr:
             mgr = self.main_win.honeypot_mgr.honey_token_mgr
             template = next((t for t in mgr.TEMPLATES if t["name"] == token_name or t["id"] == token_name), None)
-            if template:
-                mgr.deploy_canary(template["id"])
+            tok = mgr.deploy_canary(template["id"]) if template else None
+            self._invalidate_render("trap_canaries")
             self._refresh_trapnet()
+            if not tok:
+                QMessageBox.warning(self, "Re-arm Failed", f"Could not re-arm HoneyToken canary '{token_name}'.")
 
     def _disarm_all_canary_lures(self):
         if not self.main_win.authorize_admin_change("disarm and remove all HoneyToken canaries"):
             return
         if hasattr(self.main_win, 'honeypot_mgr') and self.main_win.honeypot_mgr:
             removed = self.main_win.honeypot_mgr.honey_token_mgr.disarm_all_canaries(clear_db=True)
+            self._invalidate_render("trap_canaries")
             self._refresh_trapnet()
             QMessageBox.information(self, "Canaries Removed", f"Successfully disarmed and removed {removed} canary files.")
 
@@ -1449,10 +1829,13 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             flt
         )
         if save_path:
-            content = self.main_win.honeypot_mgr.export_forensics_report(export_format=ext)
-            Path(save_path).write_text(content, encoding="utf-8")
-            self.main_win.fw_logger.log_event("forensics_exported", "info", f"Exported forensics: {save_path}")
-            QMessageBox.information(self, "Report Saved", f"Forensic telemetry saved successfully to:\n{save_path}")
+            try:
+                content = self.main_win.honeypot_mgr.export_forensics_report(export_format=ext)
+                Path(save_path).write_text(content, encoding="utf-8")
+                self.main_win.fw_logger.log_event("forensics_exported", "info", f"Exported forensics: {save_path}")
+                QMessageBox.information(self, "Report Saved", f"Forensic telemetry saved successfully to:\n{save_path}")
+            except Exception as exc:
+                QMessageBox.warning(self, "Export Failed", f"Could not write forensic report:\n{exc}")
 
     def _clear_trapnet_events(self):
         if not self.main_win.authorize_admin_change("clear TrapNet intrusion log"):
@@ -1465,6 +1848,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         )
         if confirm == QMessageBox.StandardButton.Yes:
             self.main_win.honeypot_mgr.clear_events()
+            self._invalidate_render("trap_events", "trap_decoys")
             self._refresh_trapnet()
 
     def _refresh_trapnet(self):
@@ -1491,157 +1875,238 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
 
         # 1. Update Intercepted Intruders Table
         events = mgr.get_recent_events(limit=60)
-        self.table_traps.setRowCount(len(events))
-        for row, e in enumerate(events):
-            t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e.get("timestamp", 0)))
-            src = f"{e.get('source_ip', '')}:{e.get('source_port', '')}"
-            decoy = f"Port {e.get('trap_port', '')} ({e.get('trap_service', '')})"
-            attack = e.get("attack_type", "Reconnaissance Scan")
-            creds = e.get("captured_credentials") or e.get("payload_preview", "")[:36]
-            status = "BANNED" if e.get("auto_blocked") else "LOGGED"
+        self._trap_events_cache = list(events)
+        ev_sig = tuple(
+            (e.get("id"), e.get("timestamp"), e.get("source_ip"), e.get("trap_port"), e.get("auto_blocked"))
+            for e in events
+        )
+        if self._should_render("trap_events", ev_sig):
+            def _pop_traps():
+                self.table_traps.setRowCount(len(events))
+                for row, e in enumerate(events):
+                    t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e.get("timestamp", 0)))
+                    src = f"{e.get('source_ip', '')}:{e.get('source_port', '')}"
+                    decoy = f"Port {e.get('trap_port', '')} ({e.get('trap_service', '')})"
+                    attack = e.get("attack_type", "Reconnaissance Scan")
+                    creds = e.get("captured_credentials") or e.get("payload_preview", "")[:36]
+                    status = "BANNED" if e.get("auto_blocked") else "LOGGED"
 
-            self.table_traps.setItem(row, 0, QTableWidgetItem(t_str))
-            self.table_traps.setItem(row, 1, QTableWidgetItem(src))
-            self.table_traps.setItem(row, 2, QTableWidgetItem(decoy))
+                    t_item = QTableWidgetItem(t_str)
+                    t_item.setData(Qt.ItemDataRole.UserRole, e.get("id"))
+                    self.table_traps.setItem(row, 0, t_item)
+                    self.table_traps.setItem(row, 1, QTableWidgetItem(src))
+                    self.table_traps.setItem(row, 2, QTableWidgetItem(decoy))
 
-            attack_item = QTableWidgetItem(attack)
-            if "Worm" in attack or "Breach" in attack or "Exploit" in attack:
-                attack_item.setForeground(QColor("#EF4444"))
-            self.table_traps.setItem(row, 3, attack_item)
+                    attack_item = QTableWidgetItem(attack)
+                    if "Worm" in attack or "Breach" in attack or "Exploit" in attack:
+                        attack_item.setForeground(QColor("#EF4444"))
+                    self.table_traps.setItem(row, 3, attack_item)
 
-            self.table_traps.setItem(row, 4, QTableWidgetItem(creds))
+                    self.table_traps.setItem(row, 4, QTableWidgetItem(creds))
 
-            st_item = QTableWidgetItem(status)
-            if status == "BANNED":
-                st_item.setForeground(QColor("#EF4444"))
-            else:
-                st_item.setForeground(QColor("#F59E0B"))
-            self.table_traps.setItem(row, 5, st_item)
+                    st_item = QTableWidgetItem(status)
+                    if status == "BANNED":
+                        st_item.setForeground(QColor("#EF4444"))
+                    else:
+                        st_item.setForeground(QColor("#F59E0B"))
+                    self.table_traps.setItem(row, 5, st_item)
+
+            self._with_preserved_scroll(self.table_traps, _pop_traps)
 
         # 2. Update Active Decoys Table
         traps_detail = mgr.get_active_traps_detail()
-        self.table_decoy_listeners.setRowCount(len(traps_detail))
-        for row, t in enumerate(traps_detail):
-            p = t["port"]
-            self.table_decoy_listeners.setItem(row, 0, QTableWidgetItem(f"{t.get('icon', '🍯')} Port {p}"))
-            self.table_decoy_listeners.setItem(row, 1, QTableWidgetItem(t["label"]))
-            self.table_decoy_listeners.setItem(row, 2, QTableWidgetItem(t["category"]))
-            self.table_decoy_listeners.setItem(row, 3, QTableWidgetItem(t["protocol"]))
+        decoy_sig = tuple(
+            (t["port"], t["label"], t["protocol"], t["is_active"], t["hits_count"])
+            for t in traps_detail
+        )
+        if self._should_render("trap_decoys", decoy_sig):
+            def _pop_decoys():
+                self.table_decoy_listeners.setRowCount(len(traps_detail))
+                for row, t in enumerate(traps_detail):
+                    p = t["port"]
+                    self.table_decoy_listeners.setItem(row, 0, QTableWidgetItem(f"{t.get('icon', '🍯')} Port {p}"))
+                    self.table_decoy_listeners.setItem(row, 1, QTableWidgetItem(t["label"]))
+                    self.table_decoy_listeners.setItem(row, 2, QTableWidgetItem(t["category"]))
+                    self.table_decoy_listeners.setItem(row, 3, QTableWidgetItem(t["protocol"]))
 
-            st_str = "🟢 Listening (Armed)" if t["is_active"] else "⚪ Offline"
-            st_item = QTableWidgetItem(st_str)
-            if t["is_active"]:
-                st_item.setForeground(QColor("#10B981"))
-            self.table_decoy_listeners.setItem(row, 4, st_item)
+                    st_str = "🟢 Listening (Armed)" if t["is_active"] else "⚪ Offline"
+                    st_item = QTableWidgetItem(st_str)
+                    if t["is_active"]:
+                        st_item.setForeground(QColor("#10B981"))
+                    self.table_decoy_listeners.setItem(row, 4, st_item)
 
-            self.table_decoy_listeners.setItem(row, 5, QTableWidgetItem(f"{t['hits_count']} Interceptions"))
-            self.table_decoy_listeners.setRowHeight(row, 36)
+                    self.table_decoy_listeners.setItem(row, 5, QTableWidgetItem(f"{t['hits_count']} Interceptions"))
+                    self.table_decoy_listeners.setRowHeight(row, 36)
 
-            act_w = QWidget()
-            act_lay = QHBoxLayout(act_w)
-            act_lay.setContentsMargins(4, 2, 4, 2)
-            act_lay.setSpacing(6)
+                    act_w = QWidget()
+                    act_lay = QHBoxLayout(act_w)
+                    act_lay.setContentsMargins(4, 2, 4, 2)
+                    act_lay.setSpacing(6)
 
-            if t["is_active"]:
-                btn_toggle = QPushButton("Stop")
-                btn_toggle.setProperty("class", "table-action")
-                btn_toggle.setToolTip(f"Stop listening on port {p} while keeping decoy configured")
-                btn_toggle.clicked.connect(lambda _, port=p: self._stop_decoy_listener(port))
-            else:
-                btn_toggle = QPushButton("Start")
-                btn_toggle.setProperty("class", "suggested-action table-action")
-                btn_toggle.setToolTip(f"Start listening on decoy port {p}")
-                btn_toggle.clicked.connect(lambda _, port=p: self._start_decoy_listener(port))
-            act_lay.addWidget(btn_toggle)
+                    if t["is_active"]:
+                        btn_toggle = QPushButton("Stop")
+                        btn_toggle.setProperty("class", "table-action")
+                        btn_toggle.setToolTip(f"Stop listening on port {p} while keeping decoy configured")
+                        btn_toggle.clicked.connect(lambda _, port=p: self._stop_decoy_listener(port))
+                    else:
+                        btn_toggle = QPushButton("Start")
+                        btn_toggle.setProperty("class", "suggested-action table-action")
+                        btn_toggle.setToolTip(f"Start listening on decoy port {p}")
+                        btn_toggle.clicked.connect(lambda _, port=p: self._start_decoy_listener(port))
+                    act_lay.addWidget(btn_toggle)
 
-            btn_disarm = QPushButton("Remove")
-            btn_disarm.setProperty("class", "table-action")
-            btn_disarm.setToolTip(f"Disarm and remove decoy port {p}")
-            btn_disarm.clicked.connect(lambda _, port=p: self._disarm_decoy_listener(port))
-            act_lay.addWidget(btn_disarm)
+                    btn_disarm = QPushButton("Remove")
+                    btn_disarm.setProperty("class", "table-action")
+                    btn_disarm.setToolTip(f"Disarm and remove decoy port {p}")
+                    btn_disarm.clicked.connect(lambda _, port=p: self._disarm_decoy_listener(port))
+                    act_lay.addWidget(btn_disarm)
 
-            self.table_decoy_listeners.setCellWidget(row, 6, act_w)
+                    self.table_decoy_listeners.setCellWidget(row, 6, act_w)
+
+            self._with_preserved_scroll(self.table_decoy_listeners, _pop_decoys)
 
         # 3. Update HoneyTokens Canaries Table
         canaries = mgr.honey_token_mgr.get_canaries() if hasattr(mgr, 'honey_token_mgr') else []
-        self.table_honeytokens.setRowCount(len(canaries))
-        for row, c in enumerate(canaries):
-            self.table_honeytokens.setItem(row, 0, QTableWidgetItem(c["token_name"]))
-            self.table_honeytokens.setItem(row, 1, QTableWidgetItem(c["lure_type"]))
-            self.table_honeytokens.setItem(row, 2, QTableWidgetItem(c["file_path"]))
-            dep_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(c.get("deployed_at", 0)))
-            self.table_honeytokens.setItem(row, 3, QTableWidgetItem(dep_str))
-            self.table_honeytokens.setRowHeight(row, 36)
+        canary_sig = tuple(
+            (c.get("token_id"), c.get("token_name"), c.get("status"), c.get("deployed_at"), c.get("tripped_at"))
+            for c in canaries
+        )
+        if self._should_render("trap_canaries", canary_sig):
+            def _pop_canaries():
+                self.table_honeytokens.setRowCount(len(canaries))
+                for row, c in enumerate(canaries):
+                    self.table_honeytokens.setItem(row, 0, QTableWidgetItem(c["token_name"]))
+                    self.table_honeytokens.setItem(row, 1, QTableWidgetItem(c["lure_type"]))
+                    self.table_honeytokens.setItem(row, 2, QTableWidgetItem(c["file_path"]))
+                    dep_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(c.get("deployed_at", 0)))
+                    self.table_honeytokens.setItem(row, 3, QTableWidgetItem(dep_str))
+                    self.table_honeytokens.setRowHeight(row, 36)
 
-            st = c.get("status", "ACTIVE")
-            st_str = "🟢 ARMED & GUARDING" if st == "ACTIVE" else ("🔴 TRIPPED!" if st == "TRIPPED" else "⚪ DISARMED")
-            st_item = QTableWidgetItem(st_str)
-            if "ARMED" in st_str:
-                st_item.setForeground(QColor("#10B981"))
-            elif "TRIPPED" in st_str:
-                st_item.setForeground(QColor("#EF4444"))
-            self.table_honeytokens.setItem(row, 4, st_item)
+                    st = c.get("status", "ACTIVE")
+                    st_str = "🟢 ARMED & GUARDING" if st == "ACTIVE" else ("🔴 TRIPPED!" if st == "TRIPPED" else "⚪ DISARMED")
+                    st_item = QTableWidgetItem(st_str)
+                    if "ARMED" in st_str:
+                        st_item.setForeground(QColor("#10B981"))
+                    elif "TRIPPED" in st_str:
+                        st_item.setForeground(QColor("#EF4444"))
+                    self.table_honeytokens.setItem(row, 4, st_item)
 
-            act_w = QWidget()
-            act_lay = QHBoxLayout(act_w)
-            act_lay.setContentsMargins(4, 2, 4, 2)
-            act_lay.setSpacing(6)
+                    act_w = QWidget()
+                    act_lay = QHBoxLayout(act_w)
+                    act_lay.setContentsMargins(4, 2, 4, 2)
+                    act_lay.setSpacing(6)
 
-            if st == "ACTIVE":
-                btn_test = QPushButton("Test Wire")
-                btn_test.setProperty("class", "suggested-action table-action")
-                btn_test.setToolTip(f"Simulate intruder access on {c['token_name']}")
-                btn_test.clicked.connect(lambda _, tok=c: self._simulate_canary_tripwire_test(tok))
-                act_lay.addWidget(btn_test)
-            elif st == "TRIPPED":
-                btn_rearm = QPushButton("Re-arm")
-                btn_rearm.setProperty("class", "suggested-action table-action")
-                btn_rearm.setToolTip(f"Restore canary file and re-arm tripwire")
-                btn_rearm.clicked.connect(lambda _, name=c["token_name"]: self._rearm_single_canary(name))
-                act_lay.addWidget(btn_rearm)
+                    if st == "ACTIVE":
+                        btn_test = QPushButton("Test Wire")
+                        btn_test.setProperty("class", "suggested-action table-action")
+                        btn_test.setToolTip(f"Simulate intruder access on {c['token_name']}")
+                        btn_test.clicked.connect(lambda _, tok=c: self._simulate_canary_tripwire_test(tok))
+                        act_lay.addWidget(btn_test)
+                    elif st == "TRIPPED":
+                        btn_rearm = QPushButton("Re-arm")
+                        btn_rearm.setProperty("class", "suggested-action table-action")
+                        btn_rearm.setToolTip(f"Restore canary file and re-arm tripwire")
+                        btn_rearm.clicked.connect(lambda _, name=c["token_name"]: self._rearm_single_canary(name))
+                        act_lay.addWidget(btn_rearm)
 
-            btn_remove = QPushButton("Remove")
-            btn_remove.setProperty("class", "table-action")
-            btn_remove.setToolTip(f"Disarm tripwire and permanently delete canary lure file")
-            btn_remove.clicked.connect(lambda _, tok_id=c["token_id"]: self._disarm_single_canary(tok_id))
-            act_lay.addWidget(btn_remove)
+                    btn_remove = QPushButton("Remove")
+                    btn_remove.setProperty("class", "table-action")
+                    btn_remove.setToolTip(f"Disarm tripwire and permanently delete canary lure file")
+                    btn_remove.clicked.connect(lambda _, tok_id=c["token_id"]: self._disarm_single_canary(tok_id))
+                    act_lay.addWidget(btn_remove)
 
-            self.table_honeytokens.setCellWidget(row, 5, act_w)
+                    self.table_honeytokens.setCellWidget(row, 5, act_w)
+
+            self._with_preserved_scroll(self.table_honeytokens, _pop_canaries)
+
+    def _clear_chainguard_history(self):
+        if not HAS_PYQT6 or not hasattr(self.main_win, 'chainguard_engine') or not self.main_win.chainguard_engine:
+            return
+        if not self.main_win.authorize_admin_change("clear ChainGuard historical lineage logs"):
+            return
+        if self.main_win.chainguard_engine.clear_events():
+            self._invalidate_render("chainguard_active", "chainguard_history")
+            self._refresh_chainguard()
+        else:
+            QMessageBox.warning(self, "Clear Failed", "Could not clear ChainGuard historical lineage events.")
 
     def _refresh_chainguard(self):
         if not HAS_PYQT6 or not hasattr(self.main_win, 'chainguard_engine') or not self.main_win.chainguard_engine:
             return
 
-        chains = self.main_win.chainguard_engine.get_suspicious_chains()
-        self.table_cg.setRowCount(len(chains))
-        for row, c in enumerate(chains):
-            pid_proc = f"{c.process_name} (PID {c.pid})"
-            lineage = " -> ".join(c.full_chain)
-            reason = " | ".join(c.suspicion_reasons)
-            endpoints = ", ".join(c.remote_endpoints)
+        cg = self.main_win.chainguard_engine
+        stats = cg.get_stats()
+        if hasattr(self, "lbl_cg_stats"):
+            status_word = "Active" if stats.get("is_running", True) else "Stopped"
+            self.lbl_cg_stats.setText(
+                f"Status: {status_word} • Scans: {stats.get('total_scans', 0):,} • "
+                f"Active Suspicious: {stats.get('active_suspicious_count', 0)} • "
+                f"Historical Events: {stats.get('total_historical_events', 0)} • "
+                f"Whitelisted: {stats.get('whitelisted_count', 0)}"
+            )
 
-            self.table_cg.setItem(row, 0, QTableWidgetItem(pid_proc))
-            self.table_cg.setItem(row, 1, QTableWidgetItem(lineage))
-            self.table_cg.setItem(row, 2, QTableWidgetItem(reason))
-            self.table_cg.setItem(row, 3, QTableWidgetItem(endpoints))
-            self.table_cg.setRowHeight(row, 36)
+        chains = cg.get_suspicious_chains()
+        cg_sig = tuple(
+            (c.pid, c.chain_hash, tuple(c.remote_endpoints), tuple(c.suspicion_reasons))
+            for c in chains
+        )
+        if self._should_render("chainguard_active", cg_sig):
+            def _pop_cg():
+                self.table_cg.setRowCount(len(chains))
+                for row, c in enumerate(chains):
+                    pid_proc = f"{c.process_name} (PID {c.pid})"
+                    lineage = " -> ".join(c.full_chain)
+                    reason = " | ".join(c.suspicion_reasons)
+                    endpoints = ", ".join(c.remote_endpoints)
 
-            act_w = QWidget()
-            act_lay = QHBoxLayout(act_w)
-            act_lay.setContentsMargins(2, 2, 2, 2)
-            act_lay.setSpacing(4)
+                    self.table_cg.setItem(row, 0, QTableWidgetItem(pid_proc))
+                    self.table_cg.setItem(row, 1, QTableWidgetItem(lineage))
+                    self.table_cg.setItem(row, 2, QTableWidgetItem(reason))
+                    self.table_cg.setItem(row, 3, QTableWidgetItem(endpoints))
+                    self.table_cg.setRowHeight(row, 36)
 
-            btn_kill = QPushButton("Kill Process")
-            btn_kill.setProperty("class", "destructive-action table-action")
-            btn_kill.clicked.connect(lambda _, p=c.pid: self._kill_pid(p))
+                    act_w = QWidget()
+                    act_lay = QHBoxLayout(act_w)
+                    act_lay.setContentsMargins(2, 2, 2, 2)
+                    act_lay.setSpacing(4)
 
-            btn_wl = QPushButton("Whitelist")
-            btn_wl.setProperty("class", "table-action")
-            btn_wl.clicked.connect(lambda _, h=c.chain_hash, n=c.process_name: self._whitelist_chain(h, n))
+                    btn_kill = QPushButton("Kill Process")
+                    btn_kill.setProperty("class", "destructive-action table-action")
+                    btn_kill.clicked.connect(lambda _, p=c.pid: self._kill_pid(p))
 
-            act_lay.addWidget(btn_kill)
-            act_lay.addWidget(btn_wl)
-            self.table_cg.setCellWidget(row, 4, act_w)
+                    btn_wl = QPushButton("Whitelist")
+                    btn_wl.setProperty("class", "table-action")
+                    btn_wl.clicked.connect(lambda _, h=c.chain_hash, n=c.process_name: self._whitelist_chain(h, n))
+
+                    act_lay.addWidget(btn_kill)
+                    act_lay.addWidget(btn_wl)
+                    self.table_cg.setCellWidget(row, 4, act_w)
+
+            self._with_preserved_scroll(self.table_cg, _pop_cg)
+
+        if hasattr(self, "table_cg_history"):
+            hist = cg.get_recent_events(limit=50)
+            hist_sig = tuple((e.get("id"), e.get("timestamp"), e.get("chain_hash")) for e in hist)
+            if self._should_render("chainguard_history", hist_sig):
+                def _pop_hist():
+                    self.table_cg_history.setRowCount(len(hist))
+                    for row, e in enumerate(hist):
+                        t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e.get("timestamp", 0)))
+                        pname = e.get("process_name", "")
+                        chash = e.get("chain_hash", "")
+                        self.table_cg_history.setItem(row, 0, QTableWidgetItem(t_str))
+                        self.table_cg_history.setItem(row, 1, QTableWidgetItem(f"{pname} (PID {e.get('pid', 0)})"))
+                        self.table_cg_history.setItem(row, 2, QTableWidgetItem(str(e.get("full_chain", ""))))
+                        self.table_cg_history.setItem(row, 3, QTableWidgetItem(str(e.get("reasons", ""))))
+                        self.table_cg_history.setRowHeight(row, 36)
+
+                        btn_wl_h = QPushButton("Whitelisted" if cg.is_whitelisted(chash) else "Whitelist")
+                        btn_wl_h.setProperty("class", "table-action")
+                        btn_wl_h.setEnabled(not cg.is_whitelisted(chash))
+                        btn_wl_h.clicked.connect(lambda _, h=chash, n=pname: self._whitelist_chain(h, n))
+                        self.table_cg_history.setCellWidget(row, 4, btn_wl_h)
+
+                self._with_preserved_scroll(self.table_cg_history, _pop_hist)
 
     def _whitelist_chain(self, chain_hash: str, process_name: str):
         if not self.main_win.authorize_admin_change(f"whitelist process chain '{process_name}'"):
@@ -1650,7 +2115,10 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             if self.main_win.chainguard_engine.whitelist_chain(chain_hash, f"User-authorized: {process_name}"):
                 self.main_win.fw_logger.log_event("chain_whitelisted", "info", f"Whitelisted lineage: {process_name} ({chain_hash[:8]})")
                 QMessageBox.information(self, "Lineage Whitelisted", f"Process chain for '{process_name}' has been permanently whitelisted.")
+                self._invalidate_render("chainguard_active", "chainguard_history")
                 self._refresh_chainguard()
+            else:
+                QMessageBox.warning(self, "Whitelist Failed", f"Could not whitelist lineage for '{process_name}'.")
 
     def _kill_pid(self, pid: int):
         if not self.main_win.authorize_admin_change(f"terminate process PID {pid}"):
@@ -1659,8 +2127,16 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             import psutil
             p = psutil.Process(pid)
             p.terminate()
+            try:
+                p.wait(timeout=1.5)
+            except psutil.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=1.0)
+            if hasattr(self.monitor, "refresh_now"):
+                self.monitor.refresh_now()
             self.main_win.fw_logger.log_event("process_killed", "warning", f"Terminated process PID {pid} via Crazy Alchemy Monitor")
             QMessageBox.information(self, "Process Terminated", f"Successfully terminated PID {pid}.")
+            self._invalidate_render("sockets", "chainguard_active")
             self._refresh_sockets()
             self._refresh_chainguard()
         except Exception as e:
@@ -1673,7 +2149,10 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             if self.main_win.appprint_engine.reset_fingerprint(app_name):
                 self.main_win.fw_logger.log_event("appprint_reset", "info", f"Reset behavioral baseline for: {app_name}")
                 QMessageBox.information(self, "Baseline Reset", f"Network DNA baseline for '{app_name}' has been cleared.")
+                self._invalidate_render("appprint_dna", "appprint_anomalies")
                 self._refresh_appprint()
+            else:
+                QMessageBox.warning(self, "Reset Failed", f"Could not reset DNA baseline for '{app_name}'.")
 
     def _clear_anomalies(self):
         if not self.main_win.authorize_admin_change("clear AppPrint anomaly alerts"):
@@ -1682,34 +2161,96 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             if self.main_win.appprint_engine.clear_anomalies():
                 self.main_win.fw_logger.log_event("appprint_cleared", "info", "Cleared all AppPrint network anomalies")
                 QMessageBox.information(self, "Anomalies Cleared", "All AppPrint deviation alerts have been cleared.")
+                self._invalidate_render("appprint_dna", "appprint_anomalies")
                 self._refresh_appprint()
+            else:
+                QMessageBox.warning(self, "Clear Failed", "Could not clear AppPrint anomaly alerts.")
 
     def _refresh_appprint(self):
         if not HAS_PYQT6 or not hasattr(self.main_win, 'appprint_engine') or not self.main_win.appprint_engine:
             return
 
-        fps = self.main_win.appprint_engine.get_fingerprints()
-        self.table_ap.setRowCount(len(fps))
-        for row, fp in enumerate(fps):
-            app = fp.get("app_name", "")
-            conf = f"{int(fp.get('confidence_score', 0) * 100)}%"
-            ports = ", ".join(str(p) for p in fp.get("typical_remote_ports", [])[:6])
-            subnets = ", ".join(fp.get("typical_subnets", [])[:4])
-            avg_c = str(fp.get("avg_conns", 1))
-            status = "Learned (Active)" if fp.get("confidence_score", 0) >= 0.5 else "Training"
+        ap = self.main_win.appprint_engine
+        stats = ap.get_stats()
+        if hasattr(self, "lbl_ap_stats"):
+            self.lbl_ap_stats.setText(
+                f"Apps Profiled: {stats.get('total_apps_profiled', 0)} • "
+                f"Learned: {stats.get('trained_apps_count', 0)} • "
+                f"Training: {stats.get('training_in_progress', 0)} • "
+                f"Anomalies: {stats.get('total_anomalies_detected', 0)} "
+                f"(24h Critical: {stats.get('critical_anomalies_24h', 0)})"
+            )
 
-            self.table_ap.setItem(row, 0, QTableWidgetItem(app))
-            self.table_ap.setItem(row, 1, QTableWidgetItem(conf))
-            self.table_ap.setItem(row, 2, QTableWidgetItem(ports))
-            self.table_ap.setItem(row, 3, QTableWidgetItem(subnets))
-            self.table_ap.setItem(row, 4, QTableWidgetItem(avg_c))
-            self.table_ap.setItem(row, 5, QTableWidgetItem(status))
-            self.table_ap.setRowHeight(row, 36)
+        fps = ap.get_fingerprints()
+        dna_sig = tuple(
+            (
+                fp.get("app_name"),
+                round(float(fp.get("confidence_score", 0)), 3),
+                tuple(fp.get("typical_remote_ports", [])[:6]),
+                tuple(fp.get("typical_subnets", [])[:4]),
+                fp.get("avg_conns"),
+            )
+            for fp in fps
+        )
+        if self._should_render("appprint_dna", dna_sig):
+            def _pop_dna():
+                self.table_ap.setRowCount(len(fps))
+                for row, fp in enumerate(fps):
+                    app = fp.get("app_name", "")
+                    conf = f"{int(fp.get('confidence_score', 0) * 100)}%"
+                    ports = ", ".join(str(p) for p in fp.get("typical_remote_ports", [])[:6])
+                    subnets = ", ".join(fp.get("typical_subnets", [])[:4])
+                    avg_c = str(fp.get("avg_conns", 1))
+                    status = "Learned (Active)" if fp.get("confidence_score", 0) >= 0.5 else "Training"
 
-            btn_reset = QPushButton("Reset DNA")
-            btn_reset.setProperty("class", "table-action")
-            btn_reset.clicked.connect(lambda _, a=app: self._reset_appprint_baseline(a))
-            self.table_ap.setCellWidget(row, 6, btn_reset)
+                    self.table_ap.setItem(row, 0, QTableWidgetItem(app))
+                    self.table_ap.setItem(row, 1, QTableWidgetItem(conf))
+                    self.table_ap.setItem(row, 2, QTableWidgetItem(ports))
+                    self.table_ap.setItem(row, 3, QTableWidgetItem(subnets))
+                    self.table_ap.setItem(row, 4, QTableWidgetItem(avg_c))
+                    self.table_ap.setItem(row, 5, QTableWidgetItem(status))
+                    self.table_ap.setRowHeight(row, 36)
+
+                    btn_reset = QPushButton("Reset DNA")
+                    btn_reset.setProperty("class", "table-action")
+                    btn_reset.clicked.connect(lambda _, a=app: self._reset_appprint_baseline(a))
+                    self.table_ap.setCellWidget(row, 6, btn_reset)
+
+            self._with_preserved_scroll(self.table_ap, _pop_dna)
+
+        if hasattr(self, "table_ap_anomalies"):
+            anoms = ap.get_anomalies(limit=50)
+            anom_sig = tuple(
+                (a.get("id"), a.get("detected_at"), a.get("app_name"), a.get("anomaly_type"), a.get("severity"))
+                for a in anoms
+            )
+            if self._should_render("appprint_anomalies", anom_sig):
+                def _pop_anoms():
+                    self.table_ap_anomalies.setRowCount(len(anoms))
+                    for row, a in enumerate(anoms):
+                        det_ts = a.get("detected_at", 0) or 0
+                        t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(det_ts)) if det_ts else ""
+                        app_name = a.get("app_name", "")
+                        sev = str(a.get("severity", "warning"))
+                        self.table_ap_anomalies.setItem(row, 0, QTableWidgetItem(t_str))
+                        self.table_ap_anomalies.setItem(row, 1, QTableWidgetItem(app_name))
+                        self.table_ap_anomalies.setItem(row, 2, QTableWidgetItem(str(a.get("anomaly_type", ""))))
+
+                        sev_item = QTableWidgetItem(sev.upper())
+                        if sev.lower() == "critical":
+                            sev_item.setForeground(QColor("#EF4444"))
+                        else:
+                            sev_item.setForeground(QColor("#F59E0B"))
+                        self.table_ap_anomalies.setItem(row, 3, sev_item)
+                        self.table_ap_anomalies.setItem(row, 4, QTableWidgetItem(str(a.get("details", ""))))
+                        self.table_ap_anomalies.setRowHeight(row, 36)
+
+                        btn_relearn = QPushButton("Reset DNA")
+                        btn_relearn.setProperty("class", "table-action")
+                        btn_relearn.clicked.connect(lambda _, app=app_name: self._reset_appprint_baseline(app))
+                        self.table_ap_anomalies.setCellWidget(row, 5, btn_relearn)
+
+                self._with_preserved_scroll(self.table_ap_anomalies, _pop_anoms)
 
     def _add_darkweb_email(self):
         if not self.main_win.authorize_admin_change("add a monitored DarkWeb email"):
@@ -1752,6 +2293,9 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         )
         if reply == QMessageBox.StandardButton.Yes:
             success, msg = self.main_win.darkweb_monitor.remove_email(email)
+            if self._dw_filter_email and self._dw_filter_email.lower() == email.lower():
+                self._dw_filter_email = None
+            self._invalidate_render("darkweb_emails", "darkweb_breaches")
             self._refresh_darkweb()
             if success:
                 QMessageBox.information(self, "Account Removed", msg)
@@ -1761,6 +2305,12 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
     def _check_single_email_live(self, email: str):
         if not hasattr(self.main_win, 'darkweb_monitor') or not self.main_win.darkweb_monitor:
             return
+        if self._dw_single_checking or self.main_win.darkweb_monitor.is_syncing():
+            QMessageBox.information(self, "Sync In Progress", "A DarkWeb feed lookup is already running. Please wait a moment.")
+            return
+        self._dw_single_checking = True
+        if hasattr(self, "btn_dw_sync"):
+            self.btn_dw_sync.setEnabled(False)
         self.lbl_dw_stats.setText(f"Querying live feeds for {email}...")
 
         def run_single():
@@ -1776,11 +2326,32 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         t.start()
 
     def _on_single_check_error(self, email: str, err: str):
+        self._dw_single_checking = False
+        if hasattr(self, "btn_dw_sync"):
+            self.btn_dw_sync.setEnabled(True)
+        self._invalidate_render("darkweb_emails", "darkweb_breaches")
         self._refresh_darkweb(filter_email=email)
         QMessageBox.warning(self, "Live Query Error", f"Failed live check for {email}: {err}")
 
     def _on_single_check_finished(self, email: str, breaches: List[Dict[str, Any]]):
+        self._dw_single_checking = False
+        if hasattr(self, "btn_dw_sync"):
+            self.btn_dw_sync.setEnabled(True)
+        monitor = self.main_win.darkweb_monitor
+        last_status = monitor.get_last_check_status() if hasattr(monitor, "get_last_check_status") else {}
+        self._invalidate_render("darkweb_emails", "darkweb_breaches")
         self._refresh_darkweb(filter_email=email)
+
+        if last_status.get("email") == email.strip().lower() and last_status.get("ok") is False:
+            err = last_status.get("error") or "Remote threat feed unreachable"
+            QMessageBox.warning(
+                self,
+                "Live Feed Unavailable",
+                f"Live threat intelligence lookup failed for '{email}' ({err}).\n\n"
+                "Prior cached breach records were preserved without modification."
+            )
+            return
+
         if breaches:
             b_names = ", ".join(b["breach_name"] for b in breaches[:4])
             if len(breaches) > 4:
@@ -1802,16 +2373,22 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
     def _sync_darkweb_live(self):
         if not hasattr(self.main_win, 'darkweb_monitor') or not self.main_win.darkweb_monitor:
             return
+        if self._dw_single_checking or self.main_win.darkweb_monitor.is_syncing():
+            QMessageBox.information(self, "Sync In Progress", "A DarkWeb feed sync is already running.")
+            return
         emails = self.main_win.darkweb_monitor.get_monitored_emails()
         if not emails:
             QMessageBox.information(self, "No Monitored Accounts", "Please add at least one email address before syncing feeds.")
             return
 
+        if hasattr(self, "btn_dw_sync"):
+            self.btn_dw_sync.setEnabled(False)
         self.lbl_dw_stats.setText("Syncing live breach feeds from updated threat intelligence sources...")
 
         def run_sync():
             try:
                 res = self.main_win.darkweb_monitor.check_all_monitored_live()
+                self._dw_last_sync_summary = res
                 checked = res.get("emails_checked", 0)
                 breaches = res.get("total_breaches", 0)
                 if HAS_PYQT6 and self.dw_sync_finished:
@@ -1824,23 +2401,49 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         t.start()
 
     def _on_sync_error(self, err: str):
+        if hasattr(self, "btn_dw_sync"):
+            self.btn_dw_sync.setEnabled(True)
+        self._invalidate_render("darkweb_emails", "darkweb_breaches")
         self._refresh_darkweb()
         QMessageBox.warning(self, "Sync Error", f"Failed to sync feeds: {err}")
 
     def _on_sync_finished(self, checked: int, breaches: int):
+        if hasattr(self, "btn_dw_sync"):
+            self.btn_dw_sync.setEnabled(True)
+        self._invalidate_render("darkweb_emails", "darkweb_breaches")
         self._refresh_darkweb()
-        QMessageBox.information(
-            self,
-            "DarkWeb Intelligence Sync Complete",
-            f"Successfully queried live dark web threat feeds across {checked} monitored accounts.\n\n"
-            f"Total breach exposure records identified: {breaches}."
-        )
+        failed = 0
+        summary = getattr(self, "_dw_last_sync_summary", None)
+        if isinstance(summary, dict):
+            failed = int(summary.get("failed_lookups", 0))
+        if failed > 0:
+            QMessageBox.warning(
+                self,
+                "DarkWeb Intelligence Sync Finished (With Lookup Warnings)",
+                f"Checked {checked} monitored account(s).\n"
+                f"Total breach exposure records identified: {breaches}.\n"
+                f"⚠️ {failed} account(s) failed live remote lookup (cached data preserved)."
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "DarkWeb Intelligence Sync Complete",
+                f"Successfully queried live dark web threat feeds across {checked} monitored accounts.\n\n"
+                f"Total breach exposure records identified: {breaches}."
+            )
 
-    def _refresh_darkweb(self, filter_email: Optional[str] = None):
+    def _refresh_darkweb(self, filter_email: Any = _UNSET):
         if not HAS_PYQT6 or not hasattr(self.main_win, 'darkweb_monitor') or not self.main_win.darkweb_monitor:
             return
 
+        if filter_email is not _UNSET:
+            self._dw_filter_email = filter_email
+
         monitor = self.main_win.darkweb_monitor
+        syncing_now = bool(self._dw_single_checking or (hasattr(monitor, "is_syncing") and monitor.is_syncing()))
+        if hasattr(self, "btn_dw_sync"):
+            self.btn_dw_sync.setEnabled(not syncing_now)
+
         stats = monitor.get_stats()
         monitored_count = stats.get("total_monitored", 0)
         max_allowed = stats.get("max_allowed", 999)
@@ -1848,94 +2451,129 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         total_breaches = stats.get("total_breaches_found", 0)
         last_sync = stats.get("last_sync", "Never")
 
-        status_text = (
-            f"Monitored: {monitored_count} / {max_allowed} (Max) • "
-            f"Compromised Accounts: {compromised} • "
-            f"Total Leaked Records: {total_breaches} • "
-            f"Last Feed Sync: {last_sync}"
-        )
-        self.lbl_dw_stats.setText(status_text)
-        if compromised > 0:
-            self.lbl_dw_stats.setStyleSheet("color: #F85149; font-size: 11px; font-weight: bold;")
-        else:
-            self.lbl_dw_stats.setStyleSheet("color: #388bfd; font-size: 11px; font-weight: bold;")
+        if not syncing_now:
+            status_text = (
+                f"Monitored: {monitored_count} / {max_allowed} (Max) • "
+                f"Compromised Accounts: {compromised} • "
+                f"Total Leaked Records: {total_breaches} • "
+                f"Last Feed Sync: {last_sync}"
+            )
+            self.lbl_dw_stats.setText(status_text)
+            if compromised > 0:
+                self.lbl_dw_stats.setStyleSheet("color: #F85149; font-size: 11px; font-weight: bold;")
+            else:
+                self.lbl_dw_stats.setStyleSheet("color: #388bfd; font-size: 11px; font-weight: bold;")
 
         # Populate Monitored Accounts table
         emails = monitor.get_monitored_emails()
-        self.table_dw_emails.setRowCount(len(emails))
-        for row, item in enumerate(emails):
-            em = item["email"]
-            is_comp = item["is_compromised"]
-            b_cnt = item["breach_count"]
-            last_chk = item["last_checked"]
+        known_emails_lower = {e["email"].lower() for e in emails}
+        if self._dw_filter_email and self._dw_filter_email.lower() not in known_emails_lower:
+            self._dw_filter_email = None
+        active_filter = self._dw_filter_email
 
-            self.table_dw_emails.setItem(row, 0, QTableWidgetItem(em))
+        em_sig = tuple((e["email"], e["is_compromised"], e["breach_count"], e["last_checked"]) for e in emails)
+        if self._should_render("darkweb_emails", em_sig):
+            def _pop_emails():
+                self.table_dw_emails.setRowCount(len(emails))
+                for row, item in enumerate(emails):
+                    em = item["email"]
+                    is_comp = item["is_compromised"]
+                    b_cnt = item["breach_count"]
+                    last_chk = item["last_checked"]
 
-            status_str = f"⚠️ COMPROMISED ({b_cnt})" if is_comp else "✓ SECURE (Clean)"
-            status_item = QTableWidgetItem(status_str)
-            if is_comp:
-                status_item.setForeground(Qt.GlobalColor.red)
-            else:
-                status_item.setForeground(Qt.GlobalColor.green)
-            self.table_dw_emails.setItem(row, 1, status_item)
+                    self.table_dw_emails.setItem(row, 0, QTableWidgetItem(em))
 
-            self.table_dw_emails.setItem(row, 2, QTableWidgetItem(f"{b_cnt} incident(s)"))
-            self.table_dw_emails.setItem(row, 3, QTableWidgetItem(last_chk))
-            self.table_dw_emails.setRowHeight(row, 36)
+                    status_str = f"⚠️ COMPROMISED ({b_cnt})" if is_comp else "✓ SECURE (Clean)"
+                    status_item = QTableWidgetItem(status_str)
+                    if is_comp:
+                        status_item.setForeground(Qt.GlobalColor.red)
+                    else:
+                        status_item.setForeground(Qt.GlobalColor.green)
+                    self.table_dw_emails.setItem(row, 1, status_item)
 
-            act_cell = QWidget()
-            act_lay = QHBoxLayout(act_cell)
-            act_lay.setContentsMargins(2, 2, 2, 2)
-            act_lay.setSpacing(4)
+                    self.table_dw_emails.setItem(row, 2, QTableWidgetItem(f"{b_cnt} incident(s)"))
+                    self.table_dw_emails.setItem(row, 3, QTableWidgetItem(last_chk))
+                    self.table_dw_emails.setRowHeight(row, 36)
 
-            btn_view = QPushButton("View Leaks")
-            btn_view.setProperty("class", "table-action")
-            btn_view.setToolTip("Filter breach table to show exposures for this account")
-            btn_view.clicked.connect(lambda _, target=em: self._refresh_darkweb(filter_email=target))
-            act_lay.addWidget(btn_view)
+                    act_cell = QWidget()
+                    act_lay = QHBoxLayout(act_cell)
+                    act_lay.setContentsMargins(2, 2, 2, 2)
+                    act_lay.setSpacing(4)
 
-            btn_chk = QPushButton("Check Now")
-            btn_chk.setProperty("class", "table-action")
-            btn_chk.clicked.connect(lambda _, target=em: self._check_single_email_live(target))
-            act_lay.addWidget(btn_chk)
+                    btn_view = QPushButton("View Leaks")
+                    btn_view.setProperty("class", "table-action")
+                    btn_view.setToolTip("Filter breach table to show exposures for this account")
+                    btn_view.clicked.connect(lambda _, target=em: self._refresh_darkweb(filter_email=target))
+                    act_lay.addWidget(btn_view)
 
-            btn_del = QPushButton("Remove")
-            btn_del.setProperty("class", "destructive-action table-action")
-            btn_del.clicked.connect(lambda _, target=em: self._remove_darkweb_email(target))
-            act_lay.addWidget(btn_del)
+                    btn_chk = QPushButton("Check Now")
+                    btn_chk.setProperty("class", "table-action")
+                    btn_chk.clicked.connect(lambda _, target=em: self._check_single_email_live(target))
+                    act_lay.addWidget(btn_chk)
 
-            self.table_dw_emails.setCellWidget(row, 4, act_cell)
+                    btn_del = QPushButton("Remove")
+                    btn_del.setProperty("class", "destructive-action table-action")
+                    btn_del.clicked.connect(lambda _, target=em: self._remove_darkweb_email(target))
+                    act_lay.addWidget(btn_del)
+
+                    self.table_dw_emails.setCellWidget(row, 4, act_cell)
+
+            self._with_preserved_scroll(self.table_dw_emails, _pop_emails)
 
         # Populate Breach Records table
-        if filter_email:
-            breaches = monitor.get_breaches_for_email(filter_email)
-            self.lbl_leak_title.setText(f"Discovered Breach Records for '{filter_email}' ({len(breaches)} found):")
+        if active_filter:
+            breaches = monitor.get_breaches_for_email(active_filter)
+            self.lbl_leak_title.setText(f"Discovered Breach Records for '{active_filter}' ({len(breaches)} found):")
         else:
             breaches = monitor.get_all_breaches()
             self.lbl_leak_title.setText(f"Discovered Breach Records & Leaked Data Classes ({len(breaches)} total):")
 
-        self.table_dw_breaches.setRowCount(len(breaches))
-        for row, b in enumerate(breaches):
-            self.table_dw_breaches.setItem(row, 0, QTableWidgetItem(b.get("email", "")))
-            self.table_dw_breaches.setItem(row, 1, QTableWidgetItem(b.get("breach_name", "")))
-            self.table_dw_breaches.setItem(row, 2, QTableWidgetItem(b.get("domain", "")))
-            self.table_dw_breaches.setItem(row, 3, QTableWidgetItem(b.get("breach_date", "")))
-            self.table_dw_breaches.setItem(row, 4, QTableWidgetItem(b.get("leaked_data", "")))
-            self.table_dw_breaches.setItem(row, 5, QTableWidgetItem(b.get("detected_at", "")[:19]))
+        br_sig = (
+            active_filter,
+            tuple((b.get("email"), b.get("breach_name"), b.get("detected_at")) for b in breaches),
+        )
+        if self._should_render("darkweb_breaches", br_sig):
+            def _pop_breaches():
+                self.table_dw_breaches.setRowCount(len(breaches))
+                for row, b in enumerate(breaches):
+                    self.table_dw_breaches.setItem(row, 0, QTableWidgetItem(b.get("email", "")))
+                    self.table_dw_breaches.setItem(row, 1, QTableWidgetItem(b.get("breach_name", "")))
+                    self.table_dw_breaches.setItem(row, 2, QTableWidgetItem(b.get("domain", "")))
+                    self.table_dw_breaches.setItem(row, 3, QTableWidgetItem(b.get("breach_date", "")))
+                    self.table_dw_breaches.setItem(row, 4, QTableWidgetItem(b.get("leaked_data", "")))
+                    self.table_dw_breaches.setItem(row, 5, QTableWidgetItem(b.get("detected_at", "")[:19]))
+
+            self._with_preserved_scroll(self.table_dw_breaches, _pop_breaches)
 
     def _apply_exploit_profile(self, profile_name: str):
         if not self.main_win.authorize_admin_change(f"apply Exploit Protection profile '{profile_name}'"):
             return
         if not hasattr(self.main_win, 'exploit_shield') or not self.main_win.exploit_shield:
             return
-        self.main_win.exploit_shield.apply_hardening_profile(profile_name)
-        self.main_win.profiles.update_settings({"anti_exploit_profile": profile_name})
+        shield = self.main_win.exploit_shield
+        ok = shield.apply_hardening_profile(profile_name)
+        details = shield.get_last_profile_result() if hasattr(shield, "get_last_profile_result") else {}
+        self._invalidate_render("exploit_events", "exploit_asr", "exploit_sys")
         self._refresh_exploit_shield()
-        QMessageBox.information(
-            self, "Exploit Protection Profile Applied",
-            f"Successfully applied the '{profile_name}' exploit mitigation profile to Windows.\n\n"
-            f"All system mitigations and Attack Surface Reduction rules have been updated."
-        )
+        if ok:
+            self.main_win.profiles.update_settings({"anti_exploit_profile": profile_name})
+            QMessageBox.information(
+                self, "Exploit Protection Profile Applied",
+                f"Successfully applied the '{profile_name}' exploit mitigation profile to Windows.\n\n"
+                f"All system mitigations and Attack Surface Reduction rules have been verified."
+            )
+        else:
+            sys_status = "OK" if details.get("sys_ok", True) else "Failed"
+            asr_status = "OK" if details.get("asr_ok", True) else "Failed"
+            core_status = "OK" if details.get("core_ok", True) else "Failed"
+            QMessageBox.warning(
+                self, "Profile Enforcement Incomplete",
+                f"Could not fully enforce Exploit Protection profile '{profile_name}' on Windows:\n\n"
+                f"  • System Process Mitigations: {sys_status}\n"
+                f"  • Defender ASR Rules: {asr_status}\n"
+                f"  • Core Isolation / Registry: {core_status}\n\n"
+                "Verify Administrator privileges and Windows Defender Tamper Protection settings."
+            )
 
     def _toggle_asr_rule(self, guid: str, current_state: str):
         if not self.main_win.authorize_admin_change(f"toggle ASR rule {guid}"):
@@ -1944,8 +2582,36 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             return
         cycle = {"Block": "Audit", "Audit": "Disabled", "Disabled": "Block"}
         next_state = cycle.get(current_state, "Block")
-        self.main_win.exploit_shield.set_asr_rule_state(guid, next_state)
+        ok = self.main_win.exploit_shield.set_asr_rule_state(guid, next_state)
+        self._invalidate_render("exploit_asr")
         self._refresh_exploit_shield()
+        if not ok:
+            QMessageBox.warning(
+                self, "ASR Rule Update Rejected",
+                f"Windows Defender rejected changing ASR rule {guid} to '{next_state}'.\n\n"
+                "Administrator rights or Tamper Protection adjustment may be required."
+            )
+
+    def _toggle_system_feature(self, m_type: str, key: str, current_val: bool):
+        action = "disable" if current_val else "enable"
+        if not self.main_win.authorize_admin_change(f"{action} Windows hardening control '{key}'"):
+            return
+        shield = getattr(self.main_win, 'exploit_shield', None)
+        if not shield:
+            return
+        new_val = not bool(current_val)
+        if m_type == "System Mitigation":
+            ok = shield.set_system_mitigation(key, new_val)
+        else:
+            ok = shield.set_core_isolation_feature(key, new_val)
+        self._invalidate_render("exploit_sys")
+        self._refresh_exploit_shield()
+        if not ok:
+            QMessageBox.warning(
+                self, "OS Mitigation Change Failed",
+                f"Windows rejected changing '{key}' to {'Enabled' if new_val else 'Disabled'}.\n\n"
+                "Ensure Crazy Alchemy has elevated Administrator privileges."
+            )
 
     def _kill_exploit_proc(self, pid: int, name: str):
         if not self.main_win.authorize_admin_change(f"terminate exploited process '{name}' (PID {pid})"):
@@ -1963,6 +2629,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                 QMessageBox.information(self, "Process Terminated", f"Process {name} (PID: {pid}) terminated successfully.")
             else:
                 QMessageBox.warning(self, "Termination Failed", f"Could not terminate PID {pid}.")
+            self._invalidate_render("exploit_events", "sockets")
             self._refresh_exploit_shield()
 
     def _refresh_exploit_shield(self):
@@ -1993,91 +2660,116 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
 
         # 1. Populate Intercepted Exploit Events
         events = stats.get("recent_events", [])
-        self.table_ex_events.setRowCount(len(events))
-        for row, ev in enumerate(events):
-            t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ev.get("timestamp", time.time())))
-            self.table_ex_events.setItem(row, 0, QTableWidgetItem(t_str))
-            self.table_ex_events.setItem(row, 1, QTableWidgetItem(f"{ev.get('process_name', '')} (PID: {ev.get('pid', '')})"))
-            self.table_ex_events.setItem(row, 2, QTableWidgetItem(ev.get("exploit_type", "")))
+        ev_sig = tuple((ev.get("timestamp"), ev.get("pid"), ev.get("exploit_type")) for ev in events)
+        if self._should_render("exploit_events", ev_sig):
+            def _pop_events():
+                self.table_ex_events.setRowCount(len(events))
+                for row, ev in enumerate(events):
+                    t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ev.get("timestamp", time.time())))
+                    self.table_ex_events.setItem(row, 0, QTableWidgetItem(t_str))
+                    self.table_ex_events.setItem(row, 1, QTableWidgetItem(f"{ev.get('process_name', '')} (PID: {ev.get('pid', '')})"))
+                    self.table_ex_events.setItem(row, 2, QTableWidgetItem(ev.get("exploit_type", "")))
 
-            sev = ev.get("severity", "high")
-            sev_item = QTableWidgetItem(sev.upper())
-            if sev == "critical":
-                sev_item.setForeground(Qt.GlobalColor.red)
-            else:
-                sev_item.setForeground(Qt.GlobalColor.yellow)
-            self.table_ex_events.setItem(row, 3, sev_item)
-            self.table_ex_events.setItem(row, 4, QTableWidgetItem(ev.get("details", "")))
-            self.table_ex_events.setRowHeight(row, 36)
+                    sev = ev.get("severity", "high")
+                    sev_item = QTableWidgetItem(sev.upper())
+                    if sev == "critical":
+                        sev_item.setForeground(Qt.GlobalColor.red)
+                    else:
+                        sev_item.setForeground(Qt.GlobalColor.yellow)
+                    self.table_ex_events.setItem(row, 3, sev_item)
+                    self.table_ex_events.setItem(row, 4, QTableWidgetItem(ev.get("details", "")))
+                    self.table_ex_events.setRowHeight(row, 36)
 
-            act_cell = QWidget()
-            act_lay = QHBoxLayout(act_cell)
-            act_lay.setContentsMargins(2, 2, 2, 2)
-            btn_kill = QPushButton("Kill Process")
-            btn_kill.setProperty("class", "destructive-action table-action")
-            pid = ev.get("pid", 0)
-            pname = ev.get("process_name", "")
-            btn_kill.clicked.connect(lambda _, p=pid, n=pname: self._kill_exploit_proc(p, n))
-            act_lay.addWidget(btn_kill)
-            self.table_ex_events.setCellWidget(row, 5, act_cell)
+                    act_cell = QWidget()
+                    act_lay = QHBoxLayout(act_cell)
+                    act_lay.setContentsMargins(2, 2, 2, 2)
+                    btn_kill = QPushButton("Kill Process")
+                    btn_kill.setProperty("class", "destructive-action table-action")
+                    pid = ev.get("pid", 0)
+                    pname = ev.get("process_name", "")
+                    btn_kill.clicked.connect(lambda _, p=pid, n=pname: self._kill_exploit_proc(p, n))
+                    act_lay.addWidget(btn_kill)
+                    self.table_ex_events.setCellWidget(row, 5, act_cell)
+
+            self._with_preserved_scroll(self.table_ex_events, _pop_events)
 
         # 2. Populate ASR Rules Table
         rules = shield.get_asr_rules()
-        self.table_asr.setRowCount(len(rules))
-        for row, r in enumerate(rules):
-            self.table_asr.setItem(row, 0, QTableWidgetItem(r.get("name", "")))
-            self.table_asr.setItem(row, 1, QTableWidgetItem(r.get("category", "")))
-            self.table_asr.setItem(row, 2, QTableWidgetItem(r.get("guid", "")))
+        asr_sig = tuple((r.get("guid"), r.get("state")) for r in rules)
+        if self._should_render("exploit_asr", asr_sig):
+            def _pop_asr():
+                self.table_asr.setRowCount(len(rules))
+                for row, r in enumerate(rules):
+                    self.table_asr.setItem(row, 0, QTableWidgetItem(r.get("name", "")))
+                    self.table_asr.setItem(row, 1, QTableWidgetItem(r.get("category", "")))
+                    self.table_asr.setItem(row, 2, QTableWidgetItem(r.get("guid", "")))
 
-            state = r.get("state", "Block")
-            state_item = QTableWidgetItem(f"🛡️ {state}" if state == "Block" else (f"📋 {state}" if state == "Audit" else f"⚪ {state}"))
-            if state == "Block":
-                state_item.setForeground(Qt.GlobalColor.green)
-            elif state == "Audit":
-                state_item.setForeground(Qt.GlobalColor.yellow)
-            else:
-                state_item.setForeground(Qt.GlobalColor.gray)
-            self.table_asr.setItem(row, 3, state_item)
-            self.table_asr.setRowHeight(row, 36)
+                    state = r.get("state", "Block")
+                    state_item = QTableWidgetItem(f"🛡️ {state}" if state == "Block" else (f"📋 {state}" if state == "Audit" else f"⚪ {state}"))
+                    if state == "Block":
+                        state_item.setForeground(Qt.GlobalColor.green)
+                    elif state == "Audit":
+                        state_item.setForeground(Qt.GlobalColor.yellow)
+                    else:
+                        state_item.setForeground(Qt.GlobalColor.gray)
+                    self.table_asr.setItem(row, 3, state_item)
+                    self.table_asr.setRowHeight(row, 36)
 
-            act_cell = QWidget()
-            act_lay = QHBoxLayout(act_cell)
-            act_lay.setContentsMargins(2, 2, 2, 2)
-            btn_tog = QPushButton(f"Set: {'Audit' if state == 'Block' else ('Disabled' if state == 'Audit' else 'Block')}")
-            btn_tog.setProperty("class", "table-action")
-            guid = r.get("guid", "")
-            btn_tog.clicked.connect(lambda _, g=guid, s=state: self._toggle_asr_rule(g, s))
-            act_lay.addWidget(btn_tog)
-            self.table_asr.setCellWidget(row, 4, act_cell)
+                    act_cell = QWidget()
+                    act_lay = QHBoxLayout(act_cell)
+                    act_lay.setContentsMargins(2, 2, 2, 2)
+                    btn_tog = QPushButton(f"Set: {'Audit' if state == 'Block' else ('Disabled' if state == 'Audit' else 'Block')}")
+                    btn_tog.setProperty("class", "table-action")
+                    guid = r.get("guid", "")
+                    btn_tog.clicked.connect(lambda _, g=guid, s=state: self._toggle_asr_rule(g, s))
+                    act_lay.addWidget(btn_tog)
+                    self.table_asr.setCellWidget(row, 4, act_cell)
+
+            self._with_preserved_scroll(self.table_asr, _pop_asr)
 
         # 3. Populate System Mitigations & Core Isolation Table
         sys_mits = shield.get_system_mitigations()
         core_iso = shield.get_core_isolation_status()
 
         rows_data = [
-            ("DEP (Data Execution Prevention)", "System Mitigation", sys_mits.get("DEP", True), "Prevents running code from non-executable memory pages"),
-            ("Mandatory ASLR", "System Mitigation", sys_mits.get("MandatoryASLR", True), "Force-relocates images without dynamic base flags"),
-            ("Bottom-Up ASLR", "System Mitigation", sys_mits.get("BottomUpASLR", True), "Randomizes base virtual addresses of memory allocations"),
-            ("High-Entropy ASLR", "System Mitigation", sys_mits.get("HighEntropyASLR", True), "Enables 64-bit high entropy memory address randomization"),
-            ("Control Flow Guard (CFG)", "System Mitigation", sys_mits.get("CFG", True), "Verifies call targets for indirect call instructions"),
-            ("SEHOP (Structured Exception Overwrite)", "System Mitigation", sys_mits.get("SEHOP", True), "Validates structured exception handler chains on stack"),
-            ("Strict Handle Checks", "System Mitigation", sys_mits.get("StrictHandleCheck", True), "Terminates processes attempting invalid handle operations"),
-            ("HVCI / Memory Integrity", "Core Isolation", core_iso.get("HVCI_MemoryIntegrity", True), "Hypervisor-protected kernel code integrity via VBS"),
-            ("LSA Protection (RunAsPPL)", "Core Isolation", core_iso.get("LSA_Protection_PPL", True), "Protects LSASS credential memory from injection & dumping"),
-            ("Vulnerable Driver Blocklist", "Core Isolation", core_iso.get("VulnerableDriverBlocklist", True), "Blocks known exploited drivers abused for BYOVD rootkits"),
-            ("Kernel CET Shadow Stacks", "Hardware Security", core_iso.get("Kernel_CET_ShadowStacks", True), "Hardware-enforced return address validation against ROP/JOP"),
-            ("Credential Guard", "Hardware Security", core_iso.get("CredentialGuard", True), "Isolates NTLM/Kerberos secrets within Virtual Trust Level 1 enclave")
+            ("DEP", "DEP (Data Execution Prevention)", "System Mitigation", bool(sys_mits.get("DEP", False)), "Prevents running code from non-executable memory pages"),
+            ("MandatoryASLR", "Mandatory ASLR", "System Mitigation", bool(sys_mits.get("MandatoryASLR", False)), "Force-relocates images without dynamic base flags"),
+            ("BottomUpASLR", "Bottom-Up ASLR", "System Mitigation", bool(sys_mits.get("BottomUpASLR", False)), "Randomizes base virtual addresses of memory allocations"),
+            ("HighEntropyASLR", "High-Entropy ASLR", "System Mitigation", bool(sys_mits.get("HighEntropyASLR", False)), "Enables 64-bit high entropy memory address randomization"),
+            ("CFG", "Control Flow Guard (CFG)", "System Mitigation", bool(sys_mits.get("CFG", False)), "Verifies call targets for indirect call instructions"),
+            ("SEHOP", "SEHOP (Structured Exception Overwrite)", "System Mitigation", bool(sys_mits.get("SEHOP", False)), "Validates structured exception handler chains on stack"),
+            ("StrictHandleCheck", "Strict Handle Checks", "System Mitigation", bool(sys_mits.get("StrictHandleCheck", False)), "Terminates processes attempting invalid handle operations"),
+            ("HVCI_MemoryIntegrity", "HVCI / Memory Integrity", "Core Isolation", bool(core_iso.get("HVCI_MemoryIntegrity", False)), "Hypervisor-protected kernel code integrity via VBS"),
+            ("LSA_Protection_PPL", "LSA Protection (RunAsPPL)", "Core Isolation", bool(core_iso.get("LSA_Protection_PPL", False)), "Protects LSASS credential memory from injection & dumping"),
+            ("VulnerableDriverBlocklist", "Vulnerable Driver Blocklist", "Core Isolation", bool(core_iso.get("VulnerableDriverBlocklist", False)), "Blocks known exploited drivers abused for BYOVD rootkits"),
+            ("Kernel_CET_ShadowStacks", "Kernel CET Shadow Stacks", "Hardware Security", bool(core_iso.get("Kernel_CET_ShadowStacks", False)), "Hardware-enforced return address validation against ROP/JOP"),
+            ("CredentialGuard", "Credential Guard", "Hardware Security", bool(core_iso.get("CredentialGuard", False)), "Isolates NTLM/Kerberos secrets within Virtual Trust Level 1 enclave")
         ]
 
-        self.table_sys_mit.setRowCount(len(rows_data))
-        for row, (name, m_type, status, desc) in enumerate(rows_data):
-            self.table_sys_mit.setItem(row, 0, QTableWidgetItem(name))
-            self.table_sys_mit.setItem(row, 1, QTableWidgetItem(m_type))
+        sys_sig = tuple((key, st) for key, _, _, st, _ in rows_data)
+        if self._should_render("exploit_sys", sys_sig):
+            def _pop_sys():
+                self.table_sys_mit.setRowCount(len(rows_data))
+                for row, (key, name, m_type, status, desc) in enumerate(rows_data):
+                    self.table_sys_mit.setItem(row, 0, QTableWidgetItem(name))
+                    self.table_sys_mit.setItem(row, 1, QTableWidgetItem(m_type))
 
-            st_item = QTableWidgetItem("✓ ACTIVE (Hardened)" if status else "⚪ DISABLED")
-            if status:
-                st_item.setForeground(Qt.GlobalColor.green)
-            else:
-                st_item.setForeground(Qt.GlobalColor.gray)
-            self.table_sys_mit.setItem(row, 2, st_item)
-            self.table_sys_mit.setItem(row, 3, QTableWidgetItem(desc))
+                    st_item = QTableWidgetItem("✓ ACTIVE (Hardened)" if status else "⚪ DISABLED")
+                    if status:
+                        st_item.setForeground(Qt.GlobalColor.green)
+                    else:
+                        st_item.setForeground(Qt.GlobalColor.gray)
+                    self.table_sys_mit.setItem(row, 2, st_item)
+                    self.table_sys_mit.setItem(row, 3, QTableWidgetItem(desc))
+                    self.table_sys_mit.setRowHeight(row, 36)
+
+                    act_cell = QWidget()
+                    act_lay = QHBoxLayout(act_cell)
+                    act_lay.setContentsMargins(2, 2, 2, 2)
+                    btn_feat = QPushButton("Disable" if status else "Enable")
+                    btn_feat.setProperty("class", "table-action" if status else "suggested-action table-action")
+                    btn_feat.clicked.connect(lambda _, mt=m_type, k=key, st=status: self._toggle_system_feature(mt, k, st))
+                    act_lay.addWidget(btn_feat)
+                    self.table_sys_mit.setCellWidget(row, 4, act_cell)
+
+            self._with_preserved_scroll(self.table_sys_mit, _pop_sys)

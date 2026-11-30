@@ -136,7 +136,7 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
         self.btn_quick_panic.setProperty("class", "destructive-action action-card-btn")
         self.btn_quick_panic.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.btn_quick_panic.setToolTip("Immediately sever all inbound and outbound network traffic")
-        self.btn_quick_panic.clicked.connect(self.main_win.toggle_panic_mode)
+        self.btn_quick_panic.clicked.connect(self._on_quick_panic_clicked)
         btns_grid.addWidget(self.btn_quick_panic, 0, 0)
 
         btn_scan = QPushButton("⚡ Run Quick Scan")
@@ -236,10 +236,20 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
         layout.addStretch()
         self.setWidget(container)
 
+    def _on_quick_panic_clicked(self):
+        if "lift" in self.btn_quick_panic.text().lower() and hasattr(self.main_win, "lift_panic_mode"):
+            self.main_win.lift_panic_mode()
+        else:
+            self.main_win.toggle_panic_mode()
+
     def _on_banner_btn_action(self):
         """Toggles panic off if currently active, or reloads rules."""
-        if self.app_core.get_panic_mode():
-            self.main_win.toggle_panic_mode()
+        is_panic = self.app_core.get_panic_mode(force_refresh=True)
+        if is_panic or self.btn_reload.text() == "Restore Traffic":
+            if hasattr(self.main_win, "lift_panic_mode"):
+                self.main_win.lift_panic_mode()
+            else:
+                self.main_win.toggle_panic_mode()
         else:
             self.main_win.reload_firewall()
 
@@ -290,7 +300,7 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
             self.card_darkweb_val.setText(f"{dw_stats.get('compromised_accounts', 0)} Breached ({dw_stats.get('total_monitored', 0)}/{dw_stats.get('max_allowed', 999)})")
 
         # Update banner & panic controls
-        is_panic_active = summary.get('panic_mode', False) or self.app_core.get_panic_mode()
+        is_panic_active = self.app_core.get_panic_mode()
         if hasattr(self, 'btn_quick_panic') and self.btn_quick_panic:
             if is_panic_active:
                 self.btn_quick_panic.setText("🟢 Lift Panic Lockdown")

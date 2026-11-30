@@ -103,7 +103,11 @@ class WindowsTrayIndicator(QObject if HAS_PYQT6 else object):
             self.app_win.start_quick_scan()
 
     def _on_panic_clicked(self):
-        if self.app_win and hasattr(self.app_win, 'toggle_panic_mode'):
+        if not self.app_win:
+            return
+        if self.act_panic and "lift" in self.act_panic.text().lower() and hasattr(self.app_win, 'lift_panic_mode'):
+            self.app_win.lift_panic_mode()
+        elif hasattr(self.app_win, 'toggle_panic_mode'):
             self.app_win.toggle_panic_mode()
 
     def _on_switch_profile(self, name: str):

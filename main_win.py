@@ -11,12 +11,12 @@ import os
 from pathlib import Path
 import logging
 
-__version__ = '3.2.1'
+__version__ = '3.2.2'
 __codename__ = 'LadyZi'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.2.1 LadyZi'
+__full_title__ = 'Crazy Alchemy v3.2.2 LadyZi'
 
 # Ensure project root is in sys.path
 from backend.paths import get_resource_dir, ensure_seeded_data

@@ -62,6 +62,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self.exploit_shield = exploit_shield
         self.defender_mgr = defender_mgr
         self._force_quit = False
+        self._panic_toggle_busy = False
 
         # Browser Web Shield & Crazy-Style AdBlock Companion
         if browser_shield:
@@ -242,7 +243,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self.btn_panic = QPushButton("⛔ Panic Lockdown")
         self.btn_panic.setProperty("class", "destructive-action")
         self.btn_panic.setToolTip("Block ALL inbound and outbound network traffic immediately")
-        self.btn_panic.clicked.connect(self.toggle_panic_mode)
+        self.btn_panic.clicked.connect(self._on_header_panic_clicked)
         h_layout.addWidget(self.btn_panic)
 
         btn_reload = QPushButton("🔄")
@@ -256,7 +257,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         h_layout.addWidget(btn_about)
 
         # Keyboard shortcuts
-        QShortcut(QKeySequence("Alt+P"), self, self.toggle_panic_mode)
+        self._shortcut_panic = QShortcut(QKeySequence("Alt+P"), self, self.toggle_panic_mode)
         QShortcut(QKeySequence("Ctrl+R"), self, self.reload_firewall)
         for idx in range(8):
             QShortcut(QKeySequence(f"Ctrl+{idx+1}"), self, lambda i=idx: self.nav_list.setCurrentRow(i))
@@ -363,45 +364,104 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                         logger.debug(f"Page theme notice ({p_id}): {e}")
         return True
 
-    def toggle_panic_mode(self):
-        if not self.authorize_admin_change("toggle Panic Lockdown"):
+    def _set_panic_controls_enabled(self, enabled: bool):
+        """Enables or disables panic toggle buttons/actions to prevent queued double-toggles."""
+        if not HAS_PYQT6:
             return
-        is_panic = self.fw_core.get_panic_mode(force_refresh=True)
-        new_state = not is_panic
+        if hasattr(self, "btn_panic") and self.btn_panic:
+            self.btn_panic.setEnabled(enabled)
+        if hasattr(self, "_shortcut_panic") and self._shortcut_panic:
+            self._shortcut_panic.setEnabled(enabled)
+        dash = self.pages.get("dashboard") if hasattr(self, "pages") and isinstance(self.pages, dict) else None
+        if dash is not None:
+            if hasattr(dash, "btn_quick_panic") and dash.btn_quick_panic:
+                dash.btn_quick_panic.setEnabled(enabled)
+            if hasattr(dash, "btn_reload") and dash.btn_reload:
+                dash.btn_reload.setEnabled(enabled)
+        if hasattr(self, "tray") and self.tray and getattr(self.tray, "act_panic", None):
+            self.tray.act_panic.setEnabled(enabled)
 
-        if new_state:
-            confirm = QMessageBox.critical(
-                self,
-                "Engage Panic Lockdown?",
-                "This will immediately cut 100% of all incoming and outgoing network traffic across all network adapters.\n\nEngage Panic Lockdown now?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Cancel
-            )
-            if confirm != QMessageBox.StandardButton.Yes:
-                return
+    def _unlock_panic_controls(self):
+        self._panic_toggle_busy = False
+        self._set_panic_controls_enabled(True)
 
-        ok = self.fw_core.set_panic_mode(new_state)
-        if ok:
-            if new_state:
-                self.fw_logger.log_event("panic_on", "critical", "Panic Lockdown ENABLED on Windows 11 — All traffic blocked")
-                self.tray.show_notification("Panic Mode Active", "All network traffic severed.", is_warning=True)
-            else:
-                self.fw_logger.log_event("panic_off", "info", "Panic Lockdown DISABLED — Traffic restored")
-                self.tray.show_notification("Traffic Restored", "Panic lockdown lifted. Normal network traffic resumed.")
-            self._update_status_ui()
-            current_page = self.stack.currentWidget()
-            if hasattr(current_page, 'refresh'):
-                current_page.refresh()
+    def _on_header_panic_clicked(self):
+        if "lift" in self.btn_panic.text().lower():
+            self.lift_panic_mode()
         else:
-            action_desc = "engage" if new_state else "lift"
-            QMessageBox.critical(
-                self,
-                "Panic Lockdown Error",
-                f"Failed to {action_desc} Windows Panic Lockdown.\n\n"
-                "Modifying Windows Defender Firewall policies requires Administrator privileges. "
-                "Please run Crazy Alchemy as Administrator, or approve the Windows UAC elevation prompt."
-            )
-            self._update_status_ui()
+            self.toggle_panic_mode()
+
+    def lift_panic_mode(self):
+        """Explicitly lifts Panic Lockdown without risking accidental re-engagement."""
+        self._apply_panic_toggle(expected_target=False)
+
+    def toggle_panic_mode(self):
+        self._apply_panic_toggle(expected_target=None)
+
+    def _apply_panic_toggle(self, expected_target: Optional[bool] = None):
+        if getattr(self, "_panic_toggle_busy", False):
+            return
+        self._panic_toggle_busy = True
+        self._set_panic_controls_enabled(False)
+        try:
+            action_label = "lift Panic Lockdown" if expected_target is False else "toggle Panic Lockdown"
+            if not self.authorize_admin_change(action_label):
+                return
+            is_panic = self.fw_core.get_panic_mode(force_refresh=True)
+            if expected_target is False and not is_panic:
+                self._update_status_ui(force_refresh=True)
+                self._refresh_panic_views()
+                return
+            new_state = not is_panic
+
+            if new_state:
+                confirm = QMessageBox.critical(
+                    self,
+                    "Engage Panic Lockdown?",
+                    "This will immediately cut 100% of all incoming and outgoing network traffic across all network adapters.\n\nEngage Panic Lockdown now?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel
+                )
+                if confirm != QMessageBox.StandardButton.Yes:
+                    return
+
+            ok = self.fw_core.set_panic_mode(new_state)
+            if ok:
+                if new_state:
+                    self.fw_logger.log_event("panic_on", "critical", "Panic Lockdown ENABLED on Windows 11 — All traffic blocked")
+                    self.tray.show_notification("Panic Mode Active", "All network traffic severed.", is_warning=True)
+                else:
+                    self.fw_logger.log_event("panic_off", "info", "Panic Lockdown DISABLED — Traffic restored")
+                    self.tray.show_notification("Traffic Restored", "Panic lockdown lifted. Normal network traffic resumed.")
+                self._update_status_ui(force_refresh=True)
+                self._refresh_panic_views()
+            else:
+                action_desc = "engage" if new_state else "lift"
+                QMessageBox.critical(
+                    self,
+                    "Panic Lockdown Error",
+                    f"Failed to {action_desc} Windows Panic Lockdown.\n\n"
+                    "Modifying Windows Defender Firewall policies requires Administrator privileges. "
+                    "Please run Crazy Alchemy as Administrator, or approve the Windows UAC elevation prompt."
+                )
+                self._update_status_ui(force_refresh=True)
+                self._refresh_panic_views()
+        finally:
+            if HAS_PYQT6 and QApplication.instance():
+                QTimer.singleShot(250, self._unlock_panic_controls)
+            else:
+                self._unlock_panic_controls()
+
+    def _refresh_panic_views(self):
+        """Refreshes the dashboard and active page after a panic state change."""
+        if not HAS_PYQT6:
+            return
+        dash = self.pages.get("dashboard") if hasattr(self, "pages") and isinstance(self.pages, dict) else None
+        current_page = self.stack.currentWidget() if hasattr(self, "stack") and self.stack else None
+        if dash is not None and dash is not current_page and hasattr(dash, "refresh"):
+            dash.refresh()
+        if current_page is not None and hasattr(current_page, "refresh"):
+            current_page.refresh()
 
     def reload_firewall(self):
         if not self.authorize_admin_change("reload Windows Firewall rules"):
@@ -417,10 +477,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v3.2.1 LadyZi</h2>"
+            "<h2>Crazy Alchemy v3.2.2 LadyZi</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
             "<p>Featuring TrapNet Deception Decoy Ports, ChainGuard Ancestry Validation, and AppPrint Network DNA.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.2.1 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.2.2 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
@@ -464,10 +524,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             self.tray.show_notification("Profile Changed", f"Security posture set to {name}")
             self._update_status_ui()
 
-    def _update_status_ui(self):
+    def _update_status_ui(self, force_refresh: bool = False):
         if not HAS_PYQT6:
             return
-        is_panic = self.fw_core.get_panic_mode()
+        is_panic = self.fw_core.get_panic_mode(force_refresh=force_refresh)
         active_prof = self.profiles.get_active_profile()
 
         if is_panic:

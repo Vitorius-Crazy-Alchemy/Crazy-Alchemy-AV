@@ -62,6 +62,7 @@ class CoreServiceDaemon:
     def __init__(self):
         self.running = False
         self.fw_core = WindowsFirewallCore()
+        self.fw_core._running_in_service = True
         self.av_engine = AntivirusEngine(data_dir=ensure_seeded_data())
         self.shield = RealtimeShield(self.av_engine, on_threat_cb=self._on_threat)
         self._pipe_thread = None
@@ -356,7 +357,8 @@ class CoreServiceDaemon:
             if action == "SET_PANIC":
                 enable = bool(req.get("enable", False))
                 ok = self.fw_core.set_panic_mode(enable)
-                return {"status": "ok" if ok else "error", "panic_mode": enable}
+                actual = self.fw_core.get_panic_mode(force_refresh=True)
+                return {"status": "ok" if ok else "error", "panic_mode": actual}
             elif action == "TOGGLE_RULE":
                 rule_name = str(req.get("rule_name", "")).strip()
                 enable = bool(req.get("enabled", True))

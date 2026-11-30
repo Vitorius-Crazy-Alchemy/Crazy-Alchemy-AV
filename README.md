@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.2.1 LadyZi
+# ⚡ Crazy Alchemy v3.2.2 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,26 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.2.1 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.2.2 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station requiring ultra-low latency, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without degrading system performance.
 
 ---
 
-## 🚀 What's New in Version 3.2.1 LadyZi
+## 🚀 What's New in Version 3.2.2 LadyZi
+
+- 🚨 **Panic Mode Unpausing & Lockdown Recovery ([`backend/core_win.py`](backend/core_win.py), [`backend/admin_auth.py`](backend/admin_auth.py), [`service/vitorius_service.py`](service/vitorius_service.py), [`ui/app_win.py`](ui/app_win.py))**:
+  - Fixed race conditions, GPO/COM profile masks (`CurrentProfileTypes`), stale `panic_mode` caches via monotonic `_cache_epoch`, and duplicate/legacy rule cleanup so unpausing / lifting **Panic Lockdown** reliably removes all panic rules and restores outbound traffic across GUI, Dashboard, Tray, UAC elevation, and Background Service IPC.
+  - Added retry-capable named pipe IPC (`send_service_ipc_request()`), serialized panic state locks (`_panic_op_lock`), and re-entrancy click-drain protection in the desktop window.
+- 📡 **Full 8-Tab Network Monitor Hardening & Verification ([`ui/pages/monitor.py`](ui/pages/monitor.py), `backend/`)**:
+  - **Live Sockets & Bandwidth (`monitor_win.py`)**: Stabilized `WindowsBandwidthTracker` over a minimum `0.5s` sampling window so GUI polls never snap rates to `0.0 KB/s`; added IPv6 `::` wildcard filtering, immediate `refresh_now()` polling, `PID` wait+kill escalation, and scroll-preserving diffed table updates across all tabs.
+  - **TrapNet™ & MirageNet™ (`honeypot.py`, `miragenet.py`)**: Verified actual socket binds in `add_trap_port()` / `apply_preset()` before reporting decoys active, synchronized `HoneyTokenManager` canary operations and `MirageNetEngine.generate_quantum_tarpit_response()`, secured intrusion banning, and added live Enable/Pause controls plus `CanaryPoison` polymorphic token generation (`generate_canary_poison_tokens()`) in the MirageNet™ Hub.
+  - **ChainGuard™ & AppPrint™ (`chainguard.py`, `appprint.py`)**: Added live stats/status headers, deterministic ChainGuard deduplication with a **Historical Lineage Events** sub-tab, and a dedicated AppPrint™ **Behavioral Drift Alerts** table showing anomaly telemetry.
+  - **DarkWeb Exposure & Anti-Exploit Shield (`darkweb_monitor.py`, `exploit_shield.py`)**: Preserved DarkWeb account filters and live-sync banners across 4-second refreshes, added serialized sync locking and remote API failure diagnostics, added Registry-backed Defender ASR status sync, prevented unapplied Exploit Shield profiles from mutating caches on failure, and added per-feature System Mitigation / Core Isolation toggles.
+  - **LineageGuard™ & C2 Beacon FFT Shaper (`lineage_guard.py`, `beacon_shaper.py`)**: Fixed IPv6 target slicing on firewall callbacks, added parent-PID cycle guards and 60s violation deduplication, verified real tarpit/block return status (`_tarpit_c2_endpoint()`), bounded historical buffers, and added Enable/Pause & Reset controls in Tabs 7 & 8.
+
+<details>
+<summary>📋 Earlier Highlights from v3.2.1 LadyZi</summary>
 
 - 🛡️ **Reliable Quarantine Removal & Re-Scan Isolation (`backend/antivirus.py`, `backend/realtime_shield.py`, `ui/pages/antivirus.py`)**:
   - Upgraded `QuarantineManager` to strip Windows Read-Only, Hidden, and System attributes (`SetFileAttributesW`), terminate locking processes across executables, loaded DLL memory maps, open handles, script command lines, and Windows Restart Manager (`rstrtmgr.dll`), repair restrictive NTFS ACLs, atomically relocate stubborn files into hidden vault tombs (`MoveFileExW`), and safely truncate locked payloads or verify Win32 reboot-deletion scheduling before marking items isolated (`isolated` vs. `pending_reboot` with automatic post-reboot reconciliation).
@@ -25,6 +38,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
 - 🔄 **Full Streaming Malware Signature Synchronization (`backend/antivirus_updater.py`, `ui/pages/antivirus.py`)**:
   - Removed fixed `2 MB` and `10 MB` byte-range caps (`Range: bytes=0-...`) that previously fetched only small overlapping hash chunks on repeated updates.
   - Added dynamic GitHub Tree API shard discovery (with sequential probing fallback across `full-hash-sha256-*`, `full-hash-md5-*`, and `sources/*`), full gzip/deflate line streaming directly into SQLite WAL-mode transactions, ETag and Git blob-SHA deduplication in `feed_state` so interrupted feeds retry cleanly while unchanged shards are skipped, O(1) `total_changes` accounting, rich MalwareBazaar/ThreatFox/Seed metadata enrichment, and live UI progress telemetry protected from timer overwrites.
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v3.1.7 LadyZi</summary>
@@ -198,7 +213,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_3_2_0/
+CrazyAlchemy_AV_3_2_2/
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated launcher
 ├── setup.bat / uninstall.bat    # Windows installer & uninstaller wrappers
@@ -217,14 +232,14 @@ CrazyAlchemy_3_2_0/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_3_2_0`).
+1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_AV_3_2_2`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer and all binary wheels into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.bat`.
 
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd D:\Vitorius\CrazyAlchemy_3_2_0
+cd D:\Vitorius\CrazyAlchemy_AV_3_2_2
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -232,7 +247,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.2.1 LadyZi
+# 4. Launch Crazy Alchemy v3.2.2 LadyZi
 python main_win.py
 ```
 
@@ -260,5 +275,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.2.1
+- **Edition:** Crazy Alchemy v3.2.2
 - **License:** Released under the [MIT License](LICENSE).
