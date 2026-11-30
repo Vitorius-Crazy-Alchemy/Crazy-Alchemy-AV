@@ -8,6 +8,7 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
     scan_progress = pyqtSignal(int, str) if HAS_PYQT6 else None
     scan_finished = pyqtSignal(int) if HAS_PYQT6 else None
     threat_detected = pyqtSignal(str, str, bool) if HAS_PYQT6 else None
+    update_progress = pyqtSignal(int, str) if HAS_PYQT6 else None
     update_finished = pyqtSignal(bool, str, int) if HAS_PYQT6 else None
     hash_lookup_finished = pyqtSignal(str, object, str) if HAS_PYQT6 else None
     ghostgate_finished = pyqtSignal(int) if HAS_PYQT6 else None
@@ -21,20 +22,33 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         self._cancel_scan = threading.Event()
         self._scan_quarantined_count = 0
         self._scan_detected_count = 0
+        self._scan_pending_reboot_count = 0
+        self._scan_failed_quarantines = []
+        self._is_updating = False
         self._last_quarantine_ids = None
 
         if HAS_PYQT6:
             self.scan_progress.connect(self._on_scan_progress)
             self.scan_finished.connect(self._on_scan_finished)
             self.threat_detected.connect(self._on_threat_detected)
+            self.update_progress.connect(self._on_update_progress)
             self.update_finished.connect(self._on_update_finished)
             self.hash_lookup_finished.connect(self._on_hash_lookup_finished)
             self.ghostgate_finished.connect(self._on_ghostgate_finished)
 
         self._init_ui()
 
+    def _on_update_progress(self, pct: int, text: str):
+        try:
+            self.lbl_av_sub.setText(text)
+            if hasattr(self, "progress_bar") and self.progress_bar and not (hasattr(self, "btn_cancel") and self.btn_cancel.isEnabled()):
+                self.progress_bar.setValue(max(0, min(100, pct)))
+        except Exception:
+            pass
+
     def _on_update_finished(self, ok: bool, msg: str, count: int):
         try:
+            self._is_updating = False
             self.btn_update.setEnabled(True)
             if hasattr(self, 'btn_full_update') and self.btn_full_update:
                 self.btn_full_update.setEnabled(True)
@@ -461,8 +475,20 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             return
 
         self.progress_bar.setValue(100)
+        pending_reboot_cnt = getattr(self, '_scan_pending_reboot_count', 0)
+        failed_q = list(getattr(self, '_scan_failed_quarantines', []))
         if threat_count > 0:
-            if q_cnt > 0 and q_cnt < threat_count:
+            if failed_q:
+                first_name, first_path, first_err = failed_q[0]
+                self.lbl_scan_file.setText(
+                    f"⚠️ Scan finished: {len(failed_q)} threat(s) could NOT be quarantined ({q_cnt} isolated). "
+                    f"Latest error: {first_err or 'File locked/access denied'}."
+                )
+            elif pending_reboot_cnt > 0:
+                self.lbl_scan_file.setText(
+                    f"⚠️ Scan finished. {q_cnt} threat(s) quarantined ({pending_reboot_cnt} locked file(s) scheduled for removal on reboot)."
+                )
+            elif q_cnt > 0 and q_cnt < threat_count:
                 self.lbl_scan_file.setText(
                     f"⚠️ Scan finished. Detected {threat_count} threat(s) ({q_cnt} isolated in Quarantine Vault). "
                     f"Check Event Log for non-file detections."
@@ -492,6 +518,26 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
                 chk = self.table_q.item(r, 0)
                 if chk:
                     chk.setCheckState(Qt.CheckState.Checked)
+        if failed_q:
+            details = "\n".join(
+                f"• {tname}: {fpath}\n  Reason: {err or 'Locked or insufficient permissions'}"
+                for tname, fpath, err in failed_q[:5]
+            )
+            QMessageBox.warning(
+                self,
+                "Quarantine Action Incomplete",
+                f"{len(failed_q)} detected threat(s) could not be quarantined and may still exist on disk:\n\n"
+                f"{details}\n\n"
+                f"Tip: Close any program using the file, run Crazy Alchemy as Administrator, or use Offline Reboot Scan."
+            )
+        elif pending_reboot_cnt > 0:
+            QMessageBox.information(
+                self,
+                "Reboot Required to Complete Quarantine",
+                f"{pending_reboot_cnt} detected threat file(s) were encrypted into the Quarantine Vault, "
+                f"but Windows has locked the original file(s) until restart.\n\n"
+                f"Removal is scheduled automatically on your next reboot."
+            )
 
     def _get_downloads_dir(self) -> str:
         """Resolves the user's Downloads directory across Windows and Linux environments."""
@@ -630,6 +676,8 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         self._total_scanned_items = 0
         self._scan_quarantined_count = 0
         self._scan_detected_count = 0
+        self._scan_pending_reboot_count = 0
+        self._scan_failed_quarantines = []
         if initial_status:
             self.lbl_scan_file.setText(initial_status)
         if hasattr(self.main_win, 'taskbar') and self.main_win.taskbar:
@@ -660,11 +708,30 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
 
     def _handle_scan_threat(self, threat, event_quarantined: str, event_detected: str, log_msg: str):
         quarantined = self.av_engine.quarantine.quarantine_file(threat.file_path, threat)
+        removal_mode = getattr(self.av_engine.quarantine, "last_removal_mode", "")
+        q_err = getattr(self.av_engine.quarantine, "last_error", "")
         sev = "critical" if threat.severity == "critical" else "warning"
+
+        if quarantined:
+            if removal_mode == "pending_reboot":
+                self._scan_pending_reboot_count = getattr(self, '_scan_pending_reboot_count', 0) + 1
+                final_msg = f"{log_msg} (Reboot required to delete OS-locked original)"
+            else:
+                final_msg = log_msg
+        else:
+            fpath = str(getattr(threat, "file_path", "") or "")
+            if fpath and not fpath.startswith(("Memory://", r"\\.\PhysicalDrive")):
+                failed_list = getattr(self, '_scan_failed_quarantines', None)
+                if failed_list is None:
+                    self._scan_failed_quarantines = []
+                    failed_list = self._scan_failed_quarantines
+                failed_list.append((str(threat.threat_name), fpath, q_err))
+            final_msg = f"Detected (Not Quarantined): {threat.threat_name} in {fpath}" + (f" — {q_err}" if q_err else "")
+
         self.main_win.fw_logger.log_event(
             event_quarantined if quarantined else event_detected,
             sev,
-            log_msg
+            final_msg
         )
         if HAS_PYQT6 and self.threat_detected:
             self.threat_detected.emit(str(threat.threat_name), str(threat.file_path), bool(quarantined))
@@ -1039,9 +1106,13 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             self.table_q.setItem(row, 0, chk_item)
 
             # Column 1: Threat Name
-            name_item = QTableWidgetItem(str(itm.get('threat_name', 'Unknown Threat')))
+            rem_status = str(itm.get('removal_status') or 'isolated')
+            t_disp = str(itm.get('threat_name', 'Unknown Threat'))
+            if rem_status == 'pending_reboot':
+                t_disp = f"{t_disp} (Reboot Pending)"
+            name_item = QTableWidgetItem(t_disp)
             name_item.setData(Qt.ItemDataRole.UserRole, item_id)
-            name_item.setToolTip(f"ID: {item_id}\nSHA-256: {itm.get('sha256', 'N/A')}")
+            name_item.setToolTip(f"ID: {item_id}\nStatus: {rem_status}\nSHA-256: {itm.get('sha256', 'N/A')}")
             self.table_q.setItem(row, 1, name_item)
 
             # Column 2: Original Path
@@ -1330,14 +1401,21 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         )
 
     def _run_online_update(self):
+        if getattr(self, "_is_updating", False):
+            return
+        self._is_updating = True
         self.btn_update.setEnabled(False)
         if hasattr(self, 'btn_full_update') and self.btn_full_update:
             self.btn_full_update.setEnabled(False)
-        self.lbl_av_sub.setText("Connecting to malware signature feeds (MalwareBazaar / ClamAV)...")
+        self.lbl_av_sub.setText("Connecting to malware signature feeds (MalwareBazaar / ThreatFox / Community)...")
+
+        def on_prog(pct: int, text: str):
+            if HAS_PYQT6 and self.update_progress:
+                self.update_progress.emit(pct, text)
 
         def worker():
             try:
-                ok, msg, count = self.updater.update_signatures()
+                ok, msg, count = self.updater.update_signatures(progress_callback=on_prog)
             except Exception as e:
                 logger.error(f"Online update worker error: {e}")
                 ok, msg, count = False, f"Update failed: {e}", 0
@@ -1346,14 +1424,21 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         threading.Thread(target=worker, daemon=True, name="online-update-worker").start()
 
     def _run_full_update(self):
+        if getattr(self, "_is_updating", False):
+            return
+        self._is_updating = True
         self.btn_update.setEnabled(False)
         if hasattr(self, 'btn_full_update') and self.btn_full_update:
             self.btn_full_update.setEnabled(False)
-        self.lbl_av_sub.setText("Executing Full Database Update (Seeding baseline definitions & intelligence feeds)...")
+        self.lbl_av_sub.setText("Executing Full Database Update (Streaming all threat feeds & hash shards)...")
+
+        def on_prog(pct: int, text: str):
+            if HAS_PYQT6 and self.update_progress:
+                self.update_progress.emit(pct, text)
 
         def worker():
             try:
-                ok, msg, count = self.updater.full_update_signatures()
+                ok, msg, count = self.updater.full_update_signatures(progress_callback=on_prog)
             except Exception as e:
                 logger.error(f"Full update worker error: {e}")
                 ok, msg, count = False, f"Full update failed: {e}", 0
@@ -1460,13 +1545,16 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             self.updater.set_interval(val)
 
     def refresh(self):
-        self.btn_update.setEnabled(True)
-        if hasattr(self, 'btn_full_update') and self.btn_full_update:
-            self.btn_full_update.setEnabled(True)
+        is_updating = getattr(self, "_is_updating", False)
+        if not is_updating:
+            self.btn_update.setEnabled(True)
+            if hasattr(self, 'btn_full_update') and self.btn_full_update:
+                self.btn_full_update.setEnabled(True)
         self.refresh_quarantine()
         stats = self.updater.get_stats()
         total_sigs = stats.get('total_signatures', 0)
-        last_sync = str(stats.get('last_sync') or 'Never')[:10]
+        raw_sync = str(stats.get('last_sync') or 'Never')
+        last_sync = f"{raw_sync[:16].replace('T', ' ')} UTC" if "T" in raw_sync else raw_sync[:19]
         cur_int = stats.get('interval_hours', 12)
         q_items = self.av_engine.quarantine.list_quarantined()
 
@@ -1490,7 +1578,8 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             self.lbl_av_icon.setText("🛡️")
             repolish_widget(self.banner, "hero-protected")
 
-        self.lbl_av_sub.setText(f"Signatures Database: {total_sigs:,} threat hashes loaded • Last sync: {last_sync}")
+        if not is_updating:
+            self.lbl_av_sub.setText(f"Signatures Database: {total_sigs:,} threat hashes loaded • Last sync: {last_sync}")
         email_status = "Active" if (hasattr(self.main_win, 'email_shield') and self.main_win.email_shield and self.main_win.email_shield.is_running()) else "Disabled"
         exploit_status = "Active" if (hasattr(self.main_win, 'exploit_shield') and self.main_win.exploit_shield and self.main_win.exploit_shield.is_running()) else "Disabled"
         self.lbl_av_pills.setText(f"🛡️ Tri-Engine Active  •  📊 {total_sigs:,} Hashes  •  📧 Mail: {email_status}  •  💥 Anti-Exploit: {exploit_status}  •  🔄 Auto-Update: Every {cur_int}h")
