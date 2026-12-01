@@ -1,6 +1,6 @@
 {
-  "version": "3.2.2 LadyZi",
-  "app_name": "Crazy Alchemy v3.2.2 LadyZi",
+  "version": "3.3.2 LadyZi",
+  "app_name": "Crazy Alchemy v3.3.2 LadyZi",
   "developer": "Crazy Alchemy",
   "license": "MIT",
   "profiles": {
@@ -53,7 +53,7 @@
     },
     "Gaming": {
       "description": "High-performance posture optimized for ultra-low packet latency, game server browsers, voice chat (Discord), and major gaming platforms.",
-      "windows_profile": "Private",
+      "windows_profile": "Private,Public",
       "tier": "standard",
       "icon": "input-gaming",
       "allowed_services": ["CoreNetworking", "SteamClient", "GamingPlatforms", "DiscordVoice"],
