@@ -25,6 +25,7 @@ from pathlib import Path
 from dataclasses import dataclass, asdict
 from typing import Dict, List, Optional, Callable, Set, Any, Tuple
 from backend.miragenet import MirageNetEngine
+from backend.network_safeguards import is_non_routable_or_critical_ip
 
 logger = logging.getLogger('crazyalchemy.win.honeypot')
 
@@ -1143,13 +1144,23 @@ class HoneypotManager:
 
     def start(self):
         """Starts all configured deception listeners and canary tripwires."""
+        ports_to_start: List[Tuple[int, str, str]] = []
         with self._lock:
             self._running = True
-            ports_to_start = [
+            candidates = [
                 (port, service_name, self.trap_protocols.get(port, self._infer_protocol(port)))
                 for port, service_name in list(self.trap_ports.items())
                 if port not in self._active_trapped_ports and port not in self._starting_ports
             ]
+
+        # Skip ports already bound by live applications/games so TrapNet never fights legitimate traffic
+        for port, service_name, proto in candidates:
+            if is_port_in_use(port):
+                logger.info(f"Skipping TrapNet port {port} ({service_name}): already in use by local application.")
+                continue
+            ports_to_start.append((port, service_name, proto))
+
+        with self._lock:
             for port, _, _ in ports_to_start:
                 self._starting_ports.add(port)
 
@@ -1251,6 +1262,9 @@ class HoneypotManager:
     def add_trap_port(self, port: int, service_name: str, protocol: Optional[str] = None) -> bool:
         """Dynamically arms, binds, and starts a deception trap listener. Returns True only if bound."""
         if not isinstance(port, int) or not (1 <= port <= 65535):
+            return False
+        if is_port_in_use(port):
+            logger.info(f"Refusing to arm TrapNet port {port}: port already occupied by another process.")
             return False
 
         ready_event = threading.Event()
@@ -1778,12 +1792,8 @@ class HoneypotManager:
                 logger.error(f"Alert callback error: {e}")
 
     def _is_lan_gateway(self, ip: str) -> bool:
-        """Heuristically checks if IP is the local gateway (e.g. *.1 or *.254)."""
-        parts = ip.split(".")
-        if len(parts) == 4 and parts[0] in ("192", "10", "172"):
-            if parts[3] in ("1", "254"):
-                return True
-        return False
+        """Returns True for RFC1918 LAN peers, gateways, CGNAT tunnels, and critical DNS servers."""
+        return is_non_routable_or_critical_ip(ip, include_private=True)
 
     def _record_event(self, event: TrapEvent):
         try:

@@ -19,6 +19,12 @@ import sys
 
 from backend.lineage_guard import LineageGuardEngine
 from backend.beacon_shaper import BeaconEntropyShaper
+from backend.network_safeguards import (
+    is_gaming_or_anticheat_process,
+    is_non_routable_or_critical_ip,
+    is_path_in_untrusted_staging_dir,
+    is_trusted_signed_binary_cached,
+)
 
 logger = logging.getLogger('vitorius.win.core')
 
@@ -305,7 +311,8 @@ KNOWN_SECURITY_SERVICES: Dict[str, List[Dict[str, str]]] = {
         {"port": "50000-65535", "protocol": "UDP", "dir": "out", "desc": "Discord_Voice_Out"},
         {"port": "50000-65535", "protocol": "UDP", "dir": "in", "desc": "Discord_Voice_In"},
         {"port": "5222", "protocol": "TCP", "dir": "out", "desc": "EpicGames_XMPP_Out"},
-        {"port": "3478-3479", "protocol": "UDP", "dir": "out", "desc": "EpicGames_STUN_Out"},
+        {"port": "3478-3481", "protocol": "UDP", "dir": "out", "desc": "EpicGames_STUN_Out"},
+        {"port": "3478-3481", "protocol": "UDP", "dir": "in", "desc": "Gaming_STUN_NAT_In"},
         {"port": "1119", "protocol": "TCP", "dir": "out", "desc": "BattleNet_TCP_Out"},
         {"port": "3724", "protocol": "TCP", "dir": "out", "desc": "BattleNet_Auth_Out"},
         {"port": "6112", "protocol": "TCP", "dir": "out", "desc": "BattleNet_Game_Out"},
@@ -417,16 +424,51 @@ class WindowsFirewallCore:
         except Exception as e:
             logger.debug(f"Loopback rules verification notice: {e}")
 
-    def _tarpit_c2_endpoint(self, remote_ip: str, remote_port: int, process_name: str = "") -> bool:
-        """Tarpits suspected C2 endpoints with safety safeguards for protected IPs/tools."""
+    def set_active_profile_context(self, profile_name: str):
+        """Updates the active security profile hint used by autonomous safeguards."""
+        with self._lock:
+            if profile_name:
+                self._active_profile = str(profile_name)
+
+    def _tarpit_c2_endpoint(
+        self,
+        remote_ip: str,
+        remote_port: int,
+        process_name: str = "",
+        exe_path: str = "",
+        pid: int = 0,
+    ) -> bool:
+        """Tarpits suspected C2 endpoints with safety safeguards for gaming, DNS, signed binaries, and tools."""
         try:
-            if is_protected_ip(remote_ip):
-                logger.debug(f"Skipping tarpit on protected IP {remote_ip}")
+            if is_protected_ip(remote_ip) or is_non_routable_or_critical_ip(remote_ip, include_private=True):
+                logger.debug(f"Skipping tarpit on protected/critical IP {remote_ip}")
                 return False
+
             p_lower = (process_name or "").lower()
-            if p_lower in PROTECTED_DEV_PROCESSES:
-                logger.info(f"Skipping tarpit for protected developer process: {p_lower}")
+            if p_lower in PROTECTED_DEV_PROCESSES or is_gaming_or_anticheat_process(p_lower, exe_path):
+                logger.info(f"Skipping tarpit for protected/gaming process: {p_lower}")
                 return False
+
+            if exe_path and is_trusted_signed_binary_cached(exe_path):
+                logger.info(f"Skipping tarpit for signed trusted binary: {exe_path}")
+                return False
+
+            with self._lock:
+                active_prof = str(self._active_profile or "")
+            if active_prof == "Gaming":
+                logger.info(
+                    f"[Phantom Tarpit] Alert-only in Gaming posture for {remote_ip}:{remote_port} ({process_name}); skipping auto-ban."
+                )
+                return False
+
+            # Prefer blocking an untrusted staging binary cleanly by app rather than blackholing shared cloud/CDN IPs
+            if exe_path and is_path_in_untrusted_staging_dir(exe_path) and os.path.isfile(exe_path):
+                logger.critical(
+                    f"🛑 [Phantom Tarpit] Quarantining untrusted C2 beacon executable {exe_path} ({remote_ip}:{remote_port})"
+                )
+                if self.block_app(process_name or os.path.basename(exe_path), exe_path):
+                    return True
+
             logger.critical(f"🛑 [Phantom Tarpit] Quarantining C2 Beacon destination {remote_ip}:{remote_port} ({process_name})")
             return bool(self.block_ip(remote_ip))
         except Exception as e:
@@ -454,23 +496,61 @@ class WindowsFirewallCore:
         """Returns True if running inside the LocalSystem service or an elevated process."""
         return bool(self._running_in_service or _is_process_elevated())
 
+    @staticmethod
+    def _read_com_fw_profile_prop(policy, prop_name: str, profile_bit: int) -> Any:
+        """Reads an indexed COM property on HNetCfg.FwPolicy2 via DISPATCH_PROPERTYGET (with callable fallback)."""
+        try:
+            import pythoncom
+            ole = getattr(policy, "_oleobj_", None)
+            if ole is not None:
+                disp_id = ole.GetIDsOfNames(prop_name)
+                return ole.Invoke(disp_id, 0, pythoncom.DISPATCH_PROPERTYGET, True, profile_bit)
+        except Exception:
+            pass
+        return getattr(policy, prop_name)(profile_bit)
+
     def _check_firewall_status(self) -> bool:
-        """Check if Windows Firewall service is running across English and localized Windows editions."""
+        """Check if Windows Firewall service is running across COM and localized Windows editions."""
         with self._lock:
             epoch = self._cache_epoch
         try:
-            res = _run_cmd(['netsh', 'advfirewall', 'show', 'allprofiles', 'state'])
-            if res.returncode == 0 and res.stdout:
-                # Match "State ON" or localized equivalents (Status EIN, État ACTIVÉ, Estado ACTIVO)
-                has_active = bool(re.search(r'\b(ON|EIN|ACTIF|ACTIVADO|ACTIVÉ|1)\b', res.stdout, re.IGNORECASE))
-                is_running = has_active or ("State" in res.stdout and "OFF" not in res.stdout)
-            else:
-                is_running = False
+            is_running: Optional[bool] = None
+            if sys.platform == "win32":
+                coinit = False
+                policy = None
+                try:
+                    import pythoncom
+                    import win32com.client
+                    pythoncom.CoInitialize()
+                    coinit = True
+                    policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
+                    cur_mask = int(policy.CurrentProfileTypes) or 7
+                    bits = [b for b in (1, 2, 4) if (cur_mask & b)] or [1, 2, 4]
+                    is_running = any(bool(self._read_com_fw_profile_prop(policy, "FirewallEnabled", b)) for b in bits)
+                except Exception:
+                    is_running = None
+                finally:
+                    policy = None
+                    if coinit:
+                        try:
+                            import pythoncom
+                            pythoncom.CoUninitialize()
+                        except Exception:
+                            pass
+
+            if is_running is None:
+                res = _run_cmd(['netsh', 'advfirewall', 'show', 'allprofiles', 'state'])
+                if res.returncode == 0 and res.stdout:
+                    # Match "State ON" or localized equivalents (EIN, ACTIVÉ, UKLJUČENO, etc.)
+                    has_active = bool(re.search(r'\b(ON|EIN|ACTIF|ACTIVADO|ACTIVÉ|UKLJUČENO|UKLJUCENO|1)\b', res.stdout, re.IGNORECASE))
+                    is_running = has_active or ("State" in res.stdout and "OFF" not in res.stdout)
+                else:
+                    is_running = False
             with self._lock:
                 if self._cache_epoch == epoch:
-                    self._cache['is_running'] = is_running
+                    self._cache['is_running'] = bool(is_running)
                     self._cache_time['is_running'] = time.time()
-            return is_running
+            return bool(is_running)
         except Exception as e:
             logger.warning(f"Could not query firewall status: {e}")
             return False
@@ -488,11 +568,6 @@ class WindowsFirewallCore:
     def _get_com_outbound_blocked(policy) -> Optional[bool]:
         """Reads DefaultOutboundAction for active COM firewall profiles; returns None if unreadable."""
         try:
-            if hasattr(policy, "_FlagAsMethod"):
-                policy._FlagAsMethod("DefaultOutboundAction")
-        except Exception:
-            pass
-        try:
             cur_mask = int(policy.CurrentProfileTypes)
         except Exception:
             cur_mask = 0
@@ -503,7 +578,8 @@ class WindowsFirewallCore:
         for bit in profile_bits:
             try:
                 # NET_FW_ACTION_BLOCK = 0, NET_FW_ACTION_ALLOW = 1
-                blocked_flags.append(int(policy.DefaultOutboundAction(bit)) == 0)
+                act = WindowsFirewallCore._read_com_fw_profile_prop(policy, "DefaultOutboundAction", bit)
+                blocked_flags.append(int(act) == 0)
             except Exception:
                 continue
         if not blocked_flags:
@@ -525,19 +601,23 @@ class WindowsFirewallCore:
             coinit = True
             policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
 
-            panic_names = set(PANIC_RULE_NAMES)
             rule_exists = False
-            has_essential_out = False
-            for r in policy.Rules:
+            for r_name in PANIC_RULE_NAMES:
                 try:
-                    name = str(r.Name or "")
-                    if name in panic_names:
-                        if bool(r.Enabled):
-                            rule_exists = True
-                    elif name.startswith(f"{RULE_PREFIX}Prof_Essential_") and bool(r.Enabled):
-                        has_essential_out = True
+                    r_obj = policy.Rules.Item(r_name)
+                    if r_obj is not None and bool(r_obj.Enabled):
+                        rule_exists = True
+                        break
                 except Exception:
                     continue
+
+            has_essential_out = False
+            if not rule_exists:
+                try:
+                    ess_obj = policy.Rules.Item(f"{RULE_PREFIX}Prof_Essential_DNS_UDP")
+                    has_essential_out = bool(ess_obj is not None and ess_obj.Enabled)
+                except Exception:
+                    has_essential_out = False
 
             policy_blocked = False
             if not rule_exists and not has_essential_out:
@@ -686,7 +766,7 @@ class WindowsFirewallCore:
     def get_panic_mode(self, force_refresh: bool = False) -> bool:
         now = time.time()
         with self._lock:
-            if not force_refresh and 'panic_mode' in self._cache and (now - self._cache_time.get('panic_mode', 0)) < 3.0:
+            if not force_refresh and 'panic_mode' in self._cache and (now - self._cache_time.get('panic_mode', 0)) < 5.0:
                 return self._cache['panic_mode']
             epoch = self._cache_epoch
 
@@ -1461,10 +1541,14 @@ class WindowsFirewallCore:
                     logger.info("ICMP Echo Requests (Ping) blocked on Windows 11.")
                 return ok
             else:
-                r1 = _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_v4}'])
-                r2 = _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_v6}'])
+                has_v4 = self._rule_exists(rule_v4)
+                has_v6 = self._rule_exists(rule_v6)
+                if not has_v4 and not has_v6:
+                    return True
+                r1_ok = (not has_v4) or (_run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_v4}']).returncode == 0)
+                r2_ok = (not has_v6) or (_run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_v6}']).returncode == 0)
                 self.invalidate_cache()
-                ok = (r1.returncode == 0 or r2.returncode == 0) or (
+                ok = (r1_ok and r2_ok) or (
                     not self._rule_exists(rule_v4) and not self._rule_exists(rule_v6)
                 )
                 if ok:
@@ -1474,139 +1558,264 @@ class WindowsFirewallCore:
             logger.error(f"Failed to toggle ICMP: {e}")
             return False
 
+    @staticmethod
+    def _profile_spec_to_mask(win_profile: str) -> int:
+        low = (win_profile or "any").strip().lower()
+        if not low or low in ("any", "all"):
+            return 7
+        mask = 0
+        for part in low.split(","):
+            p = part.strip()
+            if p == "domain":
+                mask |= 1
+            elif p == "private":
+                mask |= 2
+            elif p == "public":
+                mask |= 4
+        return mask or 7
+
+    @staticmethod
+    def _norm_port_spec(port_val: Any) -> str:
+        s = str(port_val or "").strip().lower()
+        return "any" if s in ("", "*", "any") else s
+
+    def _inspect_com_profile_state(self, desired_in_block: bool, desired_out_allow: bool) -> Optional[Tuple[Dict[str, Dict[str, Any]], bool]]:
+        """
+        Inspects existing VitoriusFW_Prof_* rules and default inbound/outbound policy via COM.
+        Returns (prof_rules_by_name, policy_already_matches) or None if COM is unavailable.
+        """
+        if sys.platform != "win32":
+            return None
+        coinit = False
+        policy = None
+        r = None
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            coinit = True
+            policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
+
+            proto_map = {6: "TCP", 17: "UDP", 1: "ICMPv4", 58: "ICMPv6", 256: "ANY"}
+            existing: Dict[str, Dict[str, Any]] = {}
+            prof_prefix = f"{RULE_PREFIX}Prof_"
+            for r in policy.Rules:
+                try:
+                    name = str(r.Name or "")
+                    if not name.startswith(prof_prefix):
+                        continue
+                    direction = "out" if int(r.Direction) == 2 else "in"
+                    action = "block" if int(r.Action) == 0 else "allow"
+                    proto = proto_map.get(int(r.Protocol), str(r.Protocol)).upper()
+                    port_raw = r.LocalPorts if direction == "in" else r.RemotePorts
+                    existing[name] = {
+                        "direction": direction,
+                        "action": action,
+                        "protocol": proto,
+                        "port": self._norm_port_spec(port_raw),
+                        "profile_mask": int(r.Profiles) & 7,
+                        "enabled": bool(r.Enabled),
+                        "duplicate": name in existing,
+                    }
+                except Exception:
+                    continue
+            r = None
+
+            exp_in = 0 if desired_in_block else 1
+            exp_out = 1 if desired_out_allow else 0
+            policy_matches = True
+            for bit in (1, 2, 4):
+                try:
+                    in_act = int(self._read_com_fw_profile_prop(policy, "DefaultInboundAction", bit))
+                    out_act = int(self._read_com_fw_profile_prop(policy, "DefaultOutboundAction", bit))
+                    if in_act != exp_in or out_act != exp_out:
+                        policy_matches = False
+                        break
+                except Exception:
+                    policy_matches = False
+                    break
+
+            return existing, policy_matches
+        except Exception:
+            return None
+        finally:
+            r = None
+            policy = None
+            if coinit:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _build_desired_profile_rules(
+        profile_name: str,
+        profile_data: Dict[str, Any],
+        win_profile: str,
+        disabled_set: Set[str],
+        allow_outbound: bool,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Builds deterministic desired VitoriusFW_Prof_* rule specs for diffing."""
+        desired: Dict[str, Dict[str, Any]] = {}
+        target_mask = WindowsFirewallCore._profile_spec_to_mask(win_profile)
+
+        for svc in profile_data.get("allowed_services", []):
+            if svc in KNOWN_SECURITY_SERVICES:
+                for spec in KNOWN_SECURITY_SERVICES[svc]:
+                    port_spec = str(spec.get("port", "any")).strip()
+                    proto = str(spec.get("protocol", "TCP")).strip().upper()
+                    direction = spec.get("dir", "in").lower()
+                    desc = spec.get("desc", svc)
+                    rule_name = f"{RULE_PREFIX}Prof_Svc_{svc}_{desc}_{proto}"
+                    enable_val = "no" if rule_name in disabled_set else "yes"
+                    cmd = [
+                        'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+                        f'name={rule_name}', f'dir={direction}', 'action=allow'
+                    ]
+                    if proto != "ANY":
+                        cmd.append(f'protocol={proto}')
+                    if port_spec.lower() != "any":
+                        port_arg = f"localport={port_spec}" if direction == "in" else f"remoteport={port_spec}"
+                        cmd.append(port_arg)
+                    cmd.extend([f'profile={win_profile}', f'enable={enable_val}'])
+                    desired[rule_name] = {
+                        "sig": (direction, "allow", proto, WindowsFirewallCore._norm_port_spec(port_spec), target_mask),
+                        "enabled": (enable_val == "yes"),
+                        "cmd": cmd,
+                    }
+
+        for list_key, action in (("allowed_ports", "allow"), ("blocked_ports", "block")):
+            prefix_tag = "Port" if action == "allow" else "BlockPort"
+            for p in profile_data.get(list_key, []):
+                parsed = _parse_port_spec(p, default_dir="in")
+                if not parsed:
+                    continue
+                port_num, proto, direction = parsed
+                clean_port_id = port_num.replace('-', '_')
+                rule_name = f"{RULE_PREFIX}Prof_{prefix_tag}_{clean_port_id}_{proto}_{direction}"
+                enable_val = "no" if rule_name in disabled_set else "yes"
+                port_arg = f"localport={port_num}" if direction == "in" else f"remoteport={port_num}"
+                cmd = [
+                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+                    f'name={rule_name}', f'dir={direction}', f'action={action}',
+                    f'protocol={proto}', port_arg, f'profile={win_profile}', f'enable={enable_val}'
+                ]
+                desired[rule_name] = {
+                    "sig": (direction, action, proto, WindowsFirewallCore._norm_port_spec(port_num), target_mask),
+                    "enabled": (enable_val == "yes"),
+                    "cmd": cmd,
+                }
+
+        if not allow_outbound:
+            essentials = [
+                (f"{RULE_PREFIX}Prof_Essential_DNS_UDP", "UDP", "53", None),
+                (f"{RULE_PREFIX}Prof_Essential_DNS_TCP", "TCP", "53", None),
+                (f"{RULE_PREFIX}Prof_Essential_HTTPS", "TCP", "443", None),
+                (f"{RULE_PREFIX}Prof_Essential_HTTP", "TCP", "80", None),
+                (f"{RULE_PREFIX}Prof_Essential_Loopback", "ANY", "any", "127.0.0.1,::1"),
+            ]
+            for r_name, proto, port_val, remote_ip in essentials:
+                cmd = [
+                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+                    f'name={r_name}', 'dir=out', 'action=allow'
+                ]
+                if proto != "ANY":
+                    cmd.append(f'protocol={proto}')
+                if port_val != "any":
+                    cmd.append(f'remoteport={port_val}')
+                if remote_ip:
+                    cmd.append(f'remoteip={remote_ip}')
+                desired[r_name] = {
+                    "sig": ("out", "allow", proto, port_val, 7),
+                    "enabled": True,
+                    "cmd": cmd,
+                }
+
+        return desired
+
     def apply_profile_rules(self, profile_name: str, profile_data: Dict[str, Any], disabled_rules: Optional[List[str]] = None) -> bool:
         """
         Applies a security profile's configuration to the Windows Firewall:
-        1. Preserves user-disabled rule states and purges existing VitoriusFW dynamic profile rules.
+        1. Preserves user-disabled rule states and diffs existing VitoriusFW_Prof_* rules to avoid WFP churn.
         2. Ensures loopback (127.0.0.1 / ::1) is configured while respecting disabled rules.
-        3. Applies allowed_services rules using KNOWN_SECURITY_SERVICES.
-        4. Applies allowed_ports (single ports, port ranges, TCP/UDP, in/out).
-        5. Applies blocked_ports (single ports, port ranges, TCP/UDP) with action=block.
-        6. Applies blocked_ips.
-        7. Configures ICMP stealth mode (block_icmp).
-        8. Sets inbound / outbound posture via firewallpolicy.
+        3. Applies allowed_services, allowed_ports, blocked_ports, blocked_ips, and ICMP posture.
+        4. Sets inbound / outbound posture via firewallpolicy only if changed.
         """
         try:
             logger.info(f"Applying profile rules for: {profile_name}")
+            self.set_active_profile_context(profile_name)
 
             disabled_set: Set[str] = set(disabled_rules or ())
 
-            # 1. Preserve currently disabled profile rules and purge existing dynamic profile rules
-            for r in self.list_vitorius_rules():
-                r_name = r.get("name", "")
-                if not r.get("enabled", True):
-                    disabled_set.add(r_name)
-                if r_name.startswith(f"{RULE_PREFIX}Prof_"):
-                    self.delete_rule_by_name(r_name)
+            raw_win_prof = str(profile_data.get("windows_profile", "any")).strip()
+            win_profile = "any" if not raw_win_prof or raw_win_prof.lower() == "all" else raw_win_prof.lower()
+            # Ensure Gaming rules remain active on both Private and Public Windows NLA profiles
+            if profile_name == "Gaming" and win_profile == "private":
+                win_profile = "private,public"
+
+            block_inbound = bool(profile_data.get("block_inbound", True))
+            allow_outbound = bool(profile_data.get("allow_outbound", True))
+            if profile_name in ("Corporate", "Gaming", "Home", "Public"):
+                allow_outbound = True
+
+            # Inspect existing dynamic profile rules via COM before mutating anything
+            com_state = self._inspect_com_profile_state(block_inbound, allow_outbound)
+            existing_prof_rules: Dict[str, Dict[str, Any]] = {}
+            policy_already_matches = False
+
+            if com_state is not None:
+                existing_prof_rules, policy_already_matches = com_state
+                for r_name, meta in existing_prof_rules.items():
+                    if not meta.get("enabled", True):
+                        disabled_set.add(r_name)
+            else:
+                for r in self.list_vitorius_rules():
+                    r_name = r.get("name", "")
+                    if not r.get("enabled", True):
+                        disabled_set.add(r_name)
+                    if r_name.startswith(f"{RULE_PREFIX}Prof_"):
+                        self.delete_rule_by_name(r_name)
 
             # 2. Ensure loopback rules while honoring disabled state
             self.ensure_loopback_and_dev_rules(disabled_rules=disabled_set)
 
-            raw_win_prof = str(profile_data.get("windows_profile", "any")).strip()
-            win_profile = "any" if not raw_win_prof or raw_win_prof.lower() == "all" else raw_win_prof.lower()
+            # 3-5 (+ Essential Outbound): Compute desired rule specs and apply only diffs
+            desired_rules = self._build_desired_profile_rules(
+                profile_name, profile_data, win_profile, disabled_set, allow_outbound
+            )
 
-            # 3. Apply allowed services
-            allowed_services = profile_data.get("allowed_services", [])
-            for svc in allowed_services:
-                if svc in KNOWN_SECURITY_SERVICES:
-                    for spec in KNOWN_SECURITY_SERVICES[svc]:
-                        port_spec = str(spec.get("port", "any")).strip()
-                        proto = str(spec.get("protocol", "TCP")).strip().upper()
-                        direction = spec.get("dir", "in").lower()
-                        desc = spec.get("desc", svc)
-                        rule_name = f"{RULE_PREFIX}Prof_Svc_{svc}_{desc}_{proto}"
-                        enable_val = "no" if rule_name in disabled_set else "yes"
+            kept_rules: Set[str] = set()
+            if com_state is not None:
+                for r_name, meta in existing_prof_rules.items():
+                    spec = desired_rules.get(r_name)
+                    existing_sig = (
+                        meta["direction"], meta["action"], meta["protocol"],
+                        meta["port"], meta["profile_mask"]
+                    )
+                    if spec is None or meta.get("duplicate") or existing_sig != spec["sig"]:
+                        self.delete_rule_by_name(r_name)
+                    else:
+                        kept_rules.add(r_name)
+                        if bool(meta.get("enabled", True)) != bool(spec["enabled"]):
+                            self.toggle_rule_enabled(r_name, bool(spec["enabled"]))
 
-                        cmd = [
-                            'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                            f'name={rule_name}', f'dir={direction}', 'action=allow'
-                        ]
-                        if proto != "ANY":
-                            cmd.append(f'protocol={proto}')
-                        if port_spec.lower() != "any":
-                            port_arg = f"localport={port_spec}" if direction == "in" else f"remoteport={port_spec}"
-                            cmd.append(port_arg)
-                        cmd.extend([f'profile={win_profile}', f'enable={enable_val}'])
-                        _run_cmd(cmd)
-
-            # 4. Apply allowed ports (handles dict, str "port/proto", or int, and port ranges)
-            allowed_ports = profile_data.get("allowed_ports", [])
-            for p in allowed_ports:
-                parsed = _parse_port_spec(p, default_dir="in")
-                if not parsed:
-                    continue
-                port_num, proto, direction = parsed
-                clean_port_id = port_num.replace('-', '_')
-                rule_name = f"{RULE_PREFIX}Prof_Port_{clean_port_id}_{proto}_{direction}"
-                enable_val = "no" if rule_name in disabled_set else "yes"
-                port_arg = f"localport={port_num}" if direction == "in" else f"remoteport={port_num}"
-                _run_cmd([
-                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                    f'name={rule_name}', f'dir={direction}', 'action=allow',
-                    f'protocol={proto}', port_arg, f'profile={win_profile}', f'enable={enable_val}'
-                ])
-
-            # 5. Apply blocked ports
-            blocked_ports = profile_data.get("blocked_ports", [])
-            for p in blocked_ports:
-                parsed = _parse_port_spec(p, default_dir="in")
-                if not parsed:
-                    continue
-                port_num, proto, direction = parsed
-                clean_port_id = port_num.replace('-', '_')
-                rule_name = f"{RULE_PREFIX}Prof_BlockPort_{clean_port_id}_{proto}_{direction}"
-                enable_val = "no" if rule_name in disabled_set else "yes"
-                port_arg = f"localport={port_num}" if direction == "in" else f"remoteport={port_num}"
-                _run_cmd([
-                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                    f'name={rule_name}', f'dir={direction}', 'action=block',
-                    f'protocol={proto}', port_arg, f'profile={win_profile}', f'enable={enable_val}'
-                ])
+            for r_name, spec in desired_rules.items():
+                if r_name not in kept_rules:
+                    _run_cmd(spec["cmd"])
 
             # 6. Apply blocked IPs
-            blocked_ips = profile_data.get("blocked_ips", [])
-            for ip in blocked_ips:
+            for ip in profile_data.get("blocked_ips", []):
                 self.block_ip(ip)
 
             # 7. Apply ICMP ping echo stealth posture
-            icmp_block = profile_data.get("icmp_block", False)
-            self.block_icmp(bool(icmp_block))
+            self.block_icmp(bool(profile_data.get("icmp_block", False)))
 
-            # 8. Set profile policy based on tier/posture
-            block_inbound = profile_data.get("block_inbound", True)
-            allow_outbound = profile_data.get("allow_outbound", True)
-
-            # Ensure high productivity profiles never lock out outbound by default
-            if profile_name in ("Corporate", "Gaming", "Home", "Public"):
-                allow_outbound = True
-
+            # 8. Set profile policy only when it actually differs
             in_action = "blockinbound" if block_inbound else "allowinbound"
             out_action = "allowoutbound" if allow_outbound else "blockoutbound"
-            if not self.get_panic_mode(force_refresh=True):
+            if not policy_already_matches and not self.get_panic_mode(force_refresh=True):
                 _run_cmd(['netsh', 'advfirewall', 'set', 'allprofiles', 'firewallpolicy', f'{in_action},{out_action}'])
-
-            if not allow_outbound:
-                # Essential outbound rules when outbound is restricted
-                _run_cmd([
-                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                    f'name={RULE_PREFIX}Prof_Essential_DNS_UDP', 'dir=out', 'action=allow', 'protocol=UDP', 'remoteport=53'
-                ])
-                _run_cmd([
-                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                    f'name={RULE_PREFIX}Prof_Essential_DNS_TCP', 'dir=out', 'action=allow', 'protocol=TCP', 'remoteport=53'
-                ])
-                _run_cmd([
-                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                    f'name={RULE_PREFIX}Prof_Essential_HTTPS', 'dir=out', 'action=allow', 'protocol=TCP', 'remoteport=443'
-                ])
-                _run_cmd([
-                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                    f'name={RULE_PREFIX}Prof_Essential_HTTP', 'dir=out', 'action=allow', 'protocol=TCP', 'remoteport=80'
-                ])
-                _run_cmd([
-                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                    f'name={RULE_PREFIX}Prof_Essential_Loopback', 'dir=out', 'action=allow', 'remoteip=127.0.0.1,::1'
-                ])
 
             self.invalidate_cache()
             return True

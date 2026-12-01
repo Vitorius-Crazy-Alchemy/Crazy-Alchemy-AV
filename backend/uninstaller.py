@@ -1,5 +1,5 @@
 """
-Crazy Alchemy v3.2.2 LadyZi - Standalone Windows Uninstaller Engine
+Crazy Alchemy v3.3.2 LadyZi - Standalone Windows Uninstaller Engine
 Enterprise-Grade Windows 11 Endpoint Security Suite Uninstaller
 
 Handles comprehensive, clean, and complete uninstallation:
@@ -31,7 +31,7 @@ if not logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.2.2"
+APP_VERSION = "3.3.2"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"

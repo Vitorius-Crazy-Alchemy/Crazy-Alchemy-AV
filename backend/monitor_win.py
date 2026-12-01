@@ -112,6 +112,7 @@ class WindowsNetworkMonitor:
         self._collect_lock = threading.Lock()
         self._refresh_interval = 2.0
         self._pid_name_cache: Dict[int, str] = {}
+        self._pid_exe_cache: Dict[int, str] = {}
         self._known_conn_tuples: Set[Tuple[int, str, str, int, str, int]] = set()
 
     def start(self):
@@ -127,25 +128,34 @@ class WindowsNetworkMonitor:
             self._thread.join(timeout=2)
             self._thread = None
 
-    def _resolve_process_name(self, pid: Optional[int]) -> str:
+    def _resolve_process_meta(self, pid: Optional[int]) -> Tuple[str, str]:
         if not pid or pid == 0:
-            return "System"
+            return "System", ""
         now = time.time()
         cached = self._pid_name_cache.get(pid)
         if cached and isinstance(cached, tuple) and (now - cached[1]) < 15.0:
-            return cached[0]
+            return cached[0], self._pid_exe_cache.get(pid, "")
         try:
             p = psutil.Process(pid)
             name = p.name()
+            try:
+                exe_path = p.exe() or ""
+            except Exception:
+                exe_path = ""
             if len(self._pid_name_cache) > 1024:
                 self._pid_name_cache = {
                     k: v for k, v in self._pid_name_cache.items()
                     if isinstance(v, tuple) and (now - v[1]) < 15.0
                 }
+                self._pid_exe_cache = {k: self._pid_exe_cache[k] for k in self._pid_name_cache if k in self._pid_exe_cache}
             self._pid_name_cache[pid] = (name, now)
-            return name
+            self._pid_exe_cache[pid] = exe_path
+            return name, exe_path
         except (psutil.NoSuchProcess, psutil.AccessDenied):
-            return "Unknown"
+            return "Unknown", ""
+
+    def _resolve_process_name(self, pid: Optional[int]) -> str:
+        return self._resolve_process_meta(pid)[0]
 
     def _collect_connections(self) -> List[ConnectionInfo]:
         if not HAS_PSUTIL:
@@ -153,6 +163,7 @@ class WindowsNetworkMonitor:
 
         results = []
         new_conn_tuples: Set[Tuple[int, str, str, int, str, int]] = set()
+        _IGNORED_TEARDOWN_STATES = {"TIME_WAIT", "CLOSE_WAIT", "CLOSING", "LAST_ACK", "FIN_WAIT_1", "FIN_WAIT_2", "LISTEN"}
         try:
             conns = psutil.net_connections(kind='inet')
             for c in conns:
@@ -162,7 +173,7 @@ class WindowsNetworkMonitor:
                 r_ip = c.raddr.ip if c.raddr else ""
                 r_port = c.raddr.port if c.raddr else 0
                 state = c.status if c.status else "NONE"
-                prog = self._resolve_process_name(c.pid)
+                prog, exe_path = self._resolve_process_meta(c.pid)
 
                 results.append(ConnectionInfo(
                     protocol=proto,
@@ -178,8 +189,8 @@ class WindowsNetworkMonitor:
                 conn_tuple = (c.pid or 0, proto, l_ip, l_port, r_ip, r_port)
                 new_conn_tuples.add(conn_tuple)
 
-                # Real-time Pillar 2: LineageGuard & BeaconEntropyShaper evaluation on new connections
-                if conn_tuple not in self._known_conn_tuples:
+                # Real-time Pillar 2: LineageGuard & BeaconEntropyShaper evaluation on active new outbound sockets
+                if conn_tuple not in self._known_conn_tuples and state not in _IGNORED_TEARDOWN_STATES:
                     if self.fw_core and r_ip and r_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1"):
                         try:
                             if hasattr(self.fw_core, "lineage_guard") and self.fw_core.lineage_guard.is_enabled():
@@ -187,9 +198,19 @@ class WindowsNetworkMonitor:
                                     pid=c.pid or 0, remote_ip=r_ip, remote_port=r_port, process_name_override=prog
                                 )
                             if hasattr(self.fw_core, "beacon_shaper") and self.fw_core.beacon_shaper.is_enabled():
-                                self.fw_core.beacon_shaper.record_connection_event(
-                                    remote_ip=r_ip, remote_port=r_port, process_name=prog
-                                )
+                                try:
+                                    self.fw_core.beacon_shaper.record_connection_event(
+                                        remote_ip=r_ip,
+                                        remote_port=r_port,
+                                        process_name=prog,
+                                        protocol=proto,
+                                        exe_path=exe_path,
+                                        pid=c.pid or 0,
+                                    )
+                                except TypeError:
+                                    self.fw_core.beacon_shaper.record_connection_event(
+                                        remote_ip=r_ip, remote_port=r_port, process_name=prog
+                                    )
                         except Exception:
                             pass
             self._known_conn_tuples = new_conn_tuples

@@ -17,6 +17,8 @@ import threading
 from typing import Dict, List, Optional, Tuple, Any, Set
 from dataclasses import dataclass, field
 
+from backend.network_safeguards import is_non_routable_or_critical_ip
+
 logger = logging.getLogger('crazyalchemy.firewall.lineageguard')
 
 # Known Office and Reader processes that should NEVER spawn command-line network tools
@@ -127,6 +129,9 @@ class LineageGuardEngine:
         """
         if not self._is_enabled or pid <= 4:
             return False, "Allowed (System or Disabled)"
+
+        if is_non_routable_or_critical_ip(remote_ip, include_private=True):
+            return False, "Allowed (Local/DNS/Protected Network)"
 
         with self._lock:
             self._inspected_connections_count += 1

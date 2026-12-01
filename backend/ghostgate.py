@@ -17,6 +17,8 @@ import threading
 from typing import Dict, List, Optional, Tuple, Any, Set
 from dataclasses import dataclass, field
 
+from backend.network_safeguards import is_gaming_or_anticheat_process
+
 logger = logging.getLogger('crazyalchemy.antivirus.ghostgate')
 
 # Win32 Memory & Thread Constants
@@ -154,13 +156,14 @@ class GhostGateEngine:
                 if pid <= 4 or pid == self_pid:
                     continue
                 name = (p.info.get('name') or "").lower()
+                p_exe = p.info.get('exe') or ""
                 if name in CORE_SYSTEM_PROCESSES or "antigravity" in name:
                     continue
-                if target_pids is None and name in JIT_RUNTIME_PROCESSES:
+                if target_pids is None and (name in JIT_RUNTIME_PROCESSES or is_gaming_or_anticheat_process(name, p_exe)):
                     continue
                 if target_pids is not None and pid not in target_pids:
                     continue
-                procs.append((pid, name, p.info.get('exe') or ""))
+                procs.append((pid, name, p_exe))
         except Exception:
             return []
 

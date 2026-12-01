@@ -29,6 +29,7 @@ from typing import Optional, List, Dict, Callable, Any, Tuple, Set
 
 from backend.chronovault import ChronoVaultEngine
 from backend.ghostgate import GhostGateEngine
+from backend.network_safeguards import is_gaming_or_anticheat_process
 
 logger = logging.getLogger('vitorius.win.av')
 
@@ -1989,6 +1990,15 @@ class AntivirusEngine:
         if name.lower() in jit_exempt:
             return None
 
+        exe_path = ""
+        try:
+            import psutil
+            exe_path = psutil.Process(pid).exe() or ""
+        except Exception:
+            exe_path = ""
+        if is_gaming_or_anticheat_process(name, exe_path):
+            return None
+
         try:
             import ctypes
             from ctypes import wintypes
@@ -2229,7 +2239,7 @@ class AntivirusEngine:
         try:
             mb_data = f"query=get_info&hash={clean}".encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.2.2 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.3.2 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -2262,7 +2272,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.2.2 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.3.2 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -2296,7 +2306,7 @@ class AntivirusEngine:
         try:
             uh_payload = f"sha256_hash={clean}".encode('utf-8') if len(clean) == 64 else f"md5_hash={clean}".encode('utf-8')
             uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.2.2 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.3.2 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -2446,6 +2456,7 @@ class AntivirusEngine:
             "aswbdrvr.sys", "atsiv.sys", "cpuz141.sys", "blacklotus.sys", "turla.sys",
             "tdss.sys", "necurs.sys", "zeroaccess.sys", "alureon.sys", "vanquish.sys"
         }
+        dual_use_vendor_drivers = {"mhyprot2.sys", "gdrv.sys", "rtcore64.sys", "cpuz141.sys"}
         for driver_dir in target_driver_dirs:
             if driver_dir.exists():
                 try:
@@ -2454,6 +2465,8 @@ class AntivirusEngine:
                             break
                         f_lower = f.name.lower()
                         if f_lower in known_rootkit_drivers:
+                            if f_lower in dual_use_vendor_drivers and verify_file_signature(str(f))[0]:
+                                continue
                             t = ThreatDetection(
                                 file_path=str(f),
                                 file_name=f.name,

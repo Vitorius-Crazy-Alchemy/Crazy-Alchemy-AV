@@ -111,7 +111,7 @@ BUILTIN_FACTORY_PROFILES = {
     },
     "Gaming": {
         "description": "High-performance posture optimized for ultra-low packet latency, game server browsers, voice chat (Discord), and major gaming platforms.",
-        "windows_profile": "Private",
+        "windows_profile": "Private,Public",
         "tier": "standard",
         "icon": "input-gaming",
         "allowed_services": ["CoreNetworking", "SteamClient", "GamingPlatforms", "DiscordVoice"],
@@ -255,6 +255,11 @@ class WindowsProfileManager:
                     self._config["profiles"] = json.loads(json.dumps(BUILTIN_FACTORY_PROFILES))
                 if not self._active_profile or self._active_profile not in self._config["profiles"]:
                     self._active_profile = "Home" if "Home" in self._config["profiles"] else next(iter(self._config["profiles"]))
+                # Migrate legacy Gaming profile bound only to Private so Public-classified Ethernet/Wi-Fi adapters work too
+                gaming_prof = self._config.get("profiles", {}).get("Gaming")
+                if isinstance(gaming_prof, dict) and str(gaming_prof.get("windows_profile", "")).strip().lower() == "private":
+                    gaming_prof["windows_profile"] = "Private,Public"
+                    self.save_config()
                 return
             except Exception as e:
                 logger.warning(f"Error loading config, falling back to defaults: {e}")
@@ -272,8 +277,8 @@ class WindowsProfileManager:
 
         if not loaded_from_default:
             self._config = {
-                "version": "3.2.2 LadyZi",
-                "app_name": "Crazy Alchemy v3.2.2 LadyZi",
+                "version": "3.3.2 LadyZi",
+                "app_name": "Crazy Alchemy v3.3.2 LadyZi",
                 "active_profile": "Home",
                 "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
                 "settings": {
@@ -327,6 +332,8 @@ class WindowsProfileManager:
         if not self.set_active_profile(name):
             return False
         if hasattr(self, 'adaptive') and hasattr(self.adaptive, 'fw_core') and self.adaptive.fw_core:
+            if hasattr(self.adaptive.fw_core, "set_active_profile_context"):
+                self.adaptive.fw_core.set_active_profile_context(name)
             prof_data = self.get_profile(name) or {}
             disabled_rules = self.get_setting("disabled_firewall_rules", [])
             return self.adaptive.fw_core.apply_profile_rules(name, prof_data, disabled_rules=disabled_rules)
@@ -452,7 +459,7 @@ class WindowsProfileManager:
             return False
         payload = {
             "format": "crazy_alchemy_profile",
-            "version": "3.2.2",
+            "version": "3.3.2",
             "exported_at": datetime.now(timezone.utc).isoformat(),
             "profile_name": name,
             "profile_data": prof

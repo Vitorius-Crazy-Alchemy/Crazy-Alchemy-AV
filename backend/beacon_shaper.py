@@ -16,18 +16,24 @@ import threading
 from typing import Dict, List, Optional, Tuple, Any, Set
 from dataclasses import dataclass, field
 
+from backend.network_safeguards import (
+    TRUSTED_GAMING_AND_VOICE_PROCESSES,
+    is_gaming_or_anticheat_process,
+    is_non_routable_or_critical_ip,
+    is_trusted_signed_binary_cached,
+)
+
 logger = logging.getLogger('crazyalchemy.firewall.beaconshaper')
 
 TRUSTED_BEACON_PROCESSES: Set[str] = {
     "antigravity.exe", "code.exe", "cursor.exe", "python.exe", "pythonw.exe",
-    "node.exe", "git.exe", "steam.exe", "steamwebhelper.exe", "discord.exe",
-    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe",
-    "epicgameslauncher.exe", "battle.net.exe", "riotclientservices.exe", "system",
-    "svchost.exe", "devenv.exe", "idea64.exe", "pycharm64.exe", "clion64.exe",
+    "node.exe", "git.exe", "chrome.exe", "msedge.exe", "firefox.exe",
+    "brave.exe", "opera.exe", "vivaldi.exe", "svchost.exe", "system",
+    "devenv.exe", "idea64.exe", "pycharm64.exe", "clion64.exe",
     "rider64.exe", "webstorm64.exe", "rust-analyzer.exe",
     "onedrive.exe", "teams.exe", "ms-teams.exe", "outlook.exe", "thunderbird.exe",
-    "slack.exe", "dropbox.exe", "spotify.exe", "zoom.exe"
-}
+    "slack.exe", "dropbox.exe", "spotify.exe", "zoom.exe",
+} | TRUSTED_GAMING_AND_VOICE_PROCESSES
 
 
 @dataclass
@@ -132,33 +138,40 @@ class BeaconEntropyShaper:
         self,
         remote_ip: str,
         remote_port: int,
-        process_name: str = "Unknown"
+        process_name: str = "Unknown",
+        protocol: str = "TCP",
+        exe_path: str = "",
+        pid: int = 0,
     ) -> Tuple[bool, Optional[BeaconAlert]]:
         """
-        Records an outbound socket connection timestamp and re-computes
+        Records an outbound TCP socket connection timestamp and re-computes
         interval Discrete Fourier Transform (DFT) to detect periodic C2 check-ins.
+        Skips UDP datagram traffic, non-routable/critical infrastructure IPs,
+        gaming/anti-cheat processes, and Authenticode-signed trusted binaries.
         """
-        if not self._is_enabled or not remote_ip or remote_ip in ("127.0.0.1", "::1", "0.0.0.0", "::"):
+        if not self._is_enabled or not remote_ip:
             return False, None
 
-        # Ignore loopback and protected developer/system/browser processes
+        # Only evaluate TCP outbound sessions; games/voice/QUIC/STUN constantly cycle ephemeral UDP sockets
+        if (protocol or "TCP").strip().upper() != "TCP":
+            return False, None
+
+        if is_non_routable_or_critical_ip(remote_ip, include_private=True):
+            return False, None
+
         proc_clean = (process_name or "").lower()
-        if proc_clean in TRUSTED_BEACON_PROCESSES:
+        if proc_clean in TRUSTED_BEACON_PROCESSES or is_gaming_or_anticheat_process(proc_clean, exe_path):
             return False, None
 
-        # Ignore private LAN / link-local / ULA subnets
-        ip_lower = remote_ip.lower()
-        if (remote_ip.startswith("10.") or remote_ip.startswith("192.168.") or
-            remote_ip.startswith("127.") or ip_lower.startswith("fe80:") or
-            (":" in ip_lower and ip_lower.startswith(("fc", "fd"))) or
-            (remote_ip.startswith("172.") and any(remote_ip.startswith(f"172.{o}.") for o in range(16, 32)))):
+        if exe_path and is_trusted_signed_binary_cached(exe_path):
             return False, None
 
         endpoint_key = f"[{remote_ip}]:{remote_port}" if ":" in remote_ip else f"{remote_ip}:{remote_port}"
+        target_key = f"{proc_clean or 'unknown'}|{endpoint_key}"
         now = time.time()
 
         with self._lock:
-            if endpoint_key not in self._targets:
+            if target_key not in self._targets:
                 if len(self._targets) >= 512:
                     # Evict oldest unconfirmed target first, or oldest overall
                     evict_candidates = [
@@ -167,9 +180,9 @@ class BeaconEntropyShaper:
                     evict_candidates.sort()
                     for _, k_old in evict_candidates[:max(1, len(self._targets) - 480)]:
                         self._targets.pop(k_old, None)
-                self._targets[endpoint_key] = BeaconTargetTelemetry(remote_host=endpoint_key)
+                self._targets[target_key] = BeaconTargetTelemetry(remote_host=endpoint_key)
 
-            target = self._targets[endpoint_key]
+            target = self._targets[target_key]
             # If seen recently (e.g. within 1.5s), don't record duplicate timestamp
             if target.connection_timestamps and (now - target.connection_timestamps[-1]) < 1.5:
                 return False, None
@@ -186,8 +199,8 @@ class BeaconEntropyShaper:
                 ts = target.connection_timestamps
                 target.intervals = [ts[i] - ts[i - 1] for i in range(1, len(ts))]
 
-            # Need at least 6 connection interval samples to compute spectral variance
-            if len(target.intervals) < 6:
+            # Need at least 10 interval samples to avoid short-burst false positives
+            if len(target.intervals) < 10:
                 return False, None
 
             # Calculate mean and standard deviation
@@ -207,10 +220,9 @@ class BeaconEntropyShaper:
             target.spectral_peak_power = peak_power
             target.dominant_frequency_hz = dom_freq
 
-            # Detection Criteria:
-            # Low coefficient of variation (CV < 0.32) AND/OR high coherent spectral power (>= 0.72)
-            # over >= 6 intervals with realistic beacon cadence (mean >= 2.0s)
-            if mean_int >= 2.0 and (cv < 0.32 or peak_power >= 0.72) and not target.is_beacon_confirmed:
+            # Require BOTH low jitter variance (CV < 0.28) AND high spectral coherence (>= 0.78)
+            # over >= 10 intervals with realistic beacon cadence (mean >= 3.0s)
+            if mean_int >= 3.0 and (cv < 0.28 and peak_power >= 0.78) and not target.is_beacon_confirmed:
                 target.is_beacon_confirmed = True
                 target.estimated_beacon_interval_sec = mean_int
                 tarpit_cb = self.tarpit_callback
@@ -221,7 +233,10 @@ class BeaconEntropyShaper:
         action_taken = "DETECTED (Monitor Only)"
         if tarpit_cb:
             try:
-                cb_res = tarpit_cb(remote_ip, remote_port, process_name)
+                try:
+                    cb_res = tarpit_cb(remote_ip, remote_port, process_name, exe_path=exe_path, pid=pid)
+                except TypeError:
+                    cb_res = tarpit_cb(remote_ip, remote_port, process_name)
                 tarpitted = True if cb_res is None else bool(cb_res)
                 action_taken = "TARPITTED" if tarpitted else "DETECTED (Protected/Unblocked)"
             except Exception as e:
@@ -239,7 +254,7 @@ class BeaconEntropyShaper:
         )
 
         with self._lock:
-            t_obj = self._targets.get(endpoint_key)
+            t_obj = self._targets.get(target_key)
             if t_obj is not None:
                 t_obj.is_tarpitted = tarpitted
             if tarpitted:
@@ -248,7 +263,8 @@ class BeaconEntropyShaper:
             if len(self._alerts) > 500:
                 self._alerts = self._alerts[-500:]
 
-        logger.critical(
+        log_fn = logger.critical if tarpitted else logger.warning
+        log_fn(
             f"📡 [BeaconShaper] COVERT C2 BEACON DETECTED! Endpoint '{endpoint_key}' ({process_name}) "
             f"exhibits periodic check-ins every ~{mean_int:.1f}s (CV={cv:.2f}, SpectralPower={peak_power:.2f}). "
             f"Action: {action_taken}"
