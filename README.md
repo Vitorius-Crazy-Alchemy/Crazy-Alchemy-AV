@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.3.2 LadyZi
+# ⚡ Crazy Alchemy v3.3.3 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,13 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.3.2 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.3.3 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station requiring ultra-low latency, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without degrading system performance.
 
 ---
 
-## 🚀 What's New in Version 3.3.2 LadyZi
+## 🚀 What's New in Version 3.3.3 LadyZi
 
 - 🏙️ **ALCHEMAP™ Gibson 3D Cyber-City Telemetry Map ([`backend/cyber_map_engine.py`](backend/cyber_map_engine.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py), [`ui/pages/dashboard.py`](ui/pages/dashboard.py), [`ui/pages/monitor.py`](ui/pages/monitor.py))**:
   - OpenGL-free 3D city projection built on PyQt6 `QPainter` that fuses live host processes, companion servers, Windows Firewall zones, internal loopback/IPC links, outbound/inbound sockets, TrapNet decoys, BeaconShaper detections, and ChainGuard alerts into one spatial telemetry graph.
@@ -235,7 +235,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_3_3_2/
+CrazyAlchemy_3_3_3/
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated launcher
 ├── setup.bat / uninstall.bat    # Windows installer & uninstaller wrappers
@@ -255,14 +255,14 @@ CrazyAlchemy_3_3_2/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_3_3_2`).
+1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_3_3_3`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer and all binary wheels into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.bat`.
 
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd D:\Vitorius\CrazyAlchemy_3_3_2
+cd D:\Vitorius\CrazyAlchemy_3_3_3
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -270,7 +270,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.3.2 LadyZi
+# 4. Launch Crazy Alchemy v3.3.3 LadyZi
 python main_win.py
 ```
 
@@ -298,5 +298,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.3.2
+- **Edition:** Crazy Alchemy v3.3.3
 - **License:** Released under the [MIT License](LICENSE).

@@ -4,7 +4,7 @@ title Crazy Alchemy - Local Uninstaller
 color 0C
 
 echo ===============================================================================
-echo   Crazy Alchemy v3.3.2 LadyZi - Local Uninstaller
+echo   Crazy Alchemy v3.3.3 LadyZi - Local Uninstaller
 echo   Cleanly Remove Windows Service, Firewall Rules, Shortcuts, and Program Files
 echo ===============================================================================
 echo.
@@ -14,11 +14,12 @@ net session >nul 2>&1
 if %errorlevel% neq 0 (
     echo [*] Administrator privileges required for clean uninstallation.
     echo [*] Requesting elevation via Windows UAC...
-    if "%~1"=="" (
-        powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
-    ) else (
-        powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -ArgumentList '%*' -Verb RunAs"
-    )
+    set "CA_SELF=%~f0"
+    set "CA_ARG1=%~1"
+    set "CA_ARG2=%~2"
+    set "CA_ARG3=%~3"
+    set "CA_ARG4=%~4"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$q = [char]34; $a = @($env:CA_ARG1,$env:CA_ARG2,$env:CA_ARG3,$env:CA_ARG4) | Where-Object { $_ } | ForEach-Object { $q + $_.Replace($q, '') + $q }; if ($a.Count -gt 0) { Start-Process -FilePath $env:CA_SELF -ArgumentList ($a -join ' ') -Verb RunAs } else { Start-Process -FilePath $env:CA_SELF -Verb RunAs }"
     exit /b
 )
 
@@ -62,36 +63,38 @@ if defined TARGET_INSTALL_DIR (
     echo [*] Detected Installation Directory: !TARGET_INSTALL_DIR!
 )
 
-REM 3. Locate Python interpreter
+REM 3. Locate real Python interpreter (skipping WindowsApps Store stub)
 set "PYTHON_EXE="
 
-py -3 -c "import sys; print(sys.executable)" >nul 2>nul
-if %errorlevel% equ 0 set "PYTHON_EXE=py -3"
-
-if "%PYTHON_EXE%"=="" (
-    python -c "import sys; print(sys.executable)" >nul 2>nul
-    if %errorlevel% equ 0 set "PYTHON_EXE=python"
+for /f "usebackq delims=" %%P in (`py -3 -c "import sys; print(sys.executable)" 2^>nul`) do (
+    echo "%%P" | findstr /i /v "\\WindowsApps\\" >nul && if exist "%%P" set "PYTHON_EXE=%%P"
 )
 
-if "%PYTHON_EXE%"=="" (
+if not defined PYTHON_EXE (
+    for /f "usebackq delims=" %%P in (`where python 2^>nul`) do (
+        echo "%%P" | findstr /i /v "\\WindowsApps\\" >nul && if not defined PYTHON_EXE set "PYTHON_EXE=%%P"
+    )
+)
+
+if not defined PYTHON_EXE (
     for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*") do (
         if exist "%%D\python.exe" set "PYTHON_EXE=%%D\python.exe"
     )
 )
 
-if "%PYTHON_EXE%"=="" (
+if not defined PYTHON_EXE (
     for /d %%D in ("%ProgramFiles%\Python3*") do (
         if exist "%%D\python.exe" set "PYTHON_EXE=%%D\python.exe"
     )
 )
 
-if "%PYTHON_EXE%"=="" (
+if not defined PYTHON_EXE (
     for /d %%D in ("C:\Program Files\Python3*") do (
         if exist "%%D\python.exe" set "PYTHON_EXE=%%D\python.exe"
     )
 )
 
-if "%PYTHON_EXE%"=="" (
+if not defined PYTHON_EXE (
     for /d %%D in ("C:\Users\*\AppData\Local\Programs\Python\Python3*") do (
         if exist "%%D\python.exe" set "PYTHON_EXE=%%D\python.exe"
     )
@@ -100,7 +103,7 @@ if "%PYTHON_EXE%"=="" (
 REM 4. Run uninstaller via Python engine if available
 set "UNINST_SUCCESS=0"
 
-if not "%PYTHON_EXE%"=="" (
+if defined PYTHON_EXE (
     if exist "%SCRIPT_DIR%backend\uninstaller.py" (
         echo [*] Invoking Crazy Alchemy Uninstaller Engine with %PYTHON_EXE%...
         if exist "!PYTHON_EXE!" (
@@ -191,7 +194,7 @@ if "!UNINST_SUCCESS!"=="0" (
     reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection" /f >nul 2>&1
     reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" /v "DisableAntiSpyware" /f >nul 2>&1
     reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" /v "DisableAntiVirus" /f >nul 2>&1
-    powershell -NoProfile -NonInteractive -Command "Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue; Set-ProcessMitigation -System -Reset -ErrorAction SilentlyContinue; Set-MpPreference -AttackSurfaceReductionRules_Ids @() -AttackSurfaceReductionRules_Actions @() -ErrorAction SilentlyContinue" >nul 2>&1
+    powershell -NoProfile -NonInteractive -Command "Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue; Set-ProcessMitigation -System -Reset -ErrorAction SilentlyContinue" >nul 2>&1
     ipconfig /flushdns >nul 2>&1
     netsh interface ip delete arpcache >nul 2>&1
     nbtstat -R >nul 2>&1
@@ -315,7 +318,8 @@ cd /d "%TEMP%"
 
 if defined TARGET_INSTALL_DIR if exist "!TARGET_INSTALL_DIR!" (
     if not exist "!TARGET_INSTALL_DIR!\.git" (
-        start "" /b cmd /c "timeout /t 1 /nobreak >nul & del /f /q \"!TARGET_INSTALL_DIR!\uninstall.bat\" >nul 2>&1 & rmdir /s /q \"!TARGET_INSTALL_DIR!\" >nul 2>&1"
+        set "CA_RM_DIR=!TARGET_INSTALL_DIR!"
+        powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "Start-Process -WindowStyle Hidden powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 2; Remove-Item -LiteralPath $env:CA_RM_DIR -Recurse -Force -ErrorAction SilentlyContinue')" >nul 2>&1
     )
 )
 

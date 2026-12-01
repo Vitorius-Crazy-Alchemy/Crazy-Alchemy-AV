@@ -4,7 +4,7 @@ title Crazy Alchemy - Setup & Installation
 color 0B
 
 echo ===============================================================================
-echo   Crazy Alchemy v3.3.2 LadyZi - 1-Click Installer
+echo   Crazy Alchemy v3.3.3 LadyZi - 1-Click Installer
 echo   Prerequisites Installation + Desktop Icon + System Tray Autostart
 echo ===============================================================================
 echo.
@@ -14,11 +14,12 @@ net session >nul 2>&1
 if %errorlevel% neq 0 (
     echo [*] Administrator privileges required for system installation.
     echo [*] Requesting elevation via Windows UAC...
-    if "%~1"=="" (
-        powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
-    ) else (
-        powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -ArgumentList '%*' -Verb RunAs"
-    )
+    set "CA_SELF=%~f0"
+    set "CA_ARG1=%~1"
+    set "CA_ARG2=%~2"
+    set "CA_ARG3=%~3"
+    set "CA_ARG4=%~4"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$q = [char]34; $a = @($env:CA_ARG1,$env:CA_ARG2,$env:CA_ARG3,$env:CA_ARG4) | Where-Object { $_ } | ForEach-Object { $q + $_.Replace($q, '') + $q }; if ($a.Count -gt 0) { Start-Process -FilePath $env:CA_SELF -ArgumentList ($a -join ' ') -Verb RunAs } else { Start-Process -FilePath $env:CA_SELF -Verb RunAs }"
     exit /b
 )
 
@@ -41,31 +42,33 @@ if exist "%SCRIPT_DIR%dist_installer\setup.exe" (
     exit /b 0
 )
 
-REM 2. Search for Python
+REM 2. Search for real Python (skipping WindowsApps Store stub)
 set "PYTHON_EXE="
 
-py -3 -c "import sys; print(sys.executable)" >nul 2>nul
-if %errorlevel% equ 0 set "PYTHON_EXE=py -3"
-
-if "%PYTHON_EXE%"=="" (
-    python -c "import sys; print(sys.executable)" >nul 2>nul
-    if %errorlevel% equ 0 set "PYTHON_EXE=python"
+for /f "usebackq delims=" %%P in (`py -3 -c "import sys; print(sys.executable)" 2^>nul`) do (
+    echo "%%P" | findstr /i /v "\\WindowsApps\\" >nul && if exist "%%P" set "PYTHON_EXE=%%P"
 )
 
-if "%PYTHON_EXE%"=="" (
+if not defined PYTHON_EXE (
+    for /f "usebackq delims=" %%P in (`where python 2^>nul`) do (
+        echo "%%P" | findstr /i /v "\\WindowsApps\\" >nul && if not defined PYTHON_EXE set "PYTHON_EXE=%%P"
+    )
+)
+
+if not defined PYTHON_EXE (
     for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*") do (
         if exist "%%D\python.exe" set "PYTHON_EXE=%%D\python.exe"
     )
 )
 
-if "%PYTHON_EXE%"=="" (
+if not defined PYTHON_EXE (
     for /d %%D in ("%ProgramFiles%\Python3*") do (
         if exist "%%D\python.exe" set "PYTHON_EXE=%%D\python.exe"
     )
 )
 
 REM If Python is still missing, prompt or trigger prerequisites downloader
-if "%PYTHON_EXE%"=="" (
+if not defined PYTHON_EXE (
     echo [*] Python not detected on this system.
     if exist "%SCRIPT_DIR%download_prerequisites.bat" (
         echo [*] Launching automated prerequisites downloader...
@@ -75,13 +78,13 @@ if "%PYTHON_EXE%"=="" (
     for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*") do (
         if exist "%%D\python.exe" set "PYTHON_EXE=%%D\python.exe"
     )
-    if "%PYTHON_EXE%"=="" set "PYTHON_EXE=python"
+    if not defined PYTHON_EXE set "PYTHON_EXE=python"
 )
 
-echo [*] Running Crazy Alchemy Setup Engine with %PYTHON_EXE%...
-%PYTHON_EXE% "%SCRIPT_DIR%build\setup_win.py" %*
+echo [*] Running Crazy Alchemy Setup Engine with "!PYTHON_EXE!"...
+"!PYTHON_EXE!" "%SCRIPT_DIR%build\setup_win.py" %*
 
-if %errorlevel% equ 0 (
+if !errorlevel! equ 0 (
     color 0A
     echo.
     echo ===============================================================================
@@ -91,4 +94,4 @@ if %errorlevel% equ 0 (
 
 echo.
 pause
-exit /b %errorlevel%
+exit /b !errorlevel!

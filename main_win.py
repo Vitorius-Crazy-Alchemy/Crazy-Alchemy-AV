@@ -8,15 +8,16 @@ License: MIT
 
 import sys
 import os
+import subprocess
 from pathlib import Path
 import logging
 
-__version__ = '3.3.2'
+__version__ = '3.3.3'
 __codename__ = 'LadyZi'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.3.2 LadyZi'
+__full_title__ = 'Crazy Alchemy v3.3.3 LadyZi'
 
 # Ensure project root is in sys.path
 from backend.paths import get_resource_dir, ensure_seeded_data
@@ -51,6 +52,7 @@ from backend.elevation_win import (
     register_elevation_bypass_task, clean_non_elevated_autostart_entries,
     unblock_directory_files
 )
+from backend.gui_ipc import try_forward_cli_to_running_instance
 
 
 def check_and_request_elevation() -> bool:
@@ -84,47 +86,27 @@ def check_and_request_elevation() -> bool:
             # If user wants minimized tray startup, check autostart task
             task_to_run = "CrazyAlchemyAutostart" if "--minimized" in sys.argv else "CrazyAlchemy"
 
-            # Check if Task Scheduler bypass task exists and dispatch silently (ZERO UAC prompt)
-            if dispatch_elevated_bypass_task(task_to_run):
+            # Check if Task Scheduler bypass task exists and dispatch silently ONLY when
+            # no dynamic path arguments like --scan would be lost by schtasks /run.
+            if "--scan" not in sys.argv and dispatch_elevated_bypass_task(task_to_run):
                 sys.exit(0)
 
-            # Task not registered yet: Request elevation ONCE
+            # Task not registered yet (or --scan needs arguments preserved): Request elevation ONCE
             try:
                 import ctypes
-                params = " ".join(f'"{arg}"' for arg in sys.argv[1:])
+                params = subprocess.list2cmdline([str(arg) for arg in sys.argv[1:]])
                 script_path = str(Path(sys.argv[0]).resolve())
+                arg_str = f'{subprocess.list2cmdline([script_path])} {params}'.strip()
                 ret = ctypes.windll.shell32.ShellExecuteW(
-                    None, "runas", sys.executable, f'"{script_path}" {params}'.strip(), None, 1
+                    None, "runas", sys.executable, arg_str, None, 1
                 )
                 if ret > 32:
                     sys.exit(0)
             except Exception as e:
                 logger.debug(f"Elevation request notice: {e}")
         else:
-            # Process is elevated! Register Task Scheduler on-demand bypass task, and only
-            # register the logon autostart task if start_with_system / autostart is enabled.
-            try:
-                should_autostart = True
-                start_min = False
-                cfg_path = Path(os.environ.get("APPDATA", "")) / "VitoriusFirewallWin" / "config.json"
-                if cfg_path.exists():
-                    import json as _json
-                    _cfg = _json.loads(cfg_path.read_text(encoding="utf-8"))
-                    _sets = _cfg.get("settings", {})
-                    if "start_with_system" in _sets:
-                        should_autostart = bool(_sets["start_with_system"])
-                    elif "autostart" in _sets:
-                        should_autostart = bool(_sets["autostart"])
-                    start_min = bool(_sets.get("start_minimized", False))
-                script_path = str(Path(sys.argv[0]).resolve())
-                register_elevation_bypass_task(
-                    script_path=script_path,
-                    include_autostart=should_autostart,
-                    autostart_minimized=start_min,
-                )
-                clean_non_elevated_autostart_entries(remove_hklm=not should_autostart)
-            except Exception as e:
-                logger.debug(f"Elevation task auto-registration notice: {e}")
+            # Elevation task registration is deferred onto a background thread after GUI lock acquisition
+            return False
 
     return False
 
@@ -214,6 +196,10 @@ def main():
             print("✗ Failed to enable panic mode (verify Administrator elevation).")
             return 1
 
+    # Forward activate / --scan requests to an already-running GUI instance BEFORE UAC/task dispatch
+    if try_forward_cli_to_running_instance(sys.argv):
+        return 0
+
     # Request Windows Administrator elevation for GUI execution if needed
     check_and_request_elevation()
 
@@ -238,6 +224,7 @@ def main():
     # Enforce single instance for GUI
     has_lock, mutex_handle = acquire_single_instance_mutex()
     if not has_lock:
+        try_forward_cli_to_running_instance(sys.argv, timeout=1.5, retries=6)
         print("Another instance of Crazy Alchemy is already active.")
         return 0
 
@@ -256,7 +243,7 @@ def main():
     default_config = PROJECT_DIR / "data" / "default_config_win.json"
     profiles = WindowsProfileManager(str(default_config))
     startup_disabled_rules = set(profiles.get_setting("disabled_firewall_rules", []) or ())
-    fw_core = WindowsFirewallCore(disabled_rules=startup_disabled_rules)
+    fw_core = WindowsFirewallCore(disabled_rules=startup_disabled_rules, defer_os_sync=True)
     av_engine = AntivirusEngine(data_dir=runtime_data_dir)
     monitor = WindowsNetworkMonitor(fw_core=fw_core)
     scanner = WindowsServiceAppScanner()
@@ -266,18 +253,31 @@ def main():
     profiles.adaptive.fw_core = fw_core
     profiles.adaptive.start()
 
-    # Guarantee loopback rules and enforce baseline active profile posture asynchronously
-    # so the GUI launches without blocking on sequential netsh calls
+    # Guarantee loopback rules, firewall state, elevation task sync, and active profile posture asynchronously
+    # so the GUI launches immediately without blocking on netsh/schtasks calls
     import threading
     startup_prof_name = profiles.get_active_profile()
     startup_prof_data = profiles.get_profile(startup_prof_name) or {}
     fw_core.set_active_profile_context(startup_prof_name)
+    should_autostart_bg = bool(profiles.get_setting("start_with_system", profiles.get_setting("autostart", True)))
+    start_min_bg = bool(profiles.get_setting("start_minimized", False))
     def _apply_startup_posture():
         try:
-            fw_core.ensure_loopback_and_dev_rules(disabled_rules=startup_disabled_rules)
+            fw_core.is_running(force_refresh=True)
             fw_core.apply_profile_rules(startup_prof_name, startup_prof_data, disabled_rules=list(startup_disabled_rules))
         except Exception as exc:
             logger.debug(f"Startup firewall posture notice: {exc}")
+        if sys.platform == "win32" and is_elevated():
+            try:
+                script_path = str(Path(sys.argv[0]).resolve())
+                register_elevation_bypass_task(
+                    script_path=script_path,
+                    include_autostart=should_autostart_bg,
+                    autostart_minimized=start_min_bg,
+                )
+                clean_non_elevated_autostart_entries(remove_hklm=not should_autostart_bg)
+            except Exception as exc:
+                logger.debug(f"Elevation task background sync notice: {exc}")
     threading.Thread(target=_apply_startup_posture, daemon=True, name="startup-fw-posture").start()
 
     av_engine.chronovault.alert_callback = lambda alt: fw_logger.log_event(
@@ -377,11 +377,16 @@ def main():
             "Audit" if startup_prof_name == "Gaming"
             else profiles.get_setting("anti_exploit_profile", "Recommended")
         )
-        exploit_shield.apply_hardening_profile(startup_exploit_prof)
         exploit_shield.start()
+        def _apply_exploit_hardening_bg():
+            try:
+                exploit_shield.apply_hardening_profile(startup_exploit_prof)
+            except Exception as exc:
+                logger.debug(f"Startup exploit profile sync notice: {exc}")
+        threading.Thread(target=_apply_exploit_hardening_bg, daemon=True, name="startup-exploit-profile").start()
 
     # Windows Defender Antivirus Coexistence & Setting Propagation Manager
-    defender_mgr = WindowsDefenderManager(fw_logger=fw_logger)
+    defender_mgr = WindowsDefenderManager(fw_logger=fw_logger, defer_os_sync=True)
     defender_mgr.initialize_startup_coexistence(profiles.get_setting("defender_coexistence_mode", "passive_secondary"))
 
     # Offline Antivirus Scan Manager
@@ -471,8 +476,13 @@ def main():
             if scan_idx + 1 < len(sys.argv):
                 target_path = sys.argv[scan_idx + 1]
                 win.show()
+                win.showNormal()
+                win.raise_()
+                win.activateWindow()
                 win.navigate_to("antivirus")
-                win.pages["antivirus"]._start_scan_thread(target_path)
+                win.pages["antivirus"]._start_scan_thread(target_path, from_context_menu=True)
+            else:
+                win.show()
         except Exception as e:
             logger.debug(f"Error handling scan arg: {e}")
             win.show()
@@ -484,6 +494,11 @@ def main():
     try:
         return app.exec()
     finally:
+        try:
+            if getattr(win, "gui_ipc", None):
+                win.gui_ipc.stop()
+        except Exception:
+            pass
         if sys.platform == "win32" and mutex_handle:
             try:
                 import ctypes
@@ -499,5 +514,39 @@ def main():
                 logger.debug(f"Mutex cleanup notice: {exc}")
 
 
+def _report_fatal_startup_error(exc: BaseException):
+    """Persist unhandled startup failures for GUI/pythonw launches and notify the user."""
+    import ctypes
+    import traceback
+    from datetime import datetime
+
+    tb_text = traceback.format_exc()
+    local_app_data = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    log_dir = Path(local_app_data) / "CrazyAlchemy"
+    log_file = log_dir / "startup_error.log"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with open(log_file, "a", encoding="utf-8") as fh:
+            fh.write(f"\n[{datetime.now().isoformat()}] Unhandled startup error: {exc}\n{tb_text}\n")
+    except Exception:
+        pass
+
+    if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+        try:
+            msg = (
+                f"Crazy Alchemy failed to start:\n{exc}\n\n"
+                f"Details saved to:\n{log_file}"
+            )
+            ctypes.windll.user32.MessageBoxW(None, msg, "Crazy Alchemy - Startup Error", 0x10)
+        except Exception:
+            pass
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as _fatal_exc:
+        _report_fatal_startup_error(_fatal_exc)
+        sys.exit(1)
