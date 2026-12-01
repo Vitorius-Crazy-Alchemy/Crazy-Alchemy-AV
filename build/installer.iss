@@ -3,7 +3,7 @@
 ; Generates standalone setup.exe with Desktop Icon and System Tray Startup
 
 #define MyAppName "Crazy Alchemy"
-#define MyAppVersion "3.3.2"
+#define MyAppVersion "3.3.3"
 #define MyAppCodename "LadyZi"
 #define MyAppPublisher "Crazy Alchemy"
 #define MyAppExeName "CrazyAlchemy.exe"

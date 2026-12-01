@@ -56,6 +56,12 @@ ROLE_COLORS: Dict[str, Tuple[str, str]] = {
     "intel": ("#c084fc", "#7e22ce"),
 }
 
+_UNIT_CIRCLE_56 = tuple((math.cos((2.0 * math.pi * i) / 56), math.sin((2.0 * math.pi * i) / 56)) for i in range(57))
+_UNIT_CIRCLE_36 = tuple((math.cos((2.0 * math.pi * i) / 36), math.sin((2.0 * math.pi * i) / 36)) for i in range(37))
+_UNIT_CIRCLE_24 = tuple((math.cos((2.0 * math.pi * i) / 24), math.sin((2.0 * math.pi * i) / 24)) for i in range(25))
+_UNIT_HALF_18 = tuple((math.cos((math.pi * j) / 18.0), math.sin((math.pi * j) / 18.0)) for j in range(19))
+_DOME_LAT_6 = tuple((math.cos((math.pi * lon_i) / 6.0), math.sin((math.pi * lon_i) / 6.0)) for lon_i in range(6))
+
 EDGE_COLORS: Dict[str, str] = {
     "OUTBOUND": "#38bdf8",
     "INBOUND": "#fb923c",
@@ -622,13 +628,11 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             (366.0, QColor(45, 212, 191, 55), 1.0),
             (545.0, QColor(129, 140, 248, 45), 1.0),
         ]
-        segs = 56
         for rad, col, width in ring_specs:
             painter.setPen(QPen(col, width))
             prev = None
-            for i in range(segs + 1):
-                a = (2.0 * math.pi * i) / segs
-                pt = self.camera.project(rad * math.cos(a), 0.0, rad * math.sin(a), w, h)
+            for cos_a, sin_a in _UNIT_CIRCLE_56:
+                pt = self.camera.project(rad * cos_a, 0.0, rad * sin_a, w, h)
                 if prev is not None and pt is not None:
                     painter.drawLine(QPointF(prev[0], prev[1]), QPointF(pt[0], pt[1]))
                 prev = pt
@@ -668,20 +672,18 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             ry = rad * math.sin(lat) * 0.72
             rr = rad * math.cos(lat)
             prev = None
-            for i in range(37):
-                a = (2.0 * math.pi * i) / 36
-                pt = self.camera.project(rr * math.cos(a), ry, rr * math.sin(a), w, h)
+            for cos_a, sin_a in _UNIT_CIRCLE_36:
+                pt = self.camera.project(rr * cos_a, ry, rr * sin_a, w, h)
                 if prev and pt:
                     painter.drawLine(QPointF(prev[0], prev[1]), QPointF(pt[0], pt[1]))
                 prev = pt
-        for lon_i in range(6):
-            lon = (math.pi * lon_i) / 6.0
+        for cos_lon, sin_lon in _DOME_LAT_6:
             prev = None
-            for j in range(19):
-                a = (math.pi * j) / 18.0
-                px = rad * math.cos(a) * math.cos(lon)
-                py = rad * math.sin(a) * 0.72
-                pz = rad * math.cos(a) * math.sin(lon)
+            for cos_a, sin_a in _UNIT_HALF_18:
+                r_cos = rad * cos_a
+                px = r_cos * cos_lon
+                py = rad * sin_a * 0.72
+                pz = r_cos * sin_lon
                 pt = self.camera.project(px, py, pz, w, h)
                 if prev and pt:
                     painter.drawLine(QPointF(prev[0], prev[1]), QPointF(pt[0], pt[1]))
@@ -700,9 +702,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             col.setAlpha(alpha)
             painter.setPen(QPen(col, 2.0))
             prev = None
-            for i in range(25):
-                a = (2.0 * math.pi * i) / 24
-                pt = self.camera.project(node.x + rad * math.cos(a), 1.0, node.z + rad * math.sin(a), w, h)
+            for cos_a, sin_a in _UNIT_CIRCLE_24:
+                pt = self.camera.project(node.x + rad * cos_a, 1.0, node.z + rad * sin_a, w, h)
                 if prev and pt:
                     painter.drawLine(QPointF(prev[0], prev[1]), QPointF(pt[0], pt[1]))
                 prev = pt
@@ -1857,6 +1858,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.refresh()
 
     def _action_av_scan_file(self, exe_path: str):
+        if not self.main_win.authorize_admin_change(f"scan executable '{exe_path}'"):
+            return
         av = getattr(self.main_win, "av_engine", None)
         if not av:
             return

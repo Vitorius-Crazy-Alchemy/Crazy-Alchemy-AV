@@ -69,7 +69,8 @@ class CoreServiceDaemon:
         self._stop_pipe_event = win32event.CreateEvent(None, 1, 0, None) if HAS_WIN32SERVICE else None
         self._auth_lock = threading.Lock()
         self._auth_tokens: Dict[str, float] = {}
-        self._failed_auth_times: list[float] = []
+        self._failed_auth_by_user: Dict[str, list[float]] = {}
+        self._pipe_sem = threading.Semaphore(16)
 
     def _on_threat(self, threat):
         logger.critical(f"SERVICE DETECTED THREAT: {threat.threat_name} in {threat.file_path}")
@@ -119,7 +120,7 @@ class CoreServiceDaemon:
             sa.SECURITY_DESCRIPTOR = sd
             return sa
         except Exception as e:
-            logger.debug(f"Pipe security attribute fallback to default: {e}")
+            logger.error(f"Failed to create restrictive pipe security descriptor (failing closed): {e}")
             return None
 
     def _overlapped_wait(self, ol_event, timeout_ms: int = 5000) -> bool:
@@ -185,6 +186,32 @@ class CoreServiceDaemon:
             except Exception:
                 pass
 
+    def _handle_pipe_client(self, pipe):
+        """Processes a single connected pipe client safely in a worker thread."""
+        try:
+            # Must read at least one message from the pipe before calling ImpersonateNamedPipeClient
+            raw_req = self._overlapped_read(pipe, 64 * 1024)
+            if raw_req is None:
+                return
+            caller_is_admin = self._is_pipe_caller_admin(pipe)
+            req_text = raw_req.decode('utf-8', errors='replace').strip()
+            resp = self._handle_ipc_request(req_text, caller_is_admin=caller_is_admin)
+            self._overlapped_write(pipe, json.dumps(resp).encode('utf-8'))
+            win32file.FlushFileBuffers(pipe)
+            win32pipe.DisconnectNamedPipe(pipe)
+        except Exception as e:
+            if self.running:
+                logger.debug(f"Service IPC client notice: {e}")
+        finally:
+            try:
+                win32file.CloseHandle(pipe)
+            except Exception:
+                pass
+            try:
+                self._pipe_sem.release()
+            except Exception:
+                pass
+
     def _ipc_pipe_loop(self):
         """Listens on Windows Named Pipe using overlapped I/O so stop() unblocks cleanly."""
         if not HAS_WIN32SERVICE:
@@ -193,10 +220,14 @@ class CoreServiceDaemon:
         import pywintypes
         import winerror
         sa = self._create_pipe_security_attributes()
+        if sa is None:
+            logger.error("Refusing to open service IPC pipe without explicit restrictive security descriptor.")
+            return
 
         while self.running:
             pipe = None
             ol_event = None
+            handed_off = False
             try:
                 pipe = win32pipe.CreateNamedPipe(
                     PIPE_NAME,
@@ -235,16 +266,28 @@ class CoreServiceDaemon:
                 if not self.running:
                     break
 
-                caller_is_admin = self._is_pipe_caller_admin(pipe)
-                raw_req = self._overlapped_read(pipe, 64 * 1024)
-                if raw_req is None:
-                    break
-                req_text = raw_req.decode('utf-8', errors='replace').strip()
-                resp = self._handle_ipc_request(req_text, caller_is_admin=caller_is_admin)
-                self._overlapped_write(pipe, json.dumps(resp).encode('utf-8'))
-                win32file.FlushFileBuffers(pipe)
-                win32pipe.DisconnectNamedPipe(pipe)
+                if not self._pipe_sem.acquire(timeout=2.0):
+                    try:
+                        win32pipe.DisconnectNamedPipe(pipe)
+                    except Exception:
+                        pass
+                    continue
+
+                handed_off = True
+                client_pipe = pipe
+                pipe = None
+                threading.Thread(
+                    target=self._handle_pipe_client,
+                    args=(client_pipe,),
+                    daemon=True,
+                    name="service-pipe-worker",
+                ).start()
             except Exception as e:
+                if handed_off:
+                    try:
+                        self._pipe_sem.release()
+                    except Exception:
+                        pass
                 if self.running:
                     logger.debug(f"Service IPC pipe notice: {e}")
                     time.sleep(0.25)
@@ -312,23 +355,38 @@ class CoreServiceDaemon:
         return False
 
     def _authenticate_admin_credentials(self, username: str, password: str) -> dict:
-        """Validates Windows Administrator credentials with brute-force throttling and issues an ephemeral token."""
+        """Validates Windows Administrator credentials with per-account throttling and issues an ephemeral token."""
+        user_key = (username or "").strip().lower() or "<empty>"
         now = time.time()
         with self._auth_lock:
-            self._failed_auth_times = [t for t in self._failed_auth_times if now - t <= 60.0]
-            if len(self._failed_auth_times) >= 5:
+            # Prune expired tracking entries across accounts to keep memory bounded
+            stale_keys = [
+                k for k, ts_list in self._failed_auth_by_user.items()
+                if not any(now - t <= 60.0 for t in ts_list)
+            ]
+            for k in stale_keys:
+                del self._failed_auth_by_user[k]
+
+            recent = [t for t in self._failed_auth_by_user.get(user_key, []) if now - t <= 60.0]
+            self._failed_auth_by_user[user_key] = recent
+            if len(recent) >= 5:
                 return {"status": "rate_limited", "message": "Too many failed authentication attempts. Wait 60 seconds."}
 
         from backend.admin_auth import verify_windows_admin_credentials
         ok, msg = verify_windows_admin_credentials(username, password)
         if not ok:
             with self._auth_lock:
-                self._failed_auth_times.append(time.time())
+                if len(self._failed_auth_by_user) > 256:
+                    self._failed_auth_by_user.clear()
+                lst = [t for t in self._failed_auth_by_user.get(user_key, []) if time.time() - t <= 60.0]
+                lst.append(time.time())
+                self._failed_auth_by_user[user_key] = lst
             return {"status": "unauthorized", "message": msg}
 
         token = secrets.token_hex(32)
         ttl_sec = 900
         with self._auth_lock:
+            self._failed_auth_by_user.pop(user_key, None)
             self._auth_tokens[token] = time.time() + ttl_sec
         return {"status": "ok", "auth_token": token, "ttl_seconds": ttl_sec}
 

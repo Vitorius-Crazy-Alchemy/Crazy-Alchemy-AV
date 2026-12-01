@@ -18,7 +18,7 @@ try:
         QListWidgetItem, QStackedWidget, QLabel, QPushButton, QFrame,
         QMessageBox, QApplication
     )
-    from PyQt6.QtCore import Qt, QTimer, QSize
+    from PyQt6.QtCore import Qt, QTimer, QSize, pyqtSignal
     from PyQt6.QtGui import QIcon, QCloseEvent, QKeySequence, QShortcut, QPixmap, QPainter, QPainterPath
     HAS_PYQT6 = True
 except ImportError:
@@ -36,6 +36,9 @@ from ui.taskbar_win import WindowsTaskbarProgress, set_app_user_model_id
 
 class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
     """Main Application Window for Windows 11."""
+
+    if HAS_PYQT6:
+        gui_ipc_requested = pyqtSignal(str, str)
 
     def __init__(self, fw_core, av_engine, av_updater, monitor, scanner, profiles, fw_logger, project_dir: Path,
                  honeypot_mgr=None, chainguard_engine=None, appprint_engine=None, realtime_shield=None,
@@ -106,9 +109,20 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         # Automatic background monitor & refresh timer
         self.monitor.start()
         if HAS_PYQT6:
+            self.gui_ipc_requested.connect(self._handle_gui_ipc_command)
             self.refresh_timer = QTimer(self)
             self.refresh_timer.timeout.connect(self._on_timer_tick)
             self.refresh_timer.start(4000)
+
+        # Single-instance local IPC endpoint for Explorer right-click --scan & window activation
+        self.gui_ipc = None
+        if HAS_PYQT6:
+            try:
+                from backend.gui_ipc import GuiIpcServer
+                self.gui_ipc = GuiIpcServer(on_command=self._enqueue_gui_ipc_command)
+                self.gui_ipc.start()
+            except Exception as e:
+                logger.debug(f"GUI IPC server startup notice: {e}")
 
         # Startup log
         self.fw_logger.log_event("app_startup", "info", "Crazy Alchemy started successfully")
@@ -332,18 +346,45 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                         p.tabs.setCurrentIndex(tab_index)
                 break
 
+    def _enqueue_gui_ipc_command(self, action: str, target_path: str):
+        """Marshals incoming IPC commands from background socket thread to the Qt GUI thread."""
+        if HAS_PYQT6 and hasattr(self, "gui_ipc_requested"):
+            self.gui_ipc_requested.emit(str(action), str(target_path))
+
+    def _handle_gui_ipc_command(self, action: str, target_path: str):
+        """Handles window activation and context-menu scan requests on the Qt main thread."""
+        if not HAS_PYQT6:
+            return
+        self.show()
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+        if action == "scan" and target_path:
+            self.navigate_to("antivirus")
+            av_page = self.pages.get("antivirus")
+            if av_page and hasattr(av_page, "_start_scan_thread"):
+                if getattr(av_page, "_scan_in_progress", False):
+                    QMessageBox.information(
+                        self,
+                        "Scan Already In Progress",
+                        f"A scan is already running. Wait for it to finish before scanning:\n{target_path}",
+                    )
+                    return
+                av_page._start_scan_thread(target_path, from_context_menu=True)
+
     def authorize_admin_change(self, action_description: str = "modify security settings") -> bool:
         """
         Requires the Windows Administrator password when running on a Guest / non-Admin
-        account while machine-wide All-Users Guest Lock is active.
+        account while machine-wide All-Users Guest Lock is active. Fails closed on error.
         """
         try:
             from backend.admin_auth import require_admin_authorization
             log_cb = self.fw_logger.log_event if hasattr(self, "fw_logger") and self.fw_logger else None
             return require_admin_authorization(self, action_description=action_description, logger_cb=log_cb)
         except Exception as e:
-            logger.debug(f"Admin authorization check notice: {e}")
-            return True
+            logger.error(f"Admin authorization check failed closed: {e}")
+            return False
 
     def apply_theme(self, theme_name: str = "dark", save_preference: bool = True) -> bool:
         """Applies High-Contrast Dark or Fluent Light theme dynamically across all UI components."""
@@ -489,10 +530,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v3.3.2 LadyZi</h2>"
+            "<h2>Crazy Alchemy v3.3.3 LadyZi</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
             "<p>Featuring ALCHEMAP™ Gibson 3D Map, TrapNet Deception Decoy Ports, ChainGuard Ancestry Validation, and AppPrint Network DNA.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.3.2 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.3.3 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
@@ -544,6 +585,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             return
         is_panic = self.fw_core.get_panic_mode(force_refresh=force_refresh)
         active_prof = self.profiles.get_active_profile()
+        sig = (bool(is_panic), str(active_prof))
+        if not force_refresh and getattr(self, "_last_status_sig", None) == sig:
+            return
+        self._last_status_sig = sig
 
         if is_panic:
             self.status_pill.setText("⚠️ PANIC LOCKDOWN")
@@ -565,6 +610,8 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
 
     def _on_timer_tick(self):
         self._update_status_ui()
+        if not self.isVisible() or self.isMinimized():
+            return
         current_page = self.stack.currentWidget()
         if hasattr(current_page, 'refresh'):
             current_page.refresh()
@@ -586,6 +633,11 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                     self.taskbar.set_hwnd(hwnd)
                 except Exception:
                     pass
+
+            if hasattr(self, 'stack'):
+                current_page = self.stack.currentWidget()
+                if current_page and hasattr(current_page, 'refresh'):
+                    QTimer.singleShot(0, current_page.refresh)
 
             if not hasattr(self, '_checked_offline_results'):
                 self._checked_offline_results = True
@@ -694,6 +746,11 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         if hasattr(self, 'browser_shield') and self.browser_shield:
             try: self.browser_shield.stop()
             except Exception: pass
+        if hasattr(self, 'gui_ipc') and self.gui_ipc:
+            try:
+                self.gui_ipc.stop()
+            except Exception:
+                pass
         if self.av_updater:
             try: self.av_updater.stop_auto_update()
             except Exception: pass

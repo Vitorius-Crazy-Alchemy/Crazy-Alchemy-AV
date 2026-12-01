@@ -115,10 +115,27 @@ class LogsPage(QWidget if HAS_PYQT6 else object):
                     continue
             filtered.append(e)
 
-        self.table.setRowCount(len(filtered))
-        for row, e in enumerate(filtered):
-            self.table.setItem(row, 0, QTableWidgetItem(e.get('timestamp', '')[:19].replace('T', ' ')))
-            self.table.setItem(row, 1, QTableWidgetItem(e.get('severity', '').upper()))
-            self.table.setItem(row, 2, QTableWidgetItem(e.get('event_type', '')))
-            self.table.setItem(row, 3, QTableWidgetItem(e.get('message', '')))
-            self.table.setRowHeight(row, 28)
+        render_sig = (
+            search_txt,
+            sev_filter,
+            len(events),
+            len(filtered),
+            filtered[0].get("timestamp", "") if filtered else "",
+            filtered[0].get("message", "") if filtered else "",
+            filtered[-1].get("timestamp", "") if filtered else "",
+        )
+        if getattr(self, "_last_render_sig", None) == render_sig:
+            return
+        self._last_render_sig = render_sig
+
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(filtered))
+            for row, e in enumerate(filtered):
+                self.table.setItem(row, 0, QTableWidgetItem(e.get('timestamp', '')[:19].replace('T', ' ')))
+                self.table.setItem(row, 1, QTableWidgetItem(e.get('severity', '').upper()))
+                self.table.setItem(row, 2, QTableWidgetItem(e.get('event_type', '')))
+                self.table.setItem(row, 3, QTableWidgetItem(e.get('message', '')))
+                self.table.setRowHeight(row, 28)
+        finally:
+            self.table.setUpdatesEnabled(True)

@@ -54,7 +54,7 @@ except (ImportError, AttributeError):
     wintypes = None
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.3.2"
+APP_VERSION = "3.3.3"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
@@ -75,12 +75,13 @@ REQUIRED_PREREQUISITES = {
 def find_system_python() -> str:
     """Finds the real Python interpreter executable even when running inside frozen setup.exe."""
     if getattr(sys, "frozen", False):
-        # We are running inside a PyInstaller frozen binary
-        for cand in ["python.exe", "python3.exe", "py.exe"]:
+        # We are running inside a PyInstaller frozen binary (skip WindowsApps Store aliases)
+        for cmd in (["py.exe", "-3", "-c", "import sys; print(sys.executable)"],
+                    ["python.exe", "-c", "import sys; print(sys.executable)"],
+                    ["python3.exe", "-c", "import sys; print(sys.executable)"]):
             try:
-                out = subprocess.check_output([cand, "-c", "import sys; print(sys.executable)"],
-                                              stderr=subprocess.DEVNULL, text=True).strip()
-                if out and os.path.exists(out):
+                out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True).strip()
+                if out and os.path.exists(out) and "\\windowsapps\\" not in out.lower():
                     return out
             except Exception:
                 continue
@@ -88,9 +89,11 @@ def find_system_python() -> str:
         if sys.platform == "win32":
             local_app = os.environ.get("LOCALAPPDATA", "")
             prog_files = os.environ.get("ProgramFiles", "C:\\Program Files")
-            for base in [Path(local_app) / "Programs" / "Python", Path(prog_files) / "Python", Path("C:\\Python312"), Path("C:\\Python311")]:
+            for base in [Path(local_app) / "Programs" / "Python", Path(prog_files), Path("C:\\Python312"), Path("C:\\Python311")]:
                 if base.exists():
-                    exes = list(base.glob("**/python.exe"))
+                    exes = [p for p in base.glob("Python3*/python.exe") if "\\windowsapps\\" not in str(p).lower()]
+                    if not exes:
+                        exes = [p for p in base.glob("**/python.exe") if "\\windowsapps\\" not in str(p).lower()]
                     if exes:
                         return str(exes[0])
 
@@ -573,12 +576,26 @@ def terminate_running_instances():
     try:
         import psutil
         my_pid = os.getpid()
+        py_exe_name = Path(EXE_NAME).stem.lower()
         for p in psutil.process_iter(['pid', 'name', 'cmdline']):
             try:
                 if p.pid == my_pid:
                     continue
-                cmdline = ' '.join(p.info.get('cmdline') or [])
-                if 'main_win.py' in cmdline or 'CrazyAlchemy' in cmdline or 'VitoriusFirewallWin' in cmdline:
+                pname = (p.info.get('name') or '').lower()
+                argv = [str(arg).lower() for arg in (p.info.get('cmdline') or [])]
+                if not argv:
+                    continue
+                is_target_exe = pname in (EXE_NAME.lower(), 'vitoriusfirewallwin.exe', 'vitorius_service.exe')
+                is_target_py = (
+                    'python' in pname
+                    and any(
+                        Path(arg).name in ('main_win.py', 'vitorius_service.py')
+                        for arg in argv
+                    )
+                    and '--uninstall' not in argv
+                    and '-u' not in argv
+                )
+                if is_target_exe or is_target_py:
                     p.kill()
             except Exception:
                 continue
@@ -813,10 +830,16 @@ def cleanup_installation_directory(target_dir: Optional[Path] = None):
         except Exception:
             continue
 
-    # Spawn detached background process to delete directory once current process exits
-    cmd = f'cmd.exe /c timeout /t 2 /nobreak >nul & rmdir /s /q "{target_dir}"'
+    # Spawn detached background process to delete directory once current process exits (no shell=True)
+    env = dict(os.environ)
+    env["CA_RM_DIR"] = str(target_dir)
+    ps_cmd = "Start-Sleep -Seconds 2; Remove-Item -LiteralPath $env:CA_RM_DIR -Recurse -Force -ErrorAction SilentlyContinue"
     try:
-        subprocess.Popen(cmd, shell=True, creationflags=0x08000000 | 0x00000200)
+        subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            env=env,
+            creationflags=0x08000000 | 0x00000200,
+        )
     except Exception:
         pass
 
@@ -1017,9 +1040,9 @@ def install_windows_service(install_dir: Path, target_exe: str):
     logger.info("Configuring Vitorius Firewall & Antivirus Windows Service...")
     subprocess.run([
         'sc.exe', 'create', 'VitoriusFirewallService',
-        f'binPath={binpath}',
-        'start=auto',
-        f'DisplayName=Vitorius Firewall & Antivirus Core Service'
+        f'binPath= {binpath}',
+        'start= auto',
+        'DisplayName= Vitorius Firewall & Antivirus Core Service'
     ], capture_output=True, creationflags=c_flags)
 
     subprocess.run([
@@ -1050,10 +1073,41 @@ def create_application_launcher(install_dir: Path) -> str:
     launcher_bat = install_dir / "CrazyAlchemy.bat"
     bat_content = f"""@echo off
 rem Crazy Alchemy 1-Click Silent Elevated Launcher (Zero UAC Prompt)
+if not "%~1"=="" goto :check_minimized
 schtasks /run /tn "CrazyAlchemy" >nul 2>nul
 if %errorlevel% equ 0 exit /b 0
+goto :find_python
 
-start "" "{runner_py}" "{install_dir / 'main_win.py'}" %*
+:check_minimized
+if /i not "%~1"=="--minimized" goto :find_python
+if not "%~2"=="" goto :find_python
+schtasks /run /tn "CrazyAlchemyAutostart" >nul 2>nul
+if %errorlevel% equ 0 exit /b 0
+
+:find_python
+set "PYTHON_EXE="
+if exist "{runner_py}" set "PYTHON_EXE={runner_py}"
+if not defined PYTHON_EXE for /d %%D in ("%LOCALAPPDATA%\\Programs\\Python\\Python3*") do (
+    if exist "%%D\\pythonw.exe" set "PYTHON_EXE=%%D\\pythonw.exe"
+)
+if not defined PYTHON_EXE for /d %%D in ("%ProgramFiles%\\Python3*") do (
+    if exist "%%D\\pythonw.exe" set "PYTHON_EXE=%%D\\pythonw.exe"
+)
+if not defined PYTHON_EXE for /f "delims=" %%P in ('py -3 -c "import os, sys; pw=os.path.join(os.path.dirname(sys.executable), 'pythonw.exe'); print(pw if os.path.exists(pw) else sys.executable)" 2^>nul') do (
+    if not defined PYTHON_EXE if exist "%%P" set "PYTHON_EXE=%%P"
+)
+if not defined PYTHON_EXE for /f "delims=" %%P in ('where pythonw 2^>nul') do (
+    echo "%%P" | findstr /i "\\WindowsApps\\" >nul
+    if errorlevel 1 if not defined PYTHON_EXE set "PYTHON_EXE=%%P"
+)
+if not defined PYTHON_EXE for /f "delims=" %%P in ('where python 2^>nul') do (
+    echo "%%P" | findstr /i "\\WindowsApps\\" >nul
+    if errorlevel 1 if not defined PYTHON_EXE set "PYTHON_EXE=%%P"
+)
+if not defined PYTHON_EXE set "PYTHON_EXE=python.exe"
+
+start "" "%PYTHON_EXE%" "{install_dir / 'main_win.py'}" %*
+exit /b 0
 """
     try:
         launcher_bat.write_text(bat_content, encoding="utf-8")

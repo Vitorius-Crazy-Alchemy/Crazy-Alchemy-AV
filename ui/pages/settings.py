@@ -927,6 +927,8 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
                 )
 
     def _sync_abuse_ch_domains_now(self):
+        if not self.main_win.authorize_admin_change("synchronize Abuse.ch domain feeds"):
+            return
         if not hasattr(self.main_win, "browser_shield") or not self.main_win.browser_shield:
             QMessageBox.information(self, "Browser Shield", "Browser Companion subsystem is not active.")
             return
@@ -1752,6 +1754,8 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             self.main_win.browser_shield.update_config(bs_cfg)
 
     def _open_extension_dir(self):
+        if not self.main_win.authorize_admin_change("open browser extension directory"):
+            return
         ext_dir = ExtensionDeployer.deploy_extension_files()
         try:
             import subprocess
@@ -1765,6 +1769,8 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             QMessageBox.information(self, "Extension Directory", f"Extension files located at:\n{ext_dir}")
 
     def _install_extension_browser(self, browser_id: str):
+        if not self.main_win.authorize_admin_change(f"install browser extension for '{browser_id}'"):
+            return
         success, msg = ExtensionDeployer.install_for_browser(browser_id)
         defs = BrowserDetector.get_browser_definitions()
         b_name = defs.get(browser_id, {}).get("name", browser_id.title())
@@ -1775,6 +1781,8 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             QMessageBox.warning(self, "Installation Failed", msg)
 
     def _launch_browser_extensions(self, browser_id: str):
+        if not self.main_win.authorize_admin_change(f"open browser extensions manager for '{browser_id}'"):
+            return
         ext_dir = ExtensionDeployer.deploy_extension_files()
         defs = BrowserDetector.get_browser_definitions()
         b_name = defs.get(browser_id, {}).get("name", browser_id.title())

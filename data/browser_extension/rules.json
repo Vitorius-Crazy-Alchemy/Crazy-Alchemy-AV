@@ -330,7 +330,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||contextweb.com^",
+      "urlFilter": "||connect.facebook.net^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -348,7 +348,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||crack-keygen-download.top^",
+      "urlFilter": "||contextweb.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -366,7 +366,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||crazyegg.com^",
+      "urlFilter": "||crack-keygen-download.top^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -384,7 +384,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||criteo.com^",
+      "urlFilter": "||crazyegg.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -402,7 +402,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||crypto-drainer.click^",
+      "urlFilter": "||criteo.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -420,7 +420,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||crypto-loot.com^",
+      "urlFilter": "||crypto-drainer.click^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -438,7 +438,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||cryptoloot.pro^",
+      "urlFilter": "||crypto-loot.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -456,7 +456,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||discord-webhook-stealer.xyz^",
+      "urlFilter": "||cryptoloot.pro^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -474,7 +474,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||doubleclick.net^",
+      "urlFilter": "||discord-webhook-stealer.xyz^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -492,7 +492,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||evil-payload.ru^",
+      "urlFilter": "||doubleclick.net^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -510,7 +510,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||exoclick.com^",
+      "urlFilter": "||evil-payload.ru^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -528,7 +528,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||exponential.com^",
+      "urlFilter": "||exoclick.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -546,7 +546,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||facebook.com/tr^",
+      "urlFilter": "||exponential.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -834,7 +834,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||media.net^",
+      "urlFilter": "||mc.yandex.ru^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -852,7 +852,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||metamask-security-update.xyz^",
+      "urlFilter": "||media.net^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -870,7 +870,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||minr.pw^",
+      "urlFilter": "||metamask-security-update.xyz^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -888,7 +888,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||mixpanel.com^",
+      "urlFilter": "||metrika.yandex.ru^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -906,7 +906,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||moatads.com^",
+      "urlFilter": "||minr.pw^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -924,7 +924,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||monerominer.rocks^",
+      "urlFilter": "||mixpanel.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -942,7 +942,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||mouseflow.com^",
+      "urlFilter": "||moatads.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -960,7 +960,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||onesignal.com^",
+      "urlFilter": "||monerominer.rocks^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -978,7 +978,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||outbrain.com^",
+      "urlFilter": "||mouseflow.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -996,7 +996,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||paypa1-account-verify.com^",
+      "urlFilter": "||onesignal.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1014,7 +1014,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||phantom-wallet-airdrop.top^",
+      "urlFilter": "||outbrain.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1032,7 +1032,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||phishing-bank-login.xyz^",
+      "urlFilter": "||paypa1-account-verify.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1050,7 +1050,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||popads.net^",
+      "urlFilter": "||phantom-wallet-airdrop.top^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1068,7 +1068,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||propellerads.com^",
+      "urlFilter": "||phishing-bank-login.xyz^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1086,7 +1086,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||pubmatic.com^",
+      "urlFilter": "||pixel.facebook.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1104,7 +1104,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||redline-stealer.top^",
+      "urlFilter": "||popads.net^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1122,7 +1122,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||revcontent.com^",
+      "urlFilter": "||propellerads.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1140,7 +1140,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||rubiconproject.com^",
+      "urlFilter": "||pubmatic.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1158,7 +1158,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||scorecardresearch.com^",
+      "urlFilter": "||redline-stealer.top^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1176,7 +1176,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||segment.io^",
+      "urlFilter": "||revcontent.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1194,7 +1194,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||smartlook.com^",
+      "urlFilter": "||rubiconproject.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1212,7 +1212,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||sovrn.com^",
+      "urlFilter": "||scorecardresearch.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1230,7 +1230,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||statcounter.com^",
+      "urlFilter": "||segment.io^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1248,7 +1248,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||stealer-c2.top^",
+      "urlFilter": "||smartlook.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1266,7 +1266,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||steamcommuniity.ru^",
+      "urlFilter": "||sovrn.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1284,7 +1284,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||taboola.com^",
+      "urlFilter": "||statcounter.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1302,7 +1302,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||testmalware.com^",
+      "urlFilter": "||stealer-c2.top^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1320,7 +1320,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||webminepool.com^",
+      "urlFilter": "||steamcommuniity.ru^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1338,7 +1338,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||yandex.ru/metrika^",
+      "urlFilter": "||taboola.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1351,6 +1351,42 @@
   },
   {
     "id": 76,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||testmalware.com^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 77,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||webminepool.com^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 78,
     "priority": 1,
     "action": {
       "type": "block"

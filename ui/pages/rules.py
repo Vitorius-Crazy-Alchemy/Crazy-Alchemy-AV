@@ -289,47 +289,72 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
                     continue
             filtered.append(r)
 
+        render_sig = (
+            filter_mode,
+            search_txt,
+            len(rules),
+            tuple(
+                (
+                    r.get("name", ""),
+                    r.get("direction", ""),
+                    r.get("action", ""),
+                    r.get("protocol", ""),
+                    str(r.get("port", "") or ""),
+                    str(r.get("program", "") or ""),
+                    bool(r.get("enabled", True)),
+                )
+                for r in filtered
+            ),
+        )
+        if getattr(self, "_last_render_sig", None) == render_sig:
+            return
+        self._last_render_sig = render_sig
+
         vbar = self.rules_table.verticalScrollBar()
         scroll_pos = vbar.value() if vbar else 0
 
-        self.rules_table.setRowCount(len(filtered))
         active_cnt = 0
         disabled_cnt = 0
-        for row, r in enumerate(filtered):
-            name = r.get("name", "")
-            direction = r.get("direction", "").upper()
-            action = r.get("action", "").upper()
-            proto = r.get("protocol", "").upper()
-            port_val = str(r.get("port", "") or "").strip()
-            prog_val = str(r.get("program", "") or "").strip()
-            target_display = prog_val if (port_val.lower() in ("", "any", "*") and prog_val.lower() not in ("", "any", "*")) else (port_val or prog_val or "any")
-            is_enabled = r.get("enabled", True)
-            if is_enabled:
-                active_cnt += 1
-            else:
-                disabled_cnt += 1
+        self.rules_table.setUpdatesEnabled(False)
+        try:
+            self.rules_table.setRowCount(len(filtered))
+            for row, r in enumerate(filtered):
+                name = r.get("name", "")
+                direction = r.get("direction", "").upper()
+                action = r.get("action", "").upper()
+                proto = r.get("protocol", "").upper()
+                port_val = str(r.get("port", "") or "").strip()
+                prog_val = str(r.get("program", "") or "").strip()
+                target_display = prog_val if (port_val.lower() in ("", "any", "*") and prog_val.lower() not in ("", "any", "*")) else (port_val or prog_val or "any")
+                is_enabled = r.get("enabled", True)
+                if is_enabled:
+                    active_cnt += 1
+                else:
+                    disabled_cnt += 1
 
-            self.rules_table.setItem(row, 0, QTableWidgetItem(name))
-            self.rules_table.setItem(row, 1, QTableWidgetItem(direction))
-            self.rules_table.setItem(row, 2, QTableWidgetItem(action))
-            self.rules_table.setItem(row, 3, QTableWidgetItem(proto))
-            self.rules_table.setItem(row, 4, QTableWidgetItem(target_display))
-            self.rules_table.setRowHeight(row, 36)
+                self.rules_table.setItem(row, 0, QTableWidgetItem(name))
+                self.rules_table.setItem(row, 1, QTableWidgetItem(direction))
+                self.rules_table.setItem(row, 2, QTableWidgetItem(action))
+                self.rules_table.setItem(row, 3, QTableWidgetItem(proto))
+                self.rules_table.setItem(row, 4, QTableWidgetItem(target_display))
+                self.rules_table.setRowHeight(row, 36)
 
-            # Column 5: Enabled toggle button
-            btn_toggle = QPushButton("Active" if is_enabled else "Disabled")
-            if not is_enabled:
-                btn_toggle.setProperty("class", "destructive-action table-action")
-            else:
-                btn_toggle.setProperty("class", "table-action")
-            btn_toggle.clicked.connect(lambda _, n=name, en=is_enabled: self._toggle_rule(n, en))
-            self.rules_table.setCellWidget(row, 5, btn_toggle)
+                # Column 5: Enabled toggle button
+                btn_toggle = QPushButton("Active" if is_enabled else "Disabled")
+                if not is_enabled:
+                    btn_toggle.setProperty("class", "destructive-action table-action")
+                else:
+                    btn_toggle.setProperty("class", "table-action")
+                btn_toggle.clicked.connect(lambda _, n=name, en=is_enabled: self._toggle_rule(n, en))
+                self.rules_table.setCellWidget(row, 5, btn_toggle)
 
-            # Column 6: Delete button
-            btn_del = QPushButton("Delete")
-            btn_del.setProperty("class", "destructive-action table-action")
-            btn_del.clicked.connect(lambda _, n=name: self._delete_rule(n))
-            self.rules_table.setCellWidget(row, 6, btn_del)
+                # Column 6: Delete button
+                btn_del = QPushButton("Delete")
+                btn_del.setProperty("class", "destructive-action table-action")
+                btn_del.clicked.connect(lambda _, n=name: self._delete_rule(n))
+                self.rules_table.setCellWidget(row, 6, btn_del)
+        finally:
+            self.rules_table.setUpdatesEnabled(True)
 
         if vbar:
             vbar.setValue(scroll_pos)

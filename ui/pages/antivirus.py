@@ -605,10 +605,14 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             self.main_win.taskbar.set_state(TBPF_ERROR)
 
     def _on_scan_finished(self, threat_count: int):
+        self._scan_in_progress = False
         self._set_scan_buttons_enabled(True)
         self.btn_cancel.setEnabled(False)
         was_cancelled = self._cancel_scan.is_set()
         q_cnt = getattr(self, '_scan_quarantined_count', 0)
+        from_ctx = getattr(self, '_scan_from_context_menu', False)
+        targets = list(getattr(self, '_scan_targets', []))
+        summary = dict(getattr(self, '_scan_summary', {}))
         if was_cancelled:
             self.progress_bar.setValue(0)
             total_scanned = getattr(self, '_total_scanned_items', 0)
@@ -625,6 +629,9 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         self.progress_bar.setValue(100)
         pending_reboot_cnt = getattr(self, '_scan_pending_reboot_count', 0)
         failed_q = list(getattr(self, '_scan_failed_quarantines', []))
+        total_scanned = getattr(self, '_total_scanned_items', 0)
+        skipped_cnt = int(summary.get("skipped", 0))
+        missing_targets = list(summary.get("missing", []))
         if threat_count > 0:
             if failed_q:
                 first_name, first_path, first_err = failed_q[0]
@@ -653,8 +660,11 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             if hasattr(self.main_win, 'taskbar') and self.main_win.taskbar:
                 self.main_win.taskbar.set_state(TBPF_ERROR)
         else:
-            total_scanned = getattr(self, '_total_scanned_items', 0)
-            if total_scanned > 0:
+            if missing_targets and total_scanned == 0 and skipped_cnt == 0:
+                self.lbl_scan_file.setText(f"⚠️ Scan target not found: {missing_targets[0]}")
+            elif skipped_cnt > 0 and total_scanned == 0:
+                self.lbl_scan_file.setText("Scan skipped: Target is excluded or protected program data.")
+            elif total_scanned > 0:
                 self.lbl_scan_file.setText(f"Scan finished. Clean ({total_scanned} items inspected) — No threats found.")
             else:
                 self.lbl_scan_file.setText("Scan finished. Clean — No threats found (All files clean or properly validated).")
@@ -686,6 +696,36 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
                 f"but Windows has locked the original file(s) until restart.\n\n"
                 f"Removal is scheduled automatically on your next reboot."
             )
+        elif from_ctx:
+            target_label = targets[0] if len(targets) == 1 else f"{len(targets)} selected target(s)"
+            if missing_targets and total_scanned == 0 and skipped_cnt == 0:
+                QMessageBox.warning(
+                    self,
+                    "Scan Target Not Found",
+                    f"Crazy Alchemy could not find the requested scan target:\n\n{missing_targets[0]}",
+                )
+            elif threat_count > 0:
+                QMessageBox.warning(
+                    self,
+                    "Crazy Alchemy Scan Complete — Threats Detected",
+                    f"Target: {target_label}\n\n"
+                    f"Threats detected: {threat_count}\n"
+                    f"Quarantined cleanly: {q_cnt}\n"
+                    f"Items inspected: {total_scanned}",
+                )
+            elif skipped_cnt > 0 and total_scanned == 0:
+                QMessageBox.information(
+                    self,
+                    "Crazy Alchemy Scan Complete — Skipped",
+                    f"Target was skipped because it matches an exclusion rule or protected program asset:\n\n{target_label}",
+                )
+            else:
+                QMessageBox.information(
+                    self,
+                    "Crazy Alchemy Scan Complete — Clean",
+                    f"Target scanned:\n{target_label}\n\n"
+                    f"Result: No threats found ({max(1, total_scanned) if total_scanned else 0} item(s) inspected).",
+                )
 
     def _get_downloads_dir(self) -> str:
         """Resolves the user's Downloads directory across Windows and Linux environments."""
@@ -816,8 +856,17 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             else:
                 QMessageBox.warning(self, "No Targets Selected", "Please select at least one drive or folder to scan.")
 
-    def _begin_scan_ui(self, initial_status: Optional[str] = None):
+    def _begin_scan_ui(
+        self,
+        initial_status: Optional[str] = None,
+        from_context_menu: bool = False,
+        scan_targets: Optional[List[str]] = None,
+    ):
         self._cancel_scan.clear()
+        self._scan_in_progress = True
+        self._scan_from_context_menu = bool(from_context_menu)
+        self._scan_targets = [str(t) for t in (scan_targets or []) if t]
+        self._scan_summary = {"inspected": 0, "skipped": 0, "missing": []}
         self._set_scan_buttons_enabled(False)
         self.btn_cancel.setEnabled(True)
         self.progress_bar.setValue(0)
@@ -955,12 +1004,18 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         if folder:
             self._start_scan_thread(folder)
 
-    def _start_scan_multi_thread(self, target_dirs: List[str], scan_type: str = "custom"):
-        self._begin_scan_ui()
+    def _start_scan_multi_thread(
+        self,
+        target_dirs: List[str],
+        scan_type: str = "custom",
+        from_context_menu: bool = False,
+    ):
+        self._begin_scan_ui(from_context_menu=from_context_menu, scan_targets=target_dirs)
 
         def worker():
             total_threats = []
             trapnet_paused = self._pause_trapnet_for_scan()
+            agg_summary = {"inspected": 0, "skipped": 0, "missing": []}
             try:
                 # If quick scan, inspect running processes first for rapid high-value coverage
                 if scan_type == "quick":
@@ -1019,9 +1074,15 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
                         cancel_event=self._cancel_scan
                     )
                     total_threats.extend(threats)
+                    if hasattr(self.av_engine, "get_last_scan_summary"):
+                        dir_sum = self.av_engine.get_last_scan_summary()
+                        agg_summary["inspected"] += int(dir_sum.get("inspected", 0))
+                        agg_summary["skipped"] += int(dir_sum.get("skipped", 0))
+                        agg_summary["missing"].extend(dir_sum.get("missing", []))
             except Exception as e:
                 logger.error(f"Error during threat scan: {e}", exc_info=True)
             finally:
+                self._scan_summary = agg_summary
                 self._resume_trapnet_after_scan(trapnet_paused)
                 if HAS_PYQT6 and self.scan_finished:
                     self.scan_finished.emit(len(total_threats))
@@ -1213,11 +1274,12 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         )
         QMessageBox.information(self, "Quarantine Threat Inspection", details)
 
-    def _start_scan_thread(self, target_dir: str):
-        self._start_scan_multi_thread([target_dir], scan_type="folder")
+    def _start_scan_thread(self, target_dir: str, from_context_menu: bool = False):
+        self._start_scan_multi_thread([target_dir], scan_type="folder", from_context_menu=from_context_menu)
 
     def _stop_scan(self):
         self._cancel_scan.set()
+        self._scan_in_progress = False
         self._set_scan_buttons_enabled(True)
         self.btn_cancel.setEnabled(False)
         self.lbl_scan_file.setText("Scan cancelled by user.")

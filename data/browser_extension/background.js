@@ -40,6 +40,17 @@ async function pingCompanion() {
             headers: authHeaders()
         });
         if (resp.ok) {
+            let authenticated = true;
+            try {
+                const statusData = await resp.json();
+                authenticated = statusData && statusData.authenticated !== false;
+            } catch (e) {}
+
+            if (!authenticated) {
+                chrome.action.setBadgeText({ text: "LOC" });
+                chrome.action.setBadgeBackgroundColor({ color: "#e65100" });
+                return;
+            }
             chrome.action.setBadgeText({ text: "ON" });
             chrome.action.setBadgeBackgroundColor({ color: "#2e7d32" }); // Green
             try {

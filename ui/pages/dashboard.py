@@ -311,41 +311,72 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
 
         # Update banner & panic controls
         is_panic_active = self.app_core.get_panic_mode()
-        if hasattr(self, 'btn_quick_panic') and self.btn_quick_panic:
-            if is_panic_active:
-                self.btn_quick_panic.setText("🟢 Lift Panic Lockdown")
-                self.btn_quick_panic.setProperty("class", "suggested-action action-card-btn")
-            else:
-                self.btn_quick_panic.setText("⛔ Panic Lockdown")
-                self.btn_quick_panic.setProperty("class", "destructive-action action-card-btn")
-            self.btn_quick_panic.style().unpolish(self.btn_quick_panic)
-            self.btn_quick_panic.style().polish(self.btn_quick_panic)
+        is_offline_pending = bool(
+            hasattr(self.main_win, 'offline_scanner')
+            and self.main_win.offline_scanner
+            and self.main_win.offline_scanner.is_pending()
+        )
+        panic_btn_sig = bool(is_panic_active)
+        if getattr(self, "_last_panic_btn_sig", None) != panic_btn_sig:
+            self._last_panic_btn_sig = panic_btn_sig
+            if hasattr(self, 'btn_quick_panic') and self.btn_quick_panic:
+                if is_panic_active:
+                    self.btn_quick_panic.setText("🟢 Lift Panic Lockdown")
+                    self.btn_quick_panic.setProperty("class", "suggested-action action-card-btn")
+                else:
+                    self.btn_quick_panic.setText("⛔ Panic Lockdown")
+                    self.btn_quick_panic.setProperty("class", "destructive-action action-card-btn")
+                self.btn_quick_panic.style().unpolish(self.btn_quick_panic)
+                self.btn_quick_panic.style().polish(self.btn_quick_panic)
 
-        if is_panic_active:
-            self.banner_title.setText("⚠️ PANIC LOCKDOWN ACTIVE")
-            self.banner_sub.setText("All network traffic is currently severed across all Windows network adapters")
-            self.btn_reload.setText("Restore Traffic")
-            repolish_widget(self.btn_reload, "suggested-action")
-        elif hasattr(self.main_win, 'offline_scanner') and self.main_win.offline_scanner and self.main_win.offline_scanner.is_pending():
-            self.banner_title.setText(f"Corporate Protection Active — {active_prof} Mode")
-            self.banner_sub.setText("⚠️ Offline Reboot Scan scheduled for next Windows startup • Auto-Remediation Active")
-            self.btn_reload.setText("Reload")
-            repolish_widget(self.btn_reload, "")
-        else:
-            self.banner_title.setText(f"Corporate Protection Active — {active_prof} Mode")
-            self.banner_sub.setText(f"Windows Firewall Active • {summary.get('total_ports')} ports open, {summary.get('blocked_ips')} IPs blocked")
-            self.btn_reload.setText("Reload")
-            repolish_widget(self.btn_reload, "")
+        banner_sig = (
+            bool(is_panic_active),
+            is_offline_pending,
+            str(active_prof),
+            summary.get('total_ports'),
+            summary.get('blocked_ips'),
+        )
+        if getattr(self, "_last_banner_sig", None) != banner_sig:
+            prev_panic_pending = getattr(self, "_last_banner_btn_state", None)
+            self._last_banner_sig = banner_sig
+            if is_panic_active:
+                self.banner_title.setText("⚠️ PANIC LOCKDOWN ACTIVE")
+                self.banner_sub.setText("All network traffic is currently severed across all Windows network adapters")
+                if prev_panic_pending != "panic":
+                    self.btn_reload.setText("Restore Traffic")
+                    repolish_widget(self.btn_reload, "suggested-action")
+                    self._last_banner_btn_state = "panic"
+            elif is_offline_pending:
+                self.banner_title.setText(f"Corporate Protection Active — {active_prof} Mode")
+                self.banner_sub.setText("⚠️ Offline Reboot Scan scheduled for next Windows startup • Auto-Remediation Active")
+                if prev_panic_pending != "normal":
+                    self.btn_reload.setText("Reload")
+                    repolish_widget(self.btn_reload, "")
+                    self._last_banner_btn_state = "normal"
+            else:
+                self.banner_title.setText(f"Corporate Protection Active — {active_prof} Mode")
+                self.banner_sub.setText(f"Windows Firewall Active • {summary.get('total_ports')} ports open, {summary.get('blocked_ips')} IPs blocked")
+                if prev_panic_pending != "normal":
+                    self.btn_reload.setText("Reload")
+                    repolish_widget(self.btn_reload, "")
+                    self._last_banner_btn_state = "normal"
 
         # Recent events action list with high-contrast color badges
-        self.events_list.clear()
         events = self.main_win.fw_logger.get_recent_events(limit=10)
-        if not events:
-            self.events_list.addItem("✓ No recent security incidents. System operating normally.")
-        else:
-            for e in events:
-                time_str = e.get('timestamp', '')[11:19]
-                sev = e.get('severity', '').upper()
-                icon = "🔴" if sev in ("CRITICAL", "HIGH") else ("🟡" if sev in ("WARNING", "WARN") else "🔵")
-                msg = f"{icon} [{time_str}] {sev:<8} │ {e.get('message', '')}"
-                self.events_list.addItem(msg)
+        events_sig = tuple((e.get('timestamp', ''), e.get('severity', ''), e.get('message', '')) for e in events)
+        if getattr(self, "_last_events_sig", None) != events_sig:
+            self._last_events_sig = events_sig
+            self.events_list.setUpdatesEnabled(False)
+            try:
+                self.events_list.clear()
+                if not events:
+                    self.events_list.addItem("✓ No recent security incidents. System operating normally.")
+                else:
+                    for e in events:
+                        time_str = e.get('timestamp', '')[11:19]
+                        sev = e.get('severity', '').upper()
+                        icon = "🔴" if sev in ("CRITICAL", "HIGH") else ("🟡" if sev in ("WARNING", "WARN") else "🔵")
+                        msg = f"{icon} [{time_str}] {sev:<8} │ {e.get('message', '')}"
+                        self.events_list.addItem(msg)
+            finally:
+                self.events_list.setUpdatesEnabled(True)
