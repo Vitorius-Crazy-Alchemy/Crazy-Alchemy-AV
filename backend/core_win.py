@@ -257,14 +257,11 @@ KNOWN_SECURITY_SERVICES: Dict[str, List[Dict[str, str]]] = {
     ],
     "HTTPS": [
         {"port": "443", "protocol": "TCP", "dir": "out", "desc": "HTTPS_Out"},
-        {"port": "443", "protocol": "TCP", "dir": "in", "desc": "HTTPS_In"},
     ],
     "HTTP": [
         {"port": "80", "protocol": "TCP", "dir": "out", "desc": "HTTP_Out"},
-        {"port": "80", "protocol": "TCP", "dir": "in", "desc": "HTTP_In"},
     ],
     "SSH": [
-        {"port": "22", "protocol": "TCP", "dir": "in", "desc": "SSH_In"},
         {"port": "22", "protocol": "TCP", "dir": "out", "desc": "SSH_Out"},
     ],
     "CorporateWork": [
@@ -372,7 +369,7 @@ def _parse_port_spec(p: Any, default_dir: str = "in") -> Optional[Tuple[str, str
 class WindowsFirewallCore:
     """Core firewall interface wrapping Windows Advanced Firewall."""
 
-    def __init__(self, disabled_rules: Optional[Set[str]] = None):
+    def __init__(self, disabled_rules: Optional[Set[str]] = None, defer_os_sync: bool = False):
         self._lock = threading.RLock()
         self._panic_op_lock = threading.RLock()
         self._cache: Dict[str, Any] = {}
@@ -388,8 +385,9 @@ class WindowsFirewallCore:
         self.beacon_shaper = BeaconEntropyShaper(tarpit_callback=self._tarpit_c2_endpoint)
         self.honeypot_mgr: Optional[Any] = None
 
-        self.ensure_loopback_and_dev_rules(disabled_rules=disabled_rules)
-        self._check_firewall_status()
+        if not defer_os_sync:
+            self.ensure_loopback_and_dev_rules(disabled_rules=disabled_rules)
+            self._check_firewall_status()
 
     def _rule_exists(self, rule_name: str) -> bool:
         """Checks whether a Windows Firewall rule with the given exact name already exists."""
@@ -445,7 +443,8 @@ class WindowsFirewallCore:
                 return False
 
             p_lower = (process_name or "").lower()
-            if p_lower in PROTECTED_DEV_PROCESSES or is_gaming_or_anticheat_process(p_lower, exe_path):
+            is_untrusted_loc = bool(exe_path and is_path_in_untrusted_staging_dir(exe_path))
+            if (not is_untrusted_loc and p_lower in PROTECTED_DEV_PROCESSES and exe_path) or is_gaming_or_anticheat_process(p_lower, exe_path):
                 logger.info(f"Skipping tarpit for protected/gaming process: {p_lower}")
                 return False
 
@@ -1387,7 +1386,7 @@ class WindowsFirewallCore:
         now = time.time()
         cache_key = f"rules_{vitorius_only}"
         with self._lock:
-            if cache_key in self._cache and (now - self._cache_time.get(cache_key, 0)) < 4.0:
+            if cache_key in self._cache and (now - self._cache_time.get(cache_key, 0)) < 8.0:
                 return self._cache[cache_key]
             epoch = self._cache_epoch
 
@@ -1756,8 +1755,6 @@ class WindowsFirewallCore:
 
             block_inbound = bool(profile_data.get("block_inbound", True))
             allow_outbound = bool(profile_data.get("allow_outbound", True))
-            if profile_name in ("Corporate", "Gaming", "Home", "Public"):
-                allow_outbound = True
 
             # Inspect existing dynamic profile rules via COM before mutating anything
             com_state = self._inspect_com_profile_state(block_inbound, allow_outbound)

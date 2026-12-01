@@ -793,11 +793,26 @@ class HoneyTokenManager:
                     trip_reason = "Canary bait file was deleted or moved by an unauthorized actor/ransomware!"
                 else:
                     try:
-                        cur_bytes = p.read_bytes()
-                        cur_hash = hashlib.sha256(cur_bytes).hexdigest()
-                        if cur_hash != tok["sha256_hash"] or len(cur_bytes) != tok["file_size"]:
+                        max_canary_bytes = 4 * 1024 * 1024
+                        file_size = p.stat().st_size
+                        if file_size > max_canary_bytes:
                             is_tripped = True
-                            trip_reason = "Canary bait file content was modified or encrypted (potential ransomware attack)!"
+                            trip_reason = (
+                                f"Canary bait file size ({file_size} bytes) exceeds maximum integrity cap "
+                                f"(potential tampering or inflation attack)!"
+                            )
+                        else:
+                            hasher = hashlib.sha256()
+                            with open(p, "rb") as f_can:
+                                while True:
+                                    chunk = f_can.read(65536)
+                                    if not chunk:
+                                        break
+                                    hasher.update(chunk)
+                            cur_hash = hasher.hexdigest()
+                            if cur_hash != tok["sha256_hash"] or file_size != tok["file_size"]:
+                                is_tripped = True
+                                trip_reason = "Canary bait file content was modified or encrypted (potential ransomware attack)!"
                     except Exception as e:
                         is_tripped = True
                         trip_reason = f"Canary bait file access error (locked or quarantined): {e}"
@@ -919,6 +934,8 @@ class HoneypotManager:
         self._port_sockets: Dict[int, List[socket.socket]] = {}
         self._active_trapped_ports: Set[int] = set()
         self._starting_ports: Set[int] = set()
+        self._armed_firewall_ports: Set[int] = set()
+        self._client_sem = threading.Semaphore(32)
         self._lock = threading.Lock()
         self._scan_pause_depth = 0
         self._was_running_before_pause = False
@@ -1180,16 +1197,21 @@ class HoneypotManager:
             rule_name = f"VitoriusFW_TrapNet_Allow_{port}_TCP"
             try:
                 import subprocess
-                subprocess.run([
+                res = subprocess.run([
                     'netsh', 'advfirewall', 'firewall', 'add', 'rule',
                     f'name={rule_name}', 'dir=in', 'action=allow',
                     'protocol=TCP', f'localport={port}', 'profile=any'
                 ], capture_output=True, creationflags=0x08000000, timeout=5)
+                if res.returncode == 0:
+                    with self._lock:
+                        self._armed_firewall_ports.add(int(port))
             except Exception as e:
                 logger.debug(f"Could not add firewall allow rule for trap port {port}: {e}")
 
     def _disarm_firewall_rule(self, port: int):
         """Removes Windows Firewall rule for the deception port."""
+        with self._lock:
+            self._armed_firewall_ports.discard(int(port))
         if sys.platform == "win32":
             rule_name = f"VitoriusFW_TrapNet_Allow_{port}_TCP"
             try:
@@ -1207,7 +1229,8 @@ class HoneypotManager:
             self._running = False
             threads_to_join = list(self._threads)
             self._threads.clear()
-            ports_to_disarm = list(self._active_trapped_ports | self._starting_ports)
+            ports_to_disarm = list(self._active_trapped_ports | self._starting_ports | self._armed_firewall_ports)
+            self._armed_firewall_ports.clear()
             socks_to_close = list(self._sockets)
             self._sockets.clear()
             self._port_sockets.clear()
@@ -1518,12 +1541,28 @@ class HoneypotManager:
                     except OSError:
                         continue
 
-                    # Handle intruder in worker thread with protocol emulation
-                    threading.Thread(
-                        target=self._handle_intruder,
-                        args=(client_sock, client_ip, client_port, port, service_name, protocol),
-                        daemon=True
-                    ).start()
+                    # Handle intruder in bounded worker thread pool with protocol emulation
+                    if not self._client_sem.acquire(blocking=False):
+                        try:
+                            client_sock.close()
+                        except Exception:
+                            pass
+                        continue
+
+                    def _run_intruder(
+                        cs=client_sock,
+                        cip=client_ip,
+                        cp=client_port,
+                        tp=port,
+                        sn=service_name,
+                        pr=protocol,
+                    ):
+                        try:
+                            self._handle_intruder(cs, cip, cp, tp, sn, pr)
+                        finally:
+                            self._client_sem.release()
+
+                    threading.Thread(target=_run_intruder, daemon=True, name=f"trap-client-{port}").start()
         finally:
             with self._lock:
                 self._starting_ports.discard(port)

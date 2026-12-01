@@ -1,5 +1,5 @@
 """
-Crazy Alchemy v3.3.2 LadyZi - Standalone Windows Uninstaller Engine
+Crazy Alchemy v3.3.3 LadyZi - Standalone Windows Uninstaller Engine
 Enterprise-Grade Windows 11 Endpoint Security Suite Uninstaller
 
 Handles comprehensive, clean, and complete uninstallation:
@@ -31,7 +31,7 @@ if not logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.3.2"
+APP_VERSION = "3.3.3"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
@@ -225,7 +225,6 @@ def revert_windows_default_configuration(target_dir: Optional[Path] = None):
         "$pr = (Get-MpPreference).ExclusionProcess | Where-Object { $_ -match 'CrazyAlchemy|Vitorius' }; if ($pr) { Remove-MpPreference -ExclusionProcess $pr -ErrorAction SilentlyContinue }",
         "Set-MpPreference -DisableRealtimeMonitoring $false -MAPSReporting Advanced -SubmitSamplesConsent SendAllSamples -ErrorAction SilentlyContinue",
         "Set-ProcessMitigation -System -Reset -ErrorAction SilentlyContinue",
-        "Set-MpPreference -AttackSurfaceReductionRules_Ids @() -AttackSurfaceReductionRules_Actions @() -ErrorAction SilentlyContinue",
     ]
     full_ps = "; ".join(ps_commands)
     try:
@@ -460,19 +459,14 @@ def cleanup_installation_directory(target_dir: Optional[Path] = None):
     except Exception:
         pass
 
-    # Detached delayed background removal for locked batch/python files
-    target_dir_str = str(target_dir)
-    cmd = f'cmd.exe /c timeout /t 2 /nobreak >nul & rmdir /s /q "{target_dir_str}"'
-    try:
-        subprocess.Popen(cmd, shell=True, creationflags=CREATE_NO_WINDOW | 0x00000200)
-    except Exception:
-        pass
-
-    ps_path = target_dir_str.replace("'", "''")
-    ps_cmd = f"Start-Sleep -Seconds 2; Remove-Item -LiteralPath '{ps_path}' -Recurse -Force -ErrorAction SilentlyContinue"
+    # Detached delayed background removal for locked batch/python files (without shell=True injection)
+    env = dict(os.environ)
+    env["CA_RM_DIR"] = str(target_dir)
+    ps_cmd = "Start-Sleep -Seconds 2; Remove-Item -LiteralPath $env:CA_RM_DIR -Recurse -Force -ErrorAction SilentlyContinue"
     try:
         subprocess.Popen(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            env=env,
             creationflags=CREATE_NO_WINDOW | 0x00000200
         )
     except Exception:

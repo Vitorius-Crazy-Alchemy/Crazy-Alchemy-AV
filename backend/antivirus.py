@@ -25,11 +25,12 @@ import urllib.error
 from pathlib import Path
 import concurrent.futures
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Optional, List, Dict, Callable, Any, Tuple, Set
 
 from backend.chronovault import ChronoVaultEngine
 from backend.ghostgate import GhostGateEngine
-from backend.network_safeguards import is_gaming_or_anticheat_process
+from backend.network_safeguards import is_gaming_or_anticheat_process, is_path_in_untrusted_staging_dir
 
 logger = logging.getLogger('vitorius.win.av')
 
@@ -362,24 +363,12 @@ def get_antivirus_roots() -> Set[Path]:
             roots.add(p_base / "Vitorius Firewall Win")
             roots.add(p_base / "VitoriusFirewallWin")
 
-    # 2b. Runtime data & fallback quarantine/signature directories
+    # 2b. Restricted home fallback directories only (never exempt shared %TEMP% paths)
     try:
-        import tempfile
         roots.add(Path.home() / ".crazyalchemy")
         roots.add(Path.home() / ".vitorius_firewall_win")
-        tmp_dir = Path(tempfile.gettempdir())
-        roots.add(tmp_dir / "crazyalchemy_data")
-        roots.add(tmp_dir / "vitorius_quarantine")
-        roots.add(tmp_dir / "vitorius_firewall_win")
     except Exception:
         pass
-
-    override = (os.environ.get("CRAZYALCHEMY_DATA_DIR") or "").strip()
-    if override:
-        try:
-            roots.add(Path(override))
-        except Exception:
-            pass
 
     try:
         from backend.paths import get_runtime_data_dir
@@ -473,6 +462,20 @@ def is_signature_or_rule_file(file_path: Any) -> bool:
         return False
 
 
+@lru_cache(maxsize=8)
+def _normalize_trusted_prefixes(pf: str, pf86: str, pd: str, sr: str, la: str) -> tuple[str, ...]:
+    prefixes = []
+    for raw in (pf, pf86, pd, sr):
+        v = raw.strip().lower().replace("/", "\\").rstrip("\\")
+        if v:
+            prefixes.append(v + "\\")
+    la_norm = la.strip().lower().replace("/", "\\").rstrip("\\")
+    if la_norm:
+        prefixes.append(la_norm + "\\programs\\")
+        prefixes.append(la_norm + "\\crazyalchemy\\")
+    return tuple(prefixes)
+
+
 def is_antivirus_program_file(file_path: Any) -> bool:
     """
     Determines whether a file or directory is part of the authorized Crazy Alchemy /
@@ -493,37 +496,41 @@ def is_antivirus_program_file(file_path: Any) -> bool:
         if in_av_root:
             return True
 
-        # 3. Scoped installation/data path markers (requires directory segment boundaries)
+        # 3. Scoped installation/data path markers ONLY inside system/program roots
+        #    (prevents malware in Downloads/Temp/Public matching bare '\crazyalchemy\' folder names)
+        trusted_prefixes = _normalize_trusted_prefixes(
+            os.environ.get("ProgramFiles", ""),
+            os.environ.get("ProgramFiles(x86)", ""),
+            os.environ.get("ProgramData", ""),
+            os.environ.get("SystemRoot", ""),
+            os.environ.get("LOCALAPPDATA", ""),
+        )
+
         scoped_dir_markers = (
             "\\crazy alchemy\\",
             "\\crazyalchemy\\",
-            "\\.crazyalchemy\\",
-            "\\crazyalchemy_data\\",
             "\\vitorius firewall win\\",
             "\\vitoriusfirewallwin\\",
-            "\\vitorius_firewall_win\\",
-            "\\vitorius_quarantine\\",
             "\\windows defender\\",
             "\\microsoft\\windows defender\\",
-            "\\.gemini\\antigravity\\",
             "\\programs\\antigravity\\",
         )
         padded = f"{orig_norm}\\"
-        if any(marker in padded for marker in scoped_dir_markers):
+        if any(orig_norm.startswith(tp) for tp in trusted_prefixes) and any(marker in padded for marker in scoped_dir_markers):
             return True
 
-        # Protect Quarantine Vault encrypted containers and index/key artifacts
+        # Protect Quarantine Vault encrypted containers and index/key artifacts ONLY inside configured roots
         slash_idx = orig_norm.rfind("\\")
         name_lower = orig_norm[slash_idx + 1:] if slash_idx != -1 else orig_norm
-        if "\\quarantine\\" in padded and (
+        if in_av_root and "\\quarantine\\" in padded and (
             name_lower.endswith(".vitorius_quarantine")
             or name_lower.startswith(".tomb_")
             or name_lower in (".vault.key", "quarantine_index.db", "quarantine_index.db-wal", "quarantine_index.db-shm")
         ):
             return True
 
-        # 4. Known suite filenames ONLY if inside an app/suite subfolder
-        if name_lower in ANTIVIRUS_KNOWN_FILENAMES:
+        # 4. Known suite filenames ONLY if inside an app/suite subfolder within an authorized root
+        if in_av_root and name_lower in ANTIVIRUS_KNOWN_FILENAMES:
             parts_set = set(orig_norm.split("\\"))
             if parts_set & ANTIVIRUS_SUITE_FOLDERS:
                 if any(m in padded for m in ("crazy alchemy", "crazyalchemy", "vitorius", "antigravity")):
@@ -625,15 +632,12 @@ def calculate_entropy(data: bytes) -> float:
     """Calculates Shannon entropy (0.0 to 8.0) of a byte stream."""
     if not data:
         return 0.0
+    from collections import Counter
     entropy = 0.0
     length = len(data)
-    counts = [0] * 256
-    for b in data:
-        counts[b] += 1
-    for count in counts:
-        if count > 0:
-            p = count / length
-            entropy -= p * math.log2(p)
+    for count in Counter(data).values():
+        p = count / length
+        entropy -= p * math.log2(p)
     return entropy
 
 try:
@@ -742,8 +746,8 @@ class QuarantineManager:
             blob_in = DATA_BLOB(len(raw_bytes), in_buf)
             blob_ent = DATA_BLOB(len(ent_bytes), ent_buf)
             blob_out = DATA_BLOB()
-            # CRYPTPROTECT_UI_FORBIDDEN (0x1) | CRYPTPROTECT_LOCAL_MACHINE (0x4)
-            if crypt32.CryptProtectData(ctypes.byref(blob_in), None, ctypes.byref(blob_ent), None, None, 0x1 | 0x4, ctypes.byref(blob_out)):
+            # CRYPTPROTECT_UI_FORBIDDEN (0x1) — bind key strictly to current user/SYSTEM identity (never LOCAL_MACHINE)
+            if crypt32.CryptProtectData(ctypes.byref(blob_in), None, ctypes.byref(blob_ent), None, None, 0x1, ctypes.byref(blob_out)):
                 try:
                     return ctypes.string_at(blob_out.pbData, blob_out.cbData)
                 finally:
@@ -806,6 +810,15 @@ class QuarantineManager:
             stored = f"DPAPI:{base64.b64encode(prot).decode('ascii')}" if prot else f"RAW:{base64.b64encode(key_bytes).decode('ascii')}"
             try:
                 self.key_file.write_text(stored, encoding="utf-8")
+                if sys.platform == "win32":
+                    user = (os.environ.get("USERNAME") or "").strip()
+                    grants = ["*S-1-5-18:(F)", "*S-1-5-32-544:(F)"]
+                    if user and user.upper() not in ("SYSTEM",):
+                        grants.append(f"{user}:(R,W)")
+                    subprocess.run(
+                        ["icacls.exe", str(self.key_file), "/inheritance:r", "/grant:r", *grants],
+                        capture_output=True, creationflags=0x08000000, timeout=5
+                    )
             except Exception as e:
                 logger.debug(f"Vault key persist notice: {e}")
             self._vault_key = key_bytes
@@ -946,25 +959,24 @@ class QuarantineManager:
             cur = conn.cursor()
             rows = cur.execute("SELECT original_path, sha256 FROM restored_exclusions").fetchall()
             for r in rows:
-                if r[0]:
-                    self.excluded_paths.add(r[0].lower().replace("/", "\\"))
                 if r[1]:
-                    self.excluded_hashes.add(r[1].lower())
+                    self.excluded_hashes.add(str(r[1]).lower())
             conn.close()
         except Exception as e:
             logger.debug(f"Failed to load exclusions: {e}")
 
     def add_exclusion(self, original_path: str, sha256: str = "", threat_name: str = ""):
+        clean_sha = (sha256 or "").strip().lower()
+        if not clean_sha:
+            # Never create a blind path-only exclusion without a file content hash
+            return
         with self._lock:
-            norm_path = str(original_path).lower().replace("/", "\\")
-            self.excluded_paths.add(norm_path)
-            if sha256:
-                self.excluded_hashes.add(sha256.lower())
+            self.excluded_hashes.add(clean_sha)
             try:
                 conn = self._connect_db()
                 conn.execute(
                     "INSERT OR REPLACE INTO restored_exclusions (original_path, sha256, threat_name, restored_at) VALUES (?, ?, ?, datetime('now'))",
-                    (str(original_path), sha256.lower(), threat_name)
+                    (str(original_path), clean_sha, threat_name)
                 )
                 conn.commit()
                 conn.close()
@@ -983,13 +995,11 @@ class QuarantineManager:
             pass
         if is_antivirus_program_file(file_path):
             return True
-        norm = str(file_path).lower().replace("/", "\\")
+        clean_sha = (sha256 or "").strip().lower()
+        if not clean_sha:
+            return False
         with self._lock:
-            if norm in self.excluded_paths:
-                return True
-            if sha256 and sha256.lower() in self.excluded_hashes:
-                return True
-        return False
+            return clean_sha in self.excluded_hashes
 
     @staticmethod
     def _clear_windows_attributes(path: Path):
@@ -1490,13 +1500,10 @@ class QuarantineManager:
                 with open(q_file, 'rb') as f_in:
                     enc = f_in.read()
                 decrypted = self._decrypt_payload(enc)
+                effective_sha = (sha256 or "").strip().lower() or hashlib.sha256(decrypted).hexdigest().lower()
 
-                # Whitelist immediately to prevent Real-time Shield from re-quarantining
-                self.add_exclusion(str(orig_path), sha256, threat_name)
-                try:
-                    self.add_exclusion(str(orig_path.resolve()), sha256, threat_name)
-                except Exception:
-                    pass
+                # Whitelist by exact verified SHA-256 content hash to prevent Real-time Shield re-quarantine
+                self.add_exclusion(str(orig_path), effective_sha, threat_name)
 
                 orig_path.parent.mkdir(parents=True, exist_ok=True)
                 if orig_path.exists():
@@ -1555,7 +1562,22 @@ class AntivirusEngine:
 
         self.api_key: Optional[str] = None
         self._yara_rules = None
+        self._scan_tls = threading.local()
+        self._db_pool_lock = threading.Lock()
+        self._db_pool_conns: Dict[int, tuple] = {}
+        self._active_dir_scans: int = 0
         self._load_yara_rules()
+
+    def get_last_scan_summary(self) -> Dict[str, Any]:
+        """Returns the current thread's most recent scan_directory summary counters."""
+        summary = getattr(self._scan_tls, "summary", None)
+        if not isinstance(summary, dict):
+            return {"inspected": 0, "skipped": 0, "missing": []}
+        return {
+            "inspected": int(summary.get("inspected", 0)),
+            "skipped": int(summary.get("skipped", 0)),
+            "missing": list(summary.get("missing", [])),
+        }
 
     def set_api_key(self, api_key: Optional[str]):
         """Configures the Abuse.ch / MalwareBazaar Auth-Key for on-demand intelligence checks."""
@@ -1628,6 +1650,76 @@ class AntivirusEngine:
                 md5.update(chunk)
         return sha256.hexdigest().lower(), md5.hexdigest().lower()
 
+    def _get_pooled_hash_db(self) -> Optional[tuple]:
+        """Returns a per-thread cached SQLite connection while a directory scan is active."""
+        with self._db_pool_lock:
+            if self._active_dir_scans <= 0 or not self.db_path.exists():
+                return None
+            tid = threading.get_ident()
+            db_str = str(self.db_path)
+            entry = self._db_pool_conns.get(tid)
+            if entry is not None:
+                if entry[1] == db_str:
+                    return entry
+                try:
+                    entry[0].close()
+                except Exception:
+                    pass
+                self._db_pool_conns.pop(tid, None)
+
+        try:
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+            try:
+                conn.execute("PRAGMA busy_timeout=10000")
+            except Exception:
+                pass
+            entry = (conn, str(self.db_path), [None])
+            with self._db_pool_lock:
+                if self._active_dir_scans > 0:
+                    self._db_pool_conns[threading.get_ident()] = entry
+                    return entry
+            conn.close()
+        except Exception:
+            pass
+        return None
+
+    def _close_pooled_hash_dbs_locked(self):
+        """Closes all pooled signature DB connections (caller must hold self._db_pool_lock)."""
+        for entry in self._db_pool_conns.values():
+            try:
+                entry[0].close()
+            except Exception:
+                pass
+        self._db_pool_conns.clear()
+
+    def _query_hash_cursor(self, cur, sha_q: str, md5_q: str, schema_holder: Optional[list] = None) -> Optional[tuple]:
+        mode = schema_holder[0] if schema_holder else None
+        if mode == "legacy":
+            cur.execute(
+                "SELECT signature, category, severity FROM signatures "
+                "WHERE (? != '' AND sha256 = ?) OR (? != '' AND md5 = ?) LIMIT 1",
+                (sha_q, sha_q, md5_q, md5_q)
+            )
+            return cur.fetchone()
+        try:
+            cur.execute(
+                "SELECT malware_family, threat_category, severity FROM signatures "
+                "WHERE (? != '' AND hash_sha256 = ?) OR (? != '' AND hash_md5 = ?) LIMIT 1",
+                (sha_q, sha_q, md5_q, md5_q)
+            )
+            if schema_holder is not None and mode is None:
+                schema_holder[0] = "modern"
+            return cur.fetchone()
+        except sqlite3.OperationalError:
+            cur.execute(
+                "SELECT signature, category, severity FROM signatures "
+                "WHERE (? != '' AND sha256 = ?) OR (? != '' AND md5 = ?) LIMIT 1",
+                (sha_q, sha_q, md5_q, md5_q)
+            )
+            if schema_holder is not None:
+                schema_holder[0] = "legacy"
+            return cur.fetchone()
+
     def check_hash_database(self, sha256: str, md5: str) -> Optional[tuple]:
         """Check if non-empty SHA-256 or MD5 file hash exists in the local SQLite database."""
         if not self.db_path.exists():
@@ -1637,6 +1729,22 @@ class AntivirusEngine:
         if not sha_q and not md5_q:
             return None
 
+        pooled = self._get_pooled_hash_db()
+        if pooled is not None:
+            p_conn, _, schema_holder = pooled
+            try:
+                cur = p_conn.cursor()
+                return self._query_hash_cursor(cur, sha_q, md5_q, schema_holder)
+            except Exception as e:
+                logger.debug(f"Pooled DB lookup error (retrying unpooled): {e}")
+                with self._db_pool_lock:
+                    bad = self._db_pool_conns.pop(threading.get_ident(), None)
+                if bad is not None:
+                    try:
+                        bad[0].close()
+                    except Exception:
+                        pass
+
         conn = None
         try:
             conn = sqlite3.connect(str(self.db_path), timeout=15.0)
@@ -1645,19 +1753,7 @@ class AntivirusEngine:
             except Exception:
                 pass
             cur = conn.cursor()
-            try:
-                cur.execute(
-                    "SELECT malware_family, threat_category, severity FROM signatures "
-                    "WHERE (? != '' AND hash_sha256 = ?) OR (? != '' AND hash_md5 = ?) LIMIT 1",
-                    (sha_q, sha_q, md5_q, md5_q)
-                )
-            except sqlite3.OperationalError:
-                cur.execute(
-                    "SELECT signature, category, severity FROM signatures "
-                    "WHERE (? != '' AND sha256 = ?) OR (? != '' AND md5 = ?) LIMIT 1",
-                    (sha_q, sha_q, md5_q, md5_q)
-                )
-            return cur.fetchone()
+            return self._query_hash_cursor(cur, sha_q, md5_q, None)
         except Exception as e:
             logger.debug(f"DB lookup error: {e}")
             return None
@@ -1692,29 +1788,53 @@ class AntivirusEngine:
         """Scan a single file against hash database and YARA rules."""
         try:
             p = Path(file_path)
-            if not p.is_file() or p.stat().st_size == 0:
+            if not p.is_file():
                 return None
 
-            # Skip files larger than 250 MB for performance
-            if p.stat().st_size > 250 * 1024 * 1024:
+            file_size = p.stat().st_size
+            # Skip empty files and files larger than 250 MB for performance
+            if file_size == 0 or file_size > 250 * 1024 * 1024:
                 return None
 
             # Never scan signature databases, YARA rules, or files in antivirus suite / build / install folders
-            if is_antivirus_program_file(file_path) or self.is_excluded(file_path):
+            if self.is_excluded(file_path):
                 return None
 
-            sha256, md5 = self.compute_hashes(file_path)
+            # Single-pass file read for files <= 16 MB so hash, YARA, and heuristics share one read
+            file_data: Optional[bytes] = None
+            if file_size <= 16 * 1024 * 1024:
+                with _open_read_shared(file_path) as f_in:
+                    file_data = f_in.read()
+                if not file_data:
+                    return None
+                sha256 = hashlib.sha256(file_data).hexdigest().lower()
+                md5 = hashlib.md5(file_data).hexdigest().lower()
+                header = file_data[:1048576]
+            else:
+                sha256_h = hashlib.sha256()
+                md5_h = hashlib.md5()
+                header_chunks = []
+                header_remaining = 1048576
+                with _open_read_shared(file_path) as f_in:
+                    while chunk := f_in.read(65536):
+                        sha256_h.update(chunk)
+                        md5_h.update(chunk)
+                        if header_remaining > 0:
+                            part = chunk[:header_remaining]
+                            header_chunks.append(part)
+                            header_remaining -= len(part)
+                sha256 = sha256_h.hexdigest().lower()
+                md5 = md5_h.hexdigest().lower()
+                header = b"".join(header_chunks)
 
             # Check if hash is in exclusions
             if self.is_excluded(file_path, sha256):
                 return None
 
-            # Validate digital signature to prevent false positives on legitimate software
-            is_signed, sig_info = self.get_file_signature_info(file_path)
-
             # Engine 1: Hash database matching (never suppress explicit malware/BYOVD signatures)
             match = self.check_hash_database(sha256, md5)
             if match:
+                is_signed, sig_info = self.get_file_signature_info(file_path)
                 return ThreatDetection(
                     file_path=file_path,
                     file_name=p.name,
@@ -1732,13 +1852,15 @@ class AntivirusEngine:
             # Engine 2: YARA heuristic rules (run even on signed binaries to catch abused/revoked malware)
             if self._yara_rules:
                 try:
-                    file_size = p.stat().st_size
-                    if file_size <= 50 * 1024 * 1024:
+                    if file_data is not None:
+                        matches = self._yara_rules.match(data=file_data)
+                    elif file_size <= 50 * 1024 * 1024:
                         with _open_read_shared(file_path) as f_yar:
                             matches = self._yara_rules.match(data=f_yar.read())
                     else:
                         matches = self._yara_rules.match(file_path)
                     if matches:
+                        is_signed, sig_info = self.get_file_signature_info(file_path)
                         top_rule = matches[0]
                         threat_type = top_rule.meta.get('threat_type', 'Malware.Generic')
                         severity = top_rule.meta.get('severity', 'high')
@@ -1758,19 +1880,15 @@ class AntivirusEngine:
                 except Exception as e:
                     logger.debug(f"YARA scan error on {file_path}: {e}")
 
-            # Skip fuzzy pattern/entropy heuristics only for verified signed files to avoid FPs
-            if is_signed:
-                return None
-
-            # Engine 3: Native Heuristic Fallback & PE Structural Inspection
+            # Engine 3: Native Heuristic Fallback & PE Structural Inspection (signed files suppressed lazily on trigger)
             try:
-                with _open_read_shared(file_path) as f:
-                    header = f.read(min(1048576, p.stat().st_size))
-
                 # Check heuristic binary patterns (skip non-executable plain text documents/data)
                 if p.suffix.lower() not in NON_EXECUTABLE_DATA_EXTS:
                     for pat, threat_label, sev in HEURISTIC_PATTERNS:
                         if pat in header:
+                            is_signed, _ = self.get_file_signature_info(file_path)
+                            if is_signed:
+                                return None
                             return ThreatDetection(
                                 file_path=file_path,
                                 file_name=p.name,
@@ -1791,6 +1909,9 @@ class AntivirusEngine:
                 if p_lower in CORE_WINDOWS_BINARIES:
                     suspicious_dirs = ["temp", "downloads", "appdata", "roaming", "users"]
                     if any(s in f_path_lower for s in suspicious_dirs) and "system32" not in f_path_lower and "syswow64" not in f_path_lower:
+                        is_signed, _ = self.get_file_signature_info(file_path)
+                        if is_signed:
+                            return None
                         return ThreatDetection(
                             file_path=file_path,
                             file_name=p.name,
@@ -1809,6 +1930,9 @@ class AntivirusEngine:
                 if header.startswith(b"MZ") and len(header) > 65536:
                     entropy = calculate_entropy(header)
                     if entropy > 7.45:
+                        is_signed, _ = self.get_file_signature_info(file_path)
+                        if is_signed:
+                            return None
                         return ThreatDetection(
                             file_path=file_path,
                             file_name=p.name,
@@ -1839,19 +1963,30 @@ class AntivirusEngine:
         """Recursively scan directory (or single file path) with multi-threaded execution and progress callbacks."""
         detected = []
         all_files = []
+        summary: Dict[str, Any] = {"inspected": 0, "skipped": 0, "missing": []}
+        self._scan_tls.summary = summary
+
+        if not folder_path or not os.path.exists(folder_path):
+            summary["missing"].append(str(folder_path or ""))
+            if progress_cb:
+                progress_cb(0, 0, str(folder_path or ""))
+            return detected
 
         # Handle single-file targets cleanly (e.g. Windows Explorer right-click --scan on a file)
         if os.path.isfile(folder_path):
             if progress_cb:
                 progress_cb(0, 1, folder_path)
-            if not is_antivirus_program_file(folder_path) and not self.is_excluded(folder_path):
+            if self.is_excluded(folder_path):
+                summary["skipped"] = 1
+            else:
+                summary["inspected"] = 1
                 threat = self.scan_file(folder_path)
                 if threat:
                     detected.append(threat)
                     if threat_cb:
                         threat_cb(threat)
-            if progress_cb:
-                progress_cb(1, 1, folder_path)
+                if progress_cb:
+                    progress_cb(1, 1, folder_path)
             return detected
 
         folder_norm = os.path.abspath(folder_path).lower().replace("/", "\\")
@@ -1913,10 +2048,13 @@ class AntivirusEngine:
             for f in files:
                 f_path = os.path.join(root, f)
                 # Omit signature, rules, quarantine vault, and antivirus suite files from candidate scan list
-                if not is_antivirus_program_file(f_path) and not self.is_excluded(f_path):
+                if self.is_excluded(f_path):
+                    summary["skipped"] += 1
+                else:
                     all_files.append(f_path)
 
         total = len(all_files)
+        summary["inspected"] = total
         if total == 0:
             if progress_cb:
                 progress_cb(0, 0, folder_path)
@@ -1954,24 +2092,32 @@ class AntivirusEngine:
                     threat_cb(threat)
             return threat
 
-        if total <= 10:
-            for f_path in all_files:
-                if cancel_event and cancel_event.is_set():
-                    break
-                scan_worker(f_path)
-        else:
-            chunk_size = 1000
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                for start_idx in range(0, total, chunk_size):
+        with self._db_pool_lock:
+            self._active_dir_scans += 1
+        try:
+            if total <= 10:
+                for f_path in all_files:
                     if cancel_event and cancel_event.is_set():
                         break
-                    chunk = all_files[start_idx:start_idx + chunk_size]
-                    futures = [executor.submit(scan_worker, fp) for fp in chunk]
-                    for future in concurrent.futures.as_completed(futures):
+                    scan_worker(f_path)
+            else:
+                chunk_size = 1000
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    for start_idx in range(0, total, chunk_size):
                         if cancel_event and cancel_event.is_set():
-                            for f in futures:
-                                f.cancel()
                             break
+                        chunk = all_files[start_idx:start_idx + chunk_size]
+                        futures = [executor.submit(scan_worker, fp) for fp in chunk]
+                        for future in concurrent.futures.as_completed(futures):
+                            if cancel_event and cancel_event.is_set():
+                                for f in futures:
+                                    f.cancel()
+                                break
+        finally:
+            with self._db_pool_lock:
+                self._active_dir_scans = max(0, self._active_dir_scans - 1)
+                if self._active_dir_scans == 0:
+                    self._close_pooled_hash_dbs_locked()
 
         if progress_cb and not (cancel_event and cancel_event.is_set()):
             progress_cb(total, total, "Scan complete")
@@ -1982,13 +2128,6 @@ class AntivirusEngine:
         """Scans committed unbacked executable user-mode memory regions of a running process."""
         if sys.platform != "win32" or pid <= 4 or pid == os.getpid():
             return None
-        jit_exempt = {
-            "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
-            "code.exe", "electron.exe", "node.exe", "java.exe", "javaw.exe",
-            "python.exe", "pythonw.exe", "antigravity.exe"
-        }
-        if name.lower() in jit_exempt:
-            return None
 
         exe_path = ""
         try:
@@ -1996,6 +2135,14 @@ class AntivirusEngine:
             exe_path = psutil.Process(pid).exe() or ""
         except Exception:
             exe_path = ""
+
+        jit_exempt = {
+            "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
+            "code.exe", "electron.exe", "node.exe", "java.exe", "javaw.exe",
+            "python.exe", "pythonw.exe", "antigravity.exe"
+        }
+        if name.lower() in jit_exempt and exe_path and not is_path_in_untrusted_staging_dir(exe_path):
+            return None
         if is_gaming_or_anticheat_process(name, exe_path):
             return None
 
@@ -2239,7 +2386,7 @@ class AntivirusEngine:
         try:
             mb_data = f"query=get_info&hash={clean}".encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.3.2 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.3.3 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -2272,7 +2419,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.3.2 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.3.3 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -2306,7 +2453,7 @@ class AntivirusEngine:
         try:
             uh_payload = f"sha256_hash={clean}".encode('utf-8') if len(clean) == 64 else f"md5_hash={clean}".encode('utf-8')
             uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.3.2 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.3.3 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -2507,8 +2654,12 @@ class AntivirusEngine:
                         p_name = (p.info.get('name') or "").lower()
                         p_exe = p.info.get('exe') or ""
                         if p_name in CORE_WINDOWS_BINARIES and p_exe:
-                            exe_lower = p_exe.lower()
-                            if "system32" not in exe_lower and "syswow64" not in exe_lower:
+                            exe_lower = p_exe.lower().replace("/", "\\")
+                            win_root = os.environ.get("SystemRoot", r"C:\Windows").lower().replace("/", "\\").rstrip("\\")
+                            is_valid_sys_loc = ("\\system32\\" in exe_lower or "\\syswow64\\" in exe_lower)
+                            if p_name == "explorer.exe":
+                                is_valid_sys_loc = is_valid_sys_loc or (exe_lower == f"{win_root}\\explorer.exe")
+                            if not is_valid_sys_loc:
                                 t = ThreatDetection(
                                     file_path=p_exe,
                                     file_name=p_name,

@@ -12,9 +12,11 @@ Provides advanced deceptive counter-intelligence:
 """
 
 import time
+import html
 import socket
 import logging
 import threading
+import urllib.parse
 from typing import Dict, List, Optional, Tuple, Any, Set
 from dataclasses import dataclass, field
 
@@ -282,19 +284,23 @@ CANARY_TRIPWIRE_ENDPOINT=https://canary.vitorius.io/api/v1/ping/{canary_uuid}
             req_num = self._tarpit_requests_trapped
 
         clean_path = path.strip("/")
-        # Synthesize next recursive labyrinth level
-        next_depth = f"{clean_path}/node_{req_num}"
+        safe_display = html.escape(clean_path, quote=True)
+        encoded_path = urllib.parse.quote(clean_path, safe="/")
+        # Synthesize next recursive labyrinth level with safe HTML & URL encoding
+        next_depth = f"{encoded_path}/node_{req_num}" if encoded_path else f"node_{req_num}"
+        safe_next_href = html.escape(next_depth, quote=True)
+        safe_parent_href = html.escape(f"{encoded_path}/..", quote=True) if encoded_path else ".."
 
-        html = f"""<!DOCTYPE html>
+        html_body = f"""<!DOCTYPE html>
 <html>
 <head><title>Administrative Configuration Index</title></head>
 <body>
-<h2>Index of /{clean_path}</h2>
+<h2>Index of /{safe_display}</h2>
 <ul>
-  <li><a href="/{clean_path}/..">Parent Directory</a></li>
-  <li><a href="/{next_depth}">[DIR] auth_vault_v2/</a></li>
-  <li><a href="/{clean_path}/config_backup.tar.gz">[BIN] config_backup.tar.gz (5.4 GB)</a></li>
-  <li><a href="/{clean_path}/database.sql">[TXT] database.sql (1.2 GB)</a></li>
+  <li><a href="/{safe_parent_href}">Parent Directory</a></li>
+  <li><a href="/{safe_next_href}">[DIR] auth_vault_v2/</a></li>
+  <li><a href="/{safe_display}/config_backup.tar.gz">[BIN] config_backup.tar.gz (5.4 GB)</a></li>
+  <li><a href="/{safe_display}/database.sql">[TXT] database.sql (1.2 GB)</a></li>
 </ul>
 <p>Notice: Secure Administrative Node. Audit active.</p>
 </body>
@@ -304,4 +310,4 @@ CANARY_TRIPWIRE_ENDPOINT=https://canary.vitorius.io/api/v1/ping/{canary_uuid}
             "Server": "Apache/2.4.52 (Ubuntu)",
             "X-Tarpit-Clamped": "1"
         }
-        return 200, headers, html.encode('utf-8')
+        return 200, headers, html_body.encode('utf-8')

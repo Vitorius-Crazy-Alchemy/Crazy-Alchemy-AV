@@ -235,7 +235,17 @@ class AppPrintEngine:
         if not HAS_PSUTIL:
             return
 
-        pid_name_cache: Dict[int, Tuple[str, str]] = {}
+        pid_cache = getattr(self, "_pid_meta_cache", None)
+        if pid_cache is None:
+            pid_cache = {}
+            self._pid_meta_cache = pid_cache
+        now_meta = time.time()
+        if len(pid_cache) > 1024:
+            self._pid_meta_cache = {
+                k: v for k, v in pid_cache.items() if (now_meta - v[0]) < 15.0
+            }
+            pid_cache = self._pid_meta_cache
+
         try:
             conns = psutil.net_connections(kind='inet')
         except Exception:
@@ -255,14 +265,17 @@ class AppPrintEngine:
             if r_ip in ("127.0.0.1", "0.0.0.0", "::1"):
                 continue
 
-            if c.pid not in pid_name_cache:
+            cached_meta = pid_cache.get(c.pid)
+            if cached_meta and (now_meta - cached_meta[0]) < 15.0:
+                app_name, exe_path = cached_meta[1], cached_meta[2]
+            else:
                 try:
                     p = psutil.Process(c.pid)
-                    pid_name_cache[c.pid] = (p.name().lower(), p.exe())
+                    app_name, exe_path = p.name().lower(), (p.exe() or "")
                 except Exception:
-                    pid_name_cache[c.pid] = ("unknown", "")
+                    app_name, exe_path = "unknown", ""
+                pid_cache[c.pid] = (now_meta, app_name, exe_path)
 
-            app_name, exe_path = pid_name_cache[c.pid]
             if app_name in ("unknown", "system"):
                 continue
 

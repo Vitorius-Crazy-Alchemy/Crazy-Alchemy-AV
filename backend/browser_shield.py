@@ -298,7 +298,7 @@ class AbuseCHDomainManager:
         try:
             req_data = json.dumps({"query": "get_iocs", "days": 7 if api_key else 3}).encode("utf-8")
             headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.3.2 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.3.3 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if api_key:
@@ -330,7 +330,7 @@ class AbuseCHDomainManager:
         if api_key:
             try:
                 headers = {
-                    "User-Agent": "CrazyAlchemy-AV/3.3.2 (Windows 11 x64)",
+                    "User-Agent": "CrazyAlchemy-AV/3.3.3 (Windows 11 x64)",
                     "Auth-Key": api_key
                 }
                 req = urllib.request.Request(URLHAUS_RECENT_API, headers=headers)
@@ -358,7 +358,7 @@ class AbuseCHDomainManager:
                     req = urllib.request.Request(
                         mirror_url,
                         headers={
-                            "User-Agent": "CrazyAlchemy-AV/3.3.2 (Windows 11 x64)",
+                            "User-Agent": "CrazyAlchemy-AV/3.3.3 (Windows 11 x64)",
                             "Range": "bytes=0-1048576"
                         }
                     )
@@ -757,6 +757,17 @@ class ExtensionDeployer:
             token_path.parent.mkdir(parents=True, exist_ok=True)
             tok = secrets.token_hex(32)
             token_path.write_text(tok, encoding="utf-8")
+            if sys.platform == "win32":
+                try:
+                    import subprocess
+                    user = (os.environ.get("USERNAME") or "").strip()
+                    grants = ["*S-1-5-18:(F)", "*S-1-5-32-544:(F)"]
+                    if user:
+                        grants.append(f"{user}:(R)")
+                    cmd = ["icacls.exe", str(token_path), "/inheritance:r", "/grant:r", *grants]
+                    subprocess.run(cmd, capture_output=True, creationflags=0x08000000, timeout=5)
+                except Exception:
+                    pass
             return tok
         except Exception as e:
             logger.debug(f"Could not persist companion token, using ephemeral token: {e}")
@@ -794,7 +805,7 @@ class ExtensionDeployer:
         manifest_data = {
             "manifest_version": 3,
             "name": "Crazy Alchemy Web Shield & Crazy AdBlock",
-            "version": "3.3.2",
+            "version": "3.3.3",
             "description": "Real-time malware, phishing, and crypto-drainer defense powered by Crazy Alchemy Desktop Antivirus, with Crazy-style ultra-fast Ad & Tracker blocking.",
             "permissions": [
                 "declarativeNetRequest",
@@ -933,6 +944,17 @@ async function pingCompanion() {
             headers: authHeaders()
         });
         if (resp.ok) {
+            let authenticated = true;
+            try {
+                const statusData = await resp.json();
+                authenticated = statusData && statusData.authenticated !== false;
+            } catch (e) {}
+
+            if (!authenticated) {
+                chrome.action.setBadgeText({ text: "LOC" });
+                chrome.action.setBadgeBackgroundColor({ color: "#e65100" });
+                return;
+            }
             chrome.action.setBadgeText({ text: "ON" });
             chrome.action.setBadgeBackgroundColor({ color: "#2e7d32" }); // Green
             try {
@@ -1376,7 +1398,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         </label>
     </div>
     <div class="footer">
-        Crazy Alchemy v3.3.2 LadyZi Desktop Suite
+        Crazy Alchemy v3.3.3 LadyZi Desktop Suite
     </div>
     <script src="popup.js"></script>
 </body>
@@ -1608,8 +1630,8 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
             if self._is_authorized():
                 data = {
                     "status": "online",
-                    "version": "3.3.2 LadyZi",
-                    "app": "Crazy Alchemy v3.3.2 LadyZi",
+                    "version": "3.3.3 LadyZi",
+                    "app": "Crazy Alchemy v3.3.3 LadyZi",
                     "threats_blocked": server.threats_blocked if server else 0,
                     "ads_blocked": server.ads_blocked if server else 0,
                     "abuse_ch_domains": server.get_domain_count() if server else 0,
@@ -1617,7 +1639,7 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
                     "active_profile": server.get_active_profile() if server else "Home"
                 }
             else:
-                data = {"status": "online", "version": "3.3.2 LadyZi", "authenticated": False}
+                data = {"status": "online", "version": "3.3.3 LadyZi", "authenticated": False}
             self._send_json(200, data)
         elif not self._is_authorized():
             self._send_json(403, {"error": "Forbidden: missing or invalid companion token"})
@@ -1689,13 +1711,23 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"success": True})
 
         elif path == "/api/report_ad":
-            count = req_data.get("count", 1)
             if server:
-                server.record_ad_blocked(count)
+                ok = server.record_ad_blocked(req_data.get("count", 1))
+                if not ok:
+                    self._send_json(400, {"error": "Invalid ad count"})
+                    return
             self._send_json(200, {"success": True})
 
         elif path == "/api/config":
             if server:
+                try:
+                    from backend.admin_auth import is_guest_or_restricted_session
+                    if is_guest_or_restricted_session():
+                        self._send_json(403, {"error": "Administrator authorization required under Guest Lock"})
+                        return
+                except Exception:
+                    self._send_json(403, {"error": "Authorization policy check failed"})
+                    return
                 server.update_config(req_data)
             self._send_json(200, {"success": True})
 
@@ -1715,6 +1747,17 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
 class BrowserCompanionServer:
     """Manages the background HTTP companion server on 127.0.0.1:49211."""
 
+    _ALLOWED_CONFIG_MAP = {
+        "browser_protection": "browser_protection",
+        "malware_protection": "browser_malware_protection",
+        "browser_malware_protection": "browser_malware_protection",
+        "browser_abuse_ch_domain_block": "browser_abuse_ch_domain_block",
+        "adblock_enabled": "browser_adblock",
+        "browser_adblock": "browser_adblock",
+        "miner_protection": "browser_miner_block",
+        "browser_miner_block": "browser_miner_block",
+    }
+
     def __init__(self, port: int = DEFAULT_COMPANION_PORT, fw_logger=None, profiles=None, auth_token: Optional[str] = None):
         self.port = port
         self.fw_logger = fw_logger
@@ -1723,6 +1766,7 @@ class BrowserCompanionServer:
         self.threats_blocked = 0
         self.ads_blocked = 0
         self.is_running = False
+        self._lock = threading.Lock()
         self._httpd: Optional[ThreadedHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._runtime_config: Dict[str, Any] = {}
@@ -1785,14 +1829,23 @@ class BrowserCompanionServer:
         return cfg
 
     def update_config(self, updates: Dict[str, Any]):
-        self._runtime_config.update(updates)
-        if self.profiles and hasattr(self.profiles, "update_settings"):
-            # Map runtime companion keys to persistent profile setting keys
-            profile_updates = dict(updates)
-            if "adblock_enabled" in profile_updates:
-                profile_updates["browser_adblock"] = bool(profile_updates["adblock_enabled"])
-            if "miner_protection" in profile_updates:
-                profile_updates["browser_miner_block"] = bool(profile_updates["miner_protection"])
+        if not isinstance(updates, dict):
+            return
+        sanitized_runtime: Dict[str, bool] = {}
+        profile_updates: Dict[str, bool] = {}
+        for k, v in updates.items():
+            if k in self._ALLOWED_CONFIG_MAP and isinstance(v, (bool, int)):
+                bool_val = bool(v)
+                sanitized_runtime[k] = bool_val
+                mapped_key = self._ALLOWED_CONFIG_MAP[k]
+                profile_updates[mapped_key] = bool_val
+                if k == "malware_protection":
+                    sanitized_runtime["browser_protection"] = bool_val
+                    profile_updates["browser_protection"] = bool_val
+
+        with self._lock:
+            self._runtime_config.update(sanitized_runtime)
+        if profile_updates and self.profiles and hasattr(self.profiles, "update_settings"):
             self.profiles.update_settings(profile_updates)
 
     def get_api_key(self) -> Optional[str]:
@@ -1880,11 +1933,14 @@ class BrowserCompanionServer:
 
     def record_threat_blocked(self, data: Dict[str, Any]):
         """Increments threat count and logs structured security event."""
-        self.threats_blocked += 1
-        url = data.get("url", "")
-        domain = data.get("domain", "")
-        reason = data.get("reason", "Malware or phishing URL blocked by Web Shield")
-        category = data.get("threat_type", "malware")
+        if not isinstance(data, dict):
+            return
+        with self._lock:
+            self.threats_blocked += 1
+        url = str(data.get("url", "") or "")
+        domain = str(data.get("domain", "") or "")
+        reason = str(data.get("reason", "Malware or phishing URL blocked by Web Shield") or "")
+        category = str(data.get("threat_type", "malware") or "malware")
 
         if self.fw_logger and hasattr(self.fw_logger, "log_event"):
             self.fw_logger.log_event(
@@ -1894,6 +1950,16 @@ class BrowserCompanionServer:
                 {"url": url, "domain": domain, "category": category, "reason": reason}
             )
 
-    def record_ad_blocked(self, count: int = 1):
-        """Increments ad and tracker neutralization count."""
-        self.ads_blocked += count
+    def record_ad_blocked(self, count: Any = 1) -> bool:
+        """Validates and increments ad and tracker neutralization count."""
+        try:
+            if isinstance(count, bool):
+                return False
+            parsed = int(count)
+        except (TypeError, ValueError):
+            return False
+        if parsed < 1 or parsed > 1000:
+            return False
+        with self._lock:
+            self.ads_blocked += parsed
+        return True

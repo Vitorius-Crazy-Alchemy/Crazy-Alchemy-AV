@@ -237,34 +237,81 @@ class ChainGuardEngine:
             return
 
         current_suspicious = {}
+        lineage_cache: Dict[int, tuple] = getattr(self, "_lineage_cache", None)
+        if lineage_cache is None:
+            lineage_cache = {}
+            self._lineage_cache = lineage_cache
+        now_ts = time.time()
+        if len(lineage_cache) > 2048:
+            lineage_cache.clear()
+        ancestor_sweep_cache: Dict[int, Tuple[str, int]] = {}
 
         for pid, endpoints in active_pids.items():
-            chain = self.get_chain_for_pid(pid, endpoints)
+            chain = self._get_chain_for_pid_cached(pid, endpoints, now_ts, lineage_cache, ancestor_sweep_cache)
             if chain and chain.is_suspicious:
                 current_suspicious[pid] = chain
 
-                # Alert if this is a newly discovered chain instance (deterministic sorted endpoints)
-                dedup_key = f"{chain.chain_hash}:{','.join(sorted(set(endpoints))[:3])}"
-                with self._lock:
-                    is_new = dedup_key not in self._seen_chain_alerts
-                    if is_new:
-                        if len(self._seen_chain_alerts) > 4096:
-                            self._seen_chain_alerts.clear()
-                        self._seen_chain_alerts.add(dedup_key)
-                if is_new:
-                    self._record_event(chain)
-                    logger.critical(
-                        f"CHAINGUARD ALERT: Suspicious process tree detected for PID {pid} ({chain.process_name})! "
-                        f"Lineage: {' -> '.join(chain.full_chain)} | Reasons: {', '.join(chain.suspicion_reasons)}"
-                    )
-                    if self.alert_callback:
-                        try:
-                            self.alert_callback(chain)
-                        except Exception as e:
-                            logger.error(f"ChainGuard alert callback error: {e}")
-
         with self._lock:
             self._suspicious_active = current_suspicious
+
+    def _get_chain_for_pid_cached(
+        self,
+        pid: int,
+        endpoints: List[str],
+        now_ts: float,
+        lineage_cache: Dict[int, tuple],
+        ancestor_sweep_cache: Dict[int, Tuple[str, int]],
+    ) -> Optional[ProcessChain]:
+        """Sweep helper reusing short-lived PID/ancestor metadata across network checks."""
+        if pid == os.getpid():
+            return None
+        try:
+            proc = psutil.Process(pid)
+            p_name = proc.name().lower()
+            if p_name in ("crazy alchemy.exe", "crazyalchemy.exe", "crazyalchemyservice.exe", "vitorius_service.exe"):
+                return None
+
+            cached = lineage_cache.get(pid)
+            if cached and (now_ts - cached[0]) < 12.0 and cached[1] == p_name:
+                _, _, exe_path, ppid_val, full_chain, chain_hash, reasons = cached
+            else:
+                chain = self._build_chain_for_proc(proc, p_name, endpoints, ancestor_sweep_cache)
+                if chain is None:
+                    return None
+                lineage_cache[pid] = (
+                    now_ts,
+                    p_name,
+                    chain.exe_path,
+                    chain.parent_pid,
+                    tuple(chain.full_chain),
+                    chain.chain_hash,
+                    tuple(chain.suspicion_reasons),
+                )
+                return chain
+
+            parent_name = full_chain[-2] if len(full_chain) >= 2 else "None"
+            grandparent_name = full_chain[-3] if len(full_chain) >= 3 else "None"
+            with self._lock:
+                is_whitelisted = chain_hash in self._whitelisted_hashes
+            return ProcessChain(
+                pid=pid,
+                process_name=p_name,
+                exe_path=exe_path,
+                parent_pid=ppid_val,
+                parent_name=parent_name,
+                grandparent_name=grandparent_name,
+                full_chain=list(full_chain),
+                chain_hash=chain_hash,
+                is_suspicious=bool(reasons) and not is_whitelisted,
+                suspicion_reasons=list(reasons),
+                remote_endpoints=endpoints or []
+            )
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            lineage_cache.pop(pid, None)
+            return None
+        except Exception as e:
+            logger.debug(f"Error building cached chain for PID {pid}: {e}")
+            return None
 
     def get_chain_for_pid(self, pid: int, endpoints: Optional[List[str]] = None) -> Optional[ProcessChain]:
         """Resolves the complete ancestor tree for a target PID and applies heuristics."""
@@ -276,85 +323,113 @@ class ChainGuardEngine:
             p_name = proc.name().lower()
             if p_name in ("crazy alchemy.exe", "crazyalchemy.exe", "crazyalchemyservice.exe", "vitorius_service.exe"):
                 return None
-            try:
-                exe_path = proc.exe()
-            except Exception:
-                exe_path = ""
-
-            # Climb parent hierarchy
-            chain_names: List[str] = [p_name]
-            pids_in_chain: List[int] = [pid]
-            current = proc
-
-            try:
-                for _ in range(8):  # Max 8 ancestor levels
-                    parent = current.parent()
-                    if not parent or parent.pid in pids_in_chain or parent.pid == 0:
-                        break
-                    chain_names.append(parent.name().lower())
-                    pids_in_chain.append(parent.pid)
-                    current = parent
-            except Exception:
-                pass
-
-            # Full chain ordered: Root -> Grandparent -> Parent -> Target Process
-            full_chain = list(reversed(chain_names))
-            parent_name = full_chain[-2] if len(full_chain) >= 2 else "None"
-            grandparent_name = full_chain[-3] if len(full_chain) >= 3 else "None"
-
-            # Compute stable hash of execution lineage
-            chain_str = "->".join(full_chain)
-            chain_hash = hashlib.sha256(chain_str.encode()).hexdigest()[:16]
-
-            # Run suspicion heuristics
-            reasons = []
-
-            # 1. Office or PDF app spawning shell or script engine
-            for ancestor in full_chain[:-1]:
-                if ancestor in OFFICE_PROCESSES and p_name in SCRIPT_SHELLS:
-                    reasons.append(f"Document application ({ancestor}) spawned script shell ({p_name}) with network access")
-                if ancestor in OFFICE_PROCESSES and p_name in LOLBINS_NETWORK:
-                    reasons.append(f"Document application ({ancestor}) spawned LOLBin proxy ({p_name})")
-
-            # 2. LOLBins making direct network connections
-            if p_name in LOLBINS_NETWORK:
-                if parent_name not in ("explorer.exe", "devenv.exe", "code.exe"):
-                    reasons.append(f"Living-off-the-Land binary ({p_name}) active with socket connections")
-
-            # 3. Script host running as network client
-            if p_name in {"wscript.exe", "cscript.exe", "mshta.exe"}:
-                reasons.append(f"Windows Script Host engine ({p_name}) making direct outbound connections")
-
-            # 4. svchost.exe parent verification
-            if p_name == "svchost.exe" and parent_name not in ("services.exe", "None"):
-                reasons.append(f"svchost.exe spawned by illegitimate parent: {parent_name}")
-
-            # 5. Excessive nesting depth paired with script/LOLBin execution or extreme depth (>= 9)
-            if len(full_chain) >= 9 or (len(full_chain) >= 6 and p_name in (SCRIPT_SHELLS | LOLBINS_NETWORK)):
-                reasons.append(f"Unusually deep execution tree depth ({len(full_chain)} levels)")
-
-            with self._lock:
-                is_whitelisted = chain_hash in self._whitelisted_hashes
-            is_suspicious = len(reasons) > 0 and not is_whitelisted
-
-            return ProcessChain(
-                pid=pid,
-                process_name=p_name,
-                exe_path=exe_path,
-                parent_pid=proc.ppid() if hasattr(proc, 'ppid') else 0,
-                parent_name=parent_name,
-                grandparent_name=grandparent_name,
-                full_chain=full_chain,
-                chain_hash=chain_hash,
-                is_suspicious=is_suspicious,
-                suspicion_reasons=reasons,
-                remote_endpoints=endpoints or []
-            )
+            return self._build_chain_for_proc(proc, p_name, endpoints or [], None)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             return None
         except Exception as e:
             logger.debug(f"Error building chain for PID {pid}: {e}")
             return None
+
+    def _build_chain_for_proc(
+        self,
+        proc,
+        p_name: str,
+        endpoints: List[str],
+        ancestor_sweep_cache: Optional[Dict[int, Tuple[str, int]]] = None,
+    ) -> Optional[ProcessChain]:
+        """Core ancestry resolution and heuristic inspection for a psutil.Process handle."""
+        pid = proc.pid
+        try:
+            exe_path = proc.exe()
+        except Exception:
+            exe_path = ""
+
+        chain_names: List[str] = [p_name]
+        pids_in_chain: List[int] = [pid]
+        current_pid = pid
+        current = proc
+
+        try:
+            for _ in range(8):  # Max 8 ancestor levels
+                parent_info = ancestor_sweep_cache.get(current_pid) if ancestor_sweep_cache is not None else None
+                if parent_info is not None:
+                    parent_pid, parent_name = parent_info
+                    if not parent_pid or parent_pid in pids_in_chain or parent_pid == 0:
+                        break
+                    chain_names.append(parent_name)
+                    pids_in_chain.append(parent_pid)
+                    current_pid = parent_pid
+                    current = None
+                    continue
+
+                if current is None:
+                    current = psutil.Process(current_pid)
+                parent = current.parent()
+                if not parent or parent.pid in pids_in_chain or parent.pid == 0:
+                    break
+                parent_name_l = parent.name().lower()
+                if ancestor_sweep_cache is not None:
+                    ancestor_sweep_cache[current_pid] = (parent.pid, parent_name_l)
+                chain_names.append(parent_name_l)
+                pids_in_chain.append(parent.pid)
+                current_pid = parent.pid
+                current = parent
+        except Exception:
+            pass
+
+        # Full chain ordered: Root -> Grandparent -> Parent -> Target Process
+        full_chain = list(reversed(chain_names))
+        parent_name = full_chain[-2] if len(full_chain) >= 2 else "None"
+        grandparent_name = full_chain[-3] if len(full_chain) >= 3 else "None"
+
+        # Compute stable hash of execution lineage
+        chain_str = "->".join(full_chain)
+        chain_hash = hashlib.sha256(chain_str.encode()).hexdigest()[:16]
+
+        # Run suspicion heuristics
+        reasons = []
+
+        # 1. Office or PDF app spawning shell or script engine
+        for ancestor in full_chain[:-1]:
+            if ancestor in OFFICE_PROCESSES and p_name in SCRIPT_SHELLS:
+                reasons.append(f"Document application ({ancestor}) spawned script shell ({p_name}) with network access")
+            if ancestor in OFFICE_PROCESSES and p_name in LOLBINS_NETWORK:
+                reasons.append(f"Document application ({ancestor}) spawned LOLBin proxy ({p_name})")
+
+        # 2. LOLBins making direct network connections
+        if p_name in LOLBINS_NETWORK:
+            if parent_name not in ("explorer.exe", "devenv.exe", "code.exe"):
+                reasons.append(f"Living-off-the-Land binary ({p_name}) active with socket connections")
+
+        # 3. Script host running as network client
+        if p_name in {"wscript.exe", "cscript.exe", "mshta.exe"}:
+            reasons.append(f"Windows Script Host engine ({p_name}) making direct outbound connections")
+
+        # 4. svchost.exe parent verification
+        if p_name == "svchost.exe" and parent_name not in ("services.exe", "None"):
+            reasons.append(f"svchost.exe spawned by illegitimate parent: {parent_name}")
+
+        # 5. Excessive nesting depth paired with script/LOLBin execution or extreme depth (>= 9)
+        if len(full_chain) >= 9 or (len(full_chain) >= 6 and p_name in (SCRIPT_SHELLS | LOLBINS_NETWORK)):
+            reasons.append(f"Unusually deep execution tree depth ({len(full_chain)} levels)")
+
+        with self._lock:
+            is_whitelisted = chain_hash in self._whitelisted_hashes
+        is_suspicious = len(reasons) > 0 and not is_whitelisted
+
+        return ProcessChain(
+            pid=pid,
+            process_name=p_name,
+            exe_path=exe_path,
+            parent_pid=proc.ppid() if hasattr(proc, 'ppid') else 0,
+            parent_name=parent_name,
+            grandparent_name=grandparent_name,
+            full_chain=full_chain,
+            chain_hash=chain_hash,
+            is_suspicious=is_suspicious,
+            suspicion_reasons=reasons,
+            remote_endpoints=endpoints or []
+        )
 
     def _record_event(self, chain: ProcessChain):
         try:

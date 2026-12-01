@@ -428,6 +428,7 @@ class EmailClientShield:
     def _poll_loop(self):
         """Polling fallback when watchdog is unavailable."""
         seen_mtimes: Dict[str, int] = {}
+        initialized_dirs: Set[str] = set()
         while not getattr(self, "_poll_stop_event", threading.Event()).wait(3.0):
             watch_targets: List[Tuple[str, str]] = []
             with self._lock:
@@ -440,6 +441,7 @@ class EmailClientShield:
                                 watch_targets.append((d, client.name))
 
             for d, client_name in watch_targets:
+                is_baseline_ready = d in initialized_dirs
                 try:
                     for root, _, files in os.walk(d):
                         for fn in files:
@@ -450,12 +452,15 @@ class EmailClientShield:
                                 continue
                             prev = seen_mtimes.get(fp)
                             seen_mtimes[fp] = mtime
-                            if prev is not None and prev != mtime:
+                            if is_baseline_ready and (prev is None or prev != mtime):
                                 self._handler.process_path(fp, client_name)
+                    initialized_dirs.add(d)
                 except OSError:
                     continue
             if len(seen_mtimes) > 8192:
-                seen_mtimes.clear()
+                # Trim oldest half instead of wiping baseline, so existing files aren't lost
+                for old_k in list(seen_mtimes.keys())[:4096]:
+                    seen_mtimes.pop(old_k, None)
 
     def start(self):
         """Starts real-time monitoring of enabled email client directories."""

@@ -116,13 +116,21 @@ _sig_cache: Dict[str, Tuple[bool, float]] = {}
 
 def is_gaming_or_anticheat_process(process_name: str = "", exe_path: str = "") -> bool:
     """Returns True when a process matches known gaming, launcher, overlay, or anti-cheat traits."""
+    norm_path = (exe_path or "").strip().lower().replace("/", "\\")
+    if norm_path and is_path_in_untrusted_staging_dir(norm_path):
+        return False
+
     pname = (process_name or "").strip().lower()
+    if pname in ("svchost.exe", "services.exe", "lsass.exe"):
+        # Never exempt spoofs of core Windows system binaries running outside System32/SysWOW64
+        if not norm_path or ("\\system32\\" not in norm_path and "\\syswow64\\" not in norm_path):
+            return False
+
     if pname in TRUSTED_GAMING_AND_VOICE_PROCESSES:
         return True
     if any(pname.startswith(prefix) for prefix in GAMING_PROCESS_PREFIXES):
         return True
 
-    norm_path = (exe_path or "").strip().lower().replace("/", "\\")
     if norm_path and any(marker in norm_path for marker in GAMING_INSTALL_PATH_MARKERS):
         return True
     return False

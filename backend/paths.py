@@ -40,34 +40,49 @@ def _is_dir_writable(path: Path) -> bool:
         return False
 
 
+def _is_privileged_process() -> bool:
+    """Returns True when running as LocalSystem or elevated Windows Administrator."""
+    if os.environ.get("USERNAME", "").strip().upper() == "SYSTEM":
+        return True
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+    return False
+
+
 def get_runtime_data_dir() -> Path:
     """
     Returns a guaranteed-writable directory for mutable runtime state:
     quarantine vault, updated signature DBs, darkweb monitor DB, and offline scan state.
     """
     override = (os.environ.get("CRAZYALCHEMY_DATA_DIR") or "").strip()
-    if override:
+    if override and not _is_privileged_process():
         p = Path(override)
-        if _is_dir_writable(p):
+        temp_norm = os.path.abspath(tempfile.gettempdir()).lower().rstrip("\\")
+        cand_norm = os.path.abspath(str(p)).lower().rstrip("\\")
+        if cand_norm != temp_norm and not cand_norm.startswith(temp_norm + "\\") and _is_dir_writable(p):
             return p
 
     candidates = []
     is_system = (os.environ.get("USERNAME", "").strip().upper() == "SYSTEM")
+    is_priv = _is_privileged_process()
     program_data = os.environ.get("PROGRAMDATA")
     local_app = os.environ.get("LOCALAPPDATA")
     app_data = os.environ.get("APPDATA")
 
-    if is_system and program_data:
+    if (is_system or is_priv) and program_data:
         candidates.append(Path(program_data) / "CrazyAlchemy" / "data")
     if local_app:
         candidates.append(Path(local_app) / "CrazyAlchemy" / "data")
-    if program_data and not is_system:
+    if program_data and not (is_system or is_priv):
         candidates.append(Path(program_data) / "CrazyAlchemy" / "data")
     if app_data:
         candidates.append(Path(app_data) / "CrazyAlchemy" / "data")
 
     candidates.append(Path.home() / ".crazyalchemy" / "data")
-    candidates.append(Path(tempfile.gettempdir()) / "crazyalchemy_data")
 
     for cand in candidates:
         if _is_dir_writable(cand):

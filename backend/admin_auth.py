@@ -116,9 +116,6 @@ POLICY_JSON_REL = Path("CrazyAlchemy") / "install_policy.json"
 
 
 def _get_program_data_policy_path() -> Path:
-    override = (os.environ.get("CRAZYALCHEMY_POLICY_PATH") or "").strip()
-    if override:
-        return Path(override)
     prog_data = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
     return Path(prog_data) / POLICY_JSON_REL
 
@@ -166,6 +163,19 @@ def set_install_guest_lock_policy(
         if install_dir:
             existing["install_location"] = str(install_dir)
         p.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        if sys.platform == "win32":
+            try:
+                import subprocess
+                subprocess.run(
+                    [
+                        "icacls.exe", str(p.parent), "/inheritance:r",
+                        "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F",
+                        "*S-1-5-32-545:(OI)(CI)RX",
+                    ],
+                    capture_output=True, creationflags=0x08000000, timeout=5
+                )
+            except Exception as acl_ex:
+                logger.debug(f"ProgramData policy ACL notice: {acl_ex}")
         saved = True
     except Exception as e:
         logger.debug(f"ProgramData policy write notice: {e}")

@@ -63,6 +63,7 @@ def build_task_scheduler_xml(
     safe_cmd = _xml_escape(command)
     safe_desc = _xml_escape(description)
 
+    multi_policy = "IgnoreNew" if on_logon else "Parallel"
     xml = f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -79,7 +80,7 @@ def build_task_scheduler_xml(
     </Principal>
   </Principals>
   <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <MultipleInstancesPolicy>{multi_policy}</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>
@@ -109,6 +110,32 @@ def build_task_scheduler_xml(
     return xml
 
 
+def _find_system_python_exe() -> str:
+    """Resolves a real Python interpreter even when called from frozen setup.exe."""
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    for cmd in (
+        ["py.exe", "-3", "-c", "import sys; print(sys.executable)"],
+        ["python.exe", "-c", "import sys; print(sys.executable)"],
+        ["python3.exe", "-c", "import sys; print(sys.executable)"],
+    ):
+        try:
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, creationflags=CREATE_NO_WINDOW).strip()
+            if out and os.path.exists(out) and "\\windowsapps\\" not in out.lower():
+                return out
+        except Exception:
+            continue
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        for base in [Path(local_app) / "Programs" / "Python", Path(prog_files), Path(r"C:\Python312"), Path(r"C:\Python311")]:
+            if base.exists():
+                for cand in base.glob("Python3*/python.exe"):
+                    if "\\windowsapps\\" not in str(cand).lower():
+                        return str(cand)
+    return sys.executable
+
+
 def _resolve_launcher_command(
     target_exe: Optional[str] = None,
     script_path: Optional[str] = None,
@@ -122,11 +149,12 @@ def _resolve_launcher_command(
             install_dir = Path(__file__).resolve().parent.parent
 
     if not target_exe:
-        if getattr(sys, "frozen", False):
+        exe_name_low = Path(sys.executable).name.lower() if sys.executable else ""
+        if getattr(sys, "frozen", False) and exe_name_low in ("crazyalchemy.exe", "vitoriusfirewallwin.exe"):
             cmd_path = sys.executable
             cmd_args = ""
         else:
-            py_exe = sys.executable
+            py_exe = _find_system_python_exe()
             pythonw = Path(py_exe).parent / "pythonw.exe"
             cmd_path = str(pythonw if pythonw.exists() else py_exe)
             target_script = script_path if script_path else str(install_dir / "main_win.py")
@@ -142,7 +170,7 @@ def _resolve_launcher_command(
                 cmd_path = str(compiled_exe)
                 cmd_args = ""
             else:
-                py_exe = sys.executable
+                py_exe = _find_system_python_exe()
                 pythonw = Path(py_exe).parent / "pythonw.exe"
                 cmd_path = str(pythonw if pythonw.exists() else py_exe)
                 target_script = str(install_dir / "main_win.py")
@@ -212,6 +240,34 @@ def register_hkcu_run_autostart(
         return False
 
 
+def _write_secure_task_xml(install_dir: Path, prefix: str, xml_content: str) -> Path:
+    """Writes Task Scheduler XML to a randomized file in a privileged directory when possible."""
+    import tempfile
+
+    candidate_dirs = [install_dir]
+    prog_data = os.environ.get("ProgramData", "").strip()
+    if prog_data:
+        candidate_dirs.append(Path(prog_data) / "CrazyAlchemy")
+
+    target_dir = None
+    for cand in candidate_dirs:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-16", prefix=f"{prefix}_", suffix=".xml", dir=str(cand), delete=False
+            ) as tmp:
+                tmp.write(xml_content)
+                return Path(tmp.name)
+        except Exception:
+            continue
+
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-16", prefix=f"{prefix}_", suffix=".xml", delete=False
+    ) as tmp:
+        tmp.write(xml_content)
+        return Path(tmp.name)
+
+
 def register_elevation_bypass_task(
     target_exe: Optional[str] = None,
     script_path: Optional[str] = None,
@@ -232,8 +288,6 @@ def register_elevation_bypass_task(
         # Resolve command and script
         cmd_path, cmd_args, install_dir = _resolve_launcher_command(target_exe, script_path, install_dir)
 
-        temp_dir = Path(os.environ.get("TEMP", str(install_dir)))
-
         # 1. On-Demand Task (Instant elevated GUI with zero UAC prompts)
         task_on_demand = app_name
         xml_content_demand = build_task_scheduler_xml(
@@ -244,15 +298,14 @@ def register_elevation_bypass_task(
             on_logon=False,
             highest_privileges=True
         )
-        xml_file_demand = temp_dir / f"{app_name}_demand.xml"
-        xml_file_demand.write_text(xml_content_demand, encoding="utf-16")
-
-        res_demand = subprocess.run(
-            ["schtasks", "/create", "/tn", task_on_demand, "/xml", str(xml_file_demand), "/f"],
-            capture_output=True, text=True, creationflags=CREATE_NO_WINDOW
-        )
-        if xml_file_demand.exists():
-            xml_file_demand.unlink()
+        xml_file_demand = _write_secure_task_xml(install_dir, f"{app_name}_demand", xml_content_demand)
+        try:
+            res_demand = subprocess.run(
+                ["schtasks", "/create", "/tn", task_on_demand, "/xml", str(xml_file_demand), "/f"],
+                capture_output=True, text=True, creationflags=CREATE_NO_WINDOW
+            )
+        finally:
+            xml_file_demand.unlink(missing_ok=True)
 
         if res_demand.returncode == 0:
             logger.info(f"Registered elevated task '{task_on_demand}' with HighestAvailable privileges.")
@@ -274,15 +327,14 @@ def register_elevation_bypass_task(
             on_logon=True,
             highest_privileges=True
         )
-        xml_file_auto = temp_dir / f"{app_name}_auto.xml"
-        xml_file_auto.write_text(xml_content_auto, encoding="utf-16")
-
-        res_auto = subprocess.run(
-            ["schtasks", "/create", "/tn", task_autostart, "/xml", str(xml_file_auto), "/f"],
-            capture_output=True, text=True, creationflags=CREATE_NO_WINDOW
-        )
-        if xml_file_auto.exists():
-            xml_file_auto.unlink()
+        xml_file_auto = _write_secure_task_xml(install_dir, f"{app_name}_auto", xml_content_auto)
+        try:
+            res_auto = subprocess.run(
+                ["schtasks", "/create", "/tn", task_autostart, "/xml", str(xml_file_auto), "/f"],
+                capture_output=True, text=True, creationflags=CREATE_NO_WINDOW
+            )
+        finally:
+            xml_file_auto.unlink(missing_ok=True)
 
         if res_auto.returncode == 0:
             logger.info(f"Registered elevated autostart task '{task_autostart}' with HighestAvailable privileges.")

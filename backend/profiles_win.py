@@ -17,9 +17,48 @@ from backend.adaptive_profiles import AegisChameleonEngine
 
 logger = logging.getLogger('vitorius.win.profiles')
 
+def _is_machine_wide_policy_active() -> bool:
+    """Checks if machine-wide protection (elevated/SYSTEM/Guest Lock) requires ProgramData storage."""
+    if os.environ.get("USERNAME", "").strip().upper() == "SYSTEM":
+        return True
+    try:
+        from backend.admin_auth import is_all_users_guest_lock_enabled
+        if is_all_users_guest_lock_enabled():
+            return True
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+    return False
+
+
 def get_base_dirs() -> tuple[Path, Path]:
+    prog_data = os.environ.get("PROGRAMDATA")
     appdata = os.environ.get("APPDATA")
     localappdata = os.environ.get("LOCALAPPDATA")
+
+    if _is_machine_wide_policy_active() and prog_data:
+        cfg = Path(prog_data) / "CrazyAlchemy" / "config"
+        data = Path(prog_data) / "CrazyAlchemy" / "data"
+        # Migrate legacy user config once into protected ProgramData when writable
+        try:
+            cfg.mkdir(parents=True, exist_ok=True)
+            data.mkdir(parents=True, exist_ok=True)
+            test_file = data / ".write_test"
+            test_file.touch()
+            test_file.unlink(missing_ok=True)
+            legacy_cfg = (Path(appdata) / "VitoriusFirewallWin" / "config.json") if appdata else None
+            target_cfg = cfg / "config.json"
+            if legacy_cfg and legacy_cfg.exists() and not target_cfg.exists():
+                shutil.copy2(legacy_cfg, target_cfg)
+            return cfg, data
+        except (OSError, PermissionError):
+            pass
+
     if appdata and localappdata:
         cfg = Path(appdata) / "VitoriusFirewallWin"
         data = Path(localappdata) / "VitoriusFirewallWin"
@@ -35,20 +74,13 @@ def get_base_dirs() -> tuple[Path, Path]:
         test_file.touch()
         test_file.unlink(missing_ok=True)
     except (OSError, PermissionError):
-        import tempfile
-        cfg = Path(tempfile.gettempdir()) / "vitorius_firewall_win"
+        cfg = Path.home() / ".vitorius_firewall_win"
         data = cfg / "data"
         try:
             cfg.mkdir(parents=True, exist_ok=True)
             data.mkdir(parents=True, exist_ok=True)
         except Exception:
-            cfg = Path.home() / ".vitorius_firewall_win"
-            data = cfg / "data"
-            try:
-                cfg.mkdir(parents=True, exist_ok=True)
-                data.mkdir(parents=True, exist_ok=True)
-            except Exception:
-                pass
+            pass
     return cfg, data
 
 CONFIG_DIR, DATA_DIR = get_base_dirs()
@@ -159,6 +191,8 @@ class FirewallLogger:
     def __init__(self):
         self._lock = threading.Lock()
         self.log_file = LOG_DIR / "security_events.jsonl"
+        self._events_cache_stat: Optional[tuple] = None
+        self._events_cache_list: List[Dict[str, Any]] = []
 
     def log_event(self, event_type: str, severity: str, message: str, details: Optional[dict] = None):
         entry = {
@@ -173,15 +207,25 @@ class FirewallLogger:
                 self.log_file.parent.mkdir(parents=True, exist_ok=True)
                 with open(self.log_file, "a", encoding="utf-8") as f:
                     f.write(json.dumps(entry) + "\n")
+                self._events_cache_stat = None
         except Exception as e:
             logger.error(f"Failed to append to log file: {e}")
 
     def get_recent_events(self, limit: int = 100) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
         with self._lock:
             if not self.log_file.exists():
+                self._events_cache_stat = None
+                self._events_cache_list = []
                 return []
-            events = []
             try:
+                st = self.log_file.stat()
+                stat_key = (st.st_mtime_ns, st.st_size)
+                if self._events_cache_stat == stat_key:
+                    return list(self._events_cache_list[:limit])
+
+                events = []
                 with open(self.log_file, "r", encoding="utf-8") as f:
                     for line in f:
                         line = line.strip()
@@ -190,7 +234,10 @@ class FirewallLogger:
                                 events.append(json.loads(line))
                             except json.JSONDecodeError:
                                 continue
-                return events[-limit:][::-1]  # Return newest first
+                newest_first = events[::-1]
+                self._events_cache_list = newest_first
+                self._events_cache_stat = stat_key
+                return list(newest_first[:limit])
             except Exception as e:
                 logger.error(f"Failed to read events: {e}")
                 return []
@@ -201,6 +248,8 @@ class FirewallLogger:
             with self._lock:
                 if self.log_file.exists():
                     self.log_file.unlink()
+                self._events_cache_stat = None
+                self._events_cache_list = []
             return True
         except Exception as e:
             logger.error(f"Failed to clear log file: {e}")
@@ -277,8 +326,8 @@ class WindowsProfileManager:
 
         if not loaded_from_default:
             self._config = {
-                "version": "3.3.2 LadyZi",
-                "app_name": "Crazy Alchemy v3.3.2 LadyZi",
+                "version": "3.3.3 LadyZi",
+                "app_name": "Crazy Alchemy v3.3.3 LadyZi",
                 "active_profile": "Home",
                 "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
                 "settings": {
@@ -339,6 +388,41 @@ class WindowsProfileManager:
             return self.adaptive.fw_core.apply_profile_rules(name, prof_data, disabled_rules=disabled_rules)
         return True
 
+    @staticmethod
+    def _is_valid_port_spec(entry: Any) -> bool:
+        """Validates a port/range string or dict against strict TCP/UDP port numbers (1-65535)."""
+        valid_protos = {"tcp", "udp", "any"}
+        if isinstance(entry, dict):
+            port_val = str(entry.get("port", "")).strip()
+            proto_val = str(entry.get("protocol", "tcp")).strip().lower()
+            if proto_val not in valid_protos:
+                return False
+        elif isinstance(entry, str):
+            raw = entry.strip()
+            if "/" in raw:
+                port_val, proto_val = [part.strip() for part in raw.split("/", 1)]
+                if proto_val.lower() not in valid_protos:
+                    return False
+            else:
+                port_val = raw
+        elif isinstance(entry, int):
+            return 1 <= entry <= 65535
+        else:
+            return False
+
+        if not port_val:
+            return False
+        if "-" in port_val:
+            parts = port_val.split("-")
+            if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+                return False
+            start_p, end_p = int(parts[0]), int(parts[1])
+            return 1 <= start_p <= end_p <= 65535
+        if not port_val.isdigit():
+            return False
+        p_num = int(port_val)
+        return 1 <= p_num <= 65535
+
     def validate_profile_schema(self, data: Dict[str, Any]) -> Tuple[bool, str]:
         """Validates that a profile data dictionary adheres to the expected schema."""
         if not isinstance(data, dict):
@@ -349,17 +433,34 @@ class WindowsProfileManager:
             return False, "'description' must be a string."
         if "tier" in data and not isinstance(data["tier"], str):
             return False, "'tier' must be a string."
+        if "windows_profile" in data:
+            if not isinstance(data["windows_profile"], str):
+                return False, "'windows_profile' must be a string."
+            allowed_wp = {"Private", "Public", "Domain", "All"}
+            tokens = [t.strip() for t in data["windows_profile"].split(",") if t.strip()]
+            if not tokens or any(t not in allowed_wp for t in tokens):
+                return False, "'windows_profile' contains invalid network profile names."
 
         # Boolean flags
         for b_field in ("icmp_block", "block_inbound", "allow_outbound"):
             if b_field in data and not isinstance(data[b_field], bool):
                 return False, f"'{b_field}' must be a boolean (true/false)."
 
-        # Lists
-        for l_field in ("allowed_services", "allowed_ports", "blocked_ports"):
-            if l_field in data:
-                if not isinstance(data[l_field], list):
-                    return False, f"'{l_field}' must be a list."
+        # Service and port lists
+        if "allowed_services" in data:
+            if not isinstance(data["allowed_services"], list):
+                return False, "'allowed_services' must be a list."
+            for svc in data["allowed_services"]:
+                if not isinstance(svc, str) or not svc.strip() or not svc.replace("_", "").isalnum():
+                    return False, f"Invalid service identifier: {svc!r}"
+
+        for p_field in ("allowed_ports", "blocked_ports"):
+            if p_field in data:
+                if not isinstance(data[p_field], list):
+                    return False, f"'{p_field}' must be a list."
+                for entry in data[p_field]:
+                    if not self._is_valid_port_spec(entry):
+                        return False, f"Invalid port specification in '{p_field}': {entry!r}"
 
         return True, "Valid"
 
@@ -459,7 +560,7 @@ class WindowsProfileManager:
             return False
         payload = {
             "format": "crazy_alchemy_profile",
-            "version": "3.3.2",
+            "version": "3.3.3",
             "exported_at": datetime.now(timezone.utc).isoformat(),
             "profile_name": name,
             "profile_data": prof

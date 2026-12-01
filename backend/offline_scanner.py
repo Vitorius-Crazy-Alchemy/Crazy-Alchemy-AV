@@ -131,9 +131,39 @@ class OfflineScanManager:
                         shutil.copy2(legacy_f, target_f)
                     except Exception:
                         pass
-        self.fw_core = fw_core or WindowsFirewallCore()
-        self.av_engine = av_engine or AntivirusEngine(data_dir=self.data_dir)
-        self.fw_logger = fw_logger or FirewallLogger()
+        self._fw_core = fw_core
+        self._av_engine = av_engine
+        self._fw_logger = fw_logger
+
+    @property
+    def fw_core(self):
+        if self._fw_core is None:
+            self._fw_core = WindowsFirewallCore()
+        return self._fw_core
+
+    @fw_core.setter
+    def fw_core(self, value):
+        self._fw_core = value
+
+    @property
+    def av_engine(self):
+        if self._av_engine is None:
+            self._av_engine = AntivirusEngine(data_dir=self.data_dir)
+        return self._av_engine
+
+    @av_engine.setter
+    def av_engine(self, value):
+        self._av_engine = value
+
+    @property
+    def fw_logger(self):
+        if self._fw_logger is None:
+            self._fw_logger = FirewallLogger()
+        return self._fw_logger
+
+    @fw_logger.setter
+    def fw_logger(self, value):
+        self._fw_logger = value
 
     def find_builtin_repositories(self) -> List[Path]:
         """
@@ -328,11 +358,14 @@ class OfflineScanManager:
         except Exception as e:
             return False, f"Failed to save offline scan task: {e}"
 
-        # Generate an explicit runner batch script to guarantee correct working directory & python environment
-        runner_bat = self._create_runner_batch_script()
-        cmd = f'cmd.exe /c "{runner_bat}"'
+        # Frozen installs launch the signed/installed binary directly without a batch intermediary.
+        if getattr(sys, "frozen", False):
+            cmd = self._get_offline_command()
+        else:
+            runner_bat = self._create_runner_batch_script()
+            cmd = f'cmd.exe /c "{runner_bat}"'
 
-        # 1. Register with Windows RunOnce (Current User & Local Machine)
+        # 1. Register with Windows RunOnce (HKLM only — never user-writable HKCU when elevated)
         self._register_runonce(cmd)
 
         # 2. Register elevated Task Scheduler fallback (interactive user logon)
@@ -359,13 +392,13 @@ class OfflineScanManager:
             except Exception as e:
                 logger.warning(f"Failed to remove pending file: {e}")
 
-        # Also remove runner batch script if present
-        runner_bat = self.data_dir / "run_offline_scan.bat"
-        if runner_bat.exists():
-            try:
-                runner_bat.unlink()
-            except Exception:
-                pass
+        # Also remove runner batch script if present in legacy data_dir or privileged ProgramData
+        for runner_bat in {self.data_dir / "run_offline_scan.bat", self._get_privileged_runner_path()}:
+            if runner_bat.exists():
+                try:
+                    runner_bat.unlink()
+                except Exception:
+                    pass
 
         self._unregister_runonce()
         self._delete_boot_task()
@@ -383,12 +416,32 @@ class OfflineScanManager:
         self.fw_logger.log_event("offline_scan_cancelled", "info", "Scheduled offline scan cancelled by user")
         return True, "Scheduled offline scan has been cancelled."
 
+    def _get_privileged_runner_path(self) -> Path:
+        """Places run_offline_scan.bat in an Admin/SYSTEM-protected ProgramData dir when available."""
+        prog_data = os.environ.get("PROGRAMDATA", "").strip()
+        if sys.platform == "win32" and prog_data:
+            cand = Path(prog_data) / "CrazyAlchemy"
+            try:
+                cand.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    [
+                        "icacls.exe", str(cand), "/inheritance:r",
+                        "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F",
+                        "*S-1-5-32-545:(OI)(CI)RX",
+                    ],
+                    capture_output=True, creationflags=0x08000000, timeout=5
+                )
+                return cand / "run_offline_scan.bat"
+            except Exception:
+                pass
+        return self.data_dir / "run_offline_scan.bat"
+
     def _create_runner_batch_script(self) -> str:
         """
-        Generates an explicit run_offline_scan.bat script in data_dir.
+        Generates an explicit run_offline_scan.bat script in a privileged directory.
         Supports both frozen PyInstaller executables and source Python execution.
         """
-        runner_path = self.data_dir / "run_offline_scan.bat"
+        runner_path = self._get_privileged_runner_path()
         if getattr(sys, "frozen", False):
             work_dir = Path(sys.executable).resolve().parent
             bat_content = f"""@echo off
@@ -407,7 +460,7 @@ set "PYTHONPATH={project_dir}"
 "{python_exe}" "{main_script}" --offline-scan
 """
         try:
-            self.data_dir.mkdir(parents=True, exist_ok=True)
+            runner_path.parent.mkdir(parents=True, exist_ok=True)
             with open(runner_path, "w", encoding="utf-8") as f:
                 f.write(bat_content)
         except Exception as e:
@@ -429,16 +482,13 @@ set "PYTHONPATH={project_dir}"
         success = False
         try:
             import winreg
-            for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-                try:
-                    with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce", 0, winreg.KEY_SET_VALUE) as k:
-                        winreg.SetValueEx(k, "CrazyAlchemyOfflineScan", 0, winreg.REG_SZ, cmd)
-                        winreg.SetValueEx(k, "VitoriusOfflineScan", 0, winreg.REG_SZ, cmd)
-                        success = True
-                except Exception as ex:
-                    logger.debug(f"RunOnce registration error on {root}: {ex}")
+            # Only register under HKLM so non-admin local users cannot modify elevated boot commands
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce", 0, winreg.KEY_SET_VALUE) as k:
+                winreg.SetValueEx(k, "CrazyAlchemyOfflineScan", 0, winreg.REG_SZ, cmd)
+                winreg.SetValueEx(k, "VitoriusOfflineScan", 0, winreg.REG_SZ, cmd)
+                success = True
         except Exception as e:
-            logger.debug(f"RunOnce registration error: {e}")
+            logger.debug(f"RunOnce HKLM registration notice: {e}")
         return success
 
     def _unregister_runonce(self) -> bool:
@@ -1063,18 +1113,37 @@ def run_offline_scan_cli() -> int:
 
         signals.finished.connect(on_done)
 
-        def scan_worker():
-            results = mgr.execute_offline_scan(
-                progress_cb=on_prog,
-                status_cb=on_stat,
-                threat_cb=on_threat,
-                check_builtin_db=chk_repo.isChecked(),
-                validate_signatures=chk_sig.isChecked()
-            )
-            signals.finished.emit(results)
+        # Capture Qt widget states on the GUI thread before entering background worker thread
+        repo_checked = bool(chk_repo.isChecked())
+        sig_checked = bool(chk_sig.isChecked())
+        cancel_event = threading.Event()
+        scan_done = threading.Event()
 
-        threading.Thread(target=scan_worker, daemon=True).start()
+        def scan_worker():
+            try:
+                results = mgr.execute_offline_scan(
+                    progress_cb=on_prog,
+                    status_cb=on_stat,
+                    threat_cb=on_threat,
+                    cancel_event=cancel_event,
+                    check_builtin_db=repo_checked,
+                    validate_signatures=sig_checked,
+                )
+                signals.finished.emit(results)
+            finally:
+                scan_done.set()
+
+        dialog.finished.connect(lambda _: cancel_event.set())
+        worker_thread = threading.Thread(target=scan_worker, daemon=True)
+        worker_thread.start()
         dialog.exec()
+        cancel_event.set()
+        if not scan_done.is_set():
+            worker_thread.join(timeout=5.0)
+            try:
+                mgr.fw_core.disable_panic_mode()
+            except Exception:
+                pass
         return 0
 
     except ImportError:

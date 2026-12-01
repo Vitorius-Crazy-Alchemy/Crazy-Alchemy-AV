@@ -328,7 +328,6 @@ def get_crazy_alchemy_exclusion_targets() -> Tuple[List[str], List[str]]:
         "crazy alchemy.exe", "crazyalchemy.exe", "crazy_alchemy.exe",
         "vitorius firewall win.exe", "vitoriusfirewallwin.exe",
         "vitorius_service.exe", "crazyalchemyservice.exe",
-        "python.exe", "pythonw.exe"
     }
 
     cwd = Path(os.getcwd()).resolve()
@@ -393,32 +392,46 @@ class WindowsDefenderManager:
          Configures mutual exclusions in both engines.
     """
 
-    def __init__(self, fw_logger: Optional[FirewallLogger] = None):
+    def __init__(self, fw_logger: Optional[FirewallLogger] = None, defer_os_sync: bool = False):
         self.fw_logger = fw_logger or FirewallLogger()
-        self._current_mode = DEFENDER_MODE_PASSIVE
+        self._current_mode = DEFENDER_MODE_ACTIVE
         self._simulated_state: Dict[str, Any] = {
-            "realtime_monitoring": False,
-            "behavior_monitoring": False,
-            "ioav_protection": False,
-            "script_scanning": False,
-            "limited_periodic_scanning": True,
+            "realtime_monitoring": True,
+            "behavior_monitoring": True,
+            "ioav_protection": True,
+            "script_scanning": True,
+            "limited_periodic_scanning": False,
             "antispyware_disabled": False,
-            "passive_mode": True,
-            "mode": DEFENDER_MODE_PASSIVE,
+            "passive_mode": False,
+            "mode": DEFENDER_MODE_ACTIVE,
             "tamper_protection_active": False,
             "am_running_mode": _AM_MODE_UNKNOWN,
             "mutual_exclusions_configured": True
         }
         clean_stale_tampering_keys()
-        self._query_initial_status()
+        self._query_initial_status(defer_live_query=defer_os_sync)
 
-    def _query_initial_status(self):
+    def _query_initial_status(self, defer_live_query: bool = False):
         """Reads initial Windows Defender settings cleanly from registry or PowerShell."""
         if sys.platform != "win32":
             return
 
-        self._simulated_state["tamper_protection_active"] = is_tamper_protection_enabled()
-        self._simulated_state["am_running_mode"] = get_defender_am_running_mode()
+        # Fast registry check without spawning PowerShell synchronously during deferred GUI launch
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows Defender\Features",
+                0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+            ) as k:
+                val, _ = winreg.QueryValueEx(k, "TamperProtection")
+                self._simulated_state["tamper_protection_active"] = int(val) not in (0, 2)
+        except Exception:
+            if not defer_live_query:
+                self._simulated_state["tamper_protection_active"] = is_tamper_protection_enabled()
+
+        if not defer_live_query:
+            self._simulated_state["am_running_mode"] = get_defender_am_running_mode()
 
         try:
             import winreg
@@ -437,14 +450,14 @@ class WindowsDefenderManager:
         except Exception:
             pass
 
-    def initialize_startup_coexistence(self, preferred_mode: str = DEFENDER_MODE_PASSIVE):
+    def initialize_startup_coexistence(self, preferred_mode: str = DEFENDER_MODE_ACTIVE):
         """
         Executed on application startup.
         Cleans up any legacy tampering keys (DisableAntiSpyware), synchronizes
         mutual exclusions, and enforces the configured Windows Defender coexistence mode.
         """
         if preferred_mode not in ALLOWED_DEFENDER_MODES:
-            preferred_mode = DEFENDER_MODE_PASSIVE
+            preferred_mode = DEFENDER_MODE_ACTIVE
         logger.info(f"Initializing Crazy Alchemy Defender coexistence subsystem (mode: '{preferred_mode}')...")
         clean_stale_tampering_keys()
         self._current_mode = preferred_mode

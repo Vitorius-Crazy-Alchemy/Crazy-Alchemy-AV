@@ -8,6 +8,7 @@ import os
 import sys
 import logging
 import threading
+import concurrent.futures
 import time
 from pathlib import Path
 from typing import Optional, List, Callable
@@ -25,33 +26,55 @@ except ImportError:
 
 
 class ShieldEventHandler:
-    """Handles filesystem creation and modification events asynchronously without blocking."""
+    """Handles filesystem creation and modification events asynchronously via bounded worker pool."""
 
     def __init__(self, av_engine: AntivirusEngine, on_threat_cb: Optional[Callable[[ThreatDetection], None]] = None):
         self.av_engine = av_engine
         self.on_threat_cb = on_threat_cb
         self._recently_scanned = {}
         self._lock = threading.Lock()
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="rt-shield")
+
+    def shutdown(self):
+        with self._lock:
+            ex = self._executor
+            self._executor = None
+        if ex is not None:
+            ex.shutdown(wait=False, cancel_futures=True)
 
     def process_path(self, file_path: str):
         if not file_path:
             return
 
-        # Deduplicate events within 2 seconds and prune stale cache keys
+        # Deduplicate rapid events ONLY when neither mtime nor size has changed (prevents create->write TOCTOU)
+        try:
+            st = os.stat(file_path)
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+
         now = time.time()
         with self._lock:
-            last = self._recently_scanned.get(file_path, 0)
-            if now - last < 2.0:
-                return
-            self._recently_scanned[file_path] = now
+            prev = self._recently_scanned.get(file_path)
+            if prev is not None:
+                last_ts, last_sig = prev
+                if (now - last_ts) < 2.0 and sig is not None and sig == last_sig:
+                    return
+            self._recently_scanned[file_path] = (now, sig)
             if len(self._recently_scanned) > 2048:
                 cutoff = now - 30.0
                 self._recently_scanned = {
-                    p: ts for p, ts in self._recently_scanned.items() if ts >= cutoff
+                    p: v for p, v in self._recently_scanned.items() if v[0] >= cutoff
                 }
+            ex = self._executor
+            if ex is None:
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="rt-shield")
+                self._executor = ex
 
-        # Dispatch inspection to worker thread to avoid blocking Watchdog event loop
-        threading.Thread(target=self._scan_worker, args=(file_path,), daemon=True).start()
+        try:
+            ex.submit(self._scan_worker, file_path)
+        except RuntimeError:
+            pass
 
     def _scan_worker(self, file_path: str):
         if not os.path.isfile(file_path):
@@ -152,8 +175,41 @@ class RealtimeShield:
         self.handler = ShieldEventHandler(av_engine, on_threat_cb)
         self.is_running = False
         self._observer = None
+        self._observers: List = []
         self._poll_thread: Optional[threading.Thread] = None
         self._poll_stop_event = threading.Event()
+
+    @staticmethod
+    def _can_watch_directory(dir_path: str) -> bool:
+        """Fast Win32 FILE_LIST_DIRECTORY probe so denied ACLs do not trigger watchdog's 2s Empty crash."""
+        if sys.platform != "win32":
+            return os.path.isdir(dir_path)
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32
+            k32.CreateFileW.restype = wintypes.HANDLE
+            FILE_LIST_DIRECTORY = 0x0001
+            FILE_SHARE_ALL = 0x0001 | 0x0002 | 0x0004
+            OPEN_EXISTING = 3
+            FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+            invalid_handle = (1 << (8 * ctypes.sizeof(ctypes.c_void_p))) - 1
+            h = k32.CreateFileW(
+                str(dir_path),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_ALL,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+            if h in (None, 0, -1, invalid_handle):
+                return False
+            k32.CloseHandle(h)
+            return True
+        except Exception:
+            return os.path.isdir(dir_path)
 
     def _get_watch_directories(self) -> List[str]:
         dirs = []
@@ -184,36 +240,43 @@ class RealtimeShield:
         return dirs
 
     def _poll_loop(self, watch_dirs: List[str]):
-        """Polling fallback when watchdog is unavailable: detects new or updated files."""
+        """Polling fallback when watchdog is unavailable: detects new or updated files recursively."""
         seen_mtimes: dict = {}
         for d in watch_dirs:
+            if self._poll_stop_event.is_set():
+                return
             try:
-                with os.scandir(d) as it:
-                    for entry in it:
-                        if entry.is_file(follow_symlinks=False):
-                            try:
-                                seen_mtimes[entry.path] = entry.stat(follow_symlinks=False).st_mtime_ns
-                            except OSError:
-                                pass
+                for root, _, files in os.walk(d):
+                    if self._poll_stop_event.is_set():
+                        return
+                    for fn in files:
+                        fp = os.path.join(root, fn)
+                        try:
+                            seen_mtimes[fp] = os.stat(fp, follow_symlinks=False).st_mtime_ns
+                        except OSError:
+                            pass
             except OSError:
                 pass
 
         while not self._poll_stop_event.wait(2.0):
             current_paths = set()
             for d in watch_dirs:
+                if self._poll_stop_event.is_set():
+                    return
                 try:
-                    with os.scandir(d) as it:
-                        for entry in it:
-                            if entry.is_file(follow_symlinks=False):
-                                p = entry.path
-                                current_paths.add(p)
-                                try:
-                                    mtime = entry.stat(follow_symlinks=False).st_mtime_ns
-                                except OSError:
-                                    continue
-                                if seen_mtimes.get(p) != mtime:
-                                    seen_mtimes[p] = mtime
-                                    self.handler.process_path(p)
+                    for root, _, files in os.walk(d):
+                        if self._poll_stop_event.is_set():
+                            return
+                        for fn in files:
+                            p = os.path.join(root, fn)
+                            current_paths.add(p)
+                            try:
+                                mtime = os.stat(p, follow_symlinks=False).st_mtime_ns
+                            except OSError:
+                                continue
+                            if seen_mtimes.get(p) != mtime:
+                                seen_mtimes[p] = mtime
+                                self.handler.process_path(p)
                 except OSError:
                     continue
             # Prune removed files so map stays bounded
@@ -248,37 +311,80 @@ class RealtimeShield:
                         continue
             threading.Thread(target=_seed_snapshots, daemon=True, name="chronovault-seed").start()
 
+        poll_dirs: List[str] = []
         if HAS_WATCHDOG:
-            self._observer = Observer()
-            bridge = WatchdogBridge(self.handler)
+            watchable_dirs = []
             for d in watch_dirs:
-                try:
-                    self._observer.schedule(bridge, d, recursive=False)
-                    logger.info(f"Real-time shield monitoring directory: {d}")
-                except Exception as e:
-                    logger.debug(f"Could not watch directory {d}: {e}")
-            self._observer.start()
-            self.is_running = True
-            logger.info("Real-time Antivirus File Shield ACTIVE.")
+                if self._can_watch_directory(d):
+                    watchable_dirs.append(d)
+                else:
+                    logger.warning(f"Watchdog directory handle denied for {d}; skipping kernel watch.")
+
+            if watchable_dirs:
+                self._observer = Observer()
+                bridge = WatchdogBridge(self.handler)
+                scheduled_count = 0
+                for d in watchable_dirs:
+                    try:
+                        self._observer.schedule(bridge, d, recursive=True)
+                        scheduled_count += 1
+                        logger.info(f"Real-time shield monitoring directory (recursive): {d}")
+                    except Exception as e:
+                        logger.debug(f"Could not watch directory {d}: {e}")
+                if scheduled_count > 0:
+                    try:
+                        self._observer.start()
+                        self._observers = [self._observer]
+                        self.is_running = True
+                        logger.info("Real-time Antivirus File Shield ACTIVE.")
+                        return
+                    except Exception as e:
+                        logger.warning(f"Watchdog observer start failed ({e}); switching to polling fallback.")
+                        try:
+                            self._observer.stop()
+                            self._observer.join(timeout=1)
+                        except Exception:
+                            pass
+                        self._observer = None
+                        self._observers = []
+                        poll_dirs = list(watchable_dirs)
         else:
-            self._poll_stop_event.clear()
-            self._poll_thread = threading.Thread(
-                target=self._poll_loop, args=(watch_dirs,), daemon=True, name="realtime-shield-poll"
-            )
-            self._poll_thread.start()
+            poll_dirs = list(watch_dirs)
+
+        if not poll_dirs:
             self.is_running = True
-            logger.info("Real-time shield active (polling mode).")
+            logger.warning("Real-time Antivirus File Shield running in passive mode (no watchable directories).")
+            return
+
+        self._poll_stop_event.clear()
+        self._poll_thread = threading.Thread(
+            target=self._poll_loop, args=(poll_dirs,), daemon=True, name="realtime-shield-poll"
+        )
+        self._poll_thread.start()
+        self.is_running = True
+        logger.info("Real-time shield active (polling mode).")
 
     def stop(self):
         if not self.is_running:
             return
+        for obs in getattr(self, "_observers", []):
+            try:
+                obs.stop()
+                obs.join(timeout=2)
+            except Exception:
+                pass
+        self._observers = []
         if self._observer:
-            self._observer.stop()
-            self._observer.join(timeout=3)
+            try:
+                self._observer.stop()
+                self._observer.join(timeout=2)
+            except Exception:
+                pass
             self._observer = None
         if self._poll_thread:
             self._poll_stop_event.set()
             self._poll_thread.join(timeout=3)
             self._poll_thread = None
+        self.handler.shutdown()
         self.is_running = False
         logger.info("Real-time Antivirus File Shield STOPPED.")
