@@ -2,6 +2,7 @@
 
 from ui.pages.common import HAS_PYQT6, create_antivirus_option_row
 from ui.pages.dashboard import DashboardPage
+from ui.pages.cyber_map import CyberMapPage
 from ui.pages.antivirus import AntivirusPage
 from ui.pages.rules import RulesPage
 from ui.pages.monitor import MonitorPage
@@ -14,6 +15,7 @@ __all__ = [
     'HAS_PYQT6',
     'create_antivirus_option_row',
     'DashboardPage',
+    'CyberMapPage',
     'AntivirusPage',
     'RulesPage',
     'MonitorPage',

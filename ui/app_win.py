@@ -184,6 +184,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self.nav_list.setObjectName("NavList")
         nav_items = [
             ("dashboard", "📊 Dashboard"),
+            ("cybermap", "🏙️ Gibson 3D Map"),
             ("antivirus", "🦠 Antivirus & Threats"),
             ("rules", "🧱 Firewall Rules"),
             ("monitor", "📡 Network Monitor"),
@@ -259,7 +260,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         # Keyboard shortcuts
         self._shortcut_panic = QShortcut(QKeySequence("Alt+P"), self, self.toggle_panic_mode)
         QShortcut(QKeySequence("Ctrl+R"), self, self.reload_firewall)
-        for idx in range(8):
+        for idx in range(len(nav_items)):
             QShortcut(QKeySequence(f"Ctrl+{idx+1}"), self, lambda i=idx: self.nav_list.setCurrentRow(i))
 
         c_layout.addWidget(self.header_frame)
@@ -267,12 +268,13 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         # Stacked Pages
         self.stack = QStackedWidget()
         from ui.pages import (
-            DashboardPage, AntivirusPage, RulesPage, MonitorPage,
+            DashboardPage, CyberMapPage, AntivirusPage, RulesPage, MonitorPage,
             AppsPage, ProfilesPage, LogsPage, SettingsPage
         )
 
         self.pages = {
             "dashboard": DashboardPage(self),
+            "cybermap": CyberMapPage(self),
             "antivirus": AntivirusPage(self),
             "rules": RulesPage(self),
             "monitor": MonitorPage(self),
@@ -297,11 +299,21 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         item = self.nav_list.item(row)
         p_id = item.data(Qt.ItemDataRole.UserRole)
         widget = self.pages.get(p_id)
+        cmap = self.pages.get("cybermap")
+        if cmap and hasattr(cmap, "set_animation_active"):
+            cmap.set_animation_active(p_id == "cybermap")
         if widget:
             self.stack.setCurrentWidget(widget)
             self.header_title.setText(item.text().split(" ", 1)[1])
             if hasattr(widget, 'refresh'):
                 widget.refresh()
+
+    def focus_on_cyber_map(self, query: str = "", lens: Optional[str] = None):
+        """Navigates to the Gibson 3D Cyber Map and focuses on a specific target."""
+        self.navigate_to("cybermap")
+        cmap = self.pages.get("cybermap")
+        if cmap and hasattr(cmap, "focus_query"):
+            cmap.focus_query(query, lens=lens)
 
     def navigate_to(self, page_id: str, tab_index: Optional[int] = None):
         if not HAS_PYQT6:
@@ -477,10 +489,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v3.2.2 LadyZi</h2>"
+            "<h2>Crazy Alchemy v3.3.2 LadyZi</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
-            "<p>Featuring TrapNet Deception Decoy Ports, ChainGuard Ancestry Validation, and AppPrint Network DNA.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.2.2 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p>Featuring ALCHEMAP™ Gibson 3D Map, TrapNet Deception Decoy Ports, ChainGuard Ancestry Validation, and AppPrint Network DNA.</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.3.2 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
@@ -510,7 +522,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                     elif name == "Gaming":
                         self.exploit_shield.apply_hardening_profile("Audit")
                     else:
-                        self.exploit_shield.apply_hardening_profile("Recommended")
+                        saved_ep = self.profiles.get_setting("anti_exploit_profile", "Recommended")
+                        if saved_ep not in ("Recommended", "Strict", "Audit"):
+                            saved_ep = "Recommended"
+                        self.exploit_shield.apply_hardening_profile(saved_ep)
                 except Exception as e:
                     logger.debug(f"Exploit shield sync notice: {e}")
 

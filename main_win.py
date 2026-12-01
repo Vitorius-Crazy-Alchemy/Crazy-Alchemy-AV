@@ -11,12 +11,12 @@ import os
 from pathlib import Path
 import logging
 
-__version__ = '3.2.2'
+__version__ = '3.3.2'
 __codename__ = 'LadyZi'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.2.2 LadyZi'
+__full_title__ = 'Crazy Alchemy v3.3.2 LadyZi'
 
 # Ensure project root is in sys.path
 from backend.paths import get_resource_dir, ensure_seeded_data
@@ -271,6 +271,7 @@ def main():
     import threading
     startup_prof_name = profiles.get_active_profile()
     startup_prof_data = profiles.get_profile(startup_prof_name) or {}
+    fw_core.set_active_profile_context(startup_prof_name)
     def _apply_startup_posture():
         try:
             fw_core.ensure_loopback_and_dev_rules(disabled_rules=startup_disabled_rules)
@@ -372,7 +373,11 @@ def main():
         auto_kill_exploits=profiles.get_setting("anti_exploit_auto_kill", True)
     )
     if profiles.get_setting("anti_exploit_enabled", True):
-        exploit_shield.apply_hardening_profile(profiles.get_setting("anti_exploit_profile", "Recommended"))
+        startup_exploit_prof = (
+            "Audit" if startup_prof_name == "Gaming"
+            else profiles.get_setting("anti_exploit_profile", "Recommended")
+        )
+        exploit_shield.apply_hardening_profile(startup_exploit_prof)
         exploit_shield.start()
 
     # Windows Defender Antivirus Coexistence & Setting Propagation Manager

@@ -48,6 +48,13 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
 
         self.btn_reload = QPushButton("Reload")
         self.btn_reload.clicked.connect(self._on_banner_btn_action)
+
+        btn_open_gibson = QPushButton("🏙️ Gibson 3D Map")
+        btn_open_gibson.setProperty("class", "suggested-action")
+        btn_open_gibson.setToolTip("Launch the interactive Gibson 3D Cyber-City Map showing all inbound, outbound & internal connections")
+        btn_open_gibson.clicked.connect(lambda: self.main_win.navigate_to("cybermap"))
+        b_layout.addWidget(btn_open_gibson)
+
         b_layout.addWidget(self.btn_reload)
         layout.addWidget(banner)
 
@@ -60,14 +67,17 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
         self.card_conns_val = QLabel("0")
         self.card_threats_val = QLabel("0")
 
-        for title, val_lbl in [
-            ("Windows Profile", self.card_zone_val),
-            ("Security Posture", self.card_profile_val),
-            ("Live Connections", self.card_conns_val),
-            ("Quarantined Threats", self.card_threats_val)
+        for title, val_lbl, nav in [
+            ("Windows Profile", self.card_zone_val, "profiles"),
+            ("Security Posture", self.card_profile_val, "profiles"),
+            ("Live Connections", self.card_conns_val, "cybermap"),
+            ("Quarantined Threats", self.card_threats_val, "antivirus")
         ]:
             card = QFrame()
             card.setProperty("class", "stat-card")
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+            card.setToolTip("Click to open Gibson 3D Cyber Map" if nav == "cybermap" else f"Click to inspect {title}")
+            card.mousePressEvent = (lambda e, target=nav: self.main_win.navigate_to(target))
             c_lay = QVBoxLayout(card)
             t_lbl = QLabel(title)
             t_lbl.setProperty("class", "card-caption")

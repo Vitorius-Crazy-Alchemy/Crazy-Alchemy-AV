@@ -85,6 +85,12 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         self.chk_hide_trapnet.toggled.connect(self._refresh_sockets)
         top_bar.addWidget(self.chk_hide_trapnet)
 
+        btn_cyber_map = QPushButton("🏙️ 3D Cyber Map")
+        btn_cyber_map.setProperty("class", "suggested-action")
+        btn_cyber_map.setToolTip("Visualize all inbound, outbound, and internal connections in the Gibson 3D Cyber City")
+        btn_cyber_map.clicked.connect(lambda: self.main_win.navigate_to("cybermap"))
+        top_bar.addWidget(btn_cyber_map)
+
         btn_refresh = QPushButton("Refresh")
         btn_refresh.clicked.connect(lambda: self._refresh_sockets(force_poll=True))
         top_bar.addWidget(btn_refresh)
@@ -100,7 +106,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         self.table_sockets.horizontalHeader().resizeSection(3, 160)
         self.table_sockets.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self.table_sockets.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
-        self.table_sockets.horizontalHeader().resizeSection(5, 175)
+        self.table_sockets.horizontalHeader().resizeSection(5, 225)
         self.table_sockets.horizontalHeader().setMinimumSectionSize(65)
         ts_lay.addWidget(self.table_sockets)
 
@@ -1088,6 +1094,14 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                     act_lay = QHBoxLayout(act_cell)
                     act_lay.setContentsMargins(2, 2, 2, 2)
                     act_lay.setSpacing(4)
+
+                    target_query = c.remote_ip if (c.remote_ip and c.remote_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1", "*")) else str(c.pid or c.program)
+                    if hasattr(self.main_win, "focus_on_cyber_map"):
+                        btn_3d = QPushButton("3D")
+                        btn_3d.setProperty("class", "table-action")
+                        btn_3d.setToolTip(f"Locate {target_query} in the Gibson 3D Cyber Map")
+                        btn_3d.clicked.connect(lambda _=False, q=target_query: self.main_win.focus_on_cyber_map(q))
+                        act_lay.addWidget(btn_3d)
 
                     if c.remote_ip and c.remote_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1", "*"):
                         btn_block = QPushButton("Block IP")

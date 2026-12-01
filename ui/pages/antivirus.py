@@ -4,6 +4,91 @@ from ui.pages.common import *
 
 # ── 2. Antivirus & Threat Protection Page ────────────────────────────
 
+
+class _VerticalResizeHandle(QFrame if HAS_PYQT6 else object):
+    """Interactive vertical drag-grip allowing unbounded vertical expansion of the target widget."""
+
+    def __init__(self, target_widget, on_resized=None, on_double_click=None, min_height: int = 220):
+        if HAS_PYQT6:
+            super().__init__()
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+            self.setFixedHeight(16)
+            self.setToolTip("Drag vertically to resize Quarantine Vault height as tall as you want (double-click to fit all rows)")
+            lay = QHBoxLayout(self)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lbl = QLabel("⋯  Drag vertically to expand Quarantine Vault  ⋯")
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.setStyleSheet("font-size: 10px; color: #8b949e; background: transparent;")
+            lay.addWidget(lbl)
+            self.setStyleSheet(
+                "_VerticalResizeHandle {"
+                "  background: rgba(128, 128, 128, 0.10);"
+                "  border-top: 1px dashed rgba(128, 128, 128, 0.35);"
+                "  border-bottom: 1px dashed rgba(128, 128, 128, 0.35);"
+                "  border-radius: 4px;"
+                "}"
+                "_VerticalResizeHandle:hover {"
+                "  background: rgba(56, 189, 248, 0.16);"
+                "  border-color: rgba(56, 189, 248, 0.65);"
+                "}"
+            )
+        self.target_widget = target_widget
+        self.on_resized = on_resized
+        self.on_double_click = on_double_click
+        self.min_height = min_height
+        self._dragging = False
+        self._start_y = 0.0
+        self._start_h = min_height
+
+    def mousePressEvent(self, event):
+        if not HAS_PYQT6:
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._start_y = event.globalPosition().y()
+            self._start_h = max(self.min_height, self.target_widget.height(), self.target_widget.minimumHeight())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if not HAS_PYQT6:
+            return
+        if self._dragging:
+            delta = int(round(event.globalPosition().y() - self._start_y))
+            new_h = max(self.min_height, self._start_h + delta)
+            self.target_widget.setMaximumHeight(16777215)
+            self.target_widget.setMinimumHeight(new_h)
+            if self.on_resized:
+                self.on_resized(new_h, final=False)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if not HAS_PYQT6:
+            return
+        if self._dragging:
+            self._dragging = False
+            delta = int(round(event.globalPosition().y() - self._start_y))
+            new_h = max(self.min_height, self._start_h + delta)
+            self.target_widget.setMaximumHeight(16777215)
+            self.target_widget.setMinimumHeight(new_h)
+            if self.on_resized:
+                self.on_resized(new_h, final=True)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if HAS_PYQT6 and self.on_double_click:
+            self.on_double_click()
+            event.accept()
+            return
+        if HAS_PYQT6:
+            super().mouseDoubleClickEvent(event)
+
+
 class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
     scan_progress = pyqtSignal(int, str) if HAS_PYQT6 else None
     scan_finished = pyqtSignal(int) if HAS_PYQT6 else None
@@ -350,6 +435,7 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         # ── Quarantined Items Table ──
         q_card = QFrame()
         q_card.setProperty("class", "stat-card")
+        q_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         q_lay = QVBoxLayout(q_card)
 
         q_head = QHBoxLayout()
@@ -357,10 +443,28 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         q_title.setStyleSheet("font-size: 14px; font-weight: bold;")
         q_head.addWidget(q_title, stretch=1)
 
+        btn_expand_q = QPushButton("↕ +200px")
+        btn_expand_q.setToolTip("Expand the Quarantine Vault list vertically by 200px (or drag the handle below as tall as you want)")
+        btn_expand_q.clicked.connect(lambda _=False: self._expand_quarantine_by(200))
+        q_head.addWidget(btn_expand_q)
+
+        btn_fit_q = QPushButton("↕ Fit All")
+        btn_fit_q.setToolTip("Resize the Quarantine Vault list to fit all quarantined rows (or double-click the resize handle)")
+        btn_fit_q.clicked.connect(lambda _=False: self._fit_quarantine_height())
+        q_head.addWidget(btn_fit_q)
+
         btn_refresh_q = QPushButton("Refresh")
-        btn_refresh_q.clicked.connect(lambda: self.refresh_quarantine(force=True))
+        btn_refresh_q.clicked.connect(lambda _=False: self.refresh_quarantine(force=True))
         q_head.addWidget(btn_refresh_q)
         q_lay.addLayout(q_head)
+
+        saved_q_height = 360
+        if hasattr(self.main_win, "profiles") and self.main_win.profiles:
+            try:
+                saved_q_height = int(self.main_win.profiles.get_setting("quarantine_table_height", 360) or 360)
+            except (TypeError, ValueError):
+                saved_q_height = 360
+        saved_q_height = max(220, saved_q_height)
 
         self.table_q = QTableWidget(0, 7)
         self.table_q.setHorizontalHeaderLabels([
@@ -375,10 +479,20 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         self.table_q.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         self.table_q.horizontalHeader().setMinimumSectionSize(90)
         self.table_q.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table_q.setMaximumHeight(240)
+        self.table_q.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.table_q.setMaximumHeight(16777215)
+        self.table_q.setMinimumHeight(saved_q_height)
         self.table_q.cellDoubleClicked.connect(lambda r, c: self._inspect_selected())
         self.table_q.cellClicked.connect(self._on_table_cell_clicked)
-        q_lay.addWidget(self.table_q)
+        q_lay.addWidget(self.table_q, stretch=1)
+
+        self._q_resize_handle = _VerticalResizeHandle(
+            self.table_q,
+            on_resized=self._on_quarantine_resized,
+            on_double_click=self._fit_quarantine_height,
+            min_height=220,
+        )
+        q_lay.addWidget(self._q_resize_handle)
 
         # Actions on quarantine
         q_actions = QHBoxLayout()
@@ -407,9 +521,43 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         q_actions.addWidget(btn_delete)
         q_lay.addLayout(q_actions)
 
-        layout.addWidget(q_card)
-        layout.addStretch()
+        layout.addWidget(q_card, stretch=1)
         self.setWidget(container)
+
+    def _set_quarantine_height(self, height: int, persist: bool = False):
+        """Set Quarantine Vault table height without an upper cap and optionally save it."""
+        target_h = max(220, int(height))
+        self.table_q.setMaximumHeight(16777215)
+        self.table_q.setMinimumHeight(target_h)
+        if persist and hasattr(self.main_win, "profiles") and self.main_win.profiles:
+            self.main_win.profiles.update_settings({"quarantine_table_height": target_h})
+
+    def _on_quarantine_resized(self, height: int, final: bool = False):
+        """Keep the resize handle scrolled into view during drag and save on release."""
+        if final:
+            self._set_quarantine_height(height, persist=True)
+        if hasattr(self, "_q_resize_handle") and self._q_resize_handle:
+            self.ensureWidgetVisible(self._q_resize_handle, 0, 24)
+
+    def _expand_quarantine_by(self, delta: int = 200):
+        """Expand the Quarantine Vault table vertically by delta pixels."""
+        current_h = max(self.table_q.height(), self.table_q.minimumHeight(), 220)
+        self._set_quarantine_height(current_h + int(delta), persist=True)
+        if hasattr(self, "_q_resize_handle") and self._q_resize_handle:
+            self.ensureWidgetVisible(self._q_resize_handle, 0, 24)
+
+    def _fit_quarantine_height(self):
+        """Resize the Quarantine Vault table to fit every isolated file row cleanly."""
+        row_count = self.table_q.rowCount()
+        header_h = max(32, self.table_q.horizontalHeader().height() or self.table_q.horizontalHeader().sizeHint().height())
+        if row_count <= 0:
+            target_h = 360
+        else:
+            rows_h = sum(max(36, self.table_q.rowHeight(r)) for r in range(row_count))
+            target_h = max(360, header_h + rows_h + 18)
+        self._set_quarantine_height(target_h, persist=True)
+        if hasattr(self, "_q_resize_handle") and self._q_resize_handle:
+            self.ensureWidgetVisible(self._q_resize_handle, 0, 24)
 
     def _set_scan_buttons_enabled(self, enabled: bool):
         for btn in [

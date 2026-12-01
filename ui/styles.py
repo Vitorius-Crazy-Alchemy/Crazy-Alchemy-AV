@@ -274,12 +274,6 @@ QTableWidget::item:selected {
     background-color: rgba(0, 120, 212, 0.35);
     color: #FFFFFF;
 }
-}
-
-QTableWidget::item:selected {
-    background-color: #0078D4;
-    color: #FFFFFF;
-}
 
 QHeaderView::section {
     background-color: #1C1C1C;
