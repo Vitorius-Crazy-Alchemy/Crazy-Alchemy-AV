@@ -61,7 +61,7 @@ class LogsPage(QWidget if HAS_PYQT6 else object):
 
         # Table
         self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["Timestamp (UTC)", "Severity", "Event", "Message"])
+        self.table.setHorizontalHeaderLabels(["Timestamp", "Severity", "Event", "Message"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
@@ -132,7 +132,8 @@ class LogsPage(QWidget if HAS_PYQT6 else object):
         try:
             self.table.setRowCount(len(filtered))
             for row, e in enumerate(filtered):
-                self.table.setItem(row, 0, QTableWidgetItem(e.get('timestamp', '')[:19].replace('T', ' ')))
+                ts_disp = format_timestamp_local(e.get('timestamp', ''), assume_utc_for_naive=True)
+                self.table.setItem(row, 0, QTableWidgetItem(ts_disp))
                 self.table.setItem(row, 1, QTableWidgetItem(e.get('severity', '').upper()))
                 self.table.setItem(row, 2, QTableWidgetItem(e.get('event_type', '')))
                 self.table.setItem(row, 3, QTableWidgetItem(e.get('message', '')))

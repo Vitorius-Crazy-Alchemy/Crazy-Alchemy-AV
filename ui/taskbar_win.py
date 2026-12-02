@@ -1,7 +1,7 @@
 """
-Vitorius Firewall Win - Windows 11 Taskbar Integration
-Uses native Win32 COM ITaskbarList3 and AppUserModelID to display native
-taskbar progress during scans and dynamic status badges.
+Crazy Alchemy - Windows 11 Taskbar Integration
+Uses native Win32 COM ITaskbarList3, SHGetPropertyStoreForWindow, and AppUserModelID
+to display native taskbar progress, unify taskbar grouping, and enable pinning.
 """
 
 import sys
@@ -18,7 +18,7 @@ TBPF_NORMAL = 0x00000002        # Green progress bar
 TBPF_ERROR = 0x00000004         # Red progress bar
 TBPF_PAUSED = 0x00000008        # Yellow progress bar
 
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.3.6"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.3.8"
 
 
 def set_app_user_model_id():
@@ -30,6 +30,121 @@ def set_app_user_model_id():
         logger.info(f"Registered AppUserModelID: {APP_USER_MODEL_ID}")
     except (AttributeError, OSError) as e:
         logger.debug(f"Could not set AppUserModelID: {e}")
+
+
+def set_window_app_user_model_properties(
+    hwnd: Optional[int],
+    app_id: str = APP_USER_MODEL_ID,
+    relaunch_command: str = "",
+    display_name: str = "Crazy Alchemy",
+    icon_resource: str = "",
+) -> bool:
+    """
+    Sets System.AppUserModel.* properties directly on a window HWND via IPropertyStore
+    so Windows 11 taskbar 'Pin to taskbar' binds cleanly to CrazyAlchemy.exe and its icon.
+    """
+    if sys.platform != "win32" or not hwnd:
+        return False
+
+    try:
+        from ctypes import wintypes
+
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class PROPERTYKEY(ctypes.Structure):
+            _fields_ = [
+                ("fmtid", GUID),
+                ("pid", wintypes.DWORD),
+            ]
+
+        class PROPVARIANT(ctypes.Structure):
+            _fields_ = [
+                ("vt", wintypes.WORD),
+                ("wReserved1", wintypes.WORD),
+                ("wReserved2", wintypes.WORD),
+                ("wReserved3", wintypes.WORD),
+                ("pwszVal", ctypes.c_void_p),
+                ("pad", ctypes.c_void_p),
+            ]
+
+        class IPropertyStoreVtbl(ctypes.Structure):
+            _fields_ = [
+                ("QueryInterface", ctypes.c_void_p),
+                ("AddRef", ctypes.c_void_p),
+                ("Release", ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)),
+                ("GetCount", ctypes.c_void_p),
+                ("GetAt", ctypes.c_void_p),
+                ("GetValue", ctypes.c_void_p),
+                ("SetValue", ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, ctypes.POINTER(PROPERTYKEY), ctypes.POINTER(PROPVARIANT))),
+                ("Commit", ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p)),
+            ]
+
+        class IPropertyStore(ctypes.Structure):
+            _fields_ = [("lpVtbl", ctypes.POINTER(IPropertyStoreVtbl))]
+
+        ole32 = ctypes.windll.ole32
+        shell32 = ctypes.windll.shell32
+
+        ole32.CoTaskMemAlloc.argtypes = [ctypes.c_size_t]
+        ole32.CoTaskMemAlloc.restype = ctypes.c_void_p
+        ole32.PropVariantClear.argtypes = [ctypes.POINTER(PROPVARIANT)]
+        ole32.PropVariantClear.restype = ctypes.HRESULT
+
+        def make_guid(s: str) -> GUID:
+            g = GUID()
+            ole32.CLSIDFromString(ctypes.c_wchar_p(s), ctypes.byref(g))
+            return g
+
+        iid_ps = make_guid("{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}")
+        fmtid_aumid = make_guid("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}")
+
+        shell32.SHGetPropertyStoreForWindow.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(GUID),
+            ctypes.POINTER(ctypes.POINTER(IPropertyStore)),
+        ]
+        shell32.SHGetPropertyStoreForWindow.restype = ctypes.HRESULT
+
+        p_ps = ctypes.POINTER(IPropertyStore)()
+        hr = shell32.SHGetPropertyStoreForWindow(wintypes.HWND(int(hwnd)), ctypes.byref(iid_ps), ctypes.byref(p_ps))
+        if hr != 0 or not p_ps:
+            return False
+
+        try:
+            def _set_str_prop(pid: int, val: str):
+                if not val:
+                    return
+                pkey = PROPERTYKEY(fmtid_aumid, pid)
+                encoded = (val + "\0").encode("utf-16-le")
+                mem = ole32.CoTaskMemAlloc(len(encoded))
+                if not mem:
+                    return
+                ctypes.memmove(mem, encoded, len(encoded))
+                pv = PROPVARIANT()
+                pv.vt = 31  # VT_LPWSTR
+                pv.pwszVal = mem
+                try:
+                    p_ps.contents.lpVtbl.contents.SetValue(p_ps, ctypes.byref(pkey), ctypes.byref(pv))
+                finally:
+                    ole32.PropVariantClear(ctypes.byref(pv))
+
+            _set_str_prop(5, app_id)              # PKEY_AppUserModel_ID
+            _set_str_prop(2, relaunch_command)    # PKEY_AppUserModel_RelaunchCommand
+            _set_str_prop(4, display_name)        # PKEY_AppUserModel_RelaunchDisplayNameResource
+            _set_str_prop(3, icon_resource)       # PKEY_AppUserModel_RelaunchIconResource
+            p_ps.contents.lpVtbl.contents.Commit(p_ps)
+            return True
+        finally:
+            p_ps.contents.lpVtbl.contents.Release(p_ps)
+    except Exception as e:
+        logger.debug(f"Window AppUserModel property setup notice: {e}")
+        return False
 
 
 class WindowsTaskbarProgress:
@@ -52,7 +167,7 @@ class WindowsTaskbarProgress:
                     ("Data1", wintypes.DWORD),
                     ("Data2", wintypes.WORD),
                     ("Data3", wintypes.WORD),
-                    ("Data4", wintypes.BYTE * 8)
+                    ("Data4", ctypes.c_ubyte * 8)
                 ]
 
             def str_to_guid(guid_str: str) -> GUID:

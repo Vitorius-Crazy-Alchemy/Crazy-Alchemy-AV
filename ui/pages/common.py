@@ -18,6 +18,7 @@ logger = logging.getLogger('vitorius.win.pages')
 from ui.taskbar_win import TBPF_NORMAL, TBPF_ERROR, TBPF_PAUSED, TBPF_NOPROGRESS
 from backend.honeypot import DECOY_CATALOG, DECEPTION_PRESETS, is_port_in_use, DEFAULT_TRAP_PORTS
 from backend.browser_shield import BrowserDetector, ExtensionDeployer
+from backend.time_utils import format_timestamp_local, format_time_only_local, local_now_iso
 
 try:
     from PyQt6.QtWidgets import (

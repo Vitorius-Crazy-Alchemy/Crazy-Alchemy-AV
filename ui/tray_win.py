@@ -14,7 +14,7 @@ logger = logging.getLogger('vitorius.win.tray')
 try:
     from PyQt6.QtWidgets import QSystemTrayIcon, QMenu, QApplication
     from PyQt6.QtGui import QIcon, QAction
-    from PyQt6.QtCore import pyqtSignal, QObject
+    from PyQt6.QtCore import pyqtSignal, QObject, QSize
     HAS_PYQT6 = True
 except ImportError:
     HAS_PYQT6 = False
@@ -33,12 +33,27 @@ class WindowsTrayIndicator(QObject if HAS_PYQT6 else object):
         self.tray_icon = None
         self._init_tray()
 
+    def _load_tray_icon(self, ico_path: Path, png_prefix: str) -> QIcon:
+        icon = QIcon()
+        icons_dir = ico_path.parent
+        for sz in (16, 20, 24, 32, 40, 48, 64):
+            png_p = icons_dir / f"{png_prefix}_{sz}x{sz}.png"
+            if png_p.exists():
+                icon.addFile(str(png_p), QSize(sz, sz))
+        if icon.isNull() and ico_path.exists():
+            icon = QIcon(str(ico_path))
+        if icon.isNull():
+            jpg_p = icons_dir.parent.parent / "crazy_alchemy.jpg"
+            if jpg_p.exists():
+                icon = QIcon(str(jpg_p))
+        return icon
+
     def _init_tray(self):
         if not HAS_PYQT6:
             return
 
-        self.normal_icon = QIcon(str(self.icon_path))
-        self.panic_icon = QIcon(str(self.panic_icon_path))
+        self.normal_icon = self._load_tray_icon(self.icon_path, "icon")
+        self.panic_icon = self._load_tray_icon(self.panic_icon_path, "panic")
 
         self.tray_icon = QSystemTrayIcon(self.normal_icon, self.app_win)
         self.tray_icon.setToolTip("Crazy Alchemy — Protected")

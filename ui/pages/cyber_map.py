@@ -860,8 +860,9 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 if node.kind == "remote_host":
                     ip = str(md.get("ip", "") or node.label)
                     menu.addSeparator()
-                    menu.addAction(f"🔍 WHOIS Lookup ({ip})", lambda _c=False, t=ip: _emit("whois_ip", {"ip": t}))
-                    menu.addAction(f"🛰️ 3D Traceroute ({ip})", lambda _c=False, t=ip: _emit("trace_ip", {"ip": t}))
+                    menu.addAction(f"🎯 Scan Target IP ({ip})", lambda _c=False, t=ip: _emit("scan_ip", {"ip": t}))
+                    menu.addAction(f"🔍 Manual WHOIS ({ip})", lambda _c=False, t=ip: _emit("whois_ip", {"ip": t}))
+                    menu.addAction(f"🛰️ Manual 3D Traceroute ({ip})", lambda _c=False, t=ip: _emit("trace_ip", {"ip": t}))
                     blk = _is_ip_blocked(ip, fallback=bool(md.get("is_blocked", False)))
                     menu.addAction(
                         f"🟢 Unblock {ip}" if blk else f"🚫 Block {ip}",
@@ -916,8 +917,9 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 rip = str(edge.metadata.get("remote_ip", "") or "")
                 if rip and classify_ip_scope(rip) != "LOOPBACK":
                     ip_blk = _is_ip_blocked(rip, fallback=False)
-                    menu.addAction(f"🔍 WHOIS {rip}", lambda _c=False, t=rip: _emit("whois_ip", {"ip": t}))
-                    menu.addAction(f"🛰️ Traceroute {rip}", lambda _c=False, t=rip: _emit("trace_ip", {"ip": t}))
+                    menu.addAction(f"🎯 Scan Target IP ({rip})", lambda _c=False, t=rip: _emit("scan_ip", {"ip": t}))
+                    menu.addAction(f"🔍 Manual WHOIS {rip}", lambda _c=False, t=rip: _emit("whois_ip", {"ip": t}))
+                    menu.addAction(f"🛰️ Manual Traceroute {rip}", lambda _c=False, t=rip: _emit("trace_ip", {"ip": t}))
                     menu.addAction(
                         f"🟢 Unblock {rip}" if ip_blk else f"🚫 Block {rip}",
                         lambda _c=False, t=rip, do_blk=(not ip_blk): _emit("block_ip", {"ip": t, "block": do_blk}),
@@ -2203,6 +2205,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self._trace_target_ip: str = ""
         self._trace_running: bool = False
 
+        # Passive / manual-only defaults so navigating, clicking, or double-clicking
+        # never triggers automatic WHOIS, RDAP, PTR, or Traceroute scans.
+        self._manual_scan_only: bool = bool(self._get_map_setting("gibson_manual_ip_scan_only", True))
+        self._trace_resolve_ptr: bool = bool(self._get_map_setting("gibson_trace_resolve_ptr", False))
+        self._whois_include_ptr: bool = bool(self._get_map_setting("gibson_whois_include_ptr", False))
+
         self._wan_enrich_enabled: bool = False
         self._wan_enrich_lock = threading.Lock()
         self._wan_enrich_inflight: Set[str] = set()
@@ -2219,6 +2227,23 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             app_inst = QApplication.instance()
             if app_inst:
                 app_inst.aboutToQuit.connect(self._cleanup_on_quit)
+
+    def _get_map_setting(self, key: str, default: Any = None) -> Any:
+        profs = getattr(self.main_win, "profiles", None)
+        if profs is not None and hasattr(profs, "get_setting"):
+            try:
+                return profs.get_setting(key, default)
+            except Exception:
+                pass
+        return default
+
+    def _set_map_setting(self, key: str, value: Any) -> None:
+        profs = getattr(self.main_win, "profiles", None)
+        if profs is not None and hasattr(profs, "update_settings"):
+            try:
+                profs.update_settings({key: value})
+            except Exception:
+                pass
 
     def _init_ui(self):
         if not HAS_PYQT6:
@@ -2248,11 +2273,25 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.lbl_hud_stats.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row1.addWidget(self.lbl_hud_stats, stretch=1)
 
-        self.btn_enrich_wan = QPushButton("🌐 Enrich")
-        self.btn_enrich_wan.setCheckable(True)
-        self.btn_enrich_wan.setToolTip("Background-resolve Org, ASN, Country, and PTR hostnames for active external WAN hosts")
-        self.btn_enrich_wan.toggled.connect(self._on_toggle_wan_enrich)
-        row1.addWidget(self.btn_enrich_wan)
+        self.btn_scan_mode = QPushButton("⏭️ Auto-Scan: OFF")
+        self.btn_scan_mode.setCheckable(True)
+        self.btn_scan_mode.setChecked(self._manual_scan_only)
+        self.btn_scan_mode.setToolTip(
+            "Manual Scan Only (ON): Gibson 3D skips automatic WHOIS & Traceroute scans on click, double-click, and refresh."
+        )
+        self.btn_scan_mode.toggled.connect(self._on_toggle_manual_scan_only)
+        row1.addWidget(self.btn_scan_mode)
+
+        self.btn_scan_target = QPushButton("🎯 Scan Target IP")
+        self.btn_scan_target.setToolTip(
+            "Manually run WHOIS / Traceroute for the selected or entered Target IP (no automatic scans are sent)"
+        )
+        self._scan_target_menu = QMenu(self.btn_scan_target)
+        self._scan_target_menu.aboutToShow.connect(self._populate_scan_target_menu)
+        self.btn_scan_target.setMenu(self._scan_target_menu)
+        row1.addWidget(self.btn_scan_target)
+
+        self._sync_manual_scan_controls()
 
         self.btn_snapshot = QPushButton("📸 Export")
         self.btn_snapshot.setToolTip("Export a 3D Viewport PNG image or Digital Twin JSON telemetry snapshot")
@@ -2445,26 +2484,33 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         lay.addWidget(lbl_hdr)
 
         self.intel_ip_input = QLineEdit()
-        self.intel_ip_input.setPlaceholderText("Enter IPv4 / IPv6 (e.g. 8.8.8.8, 1.1.1.1)...")
+        self.intel_ip_input.setPlaceholderText("Enter target IPv4 / IPv6 (e.g. 8.8.8.8, 1.1.1.1) — manual scan only...")
         self.intel_ip_input.setClearButtonEnabled(True)
         self.intel_ip_input.textChanged.connect(self._sync_intel_block_button)
-        self.intel_ip_input.returnPressed.connect(self._on_click_whois)
+        self.intel_ip_input.returnPressed.connect(self._on_click_focus_intel_ip)
         lay.addWidget(self.intel_ip_input)
 
         btn_row1 = QHBoxLayout()
         btn_row1.setSpacing(5)
+        self.btn_scan_ip = QPushButton("🎯 Scan Target")
+        self.btn_scan_ip.setProperty("class", "suggested-action")
+        self.btn_scan_ip.setToolTip("Manually scan this target IP (WHOIS + Traceroute on demand)")
+        self.btn_scan_ip.clicked.connect(self._on_click_scan_target)
+        btn_row1.addWidget(self.btn_scan_ip)
+
         self.btn_whois = QPushButton("🔍 WHOIS")
-        self.btn_whois.setProperty("class", "suggested-action")
-        self.btn_whois.setToolTip("Query RIR WHOIS, RDAP, and Reverse DNS for target IP")
+        self.btn_whois.setToolTip("Manually query RIR WHOIS & RDAP for target IP")
         self.btn_whois.clicked.connect(self._on_click_whois)
         btn_row1.addWidget(self.btn_whois)
 
         self.btn_trace = QPushButton("🛰️ Traceroute")
-        self.btn_trace.setToolTip("Run live traceroute and project hops onto the Gibson 3D map")
+        self.btn_trace.setToolTip("Manually run traceroute and project hops onto the Gibson 3D map")
         self.btn_trace.clicked.connect(self._on_click_traceroute)
         btn_row1.addWidget(self.btn_trace)
 
-        self.btn_trace_stop = QPushButton("⏹ Stop")
+        self.btn_trace_stop = QPushButton("⏹")
+        self.btn_trace_stop.setFixedWidth(34)
+        self.btn_trace_stop.setToolTip("Stop active traceroute")
         self.btn_trace_stop.setEnabled(False)
         self.btn_trace_stop.clicked.connect(lambda: self.stop_traceroute(quiet=False))
         btn_row1.addWidget(self.btn_trace_stop)
@@ -2495,7 +2541,27 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         btn_row2.addWidget(self.btn_whois_raw)
         lay.addLayout(btn_row2)
 
-        self.lbl_whois_status = QLabel("Select a Remote Host, conduit, or enter an IP.")
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(8)
+        self.chk_manual_scan_only = QCheckBox("Skip auto-scan (Manual only)")
+        self.chk_manual_scan_only.setChecked(self._manual_scan_only)
+        self.chk_manual_scan_only.setToolTip(
+            "When enabled (recommended), clicking or double-clicking a host skips automatic WHOIS/Traceroute scans."
+        )
+        self.chk_manual_scan_only.toggled.connect(self._on_toggle_manual_scan_only)
+        opt_row.addWidget(self.chk_manual_scan_only)
+
+        self.chk_resolve_ptr = QCheckBox("Resolve PTR DNS")
+        self.chk_resolve_ptr.setChecked(self._trace_resolve_ptr)
+        self.chk_resolve_ptr.setToolTip(
+            "Optional reverse-DNS PTR lookups during manual WHOIS and Traceroute hops (unchecked by default to minimize DNS traffic)."
+        )
+        self.chk_resolve_ptr.toggled.connect(self._on_toggle_resolve_ptr)
+        opt_row.addWidget(self.chk_resolve_ptr)
+        opt_row.addStretch(1)
+        lay.addLayout(opt_row)
+
+        self.lbl_whois_status = QLabel("Manual mode active: auto-scans skipped. Select a host or enter an IP, then click Scan / WHOIS.")
         self.lbl_whois_status.setProperty("class", "subtitle-text")
         self.lbl_whois_status.setStyleSheet("font-size: 11px;")
         self.lbl_whois_status.setWordWrap(True)
@@ -2533,7 +2599,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.trace_table.cellDoubleClicked.connect(self._on_trace_hop_double_clicked)
         lay.addWidget(self.trace_table, stretch=1)
 
-        lbl_hint = QLabel("Tip: Double-click any non-timeout hop to run WHOIS on that router.")
+        lbl_hint = QLabel("Tip: Double-click a hop to select it as Target IP (auto-scan skipped); click WHOIS or Scan Target manually.")
         lbl_hint.setProperty("class", "subtitle-text")
         lbl_hint.setStyleSheet("font-size: 10px;")
         lay.addWidget(lbl_hint)
@@ -2669,6 +2735,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         elif action == "clear_search":
             if HAS_PYQT6 and hasattr(self, "search_input"):
                 self.search_input.clear()
+        elif action == "scan_ip" and data.get("ip"):
+            self.scan_target_ip(str(data["ip"]), include_whois=True, include_traceroute=True, switch_tab=True)
         elif action == "whois_ip" and data.get("ip"):
             self.whois_for_ip(str(data["ip"]), switch_tab=True)
         elif action == "trace_ip" and data.get("ip"):
@@ -2696,55 +2764,152 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         elif action == "export_json":
             self._export_snapshot_json()
 
-    # ── Background WAN Enrichment & Snapshot Export ─────────────────────
+    # ── Manual Scan Mode, Target Helpers & Snapshot Export ──────────────
+
+    def _sync_manual_scan_controls(self):
+        if not HAS_PYQT6:
+            return
+        manual = bool(self._manual_scan_only)
+        if hasattr(self, "btn_scan_mode"):
+            self.btn_scan_mode.blockSignals(True)
+            self.btn_scan_mode.setChecked(manual)
+            self.btn_scan_mode.setText("⏭️ Auto-Scan: OFF" if manual else "⚡ Auto-WHOIS: DblClick")
+            repolish_widget(self.btn_scan_mode, "suggested-action" if manual else "destructive-action")
+            self.btn_scan_mode.blockSignals(False)
+        if hasattr(self, "chk_manual_scan_only"):
+            self.chk_manual_scan_only.blockSignals(True)
+            self.chk_manual_scan_only.setChecked(manual)
+            self.chk_manual_scan_only.blockSignals(False)
+        if hasattr(self, "chk_resolve_ptr"):
+            self.chk_resolve_ptr.blockSignals(True)
+            self.chk_resolve_ptr.setChecked(bool(self._trace_resolve_ptr))
+            self.chk_resolve_ptr.blockSignals(False)
+
+    def _on_toggle_manual_scan_only(self, checked: bool):
+        self._manual_scan_only = bool(checked)
+        if self._manual_scan_only:
+            self._wan_enrich_enabled = False
+        self._set_map_setting("gibson_manual_ip_scan_only", self._manual_scan_only)
+        self._sync_manual_scan_controls()
+        if HAS_PYQT6 and hasattr(self, "lbl_whois_status"):
+            if self._manual_scan_only:
+                self.lbl_whois_status.setText(
+                    "Manual mode active: automatic scans are skipped. Click Scan Target, WHOIS, or Traceroute manually."
+                )
+            else:
+                self.lbl_whois_status.setText(
+                    "Double-click WHOIS enabled (background bulk WAN sweeps remain disabled)."
+                )
+        if self._snapshot is not None and self.canvas.selected_node_id:
+            self._on_node_selected(self.canvas.selected_node_id, sync_target=False)
+
+    def _on_toggle_resolve_ptr(self, checked: bool):
+        enabled = bool(checked)
+        self._trace_resolve_ptr = enabled
+        self._whois_include_ptr = enabled
+        self._set_map_setting("gibson_trace_resolve_ptr", enabled)
+        self._set_map_setting("gibson_whois_include_ptr", enabled)
+
+    def _current_target_ip_candidate(self) -> str:
+        """Returns the selected remote host / conduit IP or entered target IP without triggering any network probe."""
+        if self._snapshot:
+            if self.canvas.selected_node_id:
+                node = next((n for n in self._snapshot.nodes if n.node_id == self.canvas.selected_node_id), None)
+                if node and node.kind == "remote_host":
+                    cand = str(node.metadata.get("ip", "") or node.label).strip()
+                    if cand:
+                        return cand
+            if self.canvas.selected_edge_id:
+                edge = next((e for e in self._snapshot.edges if e.edge_id == self.canvas.selected_edge_id), None)
+                if edge is not None:
+                    cand = str(edge.metadata.get("remote_ip", "") or "").strip()
+                    if cand:
+                        return cand
+        if HAS_PYQT6 and hasattr(self, "intel_ip_input"):
+            return self.intel_ip_input.text().strip()
+        return ""
+
+    def _load_target_ip_passively(self, raw_ip: str, reason: str = "selected", force_input: bool = False) -> Optional[str]:
+        """Loads a target IP into the Gibson UI without sending WHOIS, RDAP, PTR, or Traceroute probes."""
+        try:
+            ip_str = normalize_target_ip(raw_ip)
+        except ValueError:
+            return None
+        if not HAS_PYQT6:
+            return ip_str
+        if hasattr(self, "intel_ip_input"):
+            if (force_input or not self.intel_ip_input.hasFocus()) and self.intel_ip_input.text().strip() != ip_str:
+                self.intel_ip_input.blockSignals(True)
+                self.intel_ip_input.setText(ip_str)
+                self.intel_ip_input.blockSignals(False)
+        self._sync_intel_block_button()
+        if hasattr(self, "lbl_whois_status"):
+            cur_last = self._last_whois_result.ip if self._last_whois_result else ""
+            if self.btn_whois.isEnabled() and cur_last != ip_str:
+                self.lbl_whois_status.setText(
+                    f"🎯 Target {ip_str} ({reason}) — auto-scan skipped. Click Scan Target / WHOIS / Traceroute manually."
+                )
+        return ip_str
+
+    def _populate_scan_target_menu(self):
+        if not HAS_PYQT6 or not hasattr(self, "_scan_target_menu"):
+            return
+        menu = self._scan_target_menu
+        menu.clear()
+        cand = self._current_target_ip_candidate()
+        suffix = f" ({cand})" if cand else " (Select or Enter IP)"
+        menu.addAction(
+            f"🎯 Scan Target IP — WHOIS + Traceroute{suffix}",
+            lambda _=False: self._trigger_toolbar_target_scan(True, True),
+        )
+        menu.addAction(
+            f"🔍 Manual WHOIS Only{suffix}",
+            lambda _=False: self._trigger_toolbar_target_scan(True, False),
+        )
+        menu.addAction(
+            f"🛰️ Manual Traceroute Only{suffix}",
+            lambda _=False: self._trigger_toolbar_target_scan(False, True),
+        )
+        menu.addSeparator()
+        act_manual = menu.addAction("⏭️ Skip Automatic Target Scans (Manual Only)")
+        act_manual.setCheckable(True)
+        act_manual.setChecked(self._manual_scan_only)
+        act_manual.triggered.connect(self._on_toggle_manual_scan_only)
+        menu.addAction("🌐 Open WHOIS & Trace Panel...", self._open_manual_scan_tab)
+
+    def _open_manual_scan_tab(self):
+        cand = self._current_target_ip_candidate()
+        if cand:
+            self._load_target_ip_passively(cand, reason="selected", force_input=True)
+        if HAS_PYQT6 and hasattr(self, "drawer_tabs"):
+            self.drawer_tabs.setCurrentIndex(2)
+            if hasattr(self, "intel_ip_input"):
+                self.intel_ip_input.setFocus()
+
+    def _trigger_toolbar_target_scan(self, include_whois: bool = True, include_traceroute: bool = True):
+        cand = self._current_target_ip_candidate()
+        if not cand:
+            self._open_manual_scan_tab()
+            if HAS_PYQT6 and hasattr(self, "lbl_whois_status"):
+                self.lbl_whois_status.setText("Select a Remote Host or enter an IP, then choose a manual scan.")
+            return
+        self.scan_target_ip(
+            cand,
+            include_whois=include_whois,
+            include_traceroute=include_traceroute,
+            switch_tab=True,
+        )
 
     def _on_toggle_wan_enrich(self, checked: bool):
-        self._wan_enrich_enabled = bool(checked)
-        if HAS_PYQT6 and hasattr(self, "btn_enrich_wan"):
-            repolish_widget(self.btn_enrich_wan, "suggested-action" if checked else "")
-            self.btn_enrich_wan.setText("🟢 Enriched" if checked else "🌐 Enrich")
-        if checked and self._snapshot:
-            self._schedule_wan_enrichment(self._snapshot)
+        # Legacy compatibility hook: periodic multi-IP WAN sweeps remain skipped in manual-only mode.
+        if self._manual_scan_only:
+            self._wan_enrich_enabled = False
+            return
+        self._wan_enrich_enabled = False
 
     def _schedule_wan_enrichment(self, snap: CyberCitySnapshot):
-        candidates: List[str] = []
-        with self._wan_enrich_lock:
-            for n in sorted(snap.nodes, key=lambda x: (-x.risk_score, -x.metadata.get("hit_count", 0))):
-                if n.kind != "remote_host" or n.metadata.get("is_lan"):
-                    continue
-                ip = str(n.metadata.get("ip", "") or "")
-                if not ip or ip in self._wan_enrich_inflight or ip in self._wan_enrich_done:
-                    continue
-                if get_cached_whois(ip) is not None:
-                    self._wan_enrich_done.add(ip)
-                    continue
-                self._wan_enrich_inflight.add(ip)
-                candidates.append(ip)
-                if len(candidates) >= 8:
-                    break
-        if not candidates:
-            return
-
-        def _worker(ips: List[str]):
-            any_resolved = False
-            for ip in ips:
-                try:
-                    res = whois_lookup_ip(ip, timeout=4.0, use_cache=True)
-                    if res.success:
-                        any_resolved = True
-                except Exception:
-                    pass
-                finally:
-                    with self._wan_enrich_lock:
-                        self._wan_enrich_inflight.discard(ip)
-                        self._wan_enrich_done.add(ip)
-            if any_resolved:
-                try:
-                    self.wan_enriched.emit()
-                except RuntimeError:
-                    pass
-
-        threading.Thread(target=_worker, args=(candidates,), daemon=True, name="gibson_wan_enrich").start()
+        # Disabled by design: automatic multi-IP WAN sweeps cause excessive WHOIS/RDAP/DNS traffic.
+        return
 
     def _on_wan_enriched(self):
         if self._snapshot is not None:
@@ -2869,14 +3034,11 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         self._populate_directory(snap)
         if self.canvas.selected_edge_id:
-            self._on_edge_selected(self.canvas.selected_edge_id)
+            self._on_edge_selected(self.canvas.selected_edge_id, sync_target=False)
         elif self.canvas.selected_node_id:
-            self._on_node_selected(self.canvas.selected_node_id)
+            self._on_node_selected(self.canvas.selected_node_id, sync_target=False)
 
         self._sync_intel_block_button()
-
-        if self._wan_enrich_enabled:
-            self._schedule_wan_enrichment(snap)
 
         if self._pending_focus_query:
             q = self._pending_focus_query
@@ -2919,7 +3081,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 self.list_events.addItem("✓ No critical incidents logged.")
             else:
                 for ev in snap.recent_events[:18]:
-                    t_str = str(ev.get("timestamp", ""))[11:19]
+                    t_str = format_time_only_local(ev.get("timestamp", ""), assume_utc_for_naive=True)
                     sev = str(ev.get("severity", "")).upper()
                     icon = "🔴" if sev == "CRITICAL" else ("🟡" if sev == "WARNING" else "🔵")
                     ev_item = QListWidgetItem(f"{icon} [{t_str}] {ev.get('message', '')}")
@@ -2994,7 +3156,11 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         if node and node.kind == "remote_host":
             ip = str(node.metadata.get("ip", "") or node.label)
             if ip:
-                self.whois_for_ip(ip, switch_tab=True)
+                self._load_target_ip_passively(ip, reason="double-click", force_input=True)
+                if not self._manual_scan_only:
+                    self.whois_for_ip(ip, switch_tab=True)
+                elif hasattr(self, "drawer_tabs"):
+                    self.drawer_tabs.setCurrentIndex(0)
         elif hasattr(self, "drawer_tabs"):
             self.drawer_tabs.setCurrentIndex(0)
 
@@ -3007,7 +3173,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             if w:
                 w.deleteLater()
 
-    def _on_node_selected(self, node_id: str):
+    def _on_node_selected(self, node_id: str, sync_target: bool = True):
         if not self._snapshot:
             return
         node = next((n for n in self._snapshot.nodes if n.node_id == node_id), None)
@@ -3096,10 +3262,14 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 gg = md["ghostgate"]
                 lines.append(f"GhostGate RIP: {gg.get('rip_address')} ({gg.get('memory_protection')})")
         elif node.kind == "remote_host":
+            rip = str(md.get("ip", "") or node.label)
+            if sync_target:
+                self._load_target_ip_passively(rip, reason="selected")
             lines.extend([
                 f"Remote IP: {md.get('ip')} ({'LAN' if md.get('is_lan') else 'WAN'} /16={md.get('subnet')})",
                 f"Firewall : {'IP BLOCKED' if md.get('is_blocked') else 'PERMITTED'}",
                 f"Flows    : OUT={md.get('outbound_count', 0)} | IN={md.get('inbound_count', 0)}",
+                f"Intel    : {'SKIPPED AUTOMATICALLY (Manual Scan Only)' if self._manual_scan_only else 'Auto-WHOIS on Double-Click'}",
             ])
             if md.get("ptr_hostname"):
                 lines.append(f"PTR Host : {md.get('ptr_hostname')}")
@@ -3225,7 +3395,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 vbar.setValue(min(spos, vbar.maximum()))
         self._build_node_actions(node, out_edges + in_edges)
 
-    def _on_edge_selected(self, edge_id: str):
+    def _on_edge_selected(self, edge_id: str, sync_target: bool = True):
         if not self._snapshot:
             return
         edge = next((e for e in self._snapshot.edges if e.edge_id == edge_id), None)
@@ -3234,13 +3404,15 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.canvas.selected_edge_id = None
             target = self.canvas.selected_node_id or "core:citadel"
             self.canvas.selected_node_id = target
-            self._on_node_selected(target)
+            self._on_node_selected(target, sync_target=sync_target)
             return
         self.canvas.selected_edge_id = edge_id
         self.canvas.selected_node_id = None
         self.lbl_sel_title.setText(f"CONDUIT: {edge.direction}")
         self.lbl_sel_badges.setText(f"{edge.protocol} • {edge.category.upper()} • {edge.state}")
         rip = str(edge.metadata.get("remote_ip", "") or "")
+        if sync_target and rip and classify_ip_scope(rip) != "LOOPBACK":
+            self._load_target_ip_passively(rip, reason="edge")
         ip_is_blocked = self._is_ip_currently_blocked(rip) if rip else False
         lines = [
             f"Source   : {edge.source_id}",
@@ -3270,8 +3442,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 btns.append((f"🟢 Unblock {rip}", "suggested-action", lambda _=False, ip=rip: self._action_block_ip(ip, False)))
             else:
                 btns.append((f"🚫 Block IP {rip}", "destructive-action", lambda _=False, ip=rip: self._action_block_ip(ip, True)))
-            btns.append(("🔍 WHOIS Lookup", "suggested-action", lambda _=False, ip=rip: self.whois_for_ip(ip, switch_tab=True)))
-            btns.append(("🛰️ Traceroute", "", lambda _=False, ip=rip: self.traceroute_for_ip(ip, switch_tab=True)))
+            btns.append(("🎯 Scan Target IP", "suggested-action", lambda _=False, ip=rip: self.scan_target_ip(ip, include_whois=True, include_traceroute=True, switch_tab=True)))
+            btns.append(("🔍 Manual WHOIS", "", lambda _=False, ip=rip: self.whois_for_ip(ip, switch_tab=True)))
+            btns.append(("🛰️ Manual Traceroute", "", lambda _=False, ip=rip: self.traceroute_for_ip(ip, switch_tab=True)))
         btns.append(("🎯 Focus Source", "", lambda _=False, nid=edge.source_id: self.canvas.focus_node(nid, dive=True)))
         btns.append(("🎯 Focus Target", "", lambda _=False, nid=edge.target_id: self.canvas.focus_node(nid, dive=True)))
 
@@ -3320,8 +3493,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         elif node.kind == "remote_host":
             ip = str(md.get("ip", "") or node.label)
-            buttons.append(("🔍 WHOIS Lookup", "suggested-action", lambda _=False, target=ip: self.whois_for_ip(target, switch_tab=True)))
-            buttons.append(("🛰️ Traceroute", "suggested-action", lambda _=False, target=ip: self.traceroute_for_ip(target, switch_tab=True)))
+            buttons.append(("🎯 Scan Target IP", "suggested-action", lambda _=False, target=ip: self.scan_target_ip(target, include_whois=True, include_traceroute=True, switch_tab=True)))
+            buttons.append(("🔍 Manual WHOIS", "", lambda _=False, target=ip: self.whois_for_ip(target, switch_tab=True)))
+            buttons.append(("🛰️ Manual Traceroute", "", lambda _=False, target=ip: self.traceroute_for_ip(target, switch_tab=True)))
             if self._is_ip_currently_blocked(ip, fallback=bool(md.get("is_blocked", False))):
                 buttons.append((f"🟢 Unblock {ip}", "suggested-action", lambda _=False, target=ip: self._action_block_ip(target, False)))
             else:
@@ -3426,6 +3600,14 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.btn_intel_block.setText(f"🚫 Block {ip_str}")
             repolish_widget(self.btn_intel_block, "destructive-action")
 
+    def _on_click_scan_target(self):
+        self.scan_target_ip(
+            self.intel_ip_input.text(),
+            include_whois=True,
+            include_traceroute=True,
+            switch_tab=False,
+        )
+
     def _on_click_whois(self):
         self.whois_for_ip(self.intel_ip_input.text(), switch_tab=False)
 
@@ -3439,6 +3621,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.lbl_whois_status.setText(f"⚠️ {exc}")
             return
         self.canvas.focus_ip_target(ip_str, dive=True)
+        if hasattr(self, "lbl_whois_status"):
+            self.lbl_whois_status.setText(f"🎯 Focused {ip_str} on 3D map (auto-scan skipped).")
 
     def _on_click_block_intel_ip(self):
         try:
@@ -3453,10 +3637,44 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         if 0 <= row < len(self._trace_hops):
             hop = self._trace_hops[row]
             if hop.ip:
-                self.whois_for_ip(hop.ip, switch_tab=False)
+                self._load_target_ip_passively(hop.ip, reason="hop selected", force_input=True)
+                self.canvas.focus_ip_target(hop.ip, dive=True)
+                if not self._manual_scan_only:
+                    self.whois_for_ip(hop.ip, switch_tab=False)
 
-    def whois_for_ip(self, raw_ip: str, switch_tab: bool = True):
-        """Starts a non-blocking WHOIS + RDAP + PTR lookup for an IPv4/IPv6 address."""
+    def scan_target_ip(
+        self,
+        raw_ip: str,
+        include_whois: bool = True,
+        include_traceroute: bool = True,
+        switch_tab: bool = True,
+    ) -> bool:
+        """Manually executes requested target IP diagnostics (WHOIS / Traceroute)."""
+        if not HAS_PYQT6:
+            return False
+        try:
+            ip_str = normalize_target_ip(raw_ip)
+        except ValueError as exc:
+            if switch_tab and hasattr(self, "drawer_tabs"):
+                self.drawer_tabs.setCurrentIndex(2)
+            self.lbl_whois_status.setText(f"⚠️ {exc}")
+            return False
+
+        self._load_target_ip_passively(ip_str, reason="manual scan", force_input=True)
+        if switch_tab and hasattr(self, "drawer_tabs"):
+            self.drawer_tabs.setCurrentIndex(2)
+
+        ran = False
+        if include_whois:
+            self.whois_for_ip(ip_str, switch_tab=switch_tab)
+            ran = True
+        if include_traceroute:
+            self.traceroute_for_ip(ip_str, switch_tab=switch_tab)
+            ran = True
+        return ran
+
+    def whois_for_ip(self, raw_ip: str, switch_tab: bool = True, include_ptr: Optional[bool] = None):
+        """Starts a manual non-blocking WHOIS + RDAP (and optional PTR) lookup for an IPv4/IPv6 address."""
         if not HAS_PYQT6:
             return
         try:
@@ -3473,13 +3691,15 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.intel_ip_input.setText(ip_str)
         self._sync_intel_block_button()
 
+        use_ptr = self._whois_include_ptr if include_ptr is None else bool(include_ptr)
+        ptr_tag = " + PTR" if use_ptr else " (PTR skipped)"
         self._whois_req_id += 1
         req_id = self._whois_req_id
-        self.lbl_whois_status.setText(f"⏳ Querying WHOIS / RDAP / PTR for {ip_str}...")
+        self.lbl_whois_status.setText(f"⏳ Manual WHOIS / RDAP{ptr_tag} for {ip_str}...")
         self.btn_whois.setEnabled(False)
 
         def _worker():
-            res = whois_lookup_ip(ip_str)
+            res = whois_lookup_ip(ip_str, include_ptr=use_ptr)
             try:
                 self.whois_finished.emit(req_id, res)
             except RuntimeError:
@@ -3502,6 +3722,21 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             f"✅ {res.ip} • {res.registry or res.scope} ({res.source}){cache_tag}"
         )
         self._render_whois_text()
+        if self._snapshot is not None:
+            ext_node = next((n for n in self._snapshot.nodes if n.node_id == f"ext:{res.ip}"), None)
+            if ext_node is not None:
+                md = ext_node.metadata
+                if res.ptr_hostname:
+                    md["ptr_hostname"] = res.ptr_hostname
+                if res.org_name:
+                    md["org_name"] = res.org_name
+                if res.asn:
+                    md["asn"] = res.asn
+                if res.country:
+                    md["country"] = res.country
+                self.canvas.update()
+                if self.canvas.selected_node_id == ext_node.node_id:
+                    self._on_node_selected(ext_node.node_id, sync_target=False)
 
     def _render_whois_text(self):
         res = self._last_whois_result
@@ -3526,8 +3761,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         ]
         self.txt_whois_summary.setPlainText("\n".join(lines))
 
-    def traceroute_for_ip(self, raw_ip: str, switch_tab: bool = True):
-        """Starts a live-streaming traceroute and projects the path onto the 3D Gibson map."""
+    def traceroute_for_ip(self, raw_ip: str, switch_tab: bool = True, resolve_ptr: Optional[bool] = None):
+        """Starts a manual live-streaming traceroute and projects the path onto the 3D Gibson map."""
         if not HAS_PYQT6:
             return
         try:
@@ -3546,6 +3781,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.intel_ip_input.setText(ip_str)
         self._sync_intel_block_button()
 
+        use_ptr = self._trace_resolve_ptr if resolve_ptr is None else bool(resolve_ptr)
+        ptr_note = "with PTR DNS" if use_ptr else "numeric -d, PTR skipped"
+
         self._trace_req_id += 1
         req_id = self._trace_req_id
         cancel_ev = threading.Event()
@@ -3557,7 +3795,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.trace_table.setRowCount(0)
         self.btn_trace.setEnabled(False)
         self.btn_trace_stop.setEnabled(True)
-        self.lbl_trace_status.setText(f"🛰️ Tracing route to {ip_str} (max 30 hops)...")
+        self.lbl_trace_status.setText(f"🛰️ Tracing route to {ip_str} (max 30 hops, {ptr_note})...")
         self.canvas.set_traceroute_overlay(ip_str, [], running=True, completed=False, reached=False)
         self.canvas.focus_ip_target(ip_str, dive=True)
 
@@ -3579,9 +3817,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 max_hops=30,
                 timeout_ms=1500,
                 on_hop=_on_hop,
-                on_ptr=_on_ptr,
+                on_ptr=_on_ptr if use_ptr else None,
                 cancel_event=cancel_ev,
-                resolve_ptr=True,
+                resolve_ptr=use_ptr,
             )
             try:
                 self.trace_finished.emit(req_id, res)

@@ -1580,7 +1580,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                 return
             e = events[row]
 
-        t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e.get("timestamp", 0)))
+        t_str = format_timestamp_local(e.get("timestamp", 0), default="")
         src_ip = e.get("source_ip", "")
 
         dialog = QDialog(self)
@@ -1929,7 +1929,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             def _pop_traps():
                 self.table_traps.setRowCount(len(events))
                 for row, e in enumerate(events):
-                    t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e.get("timestamp", 0)))
+                    t_str = format_timestamp_local(e.get("timestamp", 0), default="")
                     src = f"{e.get('source_ip', '')}:{e.get('source_port', '')}"
                     decoy = f"Port {e.get('trap_port', '')} ({e.get('trap_service', '')})"
                     attack = e.get("attack_type", "Reconnaissance Scan")
@@ -2023,7 +2023,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                     self.table_honeytokens.setItem(row, 0, QTableWidgetItem(c["token_name"]))
                     self.table_honeytokens.setItem(row, 1, QTableWidgetItem(c["lure_type"]))
                     self.table_honeytokens.setItem(row, 2, QTableWidgetItem(c["file_path"]))
-                    dep_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(c.get("deployed_at", 0)))
+                    dep_str = format_timestamp_local(c.get("deployed_at", 0), default="")
                     self.table_honeytokens.setItem(row, 3, QTableWidgetItem(dep_str))
                     self.table_honeytokens.setRowHeight(row, 36)
 
@@ -2144,7 +2144,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                 def _pop_hist():
                     self.table_cg_history.setRowCount(len(hist))
                     for row, e in enumerate(hist):
-                        t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e.get("timestamp", 0)))
+                        t_str = format_timestamp_local(e.get("timestamp", 0), default="")
                         pname = e.get("process_name", "")
                         chash = e.get("chain_hash", "")
                         self.table_cg_history.setItem(row, 0, QTableWidgetItem(t_str))
@@ -2278,7 +2278,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                     self.table_ap_anomalies.setRowCount(len(anoms))
                     for row, a in enumerate(anoms):
                         det_ts = a.get("detected_at", 0) or 0
-                        t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(det_ts)) if det_ts else ""
+                        t_str = format_timestamp_local(det_ts, default="") if det_ts else ""
                         app_name = a.get("app_name", "")
                         sev = str(a.get("severity", "warning"))
                         self.table_ap_anomalies.setItem(row, 0, QTableWidgetItem(t_str))
@@ -2498,7 +2498,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         max_allowed = stats.get("max_allowed", 999)
         compromised = stats.get("compromised_accounts", 0)
         total_breaches = stats.get("total_breaches_found", 0)
-        last_sync = stats.get("last_sync", "Never")
+        last_sync = format_timestamp_local(stats.get("last_sync", "Never"), assume_utc_for_naive=True, default="Never")
 
         if not syncing_now:
             status_text = (
@@ -2528,7 +2528,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                     em = item["email"]
                     is_comp = item["is_compromised"]
                     b_cnt = item["breach_count"]
-                    last_chk = item["last_checked"]
+                    last_chk = format_timestamp_local(item.get("last_checked"), assume_utc_for_naive=True, default="Never")
 
                     self.table_dw_emails.setItem(row, 0, QTableWidgetItem(em))
 
@@ -2590,7 +2590,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                     self.table_dw_breaches.setItem(row, 2, QTableWidgetItem(b.get("domain", "")))
                     self.table_dw_breaches.setItem(row, 3, QTableWidgetItem(b.get("breach_date", "")))
                     self.table_dw_breaches.setItem(row, 4, QTableWidgetItem(b.get("leaked_data", "")))
-                    self.table_dw_breaches.setItem(row, 5, QTableWidgetItem(b.get("detected_at", "")[:19]))
+                    self.table_dw_breaches.setItem(row, 5, QTableWidgetItem(format_timestamp_local(b.get("detected_at", ""), assume_utc_for_naive=True)))
 
             self._with_preserved_scroll(self.table_dw_breaches, _pop_breaches)
 
@@ -2714,7 +2714,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             def _pop_events():
                 self.table_ex_events.setRowCount(len(events))
                 for row, ev in enumerate(events):
-                    t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ev.get("timestamp", time.time())))
+                    t_str = format_timestamp_local(ev.get("timestamp", time.time()), default="")
                     self.table_ex_events.setItem(row, 0, QTableWidgetItem(t_str))
                     self.table_ex_events.setItem(row, 1, QTableWidgetItem(f"{ev.get('process_name', '')} (PID: {ev.get('pid', '')})"))
                     self.table_ex_events.setItem(row, 2, QTableWidgetItem(ev.get("exploit_type", "")))

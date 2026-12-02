@@ -373,7 +373,7 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
                     self.events_list.addItem("✓ No recent security incidents. System operating normally.")
                 else:
                     for e in events:
-                        time_str = e.get('timestamp', '')[11:19]
+                        time_str = format_time_only_local(e.get('timestamp', ''), assume_utc_for_naive=True)
                         sev = e.get('severity', '').upper()
                         icon = "🔴" if sev in ("CRITICAL", "HIGH") else ("🟡" if sev in ("WARNING", "WARN") else "🔵")
                         msg = f"{icon} [{time_str}] {sev:<8} │ {e.get('message', '')}"

@@ -4,38 +4,68 @@ title Crazy Alchemy - Setup.exe Builder
 color 0B
 
 echo ===============================================================================
-echo   Crazy Alchemy v3.3.6 LadyZi - 1-Click Setup.exe Compiler
+echo   Crazy Alchemy v3.3.8 LadyZi - 1-Click Setup.exe Compiler
 echo   Builds standalone native Windows installer (setup.exe)
 echo ===============================================================================
 echo.
 
 set "SCRIPT_DIR=%~dp0"
 
-REM 1. Check Python
+REM 1. Check real Python (skipping WindowsApps Store stub)
 set "PYTHON_EXE="
-where python >nul 2>nul
-if %errorlevel% equ 0 (
-    set "PYTHON_EXE=python"
-) else (
-    where py >nul 2>nul
-    if %errorlevel% equ 0 (
-        set "PYTHON_EXE=py -3"
+for /f "usebackq delims=" %%P in (`py -3 -c "import sys; print(sys.executable)" 2^>nul`) do (
+    echo "%%~P" | findstr /i /v "\\WindowsApps\\" >nul && if exist "%%~P" (
+        "%%~P" --version >nul 2>nul && if not defined PYTHON_EXE set "PYTHON_EXE=%%~P"
+    )
+)
+if not defined PYTHON_EXE (
+    for /f "usebackq delims=" %%P in (`where python 2^>nul`) do (
+        echo "%%~P" | findstr /i /v "\\WindowsApps\\" >nul && if exist "%%~P" (
+            "%%~P" --version >nul 2>nul && if not defined PYTHON_EXE set "PYTHON_EXE=%%~P"
+        )
+    )
+)
+if not defined PYTHON_EXE (
+    for %%R in ("%LOCALAPPDATA%\Programs\Python" "%ProgramFiles%" "%ProgramFiles(x86)%" "C:\") do (
+        if not defined PYTHON_EXE if exist "%%~R" (
+            for /d %%D in ("%%~R\Python3*") do (
+                if not defined PYTHON_EXE if exist "%%D\python.exe" (
+                    "%%D\python.exe" --version >nul 2>nul && set "PYTHON_EXE=%%D\python.exe"
+                )
+            )
+        )
+    )
+)
+if not defined PYTHON_EXE (
+    for /d %%D in ("C:\Users\*\AppData\Local\Programs\Python\Python3*") do (
+        if not defined PYTHON_EXE if exist "%%D\python.exe" (
+            "%%D\python.exe" --version >nul 2>nul && set "PYTHON_EXE=%%D\python.exe"
+        )
     )
 )
 
-if "%PYTHON_EXE%"=="" (
-    echo [ERROR] Python not found in system PATH.
+if not defined PYTHON_EXE (
+    color 0C
+    echo [ERROR] Real Python 3 interpreter not found.
     pause
     exit /b 1
 )
 
-echo [*] Phase 1/3: Installing prerequisites & PyInstaller...
-call "%SCRIPT_DIR%prerequisites\install_prerequisites.bat"
+echo [*] Phase 1/3: Ensuring prerequisites & PyInstaller (!PYTHON_EXE!)...
+if exist "%SCRIPT_DIR%prerequisites\install_prerequisites.bat" (
+    call "%SCRIPT_DIR%prerequisites\install_prerequisites.bat"
+) else (
+    if exist "%SCRIPT_DIR%prerequisites\wheels\*.whl" (
+        "!PYTHON_EXE!" -m pip install --no-index --find-links "%SCRIPT_DIR%prerequisites\wheels" -r "%SCRIPT_DIR%requirements.txt" -r "%SCRIPT_DIR%requirements-build.txt"
+    ) else (
+        "!PYTHON_EXE!" -m pip install -r "%SCRIPT_DIR%requirements.txt" -r "%SCRIPT_DIR%requirements-build.txt"
+    )
+)
 
 echo.
 echo [*] Phase 2/3: Compiling standalone setup.exe with PyInstaller...
 cd /d "%SCRIPT_DIR%build"
-%PYTHON_EXE% -m PyInstaller --clean -y build_setup_exe.spec
+"!PYTHON_EXE!" -m PyInstaller --clean -y build_setup_exe.spec
 
 if %errorlevel% neq 0 (
     color 0C

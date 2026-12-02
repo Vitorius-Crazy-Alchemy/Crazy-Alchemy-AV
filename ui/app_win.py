@@ -31,7 +31,12 @@ from ui.styles import (
     get_theme_stylesheet, get_system_theme
 )
 from ui.tray_win import WindowsTrayIndicator
-from ui.taskbar_win import WindowsTaskbarProgress, set_app_user_model_id
+from ui.taskbar_win import (
+    WindowsTaskbarProgress,
+    set_app_user_model_id,
+    set_window_app_user_model_properties,
+    APP_USER_MODEL_ID,
+)
 
 
 class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
@@ -39,6 +44,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
 
     if HAS_PYQT6:
         gui_ipc_requested = pyqtSignal(str, str)
+        signature_sync_completed = pyqtSignal(bool, str, int)
 
     def __init__(self, fw_core, av_engine, av_updater, monitor, scanner, profiles, fw_logger, project_dir: Path,
                  honeypot_mgr=None, chainguard_engine=None, appprint_engine=None, realtime_shield=None,
@@ -90,13 +96,28 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         if HAS_PYQT6:
             self.setMinimumSize(960, 640)
 
-        # Set taskbar ID and icons
+        # Set taskbar ID and icons (derived from crazy_alchemy.jpg)
         set_app_user_model_id()
-        self.icon_path = project_dir / "data" / "icons" / "vitorius-firewall.ico"
-        self.panic_icon_path = project_dir / "data" / "icons" / "vitorius-panic.ico"
+        from backend.paths import get_resource_dir
+        res_dir = get_resource_dir()
 
-        if HAS_PYQT6 and self.icon_path.exists():
-            self.setWindowIcon(QIcon(str(self.icon_path)))
+        def _resolve_icon_asset(filename: str) -> Path:
+            for base_dir in (project_dir, res_dir, Path(__file__).resolve().parent.parent):
+                cand = base_dir / "data" / "icons" / filename
+                if cand.exists():
+                    return cand
+            return project_dir / "data" / "icons" / filename
+
+        self.icon_path = _resolve_icon_asset("crazyalchemy.ico")
+        self.panic_icon_path = _resolve_icon_asset("crazyalchemy-panic.ico")
+
+        if HAS_PYQT6:
+            app_icon = self._build_app_qicon(panic=False)
+            if not app_icon.isNull():
+                self.setWindowIcon(app_icon)
+                q_app = QApplication.instance()
+                if q_app:
+                    q_app.setWindowIcon(app_icon)
 
         self.pages = {}
         self.taskbar = WindowsTaskbarProgress()
@@ -110,6 +131,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self.monitor.start()
         if HAS_PYQT6:
             self.gui_ipc_requested.connect(self._handle_gui_ipc_command)
+            self.signature_sync_completed.connect(self._on_signature_sync_completed)
             self.refresh_timer = QTimer(self)
             self.refresh_timer.timeout.connect(self._on_timer_tick)
             if self.profiles.get_setting("auto_refresh", True):
@@ -527,14 +549,41 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         if hasattr(current_page, 'refresh'):
             current_page.refresh()
 
+    def _build_app_qicon(self, panic: bool = False):
+        """Constructs a crisp multi-resolution QIcon from the generated icon set or crazy_alchemy.jpg."""
+        icon = QIcon()
+        prefix = "panic" if panic else "icon"
+        ico_file = self.panic_icon_path if panic else self.icon_path
+        icons_dir = ico_file.parent
+
+        for sz in (16, 24, 32, 48, 64, 128, 256):
+            png_p = icons_dir / f"{prefix}_{sz}x{sz}.png"
+            if png_p.exists():
+                icon.addFile(str(png_p), QSize(sz, sz))
+
+        if icon.isNull() and ico_file.exists():
+            icon = QIcon(str(ico_file))
+
+        if icon.isNull():
+            from backend.paths import get_resource_dir
+            for cand in (
+                self.project_dir / "crazy_alchemy.jpg",
+                get_resource_dir() / "crazy_alchemy.jpg",
+                Path(__file__).resolve().parent.parent / "crazy_alchemy.jpg",
+            ):
+                if cand.exists():
+                    icon = QIcon(str(cand))
+                    break
+        return icon
+
     def _show_about_dialog(self):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v3.3.6 LadyZi</h2>"
+            "<h2>Crazy Alchemy v3.3.8 LadyZi</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
             "<p>Featuring ALCHEMAP™ Gibson 3D Map, TrapNet Deception Decoy Ports, ChainGuard Ancestry Validation, and AppPrint Network DNA.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.3.6 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.3.8 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
@@ -636,6 +685,22 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                 try:
                     hwnd = int(self.winId())
                     self.taskbar.set_hwnd(hwnd)
+                    launcher_exe = self.project_dir / "CrazyAlchemy.exe"
+                    if not launcher_exe.exists():
+                        launcher_exe = Path(__file__).resolve().parent.parent / "CrazyAlchemy.exe"
+                    relaunch_cmd = (
+                        f'"{launcher_exe}"'
+                        if launcher_exe.exists()
+                        else (f'"{sys.executable}"' if getattr(sys, "frozen", False) else "")
+                    )
+                    icon_res = f"{self.icon_path},0" if self.icon_path.exists() else ""
+                    set_window_app_user_model_properties(
+                        hwnd,
+                        app_id=APP_USER_MODEL_ID,
+                        relaunch_command=relaunch_cmd,
+                        display_name="Crazy Alchemy",
+                        icon_resource=icon_res,
+                    )
                 except Exception:
                     pass
 
@@ -690,6 +755,25 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                 QMessageBox.information(self, "Offline Scan Results", msg)
 
             self.offline_scanner.acknowledge_results()
+
+    def notify_signature_sync_completed(self, ok: bool, msg: str, count: int):
+        """Thread-safe hook invoked when background signature synchronization finishes."""
+        if HAS_PYQT6:
+            try:
+                self.signature_sync_completed.emit(bool(ok), str(msg), int(count))
+            except Exception:
+                pass
+
+    def _on_signature_sync_completed(self, ok: bool, msg: str, count: int):
+        """Refreshes UI counters and labels when background signature update completes."""
+        try:
+            if hasattr(self, "pages"):
+                for p_name in ("antivirus", "dashboard"):
+                    pg = self.pages.get(p_name)
+                    if pg and hasattr(pg, "refresh"):
+                        pg.refresh()
+        except Exception as exc:
+            logger.debug(f"Signature UI refresh notice: {exc}")
 
     def closeEvent(self, event: QCloseEvent):
         """Minimize to tray on window close if enabled in settings."""

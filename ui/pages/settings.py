@@ -889,36 +889,57 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         if not self.main_win.authorize_admin_change("configure Threat Feed Auth-Key"):
             return
         updater = getattr(self.main_win, 'av_updater', None)
-        curr_key = (updater.get_api_key() if updater else self.profiles.get_setting("malwarebazaar_api_key", "")) or self.profiles.get_setting("abuse_ch_api_key", "") or ""
+        curr_key = (
+            (updater.get_api_key() if updater else "")
+            or (self.profiles.get_threat_feed_api_key() if hasattr(self.profiles, "get_threat_feed_api_key") else "")
+            or self.profiles.get_setting("malwarebazaar_api_key", "")
+            or self.profiles.get_setting("abuse_ch_api_key", "")
+            or ""
+        )
         masked = f"{curr_key[:6]}...{curr_key[-4:]}" if len(curr_key) > 10 else (curr_key if curr_key else "None (Using Verified Community Mirror)")
         key, ok = QInputDialog.getText(
             self, "Threat Intelligence Auth-Key",
             f"Enter your Abuse.ch / MalwareBazaar Auth-Key (from auth.abuse.ch):\n"
             f"Current status: {masked}\n\n"
-            f"Note: This single Auth-Key authenticates BOTH MalwareBazaar file signatures\n"
+            f"Note: This single Auth-Key authenticates BOTH MalwareBazaar/ThreatFox file signatures\n"
             f"and live Abuse.ch (ThreatFox / URLhaus) malware domain blocking feeds.\n"
             f"Leaving this blank is completely fine! Crazy Alchemy automatically synchronizes\n"
             f"via verified high-speed threat intelligence mirrors without requiring a key.",
             text=curr_key
         )
         if ok:
-            clean_key = key.strip()
+            if hasattr(self.profiles, "set_threat_feed_api_key"):
+                clean_key = self.profiles.set_threat_feed_api_key(key)
+            else:
+                clean_key = "".join(key.split()).strip('"\' ')
+                self.profiles.update_settings({
+                    "malwarebazaar_api_key": clean_key,
+                    "abuse_ch_api_key": clean_key
+                })
             if updater:
                 updater.set_api_key(clean_key)
             if hasattr(self.main_win, 'av_engine') and self.main_win.av_engine:
                 self.main_win.av_engine.set_api_key(clean_key)
-            self.profiles.update_settings({
-                "malwarebazaar_api_key": clean_key,
-                "abuse_ch_api_key": clean_key
-            })
             if hasattr(self.main_win, "browser_shield") and self.main_win.browser_shield:
                 self.main_win.browser_shield.set_api_key(clean_key)
-                import threading
                 threading.Thread(target=self.main_win.browser_shield.sync_abuse_ch_domains, kwargs={"force": True}, daemon=True).start()
             if clean_key:
+                if updater:
+                    if updater.is_auto_update_running() and hasattr(updater, "request_immediate_sync"):
+                        updater.request_immediate_sync(force_full=True)
+                    else:
+                        def _bg_sig_sync():
+                            try:
+                                ok_s, msg_s, cnt_s = updater.full_update_signatures()
+                                if hasattr(self.main_win, "notify_signature_sync_completed"):
+                                    self.main_win.notify_signature_sync_completed(ok_s, msg_s, cnt_s)
+                            except Exception:
+                                pass
+                        threading.Thread(target=_bg_sig_sync, daemon=True, name="settings-key-sig-sync").start()
                 QMessageBox.information(
                     self, "Auth-Key Configured",
-                    "Abuse.ch Auth-Key saved successfully!\nDirect API synchronization will now authenticate with your key."
+                    "Abuse.ch Auth-Key saved successfully!\n"
+                    "Authenticated signature & domain synchronization is starting in the background."
                 )
             else:
                 QMessageBox.information(
@@ -1100,7 +1121,7 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
                 em = item["email"]
                 is_comp = item["is_compromised"]
                 b_cnt = item["breach_count"]
-                last_chk = item["last_checked"]
+                last_chk = format_timestamp_local(item.get("last_checked"), assume_utc_for_naive=True, default="Never")
 
                 table.setItem(row, 0, QTableWidgetItem(em))
                 status_str = f"⚠️ COMPROMISED ({b_cnt})" if is_comp else "✓ SECURE (Clean)"

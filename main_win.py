@@ -12,12 +12,12 @@ import subprocess
 from pathlib import Path
 import logging
 
-__version__ = '3.3.6'
+__version__ = '3.3.8'
 __codename__ = 'LadyZi'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.3.6 LadyZi'
+__full_title__ = 'Crazy Alchemy v3.3.8 LadyZi'
 
 # Ensure project root is in sys.path
 from backend.paths import get_resource_dir, ensure_seeded_data
@@ -146,16 +146,28 @@ def acquire_single_instance_mutex(mutex_name: str = "Local\\CrazyAlchemyWinMutex
 
 
 def main():
+    if '--version' in sys.argv or '-v' in sys.argv:
+        print(__full_title__)
+        return 0
+
     # Handle Uninstallation CLI request (must run independently of GUI mutex and terminate running app)
-    if '--uninstall' in sys.argv or '-u' in sys.argv:
+    if '--uninstall' in sys.argv or '-u' in sys.argv or '--unpin-taskbar' in sys.argv or '--traces-only' in sys.argv:
+        defer_dir = '--defer-dir-delete' in sys.argv
+        traces_only = ('--traces-only' in sys.argv or '--unpin-taskbar' in sys.argv)
+        uninst_target = None
+        for _a in sys.argv[1:]:
+            if not _a.startswith('-') and _a.lower() not in ('/quiet',):
+                uninst_target = Path(_a)
+                break
         try:
             from backend.uninstaller import run_uninstallation
+            run_uninstallation(target_dir=uninst_target, defer_dir_delete=defer_dir, traces_only=traces_only)
         except ImportError:
             try:
                 from setup_win import run_uninstallation
             except ImportError:
                 from build.setup_win import run_uninstallation
-        run_uninstallation()
+            run_uninstallation(target_dir=uninst_target)
         return 0
 
     # Handle Windows Service command line flags first (must run independently of GUI mutex)
@@ -231,7 +243,9 @@ def main():
     # Check PyQt6 availability
     try:
         from PyQt6.QtWidgets import QApplication
+        from PyQt6.QtGui import QIcon
         from ui.app_win import VitoriusFirewallMainWindow
+        from ui.taskbar_win import set_app_user_model_id
     except ImportError:
         logger.error("PyQt6 is required to run Crazy Alchemy GUI.")
         print("Error: PyQt6 is not installed. Please install with: pip install PyQt6")
@@ -294,7 +308,7 @@ def main():
     if update_interval not in [2, 5, 12, 24]:
         update_interval = 12
 
-    mb_api_key = profiles.get_setting("malwarebazaar_api_key", None) or profiles.get_setting("abuse_ch_api_key", None)
+    mb_api_key = profiles.get_threat_feed_api_key()
     if mb_api_key and hasattr(av_engine, "set_api_key"):
         av_engine.set_api_key(mb_api_key)
 
@@ -302,7 +316,8 @@ def main():
         db_path=runtime_data_dir / "signatures" / "malware_hashes.db",
         interval_hours=update_interval,
         fw_logger=fw_logger,
-        api_key=mb_api_key
+        api_key=mb_api_key,
+        api_key_provider=profiles.get_threat_feed_api_key,
     )
     if profiles.get_setting("signature_auto_update", True):
         av_updater.start_auto_update()
@@ -409,7 +424,7 @@ def main():
         fw_logger=fw_logger,
         profiles=profiles
     )
-    mb_api_key = profiles.get_setting("malwarebazaar_api_key", None) or profiles.get_setting("abuse_ch_api_key", None)
+    mb_api_key = profiles.get_threat_feed_api_key()
     if mb_api_key:
         browser_shield.set_api_key(mb_api_key)
     if profiles.get_setting("browser_protection", True):
@@ -435,10 +450,16 @@ def main():
 
     sys.excepthook = global_excepthook
 
+    # Register AppUserModelID BEFORE constructing QApplication so Windows groups & pins cleanly
+    set_app_user_model_id()
+
     # Launch GUI Application
     app = QApplication(sys.argv)
     app.setApplicationName(__title__)
     app.setApplicationDisplayName(__title__)
+    app_ico = PROJECT_DIR / "data" / "icons" / "crazyalchemy.ico"
+    if app_ico.exists():
+        app.setWindowIcon(QIcon(str(app_ico)))
 
     win = VitoriusFirewallMainWindow(
         fw_core=fw_core,
@@ -460,6 +481,8 @@ def main():
         defender_mgr=defender_mgr,
         browser_shield=browser_shield
     )
+    if hasattr(win, "notify_signature_sync_completed"):
+        av_updater.on_update_callback = win.notify_signature_sync_completed
 
     # Check if started minimized to system tray
     start_minimized = (

@@ -1,10 +1,10 @@
 @echo off
 setlocal enabledelayedexpansion
-title Crazy Alchemy v3.3.6 - Prerequisites Downloader
+title Crazy Alchemy v3.3.8 - Prerequisites Downloader
 color 0B
 
 echo ===============================================================================
-echo   Crazy Alchemy v3.3.6 LadyZi - Prerequisites Downloader
+echo   Crazy Alchemy v3.3.8 LadyZi - Prerequisites Downloader
 echo   Downloads Python 3.12 installer and all offline wheels for air-gapped setups
 echo ===============================================================================
 echo.
@@ -46,33 +46,64 @@ if exist "%PY_INSTALLER%" (
 )
 echo.
 
-REM Step 3: Locate Python environment for wheel downloads
+set "NO_PAUSE=0"
+if "%CA_NO_PAUSE%"=="1" set "NO_PAUSE=1"
+for %%A in (%*) do (
+    if /i "%%~A"=="--nopause" set "NO_PAUSE=1"
+    if /i "%%~A"=="--silent" set "NO_PAUSE=1"
+    if /i "%%~A"=="/quiet" set "NO_PAUSE=1"
+)
+
+REM Step 3: Locate real Python environment (skipping WindowsApps Store stub)
 echo [*] [3/4] Locating Python environment for wheel downloads...
 set "PYTHON_EXE="
-where python >nul 2>nul
-if %errorlevel% equ 0 set "PYTHON_EXE=python"
-if "%PYTHON_EXE%"=="" (
-    where py >nul 2>nul
-    if %errorlevel% equ 0 set "PYTHON_EXE=py -3"
-)
-if "%PYTHON_EXE%"=="" (
-    for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*") do (
-        if exist "%%D\python.exe" set "PYTHON_EXE=%%D\python.exe"
+for /f "usebackq delims=" %%P in (`py -3 -c "import sys; print(sys.executable)" 2^>nul`) do (
+    echo "%%~P" | findstr /i /v "\\WindowsApps\\" >nul && if exist "%%~P" (
+        "%%~P" --version >nul 2>nul && if not defined PYTHON_EXE set "PYTHON_EXE=%%~P"
     )
 )
-if "%PYTHON_EXE%"=="" (
-    for /d %%D in ("%ProgramFiles%\Python3*") do (
-        if exist "%%D\python.exe" set "PYTHON_EXE=%%D\python.exe"
+if not defined PYTHON_EXE (
+    for /f "usebackq delims=" %%P in (`where python 2^>nul`) do (
+        echo "%%~P" | findstr /i /v "\\WindowsApps\\" >nul && if exist "%%~P" (
+            "%%~P" --version >nul 2>nul && if not defined PYTHON_EXE set "PYTHON_EXE=%%~P"
+        )
+    )
+)
+if not defined PYTHON_EXE (
+    for %%R in ("%LOCALAPPDATA%\Programs\Python" "%ProgramFiles%" "%ProgramFiles(x86)%" "C:\") do (
+        if not defined PYTHON_EXE if exist "%%~R" (
+            for /d %%D in ("%%~R\Python3*") do (
+                if not defined PYTHON_EXE if exist "%%D\python.exe" (
+                    "%%D\python.exe" --version >nul 2>nul && set "PYTHON_EXE=%%D\python.exe"
+                )
+            )
+        )
+    )
+)
+if not defined PYTHON_EXE (
+    for /d %%D in ("C:\Users\*\AppData\Local\Programs\Python\Python3*") do (
+        if not defined PYTHON_EXE if exist "%%D\python.exe" (
+            "%%D\python.exe" --version >nul 2>nul && set "PYTHON_EXE=%%D\python.exe"
+        )
     )
 )
 
-if "%PYTHON_EXE%"=="" (
-    echo [!] Python not currently found in PATH.
+if not defined PYTHON_EXE (
+    echo [!] Python not currently found in PATH or standard directories.
     if exist "%PY_INSTALLER%" (
-        echo [*] Launching downloaded Python 3.12 installer...
-        start /wait "" "%PY_INSTALLER%" /passive InstallAllUsers=0 PrependPath=1 Include_pip=1
-        for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*") do (
-            if exist "%%D\python.exe" set "PYTHON_EXE=%%D\python.exe"
+        set "ALLUSERS_FLAG=0"
+        net session >nul 2>&1
+        if !errorlevel! equ 0 set "ALLUSERS_FLAG=1"
+        echo [*] Launching downloaded Python 3.12 installer ^(InstallAllUsers=!ALLUSERS_FLAG!^)...
+        start /wait "" "%PY_INSTALLER%" /passive InstallAllUsers=!ALLUSERS_FLAG! PrependPath=1 Include_pip=1
+        for %%R in ("%ProgramFiles%" "%LOCALAPPDATA%\Programs\Python" "C:\") do (
+            if not defined PYTHON_EXE if exist "%%~R" (
+                for /d %%D in ("%%~R\Python3*") do (
+                    if not defined PYTHON_EXE if exist "%%D\python.exe" (
+                        "%%D\python.exe" --version >nul 2>nul && set "PYTHON_EXE=%%D\python.exe"
+                    )
+                )
+            )
         )
     )
 )
@@ -83,18 +114,18 @@ echo [*] [4/4] Downloading offline dependency wheels into:
 echo     %WHEELS_DIR%
 echo.
 
-if not "%PYTHON_EXE%"=="" (
-    echo [*] Using: %PYTHON_EXE%
+if defined PYTHON_EXE (
+    echo [*] Using: "!PYTHON_EXE!"
     echo [*] Downloading runtime packages: PyQt6, psutil, watchdog, yara-python, pywin32...
-    %PYTHON_EXE% -m pip download -r "%REQ_FILE%" -d "%WHEELS_DIR%" --only-binary=:all:
+    "!PYTHON_EXE!" -m pip download -r "%REQ_FILE%" -d "%WHEELS_DIR%" --only-binary=:all:
     
     if exist "%REQ_BUILD%" (
         echo [*] Downloading packaging and build packages: pyinstaller...
-        %PYTHON_EXE% -m pip download -r "%REQ_BUILD%" -d "%WHEELS_DIR%" --only-binary=:all:
+        "!PYTHON_EXE!" -m pip download -r "%REQ_BUILD%" -d "%WHEELS_DIR%" --only-binary=:all:
     )
 
     echo [*] Downloading helper packages: wheel, setuptools...
-    %PYTHON_EXE% -m pip download wheel setuptools -d "%WHEELS_DIR%" --only-binary=:all:
+    "!PYTHON_EXE!" -m pip download wheel setuptools -d "%WHEELS_DIR%" --only-binary=:all:
 ) else (
     echo [!] Python not available to download wheels via pip.
     echo Please install Python using %PY_INSTALLER% and run this script again.
@@ -116,4 +147,4 @@ echo   All prerequisites have been downloaded and organized into:
 echo   %PREREQ_DIR%
 echo ===============================================================================
 echo.
-pause
+if "!NO_PAUSE!"=="0" pause

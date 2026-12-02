@@ -1175,40 +1175,57 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
     def _dialog_api_key(self):
         if not self.main_win.authorize_admin_change("configure Threat Intelligence Auth-Key"):
             return
-        curr_key = (self.updater.get_api_key() if self.updater else (self.main_win.profiles.get_setting("malwarebazaar_api_key", "") if hasattr(self.main_win, 'profiles') else "")) or ""
+        curr_key = (
+            (self.updater.get_api_key() if self.updater else "")
+            or (
+                self.main_win.profiles.get_threat_feed_api_key()
+                if hasattr(self.main_win, "profiles") and hasattr(self.main_win.profiles, "get_threat_feed_api_key")
+                else (self.main_win.profiles.get_setting("malwarebazaar_api_key", "") if hasattr(self.main_win, "profiles") else "")
+            )
+            or ""
+        )
         masked = f"{curr_key[:6]}...{curr_key[-4:]}" if len(curr_key) > 10 else (curr_key if curr_key else "None (Using Verified Community Mirror)")
         key, ok = QInputDialog.getText(
             self, "Threat Intelligence Auth-Key",
             f"Enter your Abuse.ch / MalwareBazaar Auth-Key (from auth.abuse.ch):\n"
             f"Current status: {masked}\n\n"
-            f"Note: This single Auth-Key authenticates BOTH MalwareBazaar file signatures\n"
+            f"Note: This single Auth-Key authenticates BOTH MalwareBazaar/ThreatFox file signatures\n"
             f"and live Abuse.ch (ThreatFox / URLhaus) malware domain blocking feeds.\n"
             f"Leaving this blank is completely fine! Crazy Alchemy automatically synchronizes\n"
             f"via verified high-speed threat intelligence mirrors without requiring a key.",
             text=curr_key
         )
         if ok:
-            clean_key = key.strip()
+            if hasattr(self.main_win, "profiles") and hasattr(self.main_win.profiles, "set_threat_feed_api_key"):
+                clean_key = self.main_win.profiles.set_threat_feed_api_key(key)
+            else:
+                clean_key = "".join(key.split()).strip('"\' ')
+                if hasattr(self.main_win, "profiles"):
+                    self.main_win.profiles.update_settings({
+                        "malwarebazaar_api_key": clean_key,
+                        "abuse_ch_api_key": clean_key
+                    })
+
             if self.updater:
                 self.updater.set_api_key(clean_key)
             if hasattr(self, 'av_engine') and self.av_engine:
                 self.av_engine.set_api_key(clean_key)
             if hasattr(self.main_win, 'av_engine') and self.main_win.av_engine:
                 self.main_win.av_engine.set_api_key(clean_key)
-            if hasattr(self.main_win, 'profiles'):
-                self.main_win.profiles.update_settings({
-                    "malwarebazaar_api_key": clean_key,
-                    "abuse_ch_api_key": clean_key
-                })
             if hasattr(self.main_win, "browser_shield") and self.main_win.browser_shield:
                 self.main_win.browser_shield.set_api_key(clean_key)
-                import threading
                 threading.Thread(target=self.main_win.browser_shield.sync_abuse_ch_domains, kwargs={"force": True}, daemon=True).start()
             if clean_key:
                 QMessageBox.information(
                     self, "Auth-Key Configured",
-                    "Abuse.ch Auth-Key saved successfully!\nDirect API synchronization will now authenticate with your key."
+                    "Abuse.ch Auth-Key saved successfully!\n"
+                    "Starting authenticated database synchronization now."
                 )
+                if self.updater and not getattr(self, "_is_updating", False):
+                    if hasattr(self.updater, "_needs_initial_full_sync") and self.updater._needs_initial_full_sync():
+                        self._run_full_update()
+                    else:
+                        self._run_online_update()
             else:
                 QMessageBox.information(
                     self, "Community Mirror Mode Active",
@@ -1269,7 +1286,7 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             f"Vault Location: {target.get('quarantine_filename')}\n"
             f"Digital Signature: {target.get('signature_status', 'Unsigned')}\n"
             f"SHA-256 Hash: {target.get('sha256', 'N/A')}\n"
-            f"Quarantined At: {target.get('quarantined_at')}\n"
+            f"Quarantined At: {format_timestamp_local(target.get('quarantined_at'), assume_utc_for_naive=True)}\n"
             f"Isolation Status: Encrypted & Isolated from Windows Explorer"
         )
         QMessageBox.information(self, "Quarantine Threat Inspection", details)
@@ -1345,7 +1362,8 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             self.table_q.setItem(row, 4, sig_item)
 
             # Column 5: Quarantined At
-            time_item = QTableWidgetItem(str(itm.get('quarantined_at', '')))
+            q_at_disp = format_timestamp_local(itm.get('quarantined_at', ''), assume_utc_for_naive=True)
+            time_item = QTableWidgetItem(q_at_disp)
             self.table_q.setItem(row, 5, time_item)
 
             self.table_q.setRowHeight(row, 36)
@@ -1676,7 +1694,7 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             box.setText(
                 "⚠️ OFFLINE SCAN CURRENTLY SCHEDULED\n\n"
                 f"An offline antimalware scan is scheduled to run when Windows restarts.\n"
-                f"Scheduled At: {details.get('scheduled_at', '')[:19].replace('T', ' ')}\n\n"
+                f"Scheduled At: {format_timestamp_local(details.get('scheduled_at', ''), assume_utc_for_naive=True)}\n\n"
                 "When your PC reboots, Crazy Alchemy will isolate network connectivity (Panic Mode), "
                 "scan system drivers and critical hotspots, and automatically clean any detected threats.\n\n"
                 "What would you like to do?"
@@ -1763,8 +1781,8 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         self.refresh_quarantine()
         stats = self.updater.get_stats()
         total_sigs = stats.get('total_signatures', 0)
-        raw_sync = str(stats.get('last_sync') or 'Never')
-        last_sync = f"{raw_sync[:16].replace('T', ' ')} UTC" if "T" in raw_sync else raw_sync[:19]
+        raw_sync = stats.get('last_sync') or 'Never'
+        last_sync = format_timestamp_local(raw_sync, fmt="%Y-%m-%d %H:%M", assume_utc_for_naive=True, default="Never")
         cur_int = stats.get('interval_hours', 12)
         q_items = self.av_engine.quarantine.list_quarantined()
 
@@ -1789,7 +1807,10 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             repolish_widget(self.banner, "hero-protected")
 
         if not is_updating:
-            self.lbl_av_sub.setText(f"Signatures Database: {total_sigs:,} threat hashes loaded • Last sync: {last_sync}")
+            if stats.get("sync_in_progress"):
+                self.lbl_av_sub.setText(f"Signatures Database: {total_sigs:,} threat hashes loaded • Background synchronization active...")
+            else:
+                self.lbl_av_sub.setText(f"Signatures Database: {total_sigs:,} threat hashes loaded • Last sync: {last_sync}")
         email_status = "Active" if (hasattr(self.main_win, 'email_shield') and self.main_win.email_shield and self.main_win.email_shield.is_running()) else "Disabled"
         exploit_status = "Active" if (hasattr(self.main_win, 'exploit_shield') and self.main_win.exploit_shield and self.main_win.exploit_shield.is_running()) else "Disabled"
         self.lbl_av_pills.setText(f"🛡️ Tri-Engine Active  •  📊 {total_sigs:,} Hashes  •  📧 Mail: {email_status}  •  💥 Anti-Exploit: {exploit_status}  •  🔄 Auto-Update: Every {cur_int}h")
