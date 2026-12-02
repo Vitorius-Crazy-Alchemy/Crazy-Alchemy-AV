@@ -9,13 +9,17 @@ Browser Shield, DarkWeb Monitor, and AegisChameleon EAPM).
 
 from __future__ import annotations
 
+from collections import deque
+import json
 import math
 import os
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ui.pages.common import *
+from backend.core_win import terminate_process_pid
 from backend.cyber_map_engine import (
     CyberCitySnapshot,
     CyberEdge,
@@ -29,7 +33,10 @@ from backend.net_intel import (
     TracerouteResult,
     WhoisResult,
     classify_ip_scope,
+    get_cached_ptr,
+    get_cached_whois,
     normalize_target_ip,
+    reverse_dns_lookup,
     run_traceroute_ip,
     whois_lookup_ip,
 )
@@ -37,6 +44,7 @@ from backend.net_intel import (
 if HAS_PYQT6:
     from PyQt6.QtCore import QPointF, QRectF
     from PyQt6.QtGui import (
+        QAction,
         QBrush,
         QColor,
         QFont,
@@ -48,7 +56,7 @@ if HAS_PYQT6:
         QPolygonF,
         QRadialGradient,
     )
-    from PyQt6.QtWidgets import QAbstractItemView, QSplitter
+    from PyQt6.QtWidgets import QAbstractItemView, QMenu, QSplitter
 
 
 # Color palette tuned for the Gibson neon cyber-void
@@ -82,24 +90,34 @@ EDGE_COLORS: Dict[str, str] = {
 }
 
 
+def _wrap_angle_delta(target: float, current: float) -> float:
+    """Returns shortest signed angular delta in [-pi, pi] from current to target."""
+    return ((target - current + math.pi) % (2.0 * math.pi)) - math.pi
+
+
 class CyberCamera3D:
-    """Smooth spherical-orbit 3D perspective camera with flyover autopilot."""
+    """Smooth spherical-orbit 3D perspective camera with flyover autopilot and near-plane clipping."""
+
+    DEFAULT_PRESET = "flyover"
+    NEAR_PLANE = 8.0
+    PAN_EXTENT = 480.0
 
     PRESETS: Dict[str, Tuple[float, float, float, Tuple[float, float, float]]] = {
-        "orbital": (0.68, 0.56, 620.0, (0.0, 22.0, 0.0)),
         "flyover": (0.45, 0.36, 480.0, (0.0, 32.0, 0.0)),
+        "orbital": (0.68, 0.56, 620.0, (0.0, 22.0, 0.0)),
         "perimeter": (1.15, 0.32, 390.0, (0.0, 18.0, 0.0)),
         "topdown": (0.0, 1.44, 720.0, (0.0, 0.0, 0.0)),
         "street": (0.85, 0.16, 285.0, (0.0, 38.0, 0.0)),
     }
 
     def __init__(self):
-        self.yaw = 0.68
-        self.pitch = 0.56
-        self.distance = 620.0
-        self.tx = 0.0
-        self.ty = 22.0
-        self.tz = 0.0
+        y, p, d, (gx, gy, gz) = self.PRESETS[self.DEFAULT_PRESET]
+        self.yaw = y
+        self.pitch = p
+        self.distance = d
+        self.tx = gx
+        self.ty = gy
+        self.tz = gz
 
         self.goal_yaw = self.yaw
         self.goal_pitch = self.pitch
@@ -108,7 +126,8 @@ class CyberCamera3D:
         self.goal_ty = self.ty
         self.goal_tz = self.tz
 
-        self.flyover_enabled = True
+        self.active_preset = self.DEFAULT_PRESET
+        self.flyover_enabled = (self.DEFAULT_PRESET == "flyover")
         self.fov_factor = 1.18
 
         # Cached camera basis updated each frame
@@ -131,11 +150,19 @@ class CyberCamera3D:
         if not preset:
             return
         y, p, d, (gx, gy, gz) = preset
-        self.goal_yaw = y
+        self.active_preset = name
+        self.goal_yaw = self.yaw + _wrap_angle_delta(y, self.yaw)
         self.goal_pitch = p
         self.goal_dist = d
         self.goal_tx, self.goal_ty, self.goal_tz = gx, gy, gz
         self.flyover_enabled = (name == "flyover")
+
+    def clamp_targets(self):
+        self.goal_tx = max(-self.PAN_EXTENT, min(self.PAN_EXTENT, self.goal_tx))
+        self.goal_tz = max(-self.PAN_EXTENT, min(self.PAN_EXTENT, self.goal_tz))
+        self.goal_ty = max(-20.0, min(220.0, self.goal_ty))
+        self.goal_pitch = max(0.11, min(1.48, self.goal_pitch))
+        self.goal_dist = max(110.0, min(1150.0, self.goal_dist))
 
     def focus_point(self, wx: float, wy: float, wz: float, dist: float = 250.0):
         self.goal_tx = wx
@@ -143,6 +170,7 @@ class CyberCamera3D:
         self.goal_tz = wz
         self.goal_dist = max(130.0, min(900.0, dist))
         self.goal_pitch = max(0.24, min(0.95, self.goal_pitch))
+        self.clamp_targets()
         self.flyover_enabled = False
 
     def step(self, dt: float = 0.033):
@@ -150,6 +178,7 @@ class CyberCamera3D:
             self.goal_yaw += dt * 0.16
             self.goal_pitch = 0.34 + 0.08 * math.sin(time.time() * 0.35)
 
+        self.clamp_targets()
         alpha = min(1.0, dt * 7.5)
         self.yaw += (self.goal_yaw - self.yaw) * alpha
         self.pitch += (self.goal_pitch - self.pitch) * alpha
@@ -157,6 +186,12 @@ class CyberCamera3D:
         self.tx += (self.goal_tx - self.tx) * alpha
         self.ty += (self.goal_ty - self.ty) * alpha
         self.tz += (self.goal_tz - self.tz) * alpha
+
+        if abs(self.yaw) > 64.0:
+            shift = math.floor(self.yaw / (2.0 * math.pi)) * (2.0 * math.pi)
+            self.yaw -= shift
+            self.goal_yaw -= shift
+
         self._update_basis()
 
     def _update_basis(self):
@@ -187,22 +222,86 @@ class CyberCamera3D:
         self._uy = self._rz * self._fx - self._rx * self._fz
         self._uz = self._rx * self._fy - self._ry * self._fx
 
-    def project(self, wx: float, wy: float, wz: float, width: float, height: float) -> Optional[Tuple[float, float, float]]:
-        """Projects 3D world point to (screen_x, screen_y, depth) or None if behind near plane."""
+    def world_to_cam(self, wx: float, wy: float, wz: float) -> Tuple[float, float, float]:
+        """Transforms a world point into camera-space (xc, yc, zc)."""
         dx = wx - self.cam_x
         dy = wy - self.cam_y
         dz = wz - self.cam_z
-
         zc = dx * self._fx + dy * self._fy + dz * self._fz
-        if zc <= 8.0:
-            return None
-
         xc = dx * self._rx + dy * self._ry + dz * self._rz
         yc = dx * self._ux + dy * self._uy + dz * self._uz
+        return xc, yc, zc
+
+    def project_cam(self, xc: float, yc: float, zc: float, width: float, height: float) -> Tuple[float, float, float]:
         focal = min(width, height) * self.fov_factor
         sx = width * 0.5 + (xc / zc) * focal
         sy = height * 0.5 - (yc / zc) * focal
         return sx, sy, zc
+
+    def project(self, wx: float, wy: float, wz: float, width: float, height: float) -> Optional[Tuple[float, float, float]]:
+        """Projects 3D world point to (screen_x, screen_y, depth) or None if behind near plane."""
+        xc, yc, zc = self.world_to_cam(wx, wy, wz)
+        if zc <= self.NEAR_PLANE:
+            return None
+        return self.project_cam(xc, yc, zc, width, height)
+
+    def project_clipped_segment(
+        self,
+        p0: Tuple[float, float, float],
+        p1: Tuple[float, float, float],
+        width: float,
+        height: float,
+    ) -> Optional[Tuple[Tuple[float, float], Tuple[float, float]]]:
+        """Clips a 3D line segment to zc >= NEAR_PLANE and projects both endpoints."""
+        x0, y0, z0 = self.world_to_cam(*p0)
+        x1, y1, z1 = self.world_to_cam(*p1)
+        near = self.NEAR_PLANE
+        if z0 <= near and z1 <= near:
+            return None
+        if z0 < near:
+            t = (near - z0) / (z1 - z0)
+            x0 = x0 + (x1 - x0) * t
+            y0 = y0 + (y1 - y0) * t
+            z0 = near
+        elif z1 < near:
+            t = (near - z1) / (z0 - z1)
+            x1 = x1 + (x0 - x1) * t
+            y1 = y1 + (y0 - y1) * t
+            z1 = near
+        s0 = self.project_cam(x0, y0, z0, width, height)
+        s1 = self.project_cam(x1, y1, z1, width, height)
+        return (s0[0], s0[1]), (s1[0], s1[1])
+
+    def project_clipped_polygon(
+        self,
+        world_pts: List[Tuple[float, float, float]],
+        width: float,
+        height: float,
+    ) -> Optional[List[Tuple[float, float]]]:
+        """Clips a 3D polygon against zc >= NEAR_PLANE via Sutherland-Hodgman and projects."""
+        cam_pts = [self.world_to_cam(*pt) for pt in world_pts]
+        near = self.NEAR_PLANE
+        out: List[Tuple[float, float, float]] = []
+        n = len(cam_pts)
+        if n < 3:
+            return None
+        for i in range(n):
+            a = cam_pts[i]
+            b = cam_pts[(i + 1) % n]
+            a_in = a[2] >= near
+            b_in = b[2] >= near
+            if a_in and b_in:
+                out.append(b)
+            elif a_in and not b_in:
+                t = (near - a[2]) / ((b[2] - a[2]) or 1e-6)
+                out.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, near))
+            elif not a_in and b_in:
+                t = (near - a[2]) / ((b[2] - a[2]) or 1e-6)
+                out.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, near))
+                out.append(b)
+        if len(out) < 3:
+            return None
+        return [self.project_cam(xc, yc, zc, width, height)[:2] for (xc, yc, zc) in out]
 
 
 def _point_to_segment_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
@@ -216,44 +315,63 @@ def _point_to_segment_dist(px: float, py: float, x1: float, y1: float, x2: float
 
 
 class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
-    """Hardware-clean 3D Gibson Cyber-City viewport with real-time packet particles and picking."""
+    """Hardware-clean 3D Gibson Cyber-City viewport with real-time packet particles, radar minimap, and picking."""
 
     node_selected = pyqtSignal(str) if HAS_PYQT6 else None
     edge_selected = pyqtSignal(str) if HAS_PYQT6 else None
     node_activated = pyqtSignal(str) if HAS_PYQT6 else None
     camera_flyover_changed = pyqtSignal(bool) if HAS_PYQT6 else None
+    context_action_requested = pyqtSignal(str, object) if HAS_PYQT6 else None
 
     def __init__(self, parent=None):
         if HAS_PYQT6:
             super().__init__(parent)
             self.setMouseTracking(True)
-            self.setMinimumSize(460, 420)
+            self.setMinimumSize(360, 380)
             self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self.camera = CyberCamera3D()
         self.snapshot: Optional[CyberCitySnapshot] = None
         self.traffic_lens: str = "ALL"  # ALL | OUTBOUND | INBOUND | INTERNAL | THREATS
+        self.zone_filter: str = "ALL"   # ALL | INSIDE | PERIMETER | OUTSIDE
         self.search_query: str = ""
         self.selected_node_id: Optional[str] = "core:citadel"
         self.selected_edge_id: Optional[str] = None
         self.hovered_node_id: Optional[str] = None
+        self.hovered_edge_id: Optional[str] = None
         self.blast_radius_active: bool = False
         self.blast_nodes: Set[str] = set()
         self.blast_edges: Set[str] = set()
         self._traceroute_overlay: Optional[Dict[str, Any]] = None
 
+        self.show_minimap: bool = True
+        self.show_labels: bool = True
+        self.show_grid: bool = True
+        self._bw_history: deque = deque(maxlen=48)
+        self._minimap_rect: Optional[QRectF] = None
+
         self._dragging_orbit = False
         self._dragging_pan = False
+        self._dragging_minimap = False
         self._last_mouse_pos = None
+        self.ip_block_checker: Optional[Any] = None
         self._press_pos = None
+        self._mouse_pos = None
         self._anim_phase = 0.0
         self._last_tick = time.time()
 
-        # Frame picking buffers (back-to-front or front-to-back checked)
-        self._hit_nodes: List[Tuple[float, QPolygonF, str]] = []
+        # Frame picking buffers: (z_cam, face_polys, bbox_rect, node_id)
+        self._hit_nodes: List[Tuple[float, List[QPolygonF], QRectF, str]] = []
         self._hit_edges: List[Tuple[List[Tuple[float, float]], str]] = []
 
         if HAS_PYQT6:
+            self._font_label = QFont("Consolas", 8, QFont.Weight.Bold)
+            self._fm_label = QFontMetrics(self._font_label)
+            self._font_hud = QFont("Consolas", 8)
+            self._font_hud_bold = QFont("Consolas", 8, QFont.Weight.Bold)
+            self._fm_hud = QFontMetrics(self._font_hud)
+            self._font_init = QFont("Consolas", 13, QFont.Weight.Bold)
+
             self._anim_timer = QTimer(self)
             self._anim_timer.timeout.connect(self._on_anim_frame)
             self._anim_timer.start(33)
@@ -279,6 +397,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
     def set_snapshot(self, snapshot: CyberCitySnapshot):
         self.snapshot = snapshot
+        self._bw_history.append((float(snapshot.bandwidth_rx_kbps), float(snapshot.bandwidth_tx_kbps)))
         if self.blast_radius_active and (self.selected_node_id or self.selected_edge_id):
             self._recompute_blast()
         if HAS_PYQT6:
@@ -286,6 +405,26 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
     def set_flyover_enabled(self, enabled: bool):
         self.camera.flyover_enabled = bool(enabled)
+        if self.camera_flyover_changed:
+            self.camera_flyover_changed.emit(self.camera.flyover_enabled)
+        if HAS_PYQT6:
+            self.update()
+
+    def reset_view_state(self, clear_completed_trace: bool = True):
+        """Resets canvas filters, selection, overlays, and camera back to default view."""
+        self.traffic_lens = "ALL"
+        self.zone_filter = "ALL"
+        self.search_query = ""
+        self.selected_node_id = "core:citadel"
+        self.selected_edge_id = None
+        self.hovered_node_id = None
+        self.hovered_edge_id = None
+        self.blast_radius_active = False
+        self.blast_nodes = set()
+        self.blast_edges = set()
+        if clear_completed_trace and self._traceroute_overlay and not self._traceroute_overlay.get("running"):
+            self._traceroute_overlay = None
+        self.camera.apply_preset(CyberCamera3D.DEFAULT_PRESET)
         if self.camera_flyover_changed:
             self.camera_flyover_changed.emit(self.camera.flyover_enabled)
         if HAS_PYQT6:
@@ -349,6 +488,11 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         if HAS_PYQT6:
             self.update()
 
+    def set_zone_filter(self, zone: str):
+        self.zone_filter = zone if zone in ("ALL", "INSIDE", "PERIMETER", "OUTSIDE") else "ALL"
+        if HAS_PYQT6:
+            self.update()
+
     def set_search_query(self, query: str):
         self.search_query = (query or "").strip().lower()
         if HAS_PYQT6:
@@ -365,36 +509,11 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self.blast_nodes = set()
             self.blast_edges = set()
             return
-
-        node_ids = {n.node_id for n in self.snapshot.nodes}
-        seed_nodes: Set[str] = set()
-        edge_set: Set[str] = set()
-
-        if self.selected_edge_id:
-            edge = next((e for e in self.snapshot.edges if e.edge_id == self.selected_edge_id), None)
-            if edge is not None:
-                edge_set.add(edge.edge_id)
-                seed_nodes.update((edge.source_id, edge.target_id))
-
-        if not seed_nodes and self.selected_node_id and self.selected_node_id in node_ids:
-            seed_nodes.add(self.selected_node_id)
-
-        if not seed_nodes:
-            self.blast_nodes = set()
-            self.blast_edges = set()
-            return
-
-        node_set = set(seed_nodes)
-        for _ in range(2):
-            nxt = set(node_set)
-            for e in self.snapshot.edges:
-                if e.source_id in node_set or e.target_id in node_set:
-                    edge_set.add(e.edge_id)
-                    nxt.add(e.source_id)
-                    nxt.add(e.target_id)
-            node_set = nxt
-        self.blast_nodes = node_set
-        self.blast_edges = edge_set
+        self.blast_nodes, self.blast_edges = CyberMapTelemetryEngine.compute_blast_radius(
+            self.snapshot,
+            root_node_id=self.selected_node_id,
+            root_edge_id=self.selected_edge_id,
+        )
 
     def focus_node(self, node_id: str, dive: bool = True):
         if not self.snapshot:
@@ -421,19 +540,54 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self.camera.step(dt)
         self.update()
 
-    # ── Mouse & Wheel Controls ──────────────────────────────────────────
+    # ── Mouse, Radar Minimap, Keyboard & Context Controls ───────────────
+
+    def _pan_from_minimap(self, pos: QPointF):
+        if not self._minimap_rect or not self._minimap_rect.contains(pos):
+            return
+        cx = self._minimap_rect.center().x()
+        cy = self._minimap_rect.center().y()
+        rad = self._minimap_rect.width() * 0.5
+        if rad <= 1.0:
+            return
+        wx = ((pos.x() - cx) / rad) * 560.0
+        wz = ((pos.y() - cy) / rad) * 560.0
+        if self.camera.flyover_enabled:
+            self.camera.flyover_enabled = False
+            if self.camera_flyover_changed:
+                self.camera_flyover_changed.emit(False)
+        self.camera.goal_tx = wx
+        self.camera.goal_tz = wz
+        self.camera.clamp_targets()
+        self.update()
 
     def mousePressEvent(self, event):
         if not HAS_PYQT6:
             return
+        self.setFocus()
         self._press_pos = event.position()
         self._last_mouse_pos = event.position()
+        self._mouse_pos = event.position()
+
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.show_minimap
+            and self._minimap_rect is not None
+            and self._minimap_rect.contains(event.position())
+        ):
+            self._dragging_minimap = True
+            self._pan_from_minimap(event.position())
+            return
+
         if event.button() == Qt.MouseButton.LeftButton:
             if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
                 self._dragging_pan = True
             else:
                 self._dragging_orbit = True
-        elif event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+        elif event.button() == Qt.MouseButton.MiddleButton:
+            self._dragging_pan = True
+        elif event.button() == Qt.MouseButton.RightButton:
+            # Right-drag pans; quick right-click opens contextMenuEvent
             self._dragging_pan = True
         super().mousePressEvent(event)
 
@@ -441,6 +595,12 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         if not HAS_PYQT6:
             return
         pos = event.position()
+        self._mouse_pos = pos
+
+        if self._dragging_minimap:
+            self._pan_from_minimap(pos)
+            return
+
         if self._dragging_orbit and self._last_mouse_pos is not None:
             dx = pos.x() - self._last_mouse_pos.x()
             dy = pos.y() - self._last_mouse_pos.y()
@@ -458,24 +618,35 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         if self._dragging_pan and self._last_mouse_pos is not None:
             dx = pos.x() - self._last_mouse_pos.x()
             dy = pos.y() - self._last_mouse_pos.y()
-            if self.camera.flyover_enabled:
-                self.camera.flyover_enabled = False
-                if self.camera_flyover_changed:
-                    self.camera_flyover_changed.emit(False)
-            scale = self.camera.distance * 0.0014
-            cy = math.cos(self.camera.yaw)
-            sy = math.sin(self.camera.yaw)
-            self.camera.goal_tx -= (dx * cy + dy * sy) * scale
-            self.camera.goal_tz += (dx * sy - dy * cy) * scale
+            if abs(dx) > 1.0 or abs(dy) > 1.0:
+                if self.camera.flyover_enabled:
+                    self.camera.flyover_enabled = False
+                    if self.camera_flyover_changed:
+                        self.camera_flyover_changed.emit(False)
+                scale = self.camera.distance * 0.0014
+                cy = math.cos(self.camera.yaw)
+                sy = math.sin(self.camera.yaw)
+                self.camera.goal_tx -= (dx * cy + dy * sy) * scale
+                self.camera.goal_tz += (dx * sy - dy * cy) * scale
+                self.camera.clamp_targets()
             self._last_mouse_pos = pos
             self.update()
             return
 
-        # Hover hit-testing
-        hit = self._pick_node_at(pos.x(), pos.y())
-        if hit != self.hovered_node_id:
-            self.hovered_node_id = hit
-            self.setCursor(Qt.CursorShape.PointingHandCursor if hit else Qt.CursorShape.OpenHandCursor)
+        # Hover hit-testing (nodes first, then conduits)
+        if self.show_minimap and self._minimap_rect is not None and self._minimap_rect.contains(pos):
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.hovered_node_id = None
+            self.hovered_edge_id = None
+            super().mouseMoveEvent(event)
+            return
+
+        hit_node = self._pick_node_at(pos.x(), pos.y())
+        hit_edge = None if hit_node else self._pick_edge_at(pos.x(), pos.y())
+        if hit_node != self.hovered_node_id or hit_edge != self.hovered_edge_id:
+            self.hovered_node_id = hit_node
+            self.hovered_edge_id = hit_edge
+            self.setCursor(Qt.CursorShape.PointingHandCursor if (hit_node or hit_edge) else Qt.CursorShape.OpenHandCursor)
             self.update()
         super().mouseMoveEvent(event)
 
@@ -486,10 +657,12 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         moved = 0.0
         if self._press_pos is not None:
             moved = math.hypot(pos.x() - self._press_pos.x(), pos.y() - self._press_pos.y())
+        was_minimap = self._dragging_minimap
         self._dragging_orbit = False
         self._dragging_pan = False
+        self._dragging_minimap = False
 
-        if moved < 5.0 and event.button() == Qt.MouseButton.LeftButton:
+        if not was_minimap and moved < 5.0 and event.button() == Qt.MouseButton.LeftButton:
             node_id = self._pick_node_at(pos.x(), pos.y())
             if node_id:
                 self.selected_node_id = node_id
@@ -529,14 +702,280 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             return
         delta = event.angleDelta().y()
         factor = 0.88 if delta > 0 else 1.13
-        self.camera.goal_dist = max(110.0, min(1150.0, self.camera.goal_dist * factor))
+        self.camera.goal_dist = self.camera.goal_dist * factor
+        self.camera.clamp_targets()
+        self.update()
+
+    def keyPressEvent(self, event):
+        if not HAS_PYQT6:
+            return
+        key = event.key()
+        mods = event.modifiers()
+        if key in (Qt.Key.Key_R, Qt.Key.Key_Home):
+            if self.context_action_requested:
+                self.context_action_requested.emit("reset_map", {})
+            return
+        if key == Qt.Key.Key_Space:
+            self.set_flyover_enabled(not self.camera.flyover_enabled)
+            return
+        if key == Qt.Key.Key_B:
+            if self.context_action_requested:
+                self.context_action_requested.emit("toggle_blast", {"enabled": not self.blast_radius_active})
+            return
+        if key == Qt.Key.Key_M:
+            self.show_minimap = not self.show_minimap
+            self.update()
+            return
+        if key == Qt.Key.Key_L:
+            self.show_labels = not self.show_labels
+            self.update()
+            return
+        if key == Qt.Key.Key_Escape:
+            if self.blast_radius_active:
+                if self.context_action_requested:
+                    self.context_action_requested.emit("toggle_blast", {"enabled": False})
+            elif self.search_query:
+                if self.context_action_requested:
+                    self.context_action_requested.emit("clear_search", {})
+            else:
+                self.selected_edge_id = None
+                self.selected_node_id = "core:citadel"
+                if self.node_selected:
+                    self.node_selected.emit("core:citadel")
+                self.update()
+            return
+        if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+            self.camera.goal_dist *= 0.86
+            self.camera.clamp_targets()
+            self.update()
+            return
+        if key in (Qt.Key.Key_Minus, Qt.Key.Key_Underscore):
+            self.camera.goal_dist *= 1.15
+            self.camera.clamp_targets()
+            self.update()
+            return
+        lens_keys = {
+            Qt.Key.Key_1: "ALL",
+            Qt.Key.Key_2: "OUTBOUND",
+            Qt.Key.Key_3: "INBOUND",
+            Qt.Key.Key_4: "INTERNAL",
+            Qt.Key.Key_5: "THREATS",
+        }
+        if key in lens_keys and self.context_action_requested:
+            self.context_action_requested.emit("set_lens", {"lens": lens_keys[key]})
+            return
+
+        # WASD / Arrow navigation: orbit by default, pan with Shift/Ctrl
+        is_pan = bool(mods & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier))
+        step_angle = 0.11
+        pan_step = max(18.0, self.camera.distance * 0.08)
+        cy = math.cos(self.camera.yaw)
+        sy = math.sin(self.camera.yaw)
+        moved = False
+        if key in (Qt.Key.Key_A, Qt.Key.Key_Left):
+            if is_pan:
+                self.camera.goal_tx -= cy * pan_step
+                self.camera.goal_tz += sy * pan_step
+            else:
+                self.camera.goal_yaw -= step_angle
+            moved = True
+        elif key in (Qt.Key.Key_D, Qt.Key.Key_Right):
+            if is_pan:
+                self.camera.goal_tx += cy * pan_step
+                self.camera.goal_tz -= sy * pan_step
+            else:
+                self.camera.goal_yaw += step_angle
+            moved = True
+        elif key in (Qt.Key.Key_W, Qt.Key.Key_Up):
+            if is_pan:
+                self.camera.goal_tx -= sy * pan_step
+                self.camera.goal_tz -= cy * pan_step
+            else:
+                self.camera.goal_pitch += step_angle
+            moved = True
+        elif key in (Qt.Key.Key_S, Qt.Key.Key_Down):
+            if is_pan:
+                self.camera.goal_tx += sy * pan_step
+                self.camera.goal_tz += cy * pan_step
+            else:
+                self.camera.goal_pitch -= step_angle
+            moved = True
+
+        if moved:
+            if self.camera.flyover_enabled:
+                self.set_flyover_enabled(False)
+            self.camera.clamp_targets()
+            self.update()
+            return
+        super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event):
+        if not HAS_PYQT6:
+            return
+        # If user actually right-dragged to pan, suppress popup menu
+        pos = event.pos()
+        if self._press_pos is not None:
+            if math.hypot(pos.x() - self._press_pos.x(), pos.y() - self._press_pos.y()) >= 5.0:
+                return
+
+        menu = QMenu(self)
+        node_id = self._pick_node_at(pos.x(), pos.y())
+        edge_id = None if node_id else self._pick_edge_at(pos.x(), pos.y())
+
+        def _emit(action_name: str, payload: Optional[Dict[str, Any]] = None):
+            if self.context_action_requested:
+                self.context_action_requested.emit(action_name, payload or {})
+
+        def _is_ip_blocked(ip_str: str, fallback: bool = False) -> bool:
+            if callable(getattr(self, "ip_block_checker", None)):
+                try:
+                    return bool(self.ip_block_checker(ip_str))
+                except Exception:
+                    pass
+            if self.snapshot:
+                ext_node = next((n for n in self.snapshot.nodes if n.node_id == f"ext:{ip_str}"), None)
+                if ext_node is not None:
+                    return bool(ext_node.metadata.get("is_blocked", False))
+            return bool(fallback)
+
+        if node_id and self.snapshot:
+            node = next((n for n in self.snapshot.nodes if n.node_id == node_id), None)
+            if node is not None:
+                self.selected_node_id = node_id
+                self.selected_edge_id = None
+                if self.node_selected:
+                    self.node_selected.emit(node_id)
+
+                hdr = menu.addAction(f"📌 {node.label[:34]}")
+                hdr.setEnabled(False)
+                menu.addSeparator()
+
+                menu.addAction("🎯 Dive Camera Here", lambda: self.focus_node(node.node_id, dive=True))
+                menu.addAction(
+                    "💥 Exit Blast Radius" if self.blast_radius_active else "💥 Trace Blast Radius",
+                    lambda: _emit("toggle_blast", {"enabled": not self.blast_radius_active}),
+                )
+
+                md = node.metadata
+                if node.kind == "remote_host":
+                    ip = str(md.get("ip", "") or node.label)
+                    menu.addSeparator()
+                    menu.addAction(f"🔍 WHOIS Lookup ({ip})", lambda _c=False, t=ip: _emit("whois_ip", {"ip": t}))
+                    menu.addAction(f"🛰️ 3D Traceroute ({ip})", lambda _c=False, t=ip: _emit("trace_ip", {"ip": t}))
+                    blk = _is_ip_blocked(ip, fallback=bool(md.get("is_blocked", False)))
+                    menu.addAction(
+                        f"🟢 Unblock {ip}" if blk else f"🚫 Block {ip}",
+                        lambda _c=False, t=ip, do_blk=(not blk): _emit("block_ip", {"ip": t, "block": do_blk}),
+                    )
+                    menu.addAction("📋 Copy IP", lambda _c=False, t=ip: _emit("copy_text", {"text": t}))
+                elif node.kind == "process":
+                    pid = int(md.get("pid", 0) or 0)
+                    prog = str(md.get("program", "") or node.label)
+                    exe_path = str(md.get("exe_path", "") or "")
+                    is_blk = bool(md.get("is_blocked", False))
+                    menu.addSeparator()
+                    if exe_path:
+                        menu.addAction(
+                            f"🔓 Allow {prog}" if is_blk else f"🧱 Block {prog}",
+                            lambda: _emit("toggle_app", {"program": prog, "exe_path": exe_path, "allow": is_blk}),
+                        )
+                        menu.addAction("🔍 Tri-Engine AV Scan", lambda: _emit("av_scan", {"exe_path": exe_path}))
+                    if pid > 4 and pid != os.getpid():
+                        menu.addAction("⚡ GhostGate Stack Audit", lambda: _emit("ghostgate_pid", {"pid": pid, "program": prog}))
+                        menu.addAction(f"💀 Kill PID {pid}", lambda: _emit("kill_pid", {"pid": pid}))
+                    menu.addAction("📋 Copy Process Info", lambda: _emit("copy_text", {"text": f"{prog} (PID {pid}) {exe_path}".strip()}))
+                elif node.kind == "decoy_tower":
+                    port = int(md.get("port", 0) or 0)
+                    lbl = str(md.get("label", "Decoy"))
+                    is_act = bool(md.get("is_active", False))
+                    menu.addSeparator()
+                    menu.addAction(
+                        f"⏹ Stop Decoy :{port}" if is_act else f"▶ Arm Decoy :{port}",
+                        lambda: _emit("toggle_decoy", {"port": port, "label": lbl, "arm": not is_act}),
+                    )
+                elif node.kind == "port_gate" and md.get("is_lease"):
+                    lid = str((md.get("lease") or {}).get("lease_id", "") or "")
+                    if lid:
+                        menu.addSeparator()
+                        menu.addAction("🔒 Revoke Dev-Port Lease", lambda: _emit("revoke_lease", {"lease_id": lid}))
+
+                menu.addSeparator()
+        elif edge_id and self.snapshot:
+            edge = next((e for e in self.snapshot.edges if e.edge_id == edge_id), None)
+            if edge is not None:
+                self.selected_edge_id = edge_id
+                self.selected_node_id = None
+                if self.edge_selected:
+                    self.edge_selected.emit(edge_id)
+
+                hdr = menu.addAction(f"🔗 {edge.direction} {edge.label[:28]}")
+                hdr.setEnabled(False)
+                menu.addSeparator()
+                menu.addAction("🎯 Focus Source", lambda: self.focus_node(edge.source_id, dive=True))
+                menu.addAction("🎯 Focus Target", lambda: self.focus_node(edge.target_id, dive=True))
+                rip = str(edge.metadata.get("remote_ip", "") or "")
+                if rip and classify_ip_scope(rip) != "LOOPBACK":
+                    ip_blk = _is_ip_blocked(rip, fallback=False)
+                    menu.addAction(f"🔍 WHOIS {rip}", lambda _c=False, t=rip: _emit("whois_ip", {"ip": t}))
+                    menu.addAction(f"🛰️ Traceroute {rip}", lambda _c=False, t=rip: _emit("trace_ip", {"ip": t}))
+                    menu.addAction(
+                        f"🟢 Unblock {rip}" if ip_blk else f"🚫 Block {rip}",
+                        lambda _c=False, t=rip, do_blk=(not ip_blk): _emit("block_ip", {"ip": t, "block": do_blk}),
+                    )
+                menu.addSeparator()
+
+        # Global map / viewport controls
+        menu.addAction("↺ Reset Map to Default View (R)", lambda: _emit("reset_map"))
+        act_fly = menu.addAction("🎥 Flyover Autopilot (Space)")
+        act_fly.setCheckable(True)
+        act_fly.setChecked(self.camera.flyover_enabled)
+        act_fly.triggered.connect(lambda checked: self.set_flyover_enabled(checked))
+
+        cam_menu = menu.addMenu("📷 Camera Presets")
+        for preset_id, lbl in (
+            ("flyover", "🎥 Gibson Flyover (Default)"),
+            ("orbital", "🛰️ Orbital 3D"),
+            ("perimeter", "🧱 Perimeter Wall"),
+            ("topdown", "📡 Top-Down Radar"),
+            ("street", "🏙️ Street Skyline"),
+        ):
+            cam_menu.addAction(lbl, lambda p=preset_id: _emit("set_preset", {"preset": p}))
+
+        view_menu = menu.addMenu("🗺️ Map Layers")
+        a_mini = view_menu.addAction("📡 Tactical Radar Minimap (M)")
+        a_mini.setCheckable(True)
+        a_mini.setChecked(self.show_minimap)
+        a_mini.triggered.connect(lambda c: self._set_layer_flag("show_minimap", c))
+
+        a_lbl = view_menu.addAction("🏷️ 3D Building Labels (L)")
+        a_lbl.setCheckable(True)
+        a_lbl.setChecked(self.show_labels)
+        a_lbl.triggered.connect(lambda c: self._set_layer_flag("show_labels", c))
+
+        a_grid = view_menu.addAction("🌐 Perspective Grid & Rings")
+        a_grid.setCheckable(True)
+        a_grid.setChecked(self.show_grid)
+        a_grid.triggered.connect(lambda c: self._set_layer_flag("show_grid", c))
+
+        exp_menu = menu.addMenu("📸 Export Snapshot")
+        exp_menu.addAction("🖼️ Save 3D Viewport PNG...", lambda: _emit("export_png"))
+        exp_menu.addAction("📄 Export Digital Twin JSON...", lambda: _emit("export_json"))
+
+        menu.exec(event.globalPos())
+
+    def _set_layer_flag(self, attr: str, enabled: bool):
+        setattr(self, attr, bool(enabled))
         self.update()
 
     def _pick_node_at(self, sx: float, sy: float) -> Optional[str]:
         pt = QPointF(sx, sy)
         # Iterate from frontmost (lowest depth) to farthest
-        for _, poly, nid in sorted(self._hit_nodes, key=lambda item: item[0]):
-            if poly.containsPoint(pt, Qt.FillRule.OddEvenFill):
+        for _, face_polys, bbox, nid in sorted(self._hit_nodes, key=lambda item: item[0]):
+            if not bbox.adjusted(-4.0, -4.0, 4.0, 4.0).contains(pt):
+                continue
+            if (bbox.width() <= 10.0 or bbox.height() <= 10.0) and bbox.adjusted(-4.0, -4.0, 4.0, 4.0).contains(pt):
+                return nid
+            if any(poly.containsPoint(pt, Qt.FillRule.OddEvenFill) for poly in face_polys):
                 return nid
         return None
 
@@ -566,6 +1005,17 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             return edge.is_blocked or edge.is_beacon or edge.severity in ("critical", "warning", "blocked")
         return True
 
+    def _node_in_zone_filter(self, node: CyberNode) -> bool:
+        if self.zone_filter == "ALL" or node.kind == "citadel":
+            return True
+        if self.zone_filter == "INSIDE":
+            return node.zone in ("CORE", "INSIDE", "ORBIT")
+        if self.zone_filter == "PERIMETER":
+            return node.zone == "PERIMETER"
+        if self.zone_filter == "OUTSIDE":
+            return node.zone in ("LAN", "OUTSIDE")
+        return True
+
     def _node_matches_search(self, node: CyberNode) -> bool:
         if not self.search_query:
             return True
@@ -576,11 +1026,14 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             if q in f.lower():
                 return True
         md = node.metadata
-        if q in str(md.get("pid", "")).lower() or q in str(md.get("ip", "")).lower() or q in str(md.get("exe_path", "")).lower():
-            return True
+        for field_k in ("pid", "ip", "exe_path", "ptr_hostname", "org_name", "asn", "country"):
+            if q in str(md.get(field_k, "") or "").lower():
+                return True
         return False
 
     def _node_opacity(self, node: CyberNode, connected_in_lens: Set[str]) -> float:
+        if not self._node_in_zone_filter(node):
+            return 0.14
         if self.blast_radius_active and (self.blast_nodes or self.blast_edges):
             return 1.0 if node.node_id in self.blast_nodes else 0.16
         if self.search_query:
@@ -597,6 +1050,18 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
     # ── 3D Gibson Renderer ──────────────────────────────────────────────
 
+    def _draw_clipped_world_polyline(
+        self,
+        painter: QPainter,
+        pts_3d: List[Tuple[float, float, float]],
+        w: float,
+        h: float,
+    ):
+        for i in range(len(pts_3d) - 1):
+            seg = self.camera.project_clipped_segment(pts_3d[i], pts_3d[i + 1], w, h)
+            if seg is not None:
+                painter.drawLine(QPointF(seg[0][0], seg[0][1]), QPointF(seg[1][0], seg[1][1]))
+
     def paintEvent(self, event):
         if not HAS_PYQT6:
             return
@@ -606,6 +1071,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         h = float(self.height())
         self._hit_nodes = []
         self._hit_edges = []
+        self._minimap_rect = None
 
         snap = self.snapshot
         panic = snap.panic_mode if snap else False
@@ -635,11 +1101,12 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         painter.fillRect(self.rect(), glow)
 
         # 2. Infinite Perspective Cyber-Grid & Zone Rings
-        self._draw_cyber_grid(painter, w, h, panic, eapm)
+        if self.show_grid:
+            self._draw_cyber_grid(painter, w, h, panic, eapm)
 
         if not snap:
             painter.setPen(QColor("#38bdf8"))
-            painter.setFont(QFont("Consolas", 13, QFont.Weight.Bold))
+            painter.setFont(self._font_init)
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "INITIALIZING GIBSON TELEMETRY MATRIX...")
             painter.end()
             return
@@ -651,7 +1118,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             connected_ids.add(e.source_id)
             connected_ids.add(e.target_id)
 
-        # 3. Perimeter Wall & Firewall Shield Ring (radius ~250)
+        # 3. Perimeter Wall, Financial Bastion Halo & Firewall Shield Ring (radius ~250)
         self._draw_perimeter_ring(painter, w, h, snap)
 
         # 4. Draw Threat Shockwaves on Floor
@@ -660,9 +1127,10 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         # 5. Depth-Sort All 3D Structures (Back-to-Front Painter's Algorithm)
         sorted_nodes: List[Tuple[float, CyberNode]] = []
         for n in snap.nodes:
-            proj = self.camera.project(n.x, n.y + n.height * 0.5, n.z, w, h)
-            if proj is not None:
-                sorted_nodes.append((proj[2], n))
+            _, _, zc = self.camera.world_to_cam(n.x, n.y + n.height * 0.5, n.z)
+            # Keep nodes whose bounding volume may straddle the near plane
+            if zc > -max(n.width, n.depth, n.height):
+                sorted_nodes.append((zc, n))
         sorted_nodes.sort(key=lambda item: -item[0])
 
         # Draw edges underneath or interwoven with mid-city depth
@@ -695,10 +1163,16 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self._draw_traceroute_overlay(painter, w, h, node_map)
 
         # 7. Crisp Zoom-Aware & Priority-Ordered Gibson Labels
-        self._draw_labels(painter, w, h, label_candidates)
+        if self.show_labels:
+            self._draw_labels(painter, w, h, label_candidates)
 
-        # 8. Corner Cyber-HUD Framing & Scanline Vignette
+        # 8. Corner Cyber-HUD Framing, Telemetry Sparkline Card, Tactical Radar & Hover Card
         self._draw_hud_corners(painter, w, h, snap)
+        self._draw_telemetry_hud(painter, w, h, snap)
+        if self.show_minimap and w >= 520.0 and h >= 380.0:
+            self._draw_minimap(painter, w, h, snap)
+        if (self.hovered_node_id or self.hovered_edge_id) and not (self._dragging_orbit or self._dragging_pan or self._dragging_minimap):
+            self._draw_hover_card(painter, w, h, node_map, visible_edges)
         painter.end()
 
     def _draw_cyber_grid(self, painter: QPainter, w: float, h: float, panic: bool, eapm: float):
@@ -711,18 +1185,15 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         while v <= extent + 1e-4:
             is_major = (idx % 3 == 0)
             alpha = 46 if is_major else 18
-            pen = QPen(QColor(base_rgb[0], base_rgb[1], base_rgb[2], alpha), 1.1 if is_major else 0.7)
-            painter.setPen(pen)
+            painter.setPen(QPen(QColor(base_rgb[0], base_rgb[1], base_rgb[2], alpha), 1.1 if is_major else 0.7))
 
-            p1 = self.camera.project(v, 0.0, -extent, w, h)
-            p2 = self.camera.project(v, 0.0, extent, w, h)
-            if p1 and p2:
-                painter.drawLine(QPointF(p1[0], p1[1]), QPointF(p2[0], p2[1]))
+            seg_z = self.camera.project_clipped_segment((v, 0.0, -extent), (v, 0.0, extent), w, h)
+            if seg_z:
+                painter.drawLine(QPointF(seg_z[0][0], seg_z[0][1]), QPointF(seg_z[1][0], seg_z[1][1]))
 
-            q1 = self.camera.project(-extent, 0.0, v, w, h)
-            q2 = self.camera.project(extent, 0.0, v, w, h)
-            if q1 and q2:
-                painter.drawLine(QPointF(q1[0], q1[1]), QPointF(q2[0], q2[1]))
+            seg_x = self.camera.project_clipped_segment((-extent, 0.0, v), (extent, 0.0, v), w, h)
+            if seg_x:
+                painter.drawLine(QPointF(seg_x[0][0], seg_x[0][1]), QPointF(seg_x[1][0], seg_x[1][1]))
 
             v += step
             idx += 1
@@ -737,15 +1208,24 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         ]
         for rad, col, width in ring_specs:
             painter.setPen(QPen(col, width))
-            prev = None
-            for cos_a, sin_a in _UNIT_CIRCLE_56:
-                pt = self.camera.project(rad * cos_a, 0.0, rad * sin_a, w, h)
-                if prev is not None and pt is not None:
-                    painter.drawLine(QPointF(prev[0], prev[1]), QPointF(pt[0], pt[1]))
-                prev = pt
+            pts_3d = [(rad * cos_a, 0.0, rad * sin_a) for cos_a, sin_a in _UNIT_CIRCLE_56]
+            self._draw_clipped_world_polyline(painter, pts_3d, w, h)
+
+        # Subtle ground-plane zone markers
+        painter.setFont(self._font_hud)
+        for z_rad, z_ang, z_lbl, z_col in (
+            (132.0, -1.57, "INSIDE ZONE", QColor(56, 189, 248, 105)),
+            (254.0, 0.0, "FW PERIMETER", QColor(251, 191, 36, 115)),
+            (330.0, 1.57, "LAN RING", QColor(45, 212, 191, 95)),
+            (465.0, 3.14, "WAN HORIZON", QColor(129, 140, 248, 95)),
+        ):
+            zp = self.camera.project(z_rad * math.cos(z_ang), 1.5, z_rad * math.sin(z_ang), w, h)
+            if zp is not None and 20.0 < zp[0] < w - 20.0 and 20.0 < zp[1] < h - 20.0:
+                painter.setPen(z_col)
+                painter.drawText(QPointF(zp[0] - 28.0, zp[1]), z_lbl)
 
     def _draw_perimeter_ring(self, painter: QPainter, w: float, h: float, snap: CyberCitySnapshot):
-        """Draws the 3D octagonal Firewall Perimeter Shield Wall around the Inner City."""
+        """Draws the 3D octagonal Firewall Perimeter Shield Wall & Financial Bastion Halo."""
         rad = 250.0
         wall_h = 26.0 if not snap.panic_mode else 44.0
         segs = 16
@@ -756,18 +1236,26 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         for i in range(segs):
             a0 = (2.0 * math.pi * i) / segs
             a1 = (2.0 * math.pi * (i + 1)) / segs
-            p00 = self.camera.project(rad * math.cos(a0), 0.0, rad * math.sin(a0), w, h)
-            p10 = self.camera.project(rad * math.cos(a1), 0.0, rad * math.sin(a1), w, h)
-            p11 = self.camera.project(rad * math.cos(a1), wall_h, rad * math.sin(a1), w, h)
-            p01 = self.camera.project(rad * math.cos(a0), wall_h, rad * math.sin(a0), w, h)
-            if p00 and p10 and p11 and p01:
-                poly = QPolygonF([
-                    QPointF(p00[0], p00[1]), QPointF(p10[0], p10[1]),
-                    QPointF(p11[0], p11[1]), QPointF(p01[0], p01[1]),
-                ])
+            world_face = [
+                (rad * math.cos(a0), 0.0, rad * math.sin(a0)),
+                (rad * math.cos(a1), 0.0, rad * math.sin(a1)),
+                (rad * math.cos(a1), wall_h, rad * math.sin(a1)),
+                (rad * math.cos(a0), wall_h, rad * math.sin(a0)),
+            ]
+            clipped = self.camera.project_clipped_polygon(world_face, w, h)
+            if clipped:
+                poly = QPolygonF([QPointF(px, py) for px, py in clipped])
                 painter.setPen(edge_pen)
                 painter.setBrush(fill_col)
                 painter.drawPolygon(poly)
+
+        # Financial Bastion Containment Shield Halo around Inner City
+        if snap.eapm.get("financial_bastion_active"):
+            pulse = 0.55 + 0.45 * math.sin(self._anim_phase * 2.8)
+            painter.setPen(QPen(QColor(52, 211, 153, int(115 + 75 * pulse)), 1.7))
+            ring_y = 6.0 + 3.0 * pulse
+            pts_3d = [(194.0 * cos_a, ring_y, 194.0 * sin_a) for cos_a, sin_a in _UNIT_CIRCLE_56]
+            self._draw_clipped_world_polyline(painter, pts_3d, w, h)
 
     def _draw_panic_dome(self, painter: QPainter, w: float, h: float):
         """Draws the glowing crimson geodesic containment dome when Panic Lockdown is active."""
@@ -778,42 +1266,27 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             lat = math.radians(lat_deg)
             ry = rad * math.sin(lat) * 0.72
             rr = rad * math.cos(lat)
-            prev = None
-            for cos_a, sin_a in _UNIT_CIRCLE_36:
-                pt = self.camera.project(rr * cos_a, ry, rr * sin_a, w, h)
-                if prev and pt:
-                    painter.drawLine(QPointF(prev[0], prev[1]), QPointF(pt[0], pt[1]))
-                prev = pt
+            pts_3d = [(rr * cos_a, ry, rr * sin_a) for cos_a, sin_a in _UNIT_CIRCLE_36]
+            self._draw_clipped_world_polyline(painter, pts_3d, w, h)
         for cos_lon, sin_lon in _DOME_LAT_6:
-            prev = None
-            for cos_a, sin_a in _UNIT_HALF_18:
-                r_cos = rad * cos_a
-                px = r_cos * cos_lon
-                py = rad * sin_a * 0.72
-                pz = r_cos * sin_lon
-                pt = self.camera.project(px, py, pz, w, h)
-                if prev and pt:
-                    painter.drawLine(QPointF(prev[0], prev[1]), QPointF(pt[0], pt[1]))
-                prev = pt
+            pts_3d = [(rad * cos_a * cos_lon, rad * sin_a * 0.72, rad * cos_a * sin_lon) for cos_a, sin_a in _UNIT_HALF_18]
+            self._draw_clipped_world_polyline(painter, pts_3d, w, h)
 
     def _draw_pulses(self, painter: QPainter, w: float, h: float, snap: CyberCitySnapshot, node_map: Dict[str, CyberNode]):
         for p in snap.pulses:
             node = node_map.get(p.node_id)
             if not node:
                 continue
-            phase = (self._anim_phase * 0.9 + (hash(p.node_id) % 7) * 0.14) % 1.0
+            offset = _stable_unit_hash(p.node_id)
+            phase = (self._anim_phase * 0.9 + offset) % 1.0
             rad = 18.0 + phase * 62.0
             alpha = int(190 * (1.0 - phase))
             c_hex = ROLE_COLORS.get(p.color_role, ROLE_COLORS["alert"])[0]
             col = QColor(c_hex)
             col.setAlpha(alpha)
             painter.setPen(QPen(col, 2.0))
-            prev = None
-            for cos_a, sin_a in _UNIT_CIRCLE_24:
-                pt = self.camera.project(node.x + rad * cos_a, 1.0, node.z + rad * sin_a, w, h)
-                if prev and pt:
-                    painter.drawLine(QPointF(prev[0], prev[1]), QPointF(pt[0], pt[1]))
-                prev = pt
+            pts_3d = [(node.x + rad * cos_a, 1.0, node.z + rad * sin_a) for cos_a, sin_a in _UNIT_CIRCLE_24]
+            self._draw_clipped_world_polyline(painter, pts_3d, w, h)
 
     def _draw_skyscraper(
         self,
@@ -827,7 +1300,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         z_cam: float,
         is_gate: bool = False,
     ) -> Optional[Tuple[float, float]]:
-        """Renders a 3D Gibson glass skyscraper with neon wireframe & glowing data floor bands."""
+        """Renders a 3D Gibson glass skyscraper with near-plane clipping, floor bands, and exact face picking."""
         hw = node.width * 0.5
         hd = node.depth * 0.5
         y0 = node.y
@@ -848,11 +1321,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             (node.x + hw, y1, node.z + hd),  # 6
             (node.x - hw, y1, node.z + hd),  # 7
         ]
-        proj = [self.camera.project(cx, cy, cz, w, h) for (cx, cy, cz) in world_corners]
-        if any(p is None for p in proj):
-            return None
-
-        pts = [QPointF(p[0], p[1]) for p in proj]  # type: ignore[index]
+        cam_depths = [self.camera.world_to_cam(cx, cy, cz)[2] for (cx, cy, cz) in world_corners]
 
         # Backface visibility relative to camera
         vx = self.camera.cam_x - node.x
@@ -871,20 +1340,30 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         if vy > node.height * 0.5:
             faces.append(((4, 5, 6, 7), 1.0, True))    # Roof +Y
 
-        # Sort faces back-to-front by average projected depth
+        if not faces:
+            return None
+
         faces_sorted = sorted(
             faces,
-            key=lambda f: -sum(proj[idx][2] for idx in f[0]) / 4.0,  # type: ignore[index]
+            key=lambda f: -sum(cam_depths[idx] for idx in f[0]) / 4.0,
         )
 
-        # Draw translucent neon cyber-glass faces & floor slices
+        face_polys: List[QPolygonF] = []
         full_poly_pts: List[QPointF] = []
         edge_alpha = int(235 * opacity) if not (is_selected or is_hovered) else 255
         fill_alpha = int((98 if is_selected else 62) * opacity)
+        seed_bits = int(_stable_unit_hash(node.node_id) * 10000)
 
         for (i0, i1, i2, i3), shade, is_roof in faces_sorted:
-            poly = QPolygonF([pts[i0], pts[i1], pts[i2], pts[i3]])
-            full_poly_pts.extend([pts[i0], pts[i1], pts[i2], pts[i3]])
+            clipped = self.camera.project_clipped_polygon(
+                [world_corners[i0], world_corners[i1], world_corners[i2], world_corners[i3]], w, h
+            )
+            if not clipped:
+                continue
+            q_pts = [QPointF(px, py) for px, py in clipped]
+            poly = QPolygonF(q_pts)
+            face_polys.append(poly)
+            full_poly_pts.extend(q_pts)
 
             face_col = QColor(
                 int(glow_c.red() * 0.55 + primary.red() * 0.45 * shade),
@@ -897,48 +1376,63 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             painter.setBrush(face_col)
             painter.drawPolygon(poly)
 
-            # Gibson glowing floor-slice lines & animated cyber-windows on vertical walls
+            # Gibson glowing floor-slice lines on vertical walls (near-plane clipped in 3D)
             if not is_roof and node.height >= 34.0 and opacity >= 0.45:
                 floors = min(10, max(3, int(node.height / 14.0)))
-                seed_bits = hash(node.node_id)
+                c0, c1, c2, c3 = world_corners[i0], world_corners[i1], world_corners[i2], world_corners[i3]
                 for fl in range(1, floors):
                     t = fl / float(floors)
-                    lx0 = pts[i0].x() + (pts[i3].x() - pts[i0].x()) * t
-                    ly0 = pts[i0].y() + (pts[i3].y() - pts[i0].y()) * t
-                    lx1 = pts[i1].x() + (pts[i2].x() - pts[i1].x()) * t
-                    ly1 = pts[i1].y() + (pts[i2].y() - pts[i1].y()) * t
-                    flicker = ((seed_bits + fl + int(self._anim_phase * 2.0)) % 5) == 0
-                    slice_alpha = int((135 if flicker else 55) * opacity)
-                    painter.setPen(QPen(QColor(primary.red(), primary.green(), primary.blue(), slice_alpha), 0.9))
-                    painter.drawLine(QPointF(lx0, ly0), QPointF(lx1, ly1))
+                    w_l = (c0[0] + (c3[0] - c0[0]) * t, c0[1] + (c3[1] - c0[1]) * t, c0[2] + (c3[2] - c0[2]) * t)
+                    w_r = (c1[0] + (c2[0] - c1[0]) * t, c1[1] + (c2[1] - c1[1]) * t, c1[2] + (c2[2] - c1[2]) * t)
+                    seg = self.camera.project_clipped_segment(w_l, w_r, w, h)
+                    if seg is not None:
+                        flicker = ((seed_bits + fl + int(self._anim_phase * 2.0)) % 5) == 0
+                        slice_alpha = int((135 if flicker else 55) * opacity)
+                        painter.setPen(QPen(QColor(primary.red(), primary.green(), primary.blue(), slice_alpha), 0.9))
+                        painter.drawLine(QPointF(seg[0][0], seg[0][1]), QPointF(seg[1][0], seg[1][1]))
 
-        # Blocked X-cage overlay for blocked applications / blocked IPs
-        if node.color_role == "blocked" and opacity >= 0.4:
-            cage_col = QColor(248, 113, 113, int(200 * opacity))
-            painter.setPen(QPen(cage_col, 1.4, Qt.PenStyle.DashLine))
-            for (i0, i1, i2, i3), _, is_roof in faces_sorted:
-                if not is_roof:
-                    painter.drawLine(pts[i0], pts[i2])
-                    painter.drawLine(pts[i1], pts[i3])
+            # Blocked X-cage overlay
+            if node.color_role == "blocked" and opacity >= 0.4 and not is_roof:
+                cage_col = QColor(248, 113, 113, int(200 * opacity))
+                painter.setPen(QPen(cage_col, 1.4, Qt.PenStyle.DashLine))
+                s_a = self.camera.project_clipped_segment(world_corners[i0], world_corners[i2], w, h)
+                s_b = self.camera.project_clipped_segment(world_corners[i1], world_corners[i3], w, h)
+                if s_a:
+                    painter.drawLine(QPointF(s_a[0][0], s_a[0][1]), QPointF(s_a[1][0], s_a[1][1]))
+                if s_b:
+                    painter.drawLine(QPointF(s_b[0][0], s_b[0][1]), QPointF(s_b[1][0], s_b[1][1]))
 
         # Citadel / Listening Tower / Dev Lease rooftop beacon spires
         roof_center = self.camera.project(node.x, y1, node.z, w, h)
-        if roof_center is not None:
-            has_spire = (
-                node.kind == "citadel"
-                or bool(node.metadata.get("listen_ports"))
-                or bool(node.metadata.get("is_lease"))
-                or bool(node.metadata.get("beacon"))
-            )
-            if has_spire:
-                spire_h = 34.0 if node.kind == "citadel" else (22.0 if node.metadata.get("beacon") else 15.0)
+        has_spire = (
+            node.kind == "citadel"
+            or bool(node.metadata.get("listen_ports"))
+            or bool(node.metadata.get("is_lease"))
+            or bool(node.metadata.get("beacon"))
+        )
+        if has_spire:
+            spire_h = 34.0 if node.kind == "citadel" else (22.0 if node.metadata.get("beacon") else 15.0)
+            spire_seg = self.camera.project_clipped_segment((node.x, y1, node.z), (node.x, y1 + spire_h, node.z), w, h)
+            if spire_seg is not None:
+                painter.setPen(QPen(QColor(primary.red(), primary.green(), primary.blue(), int(220 * opacity)), 1.6))
+                painter.drawLine(QPointF(spire_seg[0][0], spire_seg[0][1]), QPointF(spire_seg[1][0], spire_seg[1][1]))
                 tip = self.camera.project(node.x, y1 + spire_h, node.z, w, h)
                 if tip is not None:
-                    painter.setPen(QPen(QColor(primary.red(), primary.green(), primary.blue(), int(220 * opacity)), 1.6))
-                    painter.drawLine(QPointF(roof_center[0], roof_center[1]), QPointF(tip[0], tip[1]))
                     r_dot = 4.2 if node.kind == "citadel" else 2.8
                     painter.setBrush(QColor(255, 255, 255, int(220 * opacity)))
                     painter.drawEllipse(QPointF(tip[0], tip[1]), r_dot, r_dot)
+
+                    # Citadel rotating EAPM reactor halo
+                    if node.kind == "citadel":
+                        eapm_val = float(node.risk_score or 0.05)
+                        rot = self._anim_phase * (1.2 + eapm_val * 3.0)
+                        halo_r = 25.0 + 4.0 * math.sin(rot * 1.5)
+                        halo_pts = [
+                            (node.x + halo_r * math.cos(a), y1 + 14.0 + 4.0 * math.sin(a * 2.0 + rot), node.z + halo_r * math.sin(a))
+                            for a in (i * (2.0 * math.pi / 24.0) for i in range(25))
+                        ]
+                        painter.setPen(QPen(QColor(primary.red(), primary.green(), primary.blue(), int(145 + 70 * eapm_val)), 1.3))
+                        self._draw_clipped_world_polyline(painter, halo_pts, w, h)
 
                     # Rotating BeaconEntropyShaper C2 ring on rooftop!
                     if node.metadata.get("beacon"):
@@ -948,20 +1442,16 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                         painter.setBrush(Qt.BrushStyle.NoBrush)
                         painter.drawEllipse(QPointF(tip[0], tip[1]), ring_r, ring_r * 0.55)
 
-        # Register screen-space hit polygon (bounding convex hull rect)
         if full_poly_pts:
             xs = [p.x() for p in full_poly_pts]
             ys = [p.y() for p in full_poly_pts]
-            hit_poly = QPolygonF([
-                QPointF(min(xs) - 4, min(ys) - 4),
-                QPointF(max(xs) + 4, min(ys) - 4),
-                QPointF(max(xs) + 4, max(ys) + 4),
-                QPointF(min(xs) - 4, max(ys) + 4),
-            ])
-            self._hit_nodes.append((z_cam, hit_poly, node.node_id))
+            bbox = QRectF(min(xs), min(ys), max(1.0, max(xs) - min(xs)), max(1.0, max(ys) - min(ys)))
+            self._hit_nodes.append((z_cam, face_polys, bbox, node.node_id))
 
             if is_selected or is_hovered:
-                self._draw_target_reticle(painter, min(xs) - 6, min(ys) - 6, max(xs) + 6, max(ys) + 6, primary, is_selected)
+                self._draw_target_reticle(painter, bbox.left() - 6, bbox.top() - 6, bbox.right() + 6, bbox.bottom() + 6, primary, is_selected)
+            if roof_center is None:
+                return (bbox.center().x(), bbox.top())
 
         return (roof_center[0], roof_center[1]) if roof_center else None
 
@@ -979,48 +1469,49 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         """Renders TrapNet™ / MirageNet™ active deception honey-pyramids."""
         hw = node.width * 0.55
         hd = node.depth * 0.55
-        base = [
-            self.camera.project(node.x - hw, node.y, node.z - hd, w, h),
-            self.camera.project(node.x + hw, node.y, node.z - hd, w, h),
-            self.camera.project(node.x + hw, node.y, node.z + hd, w, h),
-            self.camera.project(node.x - hw, node.y, node.z + hd, w, h),
+        base_w = [
+            (node.x - hw, node.y, node.z - hd),
+            (node.x + hw, node.y, node.z - hd),
+            (node.x + hw, node.y, node.z + hd),
+            (node.x - hw, node.y, node.z + hd),
         ]
-        apex = self.camera.project(node.x, node.y + node.height, node.z, w, h)
-        if apex is None or any(b is None for b in base):
-            return None
+        apex_w = (node.x, node.y + node.height, node.z)
 
         c_hex, _ = ROLE_COLORS.get(node.color_role, ROLE_COLORS["decoy"])
         col = QColor(c_hex)
-        pts = [QPointF(b[0], b[1]) for b in base]  # type: ignore[index]
-        ap_pt = QPointF(apex[0], apex[1])
-
         painter.setPen(QPen(QColor(col.red(), col.green(), col.blue(), int(240 * opacity)), 1.6))
         painter.setBrush(QColor(col.red(), col.green(), col.blue(), int(78 * opacity)))
+
+        face_polys: List[QPolygonF] = []
+        all_pts: List[QPointF] = []
         for i in range(4):
             j = (i + 1) % 4
-            tri = QPolygonF([pts[i], pts[j], ap_pt])
-            painter.drawPolygon(tri)
+            clipped = self.camera.project_clipped_polygon([base_w[i], base_w[j], apex_w], w, h)
+            if clipped:
+                q_pts = [QPointF(px, py) for px, py in clipped]
+                tri = QPolygonF(q_pts)
+                painter.drawPolygon(tri)
+                face_polys.append(tri)
+                all_pts.extend(q_pts)
 
-        # Spinning QuantumTarpit deception halo
-        if node.metadata.get("is_active"):
+        if not all_pts:
+            return None
+
+        apex = self.camera.project(*apex_w, w, h)
+        if node.metadata.get("is_active") and apex is not None:
             spin = self._anim_phase * 2.4
             rx = 11.0 + 2.5 * math.sin(spin)
             painter.setPen(QPen(QColor(251, 191, 36, int(190 * opacity)), 1.4))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(ap_pt, rx, rx * 0.55)
+            painter.drawEllipse(QPointF(apex[0], apex[1]), rx, rx * 0.55)
 
-        all_x = [p.x() for p in pts] + [ap_pt.x()]
-        all_y = [p.y() for p in pts] + [ap_pt.y()]
-        hit_poly = QPolygonF([
-            QPointF(min(all_x) - 5, min(all_y) - 5),
-            QPointF(max(all_x) + 5, min(all_y) - 5),
-            QPointF(max(all_x) + 5, max(all_y) + 5),
-            QPointF(min(all_x) - 5, max(all_y) + 5),
-        ])
-        self._hit_nodes.append((z_cam, hit_poly, node.node_id))
+        xs = [p.x() for p in all_pts]
+        ys = [p.y() for p in all_pts]
+        bbox = QRectF(min(xs), min(ys), max(1.0, max(xs) - min(xs)), max(1.0, max(ys) - min(ys)))
+        self._hit_nodes.append((z_cam, face_polys, bbox, node.node_id))
         if is_selected or is_hovered:
-            self._draw_target_reticle(painter, min(all_x) - 6, min(all_y) - 6, max(all_x) + 6, max(all_y) + 6, col, is_selected)
-        return ap_pt.x(), ap_pt.y()
+            self._draw_target_reticle(painter, bbox.left() - 6, bbox.top() - 6, bbox.right() + 6, bbox.bottom() + 6, col, is_selected)
+        return (apex[0], apex[1]) if apex is not None else (bbox.center().x(), bbox.top())
 
     def _draw_orbital_node(
         self,
@@ -1037,44 +1528,49 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         bob = math.sin(self._anim_phase * 1.8 + node.x) * 6.0
         cy = node.y + bob
         r = 14.0
-        verts = [
-            self.camera.project(node.x, cy + r, node.z, w, h),
-            self.camera.project(node.x, cy - r, node.z, w, h),
-            self.camera.project(node.x + r, cy, node.z, w, h),
-            self.camera.project(node.x - r, cy, node.z, w, h),
-            self.camera.project(node.x, cy, node.z + r, w, h),
-            self.camera.project(node.x, cy, node.z - r, w, h),
+        top_v = (node.x, cy + r, node.z)
+        bot_v = (node.x, cy - r, node.z)
+        ring_v = [
+            (node.x + r, cy, node.z),
+            (node.x, cy, node.z + r),
+            (node.x - r, cy, node.z),
+            (node.x, cy, node.z - r),
         ]
-        if any(v is None for v in verts):
-            return None
-        pts = [QPointF(v[0], v[1]) for v in verts]  # type: ignore[index]
+
         c_hex, _ = ROLE_COLORS.get(node.color_role, ROLE_COLORS["intel"])
         col = QColor(c_hex)
         painter.setPen(QPen(QColor(col.red(), col.green(), col.blue(), int(235 * opacity)), 1.5))
         painter.setBrush(QColor(col.red(), col.green(), col.blue(), int(72 * opacity)))
-        ring = [pts[2], pts[4], pts[3], pts[5]]
-        for top_i in (0, 1):
-            for k in range(4):
-                painter.drawPolygon(QPolygonF([pts[top_i], ring[k], ring[(k + 1) % 4]]))
 
-        xs = [p.x() for p in pts]
-        ys = [p.y() for p in pts]
-        hit_poly = QPolygonF([
-            QPointF(min(xs) - 5, min(ys) - 5),
-            QPointF(max(xs) + 5, min(ys) - 5),
-            QPointF(max(xs) + 5, max(ys) + 5),
-            QPointF(min(xs) - 5, max(ys) + 5),
-        ])
-        self._hit_nodes.append((z_cam, hit_poly, node.node_id))
+        face_polys: List[QPolygonF] = []
+        all_pts: List[QPointF] = []
+        for apex_v in (top_v, bot_v):
+            for k in range(4):
+                clipped = self.camera.project_clipped_polygon([apex_v, ring_v[k], ring_v[(k + 1) % 4]], w, h)
+                if clipped:
+                    q_pts = [QPointF(px, py) for px, py in clipped]
+                    tri = QPolygonF(q_pts)
+                    painter.drawPolygon(tri)
+                    face_polys.append(tri)
+                    all_pts.extend(q_pts)
+
+        if not all_pts:
+            return None
+
+        xs = [p.x() for p in all_pts]
+        ys = [p.y() for p in all_pts]
+        bbox = QRectF(min(xs), min(ys), max(1.0, max(xs) - min(xs)), max(1.0, max(ys) - min(ys)))
+        self._hit_nodes.append((z_cam, face_polys, bbox, node.node_id))
         if is_selected or is_hovered:
-            self._draw_target_reticle(painter, min(xs) - 6, min(ys) - 6, max(xs) + 6, max(ys) + 6, col, is_selected)
-        return pts[0].x(), pts[0].y()
+            self._draw_target_reticle(painter, bbox.left() - 6, bbox.top() - 6, bbox.right() + 6, bbox.bottom() + 6, col, is_selected)
+        top_p = self.camera.project(*top_v, w, h)
+        return (top_p[0], top_p[1]) if top_p is not None else (bbox.center().x(), bbox.top())
 
     def _draw_target_reticle(
         self, painter: QPainter, x0: float, y0: float, x1: float, y1: float, col: QColor, solid: bool
     ):
         """Draws iconic Hackers-style corner targeting brackets around selected/hovered node."""
-        arm = min(14.0, (x1 - x0) * 0.3, (y1 - y0) * 0.3)
+        arm = min(14.0, max(4.0, (x1 - x0) * 0.3), max(4.0, (y1 - y0) * 0.3))
         pen = QPen(QColor("#ffffff") if solid else col, 2.2 if solid else 1.6)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -1106,8 +1602,12 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 opacity = 1.0 if edge.edge_id in self.blast_edges else 0.12
             elif self.search_query:
                 opacity = 1.0 if (self._node_matches_search(src) or self._node_matches_search(dst)) else 0.14
+            elif self.zone_filter != "ALL":
+                if not (self._node_in_zone_filter(src) or self._node_in_zone_filter(dst)):
+                    opacity = 0.14
 
             is_sel = (edge.edge_id == self.selected_edge_id)
+            is_hov = (edge.edge_id == self.hovered_edge_id)
             if edge.is_blocked or edge.severity in ("critical", "blocked"):
                 base_col = QColor("#ef4444")
             elif edge.severity == "warning":
@@ -1115,7 +1615,6 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             else:
                 base_col = QColor(EDGE_COLORS.get(edge.direction, "#38bdf8"))
 
-            # Anchor heights & arc heights by direction (orbital nodes sit centered at node.y)
             y0 = src.y if src.kind == "orbital_intel" else src.y + src.height * 0.72
             y1 = dst.y if dst.kind == "orbital_intel" else dst.y + dst.height * 0.72
             p0 = (src.x, y0, src.z)
@@ -1135,41 +1634,49 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 (p0[2] + p1[2]) * 0.5,
             )
 
-            # Sample 3D quadratic Bezier curve
+            # Sample 3D quadratic Bezier curve with near-plane clipping
             steps = 14
-            pts_2d: List[Tuple[float, float]] = []
             pts_3d: List[Tuple[float, float, float]] = []
             for s_idx in range(steps + 1):
                 t = s_idx / float(steps)
                 omt = 1.0 - t
-                bx = omt * omt * p0[0] + 2 * omt * t * ctrl[0] + t * t * p1[0]
-                by = omt * omt * p0[1] + 2 * omt * t * ctrl[1] + t * t * p1[1]
-                bz = omt * omt * p0[2] + 2 * omt * t * ctrl[2] + t * t * p1[2]
-                pts_3d.append((bx, by, bz))
-                pr = self.camera.project(bx, by, bz, w, h)
-                if pr is not None:
-                    pts_2d.append((pr[0], pr[1]))
+                pts_3d.append((
+                    omt * omt * p0[0] + 2 * omt * t * ctrl[0] + t * t * p1[0],
+                    omt * omt * p0[1] + 2 * omt * t * ctrl[1] + t * t * p1[1],
+                    omt * omt * p0[2] + 2 * omt * t * ctrl[2] + t * t * p1[2],
+                ))
+
+            pts_2d: List[Tuple[float, float]] = []
+            path = QPainterPath()
+            started = False
+            for s_idx in range(steps):
+                seg = self.camera.project_clipped_segment(pts_3d[s_idx], pts_3d[s_idx + 1], w, h)
+                if seg is None:
+                    started = False
+                    continue
+                if not started:
+                    path.moveTo(QPointF(seg[0][0], seg[0][1]))
+                    pts_2d.append(seg[0])
+                    started = True
+                path.lineTo(QPointF(seg[1][0], seg[1][1]))
+                pts_2d.append(seg[1])
 
             if len(pts_2d) < 2:
                 continue
 
             self._hit_edges.append((pts_2d, edge.edge_id))
 
-            path = QPainterPath(QPointF(pts_2d[0][0], pts_2d[0][1]))
-            for px, py in pts_2d[1:]:
-                path.lineTo(QPointF(px, py))
-
-            line_alpha = int((225 if is_sel else (175 if edge.severity in ("critical", "blocked", "elevated") else 115)) * opacity)
+            line_alpha = int((240 if (is_sel or is_hov) else (175 if edge.severity in ("critical", "blocked", "elevated") else 115)) * opacity)
             line_col = QColor(base_col.red(), base_col.green(), base_col.blue(), line_alpha)
             pen_style = Qt.PenStyle.DashLine if edge.is_blocked else Qt.PenStyle.SolidLine
-            line_w = 2.6 if is_sel else (1.9 if edge.conn_count > 2 or edge.is_beacon else 1.2)
+            line_w = 2.8 if (is_sel or is_hov) else (1.9 if edge.conn_count > 2 or edge.is_beacon else 1.2)
             painter.setPen(QPen(line_col, line_w, pen_style))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(path)
 
             # Animated directional telemetry packets!
             if opacity >= 0.35:
-                seed = (hash(edge.edge_id) & 0xFFFF) / 65535.0
+                seed = _stable_unit_hash(edge.edge_id)
                 num_pkts = 1 if edge.conn_count <= 2 else min(3, 1 + edge.conn_count // 3)
                 # Blocked inbound/outbound flows deflect right at the Firewall Perimeter Wall (r = 250)
                 deflected = edge.is_blocked and edge.direction in ("INBOUND", "OUTBOUND")
@@ -1239,13 +1746,13 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
         tx, ty, tz, exists_in_city = self._resolve_trace_target_world(target_ip, node_map)
 
-        # Synthetic destination beacon when tracing an external IP not currently connected in sockets
         if not exists_in_city:
-            base_p = self.camera.project(tx, 0.0, tz, w, h)
+            seg_beacon = self.camera.project_clipped_segment((tx, 0.0, tz), (tx, ty, tz), w, h)
             top_p = self.camera.project(tx, ty, tz, w, h)
-            if base_p and top_p:
+            if seg_beacon:
                 painter.setPen(QPen(QColor(16, 185, 129, 130), 1.2, Qt.PenStyle.DashLine))
-                painter.drawLine(QPointF(base_p[0], base_p[1]), QPointF(top_p[0], top_p[1]))
+                painter.drawLine(QPointF(seg_beacon[0][0], seg_beacon[0][1]), QPointF(seg_beacon[1][0], seg_beacon[1][1]))
+            if top_p:
                 pulse = 10.0 + 4.0 * math.sin(self._anim_phase * 3.5)
                 painter.setPen(QPen(QColor(52, 211, 153, 210), 1.8))
                 painter.setBrush(QColor(16, 185, 129, 75))
@@ -1255,7 +1762,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         dz = tz - cz
         dist_xz = math.hypot(dx, dz) or 1.0
         ux, uz = dx / dist_xz, dz / dist_xz
-        px_vec, pz_vec = -uz, ux  # perpendicular unit vector for slight serpentine arc
+        px_vec, pz_vec = -uz, ux
 
         anchors: List[Tuple[Optional[Any], Tuple[float, float, float]]] = [(None, (cx, cy, cz))]
         total_slots = max(1, len(hops))
@@ -1278,7 +1785,6 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         if not hops or (not end_reached_slot and not ov.get("running")):
             anchors.append((None, (tx, ty, tz)))
 
-        # Draw segmented 3D traceroute arcs between consecutive anchors
         seg_points_3d: List[Tuple[float, float, float]] = []
         for idx in range(len(anchors) - 1):
             _, p0 = anchors[idx]
@@ -1296,28 +1802,21 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 pen_style = Qt.PenStyle.SolidLine
 
             mid = ((p0[0] + p1[0]) * 0.5, max(p0[1], p1[1]) + 14.0, (p0[2] + p1[2]) * 0.5)
-            path = QPainterPath()
-            started = False
+            arc_3d: List[Tuple[float, float, float]] = []
             for s_i in range(9):
                 t = s_i / 8.0
                 omt = 1.0 - t
-                bx = omt * omt * p0[0] + 2 * omt * t * mid[0] + t * t * p1[0]
-                by = omt * omt * p0[1] + 2 * omt * t * mid[1] + t * t * p1[1]
-                bz = omt * omt * p0[2] + 2 * omt * t * mid[2] + t * t * p1[2]
-                seg_points_3d.append((bx, by, bz))
-                pr = self.camera.project(bx, by, bz, w, h)
-                if pr is not None:
-                    if not started:
-                        path.moveTo(QPointF(pr[0], pr[1]))
-                        started = True
-                    else:
-                        path.lineTo(QPointF(pr[0], pr[1]))
-            if started:
-                painter.setPen(QPen(seg_col, 2.4, pen_style))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawPath(path)
+                pt3 = (
+                    omt * omt * p0[0] + 2 * omt * t * mid[0] + t * t * p1[0],
+                    omt * omt * p0[1] + 2 * omt * t * mid[1] + t * t * p1[1],
+                    omt * omt * p0[2] + 2 * omt * t * mid[2] + t * t * p1[2],
+                )
+                arc_3d.append(pt3)
+                seg_points_3d.append(pt3)
+            painter.setPen(QPen(seg_col, 2.4, pen_style))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            self._draw_clipped_world_polyline(painter, arc_3d, w, h)
 
-        # Animated trace probe riding the whole path
         if len(seg_points_3d) >= 2:
             pos_f = ((self._anim_phase * 0.65) % 1.0) * (len(seg_points_3d) - 1)
             i0 = int(pos_f)
@@ -1334,10 +1833,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 painter.setBrush(QColor("#ffffff"))
                 painter.drawEllipse(QPointF(pr_pkt[0], pr_pkt[1]), 3.0, 3.0)
 
-        # Draw hop beacons, ground drop-tethers, and compact hop tags
-        font = QFont("Consolas", 8, QFont.Weight.Bold)
-        painter.setFont(font)
-        fm = QFontMetrics(font)
+        painter.setFont(self._font_label)
+        fm = self._fm_label
         placed: List[QRectF] = []
 
         for hop, (hx, hy, hz) in anchors[1:]:
@@ -1348,7 +1845,6 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             g_pt = self.camera.project(hx, 0.0, hz, w, h)
 
             if hop is None:
-                # Synthetic endpoint beacon label
                 tag = f"🎯 TRACE -> {target_ip}"
                 border_col = QColor("#34d399")
             else:
@@ -1375,8 +1871,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
                 avg_ms = getattr(hop, "avg_rtt_ms", None)
                 rtt_txt = f" {int(round(avg_ms))}ms" if avg_ms is not None else ""
-                hop_lbl = f"#{hop.hop_num} * * *" if is_to else f"#{hop.hop_num} {hop.ip}{rtt_txt}"
-                tag = hop_lbl
+                tag = f"#{hop.hop_num} * * *" if is_to else f"#{hop.hop_num} {hop.ip}{rtt_txt}"
 
             if sx < -40 or sx > w + 40 or sy < 10 or sy > h - 10:
                 continue
@@ -1409,9 +1904,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
         ordered = sorted(candidates, key=_priority)
         placed_rects: List[QRectF] = []
-        font = QFont("Consolas", 8, QFont.Weight.Bold)
-        painter.setFont(font)
-        fm = QFontMetrics(font)
+        painter.setFont(self._font_label)
+        fm = self._fm_label
 
         max_labels = 26
         shown = 0
@@ -1422,7 +1916,15 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 continue
 
             is_focus = node.node_id in (self.selected_node_id, self.hovered_node_id)
-            lbl = node.label if len(node.label) <= 24 else node.label[:22] + ".."
+            raw_lbl = node.label
+            if node.kind == "remote_host":
+                cc = str(node.metadata.get("country", "") or "").strip()
+                org = str(node.metadata.get("org_name", "") or "").strip()
+                if is_focus and org:
+                    raw_lbl = f"{node.label} ({org[:16]})"
+                elif cc:
+                    raw_lbl = f"{node.label} [{cc}]"
+            lbl = raw_lbl if len(raw_lbl) <= 28 else raw_lbl[:26] + ".."
             tw = fm.horizontalAdvance(lbl) + 12
             th = fm.height() + 4
             rect = QRectF(sx - tw * 0.5, sy - th - 8, tw, th)
@@ -1457,25 +1959,217 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + sy * arm))
 
         # Bottom-left live legend overlay
-        painter.setFont(QFont("Consolas", 8))
+        painter.setFont(self._font_hud)
         legend_items = [
-            ("#38bdf8", "OUTBOUND (Inside→Out)"),
-            ("#fb923c", "INBOUND (Out→Inside)"),
-            ("#34d399", "INTERNAL (Loopback/Ancestry)"),
-            ("#f59e0b", "TRAPNET Decoy"),
-            ("#ef4444", "BLOCKED / C2 / Alert"),
+            ("#38bdf8", "OUTBOUND"),
+            ("#fb923c", "INBOUND"),
+            ("#34d399", "INTERNAL"),
+            ("#f59e0b", "TRAPNET"),
+            ("#ef4444", "BLOCKED/C2"),
         ]
         lx = 18.0
-        ly = h - 22.0
+        ly = h - 20.0
+        max_x = w - (170.0 if self.show_minimap else 24.0)
         for hex_c, txt in legend_items:
+            w_item = 12.0 + self._fm_hud.horizontalAdvance(txt) + 12.0
+            if lx + w_item > max_x:
+                break
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(hex_c))
             painter.drawEllipse(QPointF(lx + 4, ly), 3.5, 3.5)
             painter.setPen(QColor(215, 228, 245, 210))
             painter.drawText(QPointF(lx + 12, ly + 4), txt)
-            lx += 12 + QFontMetrics(painter.font()).horizontalAdvance(txt) + 14
-            if lx > w - 120:
-                break
+            lx += w_item
+
+    def _draw_telemetry_hud(self, painter: QPainter, w: float, h: float, snap: CyberCitySnapshot):
+        """Draws compact top-left glass HUD showing camera mode, EAPM bar, and RX/TX sparkline."""
+        if w < 360.0:
+            return
+        card = QRectF(16.0, 16.0, 248.0, 74.0)
+        border_c = QColor(244, 63, 94, 150) if snap.panic_mode else QColor(56, 189, 248, 125)
+        painter.setPen(QPen(border_c, 1.0))
+        painter.setBrush(QColor(4, 11, 24, 185))
+        painter.drawRoundedRect(card, 6.0, 6.0)
+
+        mode_txt = "FLYOVER" if self.camera.flyover_enabled else self.camera.active_preset.upper()
+        zone_tag = "" if self.zone_filter == "ALL" else f" • {self.zone_filter}"
+        st = snap.stats
+        painter.setFont(self._font_hud_bold)
+        painter.setPen(QColor("#38bdf8"))
+        painter.drawText(
+            QPointF(26.0, 32.0),
+            f"CAM:{mode_txt} {int(self.camera.distance)}m{zone_tag}",
+        )
+        painter.setFont(self._font_hud)
+        painter.setPen(QColor("#cbd5e1"))
+        painter.drawText(
+            QPointF(26.0, 46.0),
+            f"N:{st.get('total_nodes', 0)} E:{st.get('total_edges', 0)} • R:Reset  M:Radar",
+        )
+
+        # EAPM Pressure Bar
+        eapm_pct = int(snap.eapm.get("eapm_pct", 5) or 5)
+        bar_rect = QRectF(26.0, 54.0, 116.0, 7.0)
+        painter.setPen(QPen(QColor(71, 85, 105, 180), 0.8))
+        painter.setBrush(QColor(15, 23, 42, 220))
+        painter.drawRoundedRect(bar_rect, 2.0, 2.0)
+        fill_w = max(4.0, min(bar_rect.width(), bar_rect.width() * (eapm_pct / 100.0)))
+        bar_col = QColor("#ef4444") if eapm_pct >= 60 else (QColor("#fbbf24") if eapm_pct >= 25 else QColor("#34d399"))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(bar_col)
+        painter.drawRoundedRect(QRectF(bar_rect.left(), bar_rect.top(), fill_w, bar_rect.height()), 2.0, 2.0)
+        painter.setPen(QColor("#e2e8f0"))
+        painter.drawText(QPointF(26.0, 77.0), f"EAPM {eapm_pct}% • ↓{snap.bandwidth_rx_kbps:.0f} ↑{snap.bandwidth_tx_kbps:.0f} KB/s")
+
+        # Mini RX/TX Bandwidth Sparkline
+        spark = QRectF(152.0, 50.0, 102.0, 28.0)
+        painter.setPen(QPen(QColor(51, 65, 85, 160), 0.8))
+        painter.setBrush(QColor(8, 16, 33, 180))
+        painter.drawRoundedRect(spark, 3.0, 3.0)
+        if len(self._bw_history) >= 2:
+            samples = list(self._bw_history)
+            peak = max(10.0, max(max(rx, tx) for rx, tx in samples))
+            n_s = len(samples)
+            for idx_col, hex_c in ((0, "#38bdf8"), (1, "#34d399")):
+                sp_path = QPainterPath()
+                for i, pair in enumerate(samples):
+                    px = spark.left() + 3.0 + (i / float(n_s - 1)) * (spark.width() - 6.0)
+                    py = spark.bottom() - 3.0 - (pair[idx_col] / peak) * (spark.height() - 6.0)
+                    if i == 0:
+                        sp_path.moveTo(px, py)
+                    else:
+                        sp_path.lineTo(px, py)
+                painter.setPen(QPen(QColor(hex_c), 1.3))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(sp_path)
+
+    def _draw_minimap(self, painter: QPainter, w: float, h: float, snap: CyberCitySnapshot):
+        """Draws a clickable circular 2D tactical radar minimap in the bottom-right corner."""
+        size = 132.0
+        margin = 16.0
+        rect = QRectF(w - size - margin, h - size - margin, size, size)
+        self._minimap_rect = rect
+        cx, cy = rect.center().x(), rect.center().y()
+        rad = size * 0.5
+
+        painter.setPen(QPen(QColor(56, 189, 248, 130), 1.2))
+        painter.setBrush(QColor(4, 11, 24, 200))
+        painter.drawEllipse(rect)
+
+        # Zone rings inside radar
+        r_max = 560.0
+        for world_r, col in (
+            (196.0, QColor(56, 189, 248, 70)),
+            (254.0, QColor(244, 63, 94, 120) if snap.panic_mode else QColor(251, 191, 36, 105)),
+            (366.0, QColor(45, 212, 191, 60)),
+        ):
+            rr = (world_r / r_max) * rad
+            painter.setPen(QPen(col, 0.9))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QPointF(cx, cy), rr, rr)
+
+        # Crosshair lines
+        painter.setPen(QPen(QColor(56, 189, 248, 45), 0.7))
+        painter.drawLine(QPointF(rect.left() + 4, cy), QPointF(rect.right() - 4, cy))
+        painter.drawLine(QPointF(cx, rect.top() + 4), QPointF(cx, rect.bottom() - 4))
+
+        # Camera FOV wedge around current target
+        tx_p = cx + max(-rad, min(rad, (self.camera.tx / r_max) * rad))
+        tz_p = cy + max(-rad, min(rad, (self.camera.tz / r_max) * rad))
+        fwd_ang = math.atan2(self.camera._fz, self.camera._fx)
+        cam_back_x = tx_p - math.cos(fwd_ang) * 26.0
+        cam_back_z = tz_p - math.sin(fwd_ang) * 26.0
+        fov_cone = QPolygonF([
+            QPointF(cam_back_x, cam_back_z),
+            QPointF(tx_p + math.cos(fwd_ang + 0.65) * 18.0, tz_p + math.sin(fwd_ang + 0.65) * 18.0),
+            QPointF(tx_p + math.cos(fwd_ang - 0.65) * 18.0, tz_p + math.sin(fwd_ang - 0.65) * 18.0),
+        ])
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(56, 189, 248, 42))
+        painter.drawPolygon(fov_cone)
+
+        # Node dots
+        for n in snap.nodes:
+            nx = cx + (n.x / r_max) * rad
+            nz = cy + (n.z / r_max) * rad
+            if math.hypot(nx - cx, nz - cy) > rad - 4.0:
+                continue
+            c_hex = ROLE_COLORS.get(n.color_role, ROLE_COLORS["trusted"])[0]
+            r_dot = 3.2 if n.node_id == self.selected_node_id or n.kind == "citadel" else (2.4 if n.risk_score >= 0.6 else 1.8)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(c_hex))
+            painter.drawEllipse(QPointF(nx, nz), r_dot, r_dot)
+            if n.node_id == self.selected_node_id:
+                painter.setPen(QPen(QColor("#ffffff"), 1.1))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(nx, nz), 5.0, 5.0)
+
+        painter.setFont(self._font_hud)
+        painter.setPen(QColor(148, 163, 184, 210))
+        painter.drawText(QPointF(rect.left() + 6.0, rect.top() + 12.0), "RADAR")
+
+    def _draw_hover_card(
+        self,
+        painter: QPainter,
+        w: float,
+        h: float,
+        node_map: Dict[str, CyberNode],
+        visible_edges: List[CyberEdge],
+    ):
+        """Draws a crisp floating telemetry tooltip near cursor for the hovered node or conduit."""
+        if self._mouse_pos is None:
+            return
+        lines: List[str] = []
+        accent = QColor("#38bdf8")
+
+        if self.hovered_node_id and self.hovered_node_id in node_map:
+            n = node_map[self.hovered_node_id]
+            accent = QColor(ROLE_COLORS.get(n.color_role, ROLE_COLORS["trusted"])[0])
+            lines.append(f"{n.label} [{n.zone}]")
+            lines.append(f"{n.subtitle} • Risk {int(n.risk_score * 100)}%")
+            md = n.metadata
+            if n.kind == "remote_host":
+                extra = " • ".join(x for x in (md.get("org_name"), md.get("asn"), md.get("country"), md.get("ptr_hostname")) if x)
+                if extra:
+                    lines.append(extra[:48])
+            elif n.kind == "process":
+                lines.append(f"OUT:{md.get('outbound_count', 0)} IN:{md.get('inbound_count', 0)} INT:{md.get('internal_count', 0)}")
+            lines.append("Click:Inspect • Dbl-Click:Dive • R-Click:Menu")
+        elif self.hovered_edge_id:
+            edge = next((e for e in visible_edges if e.edge_id == self.hovered_edge_id), None)
+            if edge is None:
+                return
+            accent = QColor("#ef4444" if edge.is_blocked else EDGE_COLORS.get(edge.direction, "#38bdf8"))
+            src_lbl = node_map[edge.source_id].label if edge.source_id in node_map else edge.source_id
+            dst_lbl = node_map[edge.target_id].label if edge.target_id in node_map else edge.target_id
+            lines.append(f"{edge.direction}: {src_lbl[:18]} → {dst_lbl[:18]}")
+            lines.append(f"{edge.label}" + (" [BLOCKED]" if edge.is_blocked else ""))
+            lines.append("Click:Inspect Conduit • R-Click:Actions")
+        else:
+            return
+
+        painter.setFont(self._font_hud)
+        fm = self._fm_hud
+        card_w = min(330.0, max(fm.horizontalAdvance(ln) for ln in lines) + 20.0)
+        line_h = fm.height() + 2.0
+        card_h = len(lines) * line_h + 12.0
+
+        mx = self._mouse_pos.x() + 16.0
+        my = self._mouse_pos.y() + 16.0
+        if mx + card_w > w - 12.0:
+            mx = max(12.0, self._mouse_pos.x() - card_w - 14.0)
+        if my + card_h > h - 12.0:
+            my = max(12.0, self._mouse_pos.y() - card_h - 14.0)
+
+        rect = QRectF(mx, my, card_w, card_h)
+        painter.setPen(QPen(accent, 1.2))
+        painter.setBrush(QColor(4, 10, 22, 228))
+        painter.drawRoundedRect(rect, 5.0, 5.0)
+
+        for idx, ln in enumerate(lines):
+            painter.setFont(self._font_hud_bold if idx == 0 else self._font_hud)
+            painter.setPen(QColor("#f8fafc") if idx == 0 else (QColor("#94a3b8") if idx == len(lines) - 1 else QColor("#cbd5e1")))
+            painter.drawText(QPointF(mx + 10.0, my + 14.0 + idx * line_h), ln)
 
 
 class CyberMapPage(QWidget if HAS_PYQT6 else object):
@@ -1486,6 +2180,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
     trace_hop_received = pyqtSignal(int, object) if HAS_PYQT6 else None
     trace_ptr_updated = pyqtSignal(int, int, str) if HAS_PYQT6 else None
     trace_finished = pyqtSignal(int, object) if HAS_PYQT6 else None
+    wan_enriched = pyqtSignal() if HAS_PYQT6 else None
 
     def __init__(self, main_win):
         if HAS_PYQT6:
@@ -1508,6 +2203,11 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self._trace_target_ip: str = ""
         self._trace_running: bool = False
 
+        self._wan_enrich_enabled: bool = False
+        self._wan_enrich_lock = threading.Lock()
+        self._wan_enrich_inflight: Set[str] = set()
+        self._wan_enrich_done: Set[str] = set()
+
         self._init_ui()
         if HAS_PYQT6:
             self.snapshot_ready.connect(self._on_snapshot_ready)
@@ -1515,6 +2215,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.trace_hop_received.connect(self._on_trace_hop_received)
             self.trace_ptr_updated.connect(self._on_trace_ptr_updated)
             self.trace_finished.connect(self._on_trace_finished)
+            self.wan_enriched.connect(self._on_wan_enriched)
             app_inst = QApplication.instance()
             if app_inst:
                 app_inst.aboutToQuit.connect(self._cleanup_on_quit)
@@ -1535,23 +2236,39 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         cmd_lay.setSpacing(8)
 
         row1 = QHBoxLayout()
-        row1.setSpacing(10)
+        row1.setSpacing(6)
 
-        lbl_title = QLabel("🏙️ ALCHEMAP™ GIBSON 3D CYBER MATRIX")
-        lbl_title.setStyleSheet("font-size: 14px; font-weight: bold; color: #38bdf8;")
+        lbl_title = QLabel("🏙️ GIBSON 3D")
+        lbl_title.setStyleSheet("font-size: 13px; font-weight: bold; color: #38bdf8;")
         row1.addWidget(lbl_title)
 
         self.lbl_hud_stats = QLabel("Loading telemetry...")
         self.lbl_hud_stats.setProperty("class", "subtitle-text")
         self.lbl_hud_stats.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
+        self.lbl_hud_stats.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row1.addWidget(self.lbl_hud_stats, stretch=1)
 
-        self.btn_bastion = QPushButton("🛡️ Financial Bastion")
+        self.btn_enrich_wan = QPushButton("🌐 Enrich")
+        self.btn_enrich_wan.setCheckable(True)
+        self.btn_enrich_wan.setToolTip("Background-resolve Org, ASN, Country, and PTR hostnames for active external WAN hosts")
+        self.btn_enrich_wan.toggled.connect(self._on_toggle_wan_enrich)
+        row1.addWidget(self.btn_enrich_wan)
+
+        self.btn_snapshot = QPushButton("📸 Export")
+        self.btn_snapshot.setToolTip("Export a 3D Viewport PNG image or Digital Twin JSON telemetry snapshot")
+        snap_menu = QMenu(self.btn_snapshot)
+        snap_menu.addAction("🖼️ Save 3D Viewport PNG...", self._export_viewport_png)
+        snap_menu.addAction("📄 Export Digital Twin JSON...", self._export_snapshot_json)
+        self.btn_snapshot.setMenu(snap_menu)
+        row1.addWidget(self.btn_snapshot)
+
+        self.btn_bastion = QPushButton("🛡️ Bastion")
         self.btn_bastion.setToolTip("Toggle AegisChameleon Financial Bastion zero-trust isolation")
         self.btn_bastion.clicked.connect(self._toggle_financial_bastion)
         row1.addWidget(self.btn_bastion)
 
-        self.btn_refresh = QPushButton("🔄 Sync Now")
+        self.btn_refresh = QPushButton("🔄 Sync")
+        self.btn_refresh.setToolTip("Force immediate live socket & telemetry sync")
         self.btn_refresh.clicked.connect(lambda: self.refresh(force_poll=True))
         row1.addWidget(self.btn_refresh)
         cmd_lay.addLayout(row1)
@@ -1562,11 +2279,11 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         # Traffic Lens Filters (ALL / OUT / IN / INSIDE / THREATS)
         self.lens_buttons: Dict[str, QPushButton] = {}
         for lens_id, lbl in (
-            ("ALL", "🌐 All Traffic"),
-            ("OUTBOUND", "↗ Outbound (Out)"),
-            ("INBOUND", "↙ Inbound (In)"),
-            ("INTERNAL", "🔁 Internal (Inside)"),
-            ("THREATS", "🚨 Threats && Blocks"),
+            ("ALL", "🌐 All"),
+            ("OUTBOUND", "↗ Out"),
+            ("INBOUND", "↙ In"),
+            ("INTERNAL", "🔁 Inside"),
+            ("THREATS", "🚨 Threats"),
         ):
             btn = QPushButton(lbl)
             btn.setCheckable(True)
@@ -1576,59 +2293,76 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             row2.addWidget(btn)
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Locate PID, app, IP, port, alert...")
+        self.search_input.setMinimumWidth(140)
+        self.search_input.setPlaceholderText("Locate PID, app, IP, port, org, alert...")
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self._on_search_changed)
         self.search_input.returnPressed.connect(self._jump_to_first_match)
         row2.addWidget(self.search_input, stretch=1)
+        cmd_lay.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        row3.setSpacing(6)
+
+        self.combo_zone = QComboBox()
+        self.combo_zone.setMinimumWidth(96)
+        self.combo_zone.setToolTip("Isolate a spatial cyber-city zone")
+        self.combo_zone.addItem("🗺️ All Zones", "ALL")
+        self.combo_zone.addItem("🏙️ Inside Core", "INSIDE")
+        self.combo_zone.addItem("🧱 Perimeter", "PERIMETER")
+        self.combo_zone.addItem("🌐 LAN / WAN", "OUTSIDE")
+        self.combo_zone.activated.connect(self._on_zone_filter_changed)
+        row3.addWidget(self.combo_zone)
 
         self.combo_camera = QComboBox()
-        self.combo_camera.setMinimumWidth(142)
+        self.combo_camera.setMinimumWidth(124)
         self.combo_camera.addItem("🎥 Gibson Flyover", "flyover")
         self.combo_camera.addItem("🛰️ Orbital 3D", "orbital")
         self.combo_camera.addItem("🧱 Perimeter Wall", "perimeter")
         self.combo_camera.addItem("📡 Top-Down Radar", "topdown")
         self.combo_camera.addItem("🏙️ Street Skyline", "street")
         self.combo_camera.activated.connect(self._on_camera_preset)
-        row2.addWidget(self.combo_camera)
+        row3.addWidget(self.combo_camera)
 
         self.btn_flyover = QPushButton("🎥 Flyover")
         self.btn_flyover.setCheckable(True)
         self.btn_flyover.setChecked(True)
-        self.btn_flyover.setToolTip("Toggle automatic Gibson orbital flyover autopilot")
+        self.btn_flyover.setToolTip("Toggle automatic Gibson orbital flyover autopilot (Space)")
         self.btn_flyover.clicked.connect(self._toggle_flyover)
         repolish_widget(self.btn_flyover, "suggested-action")
-        row2.addWidget(self.btn_flyover)
+        row3.addWidget(self.btn_flyover)
 
-        self.btn_reset_cam = QPushButton("↺")
-        self.btn_reset_cam.setFixedWidth(30)
-        self.btn_reset_cam.setToolTip("Reset camera to Gibson Flyover center")
-        self.btn_reset_cam.clicked.connect(self._reset_camera)
-        row2.addWidget(self.btn_reset_cam)
+        self.btn_reset_map = QPushButton("↺ Reset Map")
+        self.btn_reset_map.setToolTip("Reset map camera, filters, search, blast radius, and selection to default view (R / Home)")
+        self.btn_reset_map.clicked.connect(self.reset_map)
+        row3.addWidget(self.btn_reset_map)
 
-        self.btn_blast = QPushButton("💥 Trace Blast Radius")
+        self.btn_blast = QPushButton("💥 Blast")
         self.btn_blast.setCheckable(True)
-        self.btn_blast.setToolTip("Highlight the full inside+outside causal web of the selected skyscraper/IP")
+        self.btn_blast.setToolTip("Highlight the full inside+outside causal web of the selected skyscraper/IP (B)")
         self.btn_blast.toggled.connect(self._on_blast_toggled)
-        row2.addWidget(self.btn_blast)
+        row3.addWidget(self.btn_blast)
+        row3.addStretch(1)
 
-        cmd_lay.addLayout(row2)
+        cmd_lay.addLayout(row3)
         root.addWidget(cmd_card)
 
         # ── Main Splitter: 3D Gibson Canvas + Right Kinetic Inspector ────
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
         self.canvas = GibsonCity3DWidget(self)
+        self.canvas.ip_block_checker = self._is_ip_currently_blocked
         self.canvas.node_selected.connect(self._on_canvas_node_selected)
         self.canvas.edge_selected.connect(self._on_canvas_edge_selected)
         self.canvas.node_activated.connect(self._on_node_activated)
         self.canvas.camera_flyover_changed.connect(self._on_canvas_flyover_changed)
+        self.canvas.context_action_requested.connect(self._on_canvas_context_action)
         splitter.addWidget(self.canvas)
 
         # Right Kinetic Command & Telemetry Drawer
         drawer = QFrame()
         drawer.setProperty("class", "stat-card")
-        drawer.setMinimumWidth(365)
+        drawer.setMinimumWidth(330)
         drawer.setMaximumWidth(465)
         d_lay = QVBoxLayout(drawer)
         d_lay.setContentsMargins(10, 10, 10, 10)
@@ -1679,13 +2413,14 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.list_entities.itemClicked.connect(self._on_entity_clicked)
         tm_lay.addWidget(self.list_entities, stretch=1)
 
-        lbl_ev = QLabel("⚡ Live Gibson Security Feed:")
+        lbl_ev = QLabel("⚡ Live Gibson Security Feed (click incident to locate):")
         lbl_ev.setStyleSheet("font-weight: bold; font-size: 12px;")
         tm_lay.addWidget(lbl_ev)
 
         self.list_events = QListWidget()
         self.list_events.setMaximumHeight(165)
         self.list_events.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10px;")
+        self.list_events.itemClicked.connect(self._on_event_clicked)
         tm_lay.addWidget(self.list_events)
 
         self.drawer_tabs.addTab(tab_matrix, "📡 Directory")
@@ -1836,6 +2571,11 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             repolish_widget(btn, "suggested-action" if k == lens_id else "")
         self.canvas.set_traffic_lens(lens_id)
 
+    def _on_zone_filter_changed(self):
+        if HAS_PYQT6 and hasattr(self, "combo_zone"):
+            zone = self.combo_zone.currentData() or "ALL"
+            self.canvas.set_zone_filter(str(zone))
+
     def _on_search_changed(self, text: str):
         self.canvas.set_search_query(text)
 
@@ -1861,11 +2601,36 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
     def _toggle_flyover(self, checked: bool):
         self.canvas.set_flyover_enabled(bool(checked))
 
+    def reset_map(self):
+        """Resets camera, traffic lens, zone filter, search, blast radius, selection, and stale trace overlays to default view."""
+        if HAS_PYQT6:
+            if hasattr(self, "combo_camera"):
+                self.combo_camera.setCurrentIndex(0)
+            if hasattr(self, "combo_zone"):
+                self.combo_zone.setCurrentIndex(0)
+            if hasattr(self, "search_input"):
+                self.search_input.blockSignals(True)
+                self.search_input.clear()
+                self.search_input.blockSignals(False)
+            if hasattr(self, "btn_blast"):
+                self.btn_blast.blockSignals(True)
+                self.btn_blast.setChecked(False)
+                self.btn_blast.blockSignals(False)
+                repolish_widget(self.btn_blast, "")
+            for k, btn in self.lens_buttons.items():
+                btn.setChecked(k == "ALL")
+                repolish_widget(btn, "suggested-action" if k == "ALL" else "")
+            if hasattr(self, "drawer_tabs"):
+                self.drawer_tabs.setCurrentIndex(0)
+
+        self._pending_focus_query = None
+        self.canvas.reset_view_state(clear_completed_trace=True)
+        self._sync_flyover_button(self.canvas.camera.flyover_enabled)
+        if self._snapshot:
+            self._on_node_selected("core:citadel")
+
     def _reset_camera(self):
-        if HAS_PYQT6 and hasattr(self, "combo_camera"):
-            self.combo_camera.setCurrentIndex(0)
-        self.canvas.camera.apply_preset("flyover")
-        self._sync_flyover_button(True)
+        self.reset_map()
 
     def _on_canvas_flyover_changed(self, active: bool):
         self._sync_flyover_button(active)
@@ -1881,6 +2646,167 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
     def _on_blast_toggled(self, checked: bool):
         repolish_widget(self.btn_blast, "suggested-action" if checked else "")
         self.canvas.set_blast_radius(checked)
+
+    def _on_canvas_context_action(self, action: str, payload: Any):
+        data = payload if isinstance(payload, dict) else {}
+        if action == "reset_map":
+            self.reset_map()
+        elif action == "set_preset":
+            preset = str(data.get("preset", CyberCamera3D.DEFAULT_PRESET))
+            if HAS_PYQT6 and hasattr(self, "combo_camera"):
+                idx = self.combo_camera.findData(preset)
+                if idx >= 0:
+                    self.combo_camera.setCurrentIndex(idx)
+            self.canvas.camera.apply_preset(preset)
+            self._sync_flyover_button(preset == "flyover")
+        elif action == "toggle_blast":
+            if HAS_PYQT6 and hasattr(self, "btn_blast"):
+                self.btn_blast.setChecked(bool(data.get("enabled", False)))
+        elif action == "set_lens":
+            lens = str(data.get("lens", "ALL"))
+            if lens in self.lens_buttons:
+                self._set_lens(lens)
+        elif action == "clear_search":
+            if HAS_PYQT6 and hasattr(self, "search_input"):
+                self.search_input.clear()
+        elif action == "whois_ip" and data.get("ip"):
+            self.whois_for_ip(str(data["ip"]), switch_tab=True)
+        elif action == "trace_ip" and data.get("ip"):
+            self.traceroute_for_ip(str(data["ip"]), switch_tab=True)
+        elif action == "block_ip" and data.get("ip"):
+            self._action_block_ip(str(data["ip"]), bool(data.get("block", True)))
+        elif action == "toggle_app" and data.get("exe_path"):
+            self._action_toggle_app(str(data.get("program", "")), str(data["exe_path"]), bool(data.get("allow", True)))
+        elif action == "kill_pid" and data.get("pid"):
+            self._action_kill_pid(int(data["pid"]))
+        elif action == "ghostgate_pid" and data.get("pid"):
+            self._action_ghostgate_pid(int(data["pid"]), str(data.get("program", "")))
+        elif action == "av_scan" and data.get("exe_path"):
+            self._action_av_scan_file(str(data["exe_path"]))
+        elif action == "toggle_decoy" and data.get("port"):
+            self._action_toggle_decoy(int(data["port"]), str(data.get("label", "Decoy")), bool(data.get("arm", True)))
+        elif action == "revoke_lease" and data.get("lease_id"):
+            self._action_revoke_lease(str(data["lease_id"]))
+        elif action == "copy_text":
+            app_inst = QApplication.instance()
+            if app_inst and app_inst.clipboard():
+                app_inst.clipboard().setText(str(data.get("text", "")))
+        elif action == "export_png":
+            self._export_viewport_png()
+        elif action == "export_json":
+            self._export_snapshot_json()
+
+    # ── Background WAN Enrichment & Snapshot Export ─────────────────────
+
+    def _on_toggle_wan_enrich(self, checked: bool):
+        self._wan_enrich_enabled = bool(checked)
+        if HAS_PYQT6 and hasattr(self, "btn_enrich_wan"):
+            repolish_widget(self.btn_enrich_wan, "suggested-action" if checked else "")
+            self.btn_enrich_wan.setText("🟢 Enriched" if checked else "🌐 Enrich")
+        if checked and self._snapshot:
+            self._schedule_wan_enrichment(self._snapshot)
+
+    def _schedule_wan_enrichment(self, snap: CyberCitySnapshot):
+        candidates: List[str] = []
+        with self._wan_enrich_lock:
+            for n in sorted(snap.nodes, key=lambda x: (-x.risk_score, -x.metadata.get("hit_count", 0))):
+                if n.kind != "remote_host" or n.metadata.get("is_lan"):
+                    continue
+                ip = str(n.metadata.get("ip", "") or "")
+                if not ip or ip in self._wan_enrich_inflight or ip in self._wan_enrich_done:
+                    continue
+                if get_cached_whois(ip) is not None:
+                    self._wan_enrich_done.add(ip)
+                    continue
+                self._wan_enrich_inflight.add(ip)
+                candidates.append(ip)
+                if len(candidates) >= 8:
+                    break
+        if not candidates:
+            return
+
+        def _worker(ips: List[str]):
+            any_resolved = False
+            for ip in ips:
+                try:
+                    res = whois_lookup_ip(ip, timeout=4.0, use_cache=True)
+                    if res.success:
+                        any_resolved = True
+                except Exception:
+                    pass
+                finally:
+                    with self._wan_enrich_lock:
+                        self._wan_enrich_inflight.discard(ip)
+                        self._wan_enrich_done.add(ip)
+            if any_resolved:
+                try:
+                    self.wan_enriched.emit()
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, args=(candidates,), daemon=True, name="gibson_wan_enrich").start()
+
+    def _on_wan_enriched(self):
+        if self._snapshot is not None:
+            self.refresh(force_poll=False)
+
+    def _export_viewport_png(self):
+        if not HAS_PYQT6 or not hasattr(self, "canvas"):
+            return
+        default_name = f"gibson_3d_map_{time.strftime('%Y%m%d_%H%M%S')}.png"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Gibson 3D Viewport PNG", default_name, "PNG Images (*.png)"
+        )
+        if not path:
+            return
+        if not self.canvas.grab().save(path, "PNG"):
+            QMessageBox.warning(self, "Export Failed", f"Could not save PNG screenshot to:\n{path}")
+
+    def _export_snapshot_json(self):
+        if not HAS_PYQT6 or not self._snapshot:
+            return
+        default_name = f"gibson_digital_twin_{time.strftime('%Y%m%d_%H%M%S')}.json"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Gibson Digital Twin Snapshot (JSON)", default_name, "JSON Files (*.json)"
+        )
+        if not path:
+            return
+        snap = self._snapshot
+        payload = {
+            "timestamp": snap.timestamp,
+            "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "active_profile": snap.active_profile,
+            "panic_mode": snap.panic_mode,
+            "outbound_blocked": snap.outbound_blocked,
+            "icmp_blocked": snap.icmp_blocked,
+            "bandwidth_rx_kbps": round(snap.bandwidth_rx_kbps, 2),
+            "bandwidth_tx_kbps": round(snap.bandwidth_tx_kbps, 2),
+            "stats": snap.stats,
+            "eapm": snap.eapm,
+            "interfaces": snap.interfaces,
+            "nodes": [n.to_dict() for n in snap.nodes],
+            "edges": [e.to_dict() for e in snap.edges],
+            "recent_events": snap.recent_events,
+            "traceroute": {
+                "target_ip": self._trace_target_ip,
+                "hops": [
+                    {
+                        "hop_num": h.hop_num,
+                        "ip": h.ip,
+                        "hostname": h.hostname,
+                        "avg_rtt_ms": h.avg_rtt_ms,
+                        "scope": h.scope,
+                        "timed_out": h.timed_out,
+                    }
+                    for h in self._trace_hops
+                ],
+            } if self._trace_target_ip else None,
+        }
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2, default=str)
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", f"Could not write JSON snapshot:\n{exc}")
 
     # ── Refresh & Telemetry Binding (Non-blocking background worker) ─────
 
@@ -1938,7 +2864,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             f"BW ↓{snap.bandwidth_rx_kbps:.1f} ↑{snap.bandwidth_tx_kbps:.1f} KB/s"
         )
         if hasattr(self, "btn_bastion"):
-            self.btn_bastion.setText("🟢 Bastion Active" if bastion else "🛡️ Financial Bastion")
+            self.btn_bastion.setText("🟢 Bastion" if bastion else "🛡️ Bastion")
             repolish_widget(self.btn_bastion, "suggested-action" if bastion else "")
 
         self._populate_directory(snap)
@@ -1948,6 +2874,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self._on_node_selected(self.canvas.selected_node_id)
 
         self._sync_intel_block_button()
+
+        if self._wan_enrich_enabled:
+            self._schedule_wan_enrichment(snap)
 
         if self._pending_focus_query:
             q = self._pending_focus_query
@@ -1993,9 +2922,52 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                     t_str = str(ev.get("timestamp", ""))[11:19]
                     sev = str(ev.get("severity", "")).upper()
                     icon = "🔴" if sev == "CRITICAL" else ("🟡" if sev == "WARNING" else "🔵")
-                    self.list_events.addItem(f"{icon} [{t_str}] {ev.get('message', '')}")
+                    ev_item = QListWidgetItem(f"{icon} [{t_str}] {ev.get('message', '')}")
+                    ev_item.setData(Qt.ItemDataRole.UserRole, ev)
+                    self.list_events.addItem(ev_item)
             if vbar_e:
                 vbar_e.setValue(min(spos_e, vbar_e.maximum()))
+
+    def _on_event_clicked(self, item):
+        ev = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(ev, dict) or not self._snapshot:
+            return
+        msg = str(ev.get("message", "") or "")
+        details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+        blob = f"{msg} {' '.join(str(v) for v in details.values())}"
+
+        # 1. Check for IP address match in current nodes
+        for ip_cand in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", blob):
+            nid = f"ext:{ip_cand}"
+            if any(n.node_id == nid for n in self._snapshot.nodes):
+                self.canvas.focus_node(nid, dive=True)
+                self._on_node_selected(nid)
+                self.drawer_tabs.setCurrentIndex(0)
+                return
+
+        # 2. Check for PID match
+        m_pid = re.search(r"\bPID\s*[:=]?\s*(\d+)\b", blob, re.IGNORECASE)
+        if m_pid:
+            pid_key = f"proc:pid:{m_pid.group(1)}"
+            if any(n.node_id == pid_key for n in self._snapshot.nodes):
+                self.canvas.focus_node(pid_key, dive=True)
+                self._on_node_selected(pid_key)
+                self.drawer_tabs.setCurrentIndex(0)
+                return
+
+        # 3. Match process / node label substring
+        blob_low = blob.lower()
+        for n in self._snapshot.nodes:
+            if n.kind in ("process", "remote_host", "decoy_tower") and n.label.lower() in blob_low:
+                self.canvas.focus_node(n.node_id, dive=True)
+                self._on_node_selected(n.node_id)
+                self.drawer_tabs.setCurrentIndex(0)
+                return
+
+        # 4. Fallback: focus Citadel
+        self.canvas.focus_node("core:citadel", dive=True)
+        self._on_node_selected("core:citadel")
+        self.drawer_tabs.setCurrentIndex(0)
 
     def _on_entity_clicked(self, item):
         nid = item.data(Qt.ItemDataRole.UserRole)
@@ -2051,6 +3023,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 node_id = fallback.node_id
             else:
                 return
+        self.canvas.selected_node_id = node_id
+        self.canvas.selected_edge_id = None
 
         self.lbl_sel_title.setText(node.label)
         flags_txt = " • ".join(node.status_flags) if node.status_flags else node.zone
@@ -2079,12 +3053,18 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         md = node.metadata
         if node.kind == "citadel":
             eapm = md.get("eapm", {})
+            mir = md.get("miragenet", {})
+            ifaces = md.get("interfaces", [])
+            up_ifaces = [f"{i.get('name')} ({i.get('speed', 0)}Mbps)" for i in ifaces if i.get("is_up")]
             lines.extend([
                 f"Profile : {md.get('active_profile')} ({'PANIC LOCKDOWN' if md.get('panic_mode') else 'ACTIVE'})",
                 f"EAPM    : {eapm.get('eapm_pct', 5)}% — {eapm.get('tier_name', '')}",
                 f"ICMP    : {'DROPPED (Stealth)' if md.get('icmp_blocked') else 'ALLOWED'}",
+                f"RealTime: {'ACTIVE' if md.get('realtime_av', True) else 'PAUSED'}",
                 f"Rules   : {md.get('vitorius_rules', 0)} Crazy Alchemy / {md.get('total_rules', 0)} Total",
                 f"Vault   : {md.get('quarantined_count', 0)} quarantined artifacts",
+                f"Mirage  : {mir.get('total_shell_sessions', 0)} Shells | {mir.get('tarpit_requests_trapped', 0)} Tarpit Hits",
+                f"NICs Up : {', '.join(up_ifaces[:4]) or 'None'}",
             ])
         elif node.kind == "process":
             lines.extend([
@@ -2121,6 +3101,10 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 f"Firewall : {'IP BLOCKED' if md.get('is_blocked') else 'PERMITTED'}",
                 f"Flows    : OUT={md.get('outbound_count', 0)} | IN={md.get('inbound_count', 0)}",
             ])
+            if md.get("ptr_hostname"):
+                lines.append(f"PTR Host : {md.get('ptr_hostname')}")
+            if md.get("org_name") or md.get("asn") or md.get("country"):
+                lines.append(f"Org / ASN: {md.get('org_name') or '—'} | {md.get('asn') or '—'} [{md.get('country') or '—'}]")
             if md.get("beacon"):
                 b = md["beacon"]
                 lines.append(f"C2 Beacon: ~{b.get('interval_sec')}s | Peak={b.get('spectral_peak')} | CV={b.get('cv')} | {b.get('action_taken')}")
@@ -2129,12 +3113,88 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             if md.get("canary_poison"):
                 cp = md["canary_poison"]
                 lines.append(f"CanaryPoison: {cp.get('isp_organization')} | {cp.get('geolocation')} | {cp.get('user_agent')}")
+            for ms in md.get("mirage_sessions", [])[:3]:
+                cmds = ", ".join((ms.get("commands_executed") or [])[:4]) or "none"
+                lines.append(f"MirageNet Shell :{ms.get('remote_port')} ({ms.get('duration_sec', 0)}s) Cmds: {cmds}")
         elif node.kind == "decoy_tower":
             lines.extend([
                 f"Decoy Port: {md.get('port')}/{md.get('protocol')} ({md.get('category')})",
                 f"State     : {'ARMED & LISTENING' if md.get('is_active') else 'OFFLINE'}",
                 f"Hits      : {md.get('hits_count', 0)} trapped probes",
             ])
+        elif node.kind == "service_pod":
+            if "browser" in node.node_id:
+                lines.extend([
+                    f"Bridge    : 127.0.0.1:{md.get('port', 49211)} ({'ONLINE' if md.get('active') else 'OFFLINE'})",
+                    f"Threats   : {md.get('threats_blocked', 0)} malicious URLs blocked",
+                    f"Ads/Track : {md.get('ads_blocked', 0)} ads & trackers dropped",
+                    f"Abuse.ch  : {md.get('abuse_ch_domains', 0):,} IOC domains loaded",
+                ])
+            elif "chronovault" in node.node_id:
+                cv = md.get("chronovault", {})
+                lines.extend([
+                    f"CoW Engine: {'ACTIVE' if cv.get('is_enabled', True) else 'PAUSED'}",
+                    f"Snapshots : {cv.get('active_snapshots', 0)} active | {cv.get('buffered_ram_mb', 0.0)} MB RAM",
+                    f"Rollbacks : {cv.get('total_rollbacks', 0)} ransomware restorations",
+                ])
+                for alert in md.get("alerts", [])[:3]:
+                    lines.append(f"  Alert: {alert}")
+            elif "ghostgate" in node.node_id:
+                gg = md.get("ghostgate", {})
+                ex = md.get("exploit_shield", {})
+                lines.extend([
+                    f"GhostGate : {gg.get('total_audited_threads', 0)} threads audited ({len(gg.get('recent_findings', []) or [])} findings)",
+                    f"Exploit   : ASR {ex.get('active_asr_rules', 0)}/{ex.get('asr_rules_count', 16)} • {ex.get('exploits_intercepted', 0)} blocked",
+                    f"Hardening : {ex.get('hardening_profile', 'Recommended')}",
+                ])
+            elif "email" in node.node_id:
+                em = md.get("email_shield", {})
+                lines.extend([
+                    f"EmailWatch: {'ACTIVE' if em.get('is_running') else 'IDLE'}",
+                    f"Scanned   : {em.get('attachments_scanned', 0)} attachments ({em.get('threats_intercepted', 0)} blocked)",
+                    f"Vault     : {md.get('quarantined_count', 0)} encrypted quarantine items",
+                ])
+            elif "canary" in md:
+                cn = md["canary"]
+                lines.extend([
+                    f"Token Name: {cn.get('token_name', 'Bait')}",
+                    f"Status    : {cn.get('status', 'ACTIVE')}",
+                    f"Path      : {cn.get('file_path', '—')}",
+                ])
+        elif node.kind == "orbital_intel":
+            if "darkweb" in node.node_id:
+                dw = md.get("darkweb", {})
+                lines.extend([
+                    f"Monitored : {dw.get('total_monitored', 0)} email identities",
+                    f"Compromised: {dw.get('compromised_accounts', 0)} breaches detected",
+                    f"Last Sync : {dw.get('last_check', '—')}",
+                ])
+            else:
+                mir = md.get("miragenet", {})
+                lines.extend([
+                    f"Abuse.ch  : {md.get('abuse_ch_domains', 0):,} malicious domains",
+                    f"MirageNet : {'ENABLED' if mir.get('is_enabled', True) else 'PAUSED'}",
+                    f"Shells    : {mir.get('total_shell_sessions', 0)} sessions ({mir.get('total_commands_captured', 0)} cmds)",
+                    f"Tarpit    : {mir.get('tarpit_requests_trapped', 0)} scanner requests trapped",
+                    f"CanaryHit : {mir.get('deanonymized_attackers_count', 0)} de-anonymized attackers",
+                ])
+        elif node.kind == "port_gate":
+            if md.get("is_lease"):
+                lease = md.get("lease", {})
+                lines.extend([
+                    f"Lease ID  : {lease.get('lease_id', '—')}",
+                    f"Port/Proto: {md.get('port')}/{md.get('protocol')}",
+                    f"Owner App : {lease.get('process_name', 'dev_server')}",
+                    f"Remaining : {lease.get('remaining_sec', 0)}s",
+                ])
+            else:
+                rule = md.get("rule", {})
+                lines.extend([
+                    f"Rule Name : {rule.get('name', '—')}",
+                    f"Policy    : {str(rule.get('direction', '')).upper()} • {str(rule.get('action', '')).upper()}",
+                    f"Port/Proto: {md.get('port')}/{md.get('protocol')}",
+                    f"Enabled   : {'YES' if rule.get('enabled', True) else 'NO'}",
+                ])
 
         if out_edges:
             lines.append("\n── OUTBOUND (Inside → Outside) ──")
@@ -2176,15 +3236,19 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.canvas.selected_node_id = target
             self._on_node_selected(target)
             return
+        self.canvas.selected_edge_id = edge_id
+        self.canvas.selected_node_id = None
         self.lbl_sel_title.setText(f"CONDUIT: {edge.direction}")
         self.lbl_sel_badges.setText(f"{edge.protocol} • {edge.category.upper()} • {edge.state}")
+        rip = str(edge.metadata.get("remote_ip", "") or "")
+        ip_is_blocked = self._is_ip_currently_blocked(rip) if rip else False
         lines = [
             f"Source   : {edge.source_id}",
             f"Target   : {edge.target_id}",
             f"Direction: {edge.direction}",
             f"Ports    : local={edge.local_port} -> remote={edge.remote_port}",
             f"State    : {edge.state} ({edge.conn_count} flow(s))",
-            f"Blocked  : {'YES' if edge.is_blocked else 'NO'}",
+            f"Blocked  : {'YES' if (edge.is_blocked or ip_is_blocked) else 'NO'}",
             f"Label    : {edge.label}",
         ]
         if edge.is_beacon:
@@ -2194,9 +3258,6 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self._render_sigs["insp_text"] = ("edge", edge_id, insp_text)
             self.txt_inspector.setPlainText(insp_text)
 
-        rip = str(edge.metadata.get("remote_ip", "") or "")
-        ext_node = next((n for n in self._snapshot.nodes if n.node_id == f"ext:{rip}"), None)
-        ip_is_blocked = bool(ext_node.metadata.get("is_blocked")) if ext_node else bool(edge.is_blocked)
         act_sig = ("edge", edge_id, rip, ip_is_blocked)
         if self._render_sigs.get("actions") == act_sig:
             return
@@ -2261,7 +3322,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             ip = str(md.get("ip", "") or node.label)
             buttons.append(("🔍 WHOIS Lookup", "suggested-action", lambda _=False, target=ip: self.whois_for_ip(target, switch_tab=True)))
             buttons.append(("🛰️ Traceroute", "suggested-action", lambda _=False, target=ip: self.traceroute_for_ip(target, switch_tab=True)))
-            if md.get("is_blocked"):
+            if self._is_ip_currently_blocked(ip, fallback=bool(md.get("is_blocked", False))):
                 buttons.append((f"🟢 Unblock {ip}", "suggested-action", lambda _=False, target=ip: self._action_block_ip(target, False)))
             else:
                 buttons.append((f"🚫 Block {ip}", "destructive-action", lambda _=False, target=ip: self._action_block_ip(target, True)))
@@ -2276,11 +3337,14 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 buttons.append((f"▶ Arm :{port}", "suggested-action", lambda _=False, pt=port, lb=label: self._action_toggle_decoy(pt, lb, True)))
             buttons.append(("🍯 TrapNet Tab", "", lambda _=False: self.main_win.navigate_to("monitor", tab_index=1)))
 
-        elif node.kind == "port_gate" and md.get("is_lease"):
-            lease = md.get("lease", {})
-            lid = lease.get("lease_id", "")
-            if lid:
-                buttons.append(("🔒 Revoke Lease", "destructive-action", lambda _=False, l=lid: self._action_revoke_lease(l)))
+        elif node.kind == "port_gate":
+            if md.get("is_lease"):
+                lease = md.get("lease", {})
+                lid = lease.get("lease_id", "")
+                if lid:
+                    buttons.append(("🔒 Revoke Lease", "destructive-action", lambda _=False, l=lid: self._action_revoke_lease(l)))
+            else:
+                buttons.append(("🧱 Firewall Rules", "", lambda _=False: self.main_win.navigate_to("rules")))
 
         elif node.kind == "citadel":
             is_panic = bool(md.get("panic_mode", False))
@@ -2298,6 +3362,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 buttons.append(("🌐 Browser Settings", "suggested-action", lambda _=False: self.main_win.navigate_to("settings")))
             elif "chronovault" in node.node_id or "email" in node.node_id or "ghostgate" in node.node_id:
                 buttons.append(("🦠 Antivirus Hub", "suggested-action", lambda _=False: self.main_win.navigate_to("antivirus")))
+            elif "canary" in md:
+                buttons.append(("🍯 HoneyToken Hub", "suggested-action", lambda _=False: self.main_win.navigate_to("monitor", tab_index=1)))
 
         elif node.kind == "orbital_intel":
             if "darkweb" in node.node_id:
@@ -2322,11 +3388,18 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
     # ── IP WHOIS Lookup & Live Traceroute Engine Binding ────────────────
 
-    def _is_ip_currently_blocked(self, ip_str: str) -> bool:
-        if not self._snapshot:
-            return False
-        ext_node = next((n for n in self._snapshot.nodes if n.node_id == f"ext:{ip_str}"), None)
-        return bool(ext_node and ext_node.metadata.get("is_blocked"))
+    def _is_ip_currently_blocked(self, ip_str: str, fallback: bool = False) -> bool:
+        fw = getattr(self.main_win, "fw_core", None)
+        if fw is not None and hasattr(fw, "is_ip_blocked"):
+            try:
+                return bool(fw.is_ip_blocked(ip_str))
+            except Exception:
+                pass
+        if self._snapshot:
+            ext_node = next((n for n in self._snapshot.nodes if n.node_id == f"ext:{ip_str}"), None)
+            if ext_node is not None:
+                return bool(ext_node.metadata.get("is_blocked", False))
+        return bool(fallback)
 
     def _sync_intel_block_button(self, *_args):
         if not HAS_PYQT6 or not hasattr(self, "btn_intel_block"):
@@ -2650,6 +3723,13 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         fw = self.main_win.fw_core
         ok = fw.block_ip(ip) if block else fw.unblock_ip(ip)
         if ok:
+            self._render_sigs.pop("actions", None)
+            self._render_sigs.pop("insp_text", None)
+            self._sync_intel_block_button()
+            if self.canvas.selected_edge_id:
+                self._on_edge_selected(self.canvas.selected_edge_id)
+            elif self.canvas.selected_node_id:
+                self._on_node_selected(self.canvas.selected_node_id)
             self.main_win.fw_logger.log_event(
                 "ip_blocked" if block else "ip_unblocked",
                 "warning" if block else "info",
@@ -2686,19 +3766,20 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
     def _action_kill_pid(self, pid: int):
         if not self.main_win.authorize_admin_change(f"terminate process PID {pid}"):
             return
-        try:
-            import psutil
-            p = psutil.Process(pid)
-            p.terminate()
-            try:
-                p.wait(timeout=1.5)
-            except psutil.TimeoutExpired:
-                p.kill()
-                p.wait(timeout=1.0)
-            self.main_win.fw_logger.log_event("process_killed", "warning", f"Gibson 3D Map terminated PID {pid}")
+        ok, msg = terminate_process_pid(pid)
+        if ok:
+            if hasattr(self.main_win, "monitor") and self.main_win.monitor and hasattr(self.main_win.monitor, "refresh_now"):
+                try:
+                    self.main_win.monitor.refresh_now()
+                except Exception:
+                    pass
+            if self.canvas.selected_node_id == f"proc:pid:{pid}":
+                self.canvas.selected_node_id = "core:citadel"
+                self._on_node_selected("core:citadel")
+            self.main_win.fw_logger.log_event("process_killed", "warning", f"Gibson 3D Map terminated PID {pid}: {msg}")
             self.refresh(force_poll=True)
-        except Exception as e:
-            QMessageBox.warning(self, "Terminate Failed", f"Could not terminate PID {pid}: {e}")
+        else:
+            QMessageBox.warning(self, "Terminate Failed", msg or f"Could not terminate PID {pid}.")
 
     def _action_whitelist_chain(self, chain_hash: str, proc_name: str):
         if not self.main_win.authorize_admin_change(f"whitelist process chain '{proc_name}'"):

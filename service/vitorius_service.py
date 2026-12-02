@@ -57,6 +57,7 @@ class CoreServiceDaemon:
         "UNBLOCK_IP",
         "DELETE_RULE",
         "SET_ICMP",
+        "KILL_PID",
     }
 
     def __init__(self):
@@ -468,6 +469,10 @@ class CoreServiceDaemon:
                 enable = bool(req.get("block", True))
                 ok = self.fw_core.block_icmp(enable)
                 return {"status": "ok" if ok else "error"}
+            elif action == "KILL_PID":
+                from backend.core_win import terminate_process_pid
+                ok, msg = terminate_process_pid(int(req.get("pid", 0)), allow_ipc=False, allow_uac=False)
+                return {"status": "ok" if ok else "error", "message": msg}
             return {"status": "unknown_action"}
         except Exception as e:
             return {"status": "error", "message": str(e)}

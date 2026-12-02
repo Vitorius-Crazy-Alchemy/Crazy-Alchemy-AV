@@ -1,6 +1,7 @@
 """MonitorPage module for Crazy Alchemy GUI."""
 
 from ui.pages.common import *
+from backend.core_win import terminate_process_pid
 
 # ── 4. Network Monitor Page (with TrapNet, ChainGuard, AppPrint) ─────
 
@@ -1069,19 +1070,32 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                     continue
             filtered.append((c, is_trap_sock))
 
+        can_check_ip = hasattr(self.app_core, "is_ip_blocked")
+        ip_block_cache: Dict[str, bool] = {}
+        rows_with_blk = []
+        for c, is_trap in filtered:
+            rip = c.remote_ip
+            if rip and rip not in ("0.0.0.0", "::", "127.0.0.1", "::1", "*", "::ffff:127.0.0.1"):
+                if rip not in ip_block_cache:
+                    ip_block_cache[rip] = bool(self.app_core.is_ip_blocked(rip)) if can_check_ip else False
+                ip_blk = ip_block_cache[rip]
+            else:
+                ip_blk = False
+            rows_with_blk.append((c, is_trap, ip_blk))
+
         sig = (
             search_txt,
             selected_proto,
             bool(hide_trapnet),
             tuple(
-                (c.protocol, c.pid, c.program, c.local_ip, c.local_port, c.remote_ip, c.remote_port, c.state, is_trap)
-                for c, is_trap in filtered
+                (c.protocol, c.pid, c.program, c.local_ip, c.local_port, c.remote_ip, c.remote_port, c.state, is_trap, ip_blk)
+                for c, is_trap, ip_blk in rows_with_blk
             ),
         )
         if self._should_render("sockets", sig):
             def _populate():
-                self.table_sockets.setRowCount(len(filtered))
-                for row, (c, is_trap_sock) in enumerate(filtered):
+                self.table_sockets.setRowCount(len(rows_with_blk))
+                for row, (c, is_trap_sock, ip_blocked) in enumerate(rows_with_blk):
                     self.table_sockets.setItem(row, 0, QTableWidgetItem(c.protocol))
                     prog_label = f"{c.program} ({c.pid}) [TrapNet Decoy]" if is_trap_sock else f"{c.program} ({c.pid})"
                     self.table_sockets.setItem(row, 1, QTableWidgetItem(prog_label))
@@ -1095,7 +1109,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                     act_lay.setContentsMargins(2, 2, 2, 2)
                     act_lay.setSpacing(4)
 
-                    target_query = c.remote_ip if (c.remote_ip and c.remote_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1", "*")) else str(c.pid or c.program)
+                    target_query = c.remote_ip if (c.remote_ip and c.remote_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1", "*", "::ffff:127.0.0.1")) else str(c.pid or c.program)
                     if hasattr(self.main_win, "focus_on_cyber_map"):
                         btn_3d = QPushButton("3D")
                         btn_3d.setProperty("class", "table-action")
@@ -1103,16 +1117,21 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                         btn_3d.clicked.connect(lambda _=False, q=target_query: self.main_win.focus_on_cyber_map(q))
                         act_lay.addWidget(btn_3d)
 
-                    if c.remote_ip and c.remote_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1", "*"):
-                        btn_block = QPushButton("Block IP")
-                        btn_block.setProperty("class", "destructive-action table-action")
-                        btn_block.clicked.connect(lambda _, ip=c.remote_ip: self._quick_block(ip))
+                    if c.remote_ip and c.remote_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1", "*", "::ffff:127.0.0.1"):
+                        if ip_blocked:
+                            btn_block = QPushButton("Unblock IP")
+                            btn_block.setProperty("class", "suggested-action table-action")
+                            btn_block.clicked.connect(lambda _=False, ip=c.remote_ip: self._quick_unblock(ip))
+                        else:
+                            btn_block = QPushButton("Block IP")
+                            btn_block.setProperty("class", "destructive-action table-action")
+                            btn_block.clicked.connect(lambda _=False, ip=c.remote_ip: self._quick_block(ip))
                         act_lay.addWidget(btn_block)
 
                     if c.pid and c.pid > 4 and c.pid != cur_pid:
                         btn_kill = QPushButton("Kill PID")
                         btn_kill.setProperty("class", "destructive-action table-action")
-                        btn_kill.clicked.connect(lambda _, p=c.pid: self._kill_pid(p))
+                        btn_kill.clicked.connect(lambda _=False, p=c.pid: self._kill_pid(p))
                         act_lay.addWidget(btn_kill)
 
                     self.table_sockets.setCellWidget(row, 5, act_cell)
@@ -1127,19 +1146,31 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             f"Active sockets: {len(conns)} total{trap_note} • Down: {total_rx:.1f} KB/s • Up: {total_tx:.1f} KB/s"
         )
 
-    def _quick_block(self, ip: str):
-        if not self.main_win.authorize_admin_change(f"block remote IP {ip}"):
+    def _quick_toggle_ip_block(self, ip: str, block: bool):
+        verb = "block" if block else "unblock"
+        if not self.main_win.authorize_admin_change(f"{verb} remote IP {ip}"):
             return
-        if self.app_core.block_ip(ip):
-            self.main_win.fw_logger.log_event("ip_blocked", "warning", f"Blocked remote IP: {ip}")
-            QMessageBox.information(self, "IP Blocked", f"Successfully blocked remote IP {ip}")
+        ok = self.app_core.block_ip(ip) if block else self.app_core.unblock_ip(ip)
+        if ok:
+            self.main_win.fw_logger.log_event(
+                "ip_blocked" if block else "ip_unblocked",
+                "warning" if block else "info",
+                f"{verb.title()}ed remote IP: {ip}",
+            )
+            QMessageBox.information(self, f"IP {verb.title()}ed", f"Successfully {verb}ed remote IP {ip}")
             self._invalidate_render("sockets")
             self._refresh_sockets(force_poll=True)
         else:
             QMessageBox.warning(
-                self, "Block Failed",
-                f"Could not block remote IP {ip}.\nVerify IP validity, protected-IP rules, and Administrator privileges."
+                self, f"{verb.title()} Failed",
+                f"Could not {verb} remote IP {ip}.\nVerify IP validity, protected-IP rules, and Administrator privileges."
             )
+
+    def _quick_block(self, ip: str):
+        self._quick_toggle_ip_block(ip, True)
+
+    def _quick_unblock(self, ip: str):
+        self._quick_toggle_ip_block(ip, False)
 
     def _apply_trap_preset(self):
         if not self.main_win.authorize_admin_change("deploy a TrapNet deception preset"):
@@ -2059,7 +2090,15 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                 f"Whitelisted: {stats.get('whitelisted_count', 0)}"
             )
 
-        chains = cg.get_suspicious_chains()
+        raw_chains = cg.get_suspicious_chains()
+        try:
+            import psutil as _ps
+            chains = [
+                c for c in raw_chains
+                if not (getattr(c, "pid", 0) and c.pid > 4 and not _ps.pid_exists(c.pid))
+            ]
+        except Exception:
+            chains = raw_chains
         cg_sig = tuple(
             (c.pid, c.chain_hash, tuple(c.remote_endpoints), tuple(c.suspicion_reasons))
             for c in chains
@@ -2137,24 +2176,20 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
     def _kill_pid(self, pid: int):
         if not self.main_win.authorize_admin_change(f"terminate process PID {pid}"):
             return
-        try:
-            import psutil
-            p = psutil.Process(pid)
-            p.terminate()
-            try:
-                p.wait(timeout=1.5)
-            except psutil.TimeoutExpired:
-                p.kill()
-                p.wait(timeout=1.0)
+        ok, msg = terminate_process_pid(pid)
+        if ok:
             if hasattr(self.monitor, "refresh_now"):
-                self.monitor.refresh_now()
-            self.main_win.fw_logger.log_event("process_killed", "warning", f"Terminated process PID {pid} via Crazy Alchemy Monitor")
-            QMessageBox.information(self, "Process Terminated", f"Successfully terminated PID {pid}.")
+                try:
+                    self.monitor.refresh_now()
+                except Exception:
+                    pass
+            self.main_win.fw_logger.log_event("process_killed", "warning", f"Terminated process PID {pid} via Crazy Alchemy Monitor: {msg}")
+            QMessageBox.information(self, "Process Terminated", msg or f"Successfully terminated PID {pid}.")
             self._invalidate_render("sockets", "chainguard_active")
-            self._refresh_sockets()
+            self._refresh_sockets(force_poll=True)
             self._refresh_chainguard()
-        except Exception as e:
-            QMessageBox.warning(self, "Action Failed", f"Could not terminate PID {pid}: {e}")
+        else:
+            QMessageBox.warning(self, "Action Failed", msg or f"Could not terminate PID {pid}.")
 
     def _reset_appprint_baseline(self, app_name: str):
         if not self.main_win.authorize_admin_change(f"reset AppPrint baseline for '{app_name}'"):

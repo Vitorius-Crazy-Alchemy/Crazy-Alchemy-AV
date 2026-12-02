@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.3.5 LadyZi
+# ⚡ Crazy Alchemy v3.3.6 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,25 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.3.5 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.3.6 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station requiring ultra-low latency, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without degrading system performance.
 
 ---
 
-## 🚀 What's New in Version 3.3.5 LadyZi
+## 🚀 What's New in Version 3.3.6 LadyZi
+
+- 🏙️ **ALCHEMAP™ Gibson 3D Map — Reset View, Tactical HUD, Radar Minimap & Full Node Interactivity ([`ui/pages/cyber_map.py`](ui/pages/cyber_map.py), [`backend/cyber_map_engine.py`](backend/cyber_map_engine.py), [`backend/net_intel.py`](backend/net_intel.py))**:
+  - Added a one-click **`↺ Reset Map`** control (toolbar, right-click menu, and `R` hotkey) plus **`GibsonCity3DWidget.reset_view_state()`** to cleanly restore default **Gibson Flyover** camera orbit/pan/zoom/tilt, clear search/zone/traffic filters, reset Blast Radius and traceroute overlays, return selection to `core:citadel`, and unwrap accumulated camera yaw via shortest-path angular interpolation with strict pan bounds and near-plane 3D clipping.
+  - Refactored the top command bar into a compact 3-row responsive layout (`minimumSizeHint` width `<= 760 px`), added **Zone Filtering** (`ALL`, `INSIDE`, `PERIMETER`, `OUTSIDE`), opt-in **`🌐 Enrich`** cache-backed WHOIS/PTR annotation, **`📸 Export`** PNG/JSON telemetry capture, and full Inspector action coverage across `citadel`, `remote_host`, `service_pod`, `orbital_intel`, and `port_gate` nodes plus clickable **Security Event Feed** navigation.
+  - Upgraded the 3D viewport with an interactive click-to-pan 2D **Tactical Radar Minimap**, top-left **RX/TX & EAPM Telemetry Sparkline HUD**, hover inspection cards, right-click context menus (`contextMenuEvent`), keyboard navigation (`Space`, `B`, `M`, `L`, `1–5`, `R`, `Esc`), **MirageNet** shell conduits & **Financial Bastion** Citadels rings, and non-blocking `get_cached_ptr()`/`get_cached_whois()` enrichment.
+- 🛡️ **Verified IP Blocking, Rule Sync & Process Termination Across the Suite ([`backend/core_win.py`](backend/core_win.py), [`service/vitorius_service.py`](service/vitorius_service.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py), [`ui/pages/monitor.py`](ui/pages/monitor.py), [`ui/pages/rules.py`](ui/pages/rules.py))**:
+  - Hardened IPv4/IPv6/CIDR normalization (`_normalize_ip_or_cidr`, IPv4-mapped `::ffff:x.x.x.x` unwrapping, loopback/broadcast guards), added `WindowsFirewallCore.is_ip_blocked()` and `remote_ip` rule parsing in COM/`netsh` `list_all_rules()`, and verified post-action firewall state with clean fallback escalation (direct COM/`netsh` → `VitoriusFirewallService` IPC → UAC elevation) across `block_ip`, `unblock_ip`, and `toggle_rule_enabled`.
+  - Introduced shared `terminate_process_pid()` (enabling `SeDebugPrivilege`, `psutil` terminate/kill verification, `taskkill /F /PID`, `KILL_PID` Service IPC, and UAC escalation) wired into **Gibson 3D Map** (`_action_kill_pid`) and **Network Monitor** (`_kill_pid` in Live Sockets & ChainGuard), plus dead-PID pruning in `CyberMapTelemetryEngine` and `MonitorPage` so terminated processes never linger as ghost skyscrapers.
+  - Fixed Gibson Map conduit right-click/inspector checks to query real IP block state instead of app/panic `edge.is_blocked`, added `Block IP` / `Unblock IP` row toggling in **Network Monitor → Live Sockets**, and updated **Firewall Rules** to display and search `remote_ip` targets cleanly instead of showing `"any"`.
+
+<details>
+<summary>📋 Earlier Highlights from v3.3.5 LadyZi</summary>
 
 - 🌐 **Gibson 3D Map IP WHOIS Lookup & Live 3D Traceroute ([`backend/net_intel.py`](backend/net_intel.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py))**:
   - Added a pure-stdlib network intelligence engine supporting strict IPv4/IPv6 normalization, offline RFC/LAN/CGNAT detection, TCP port 43 WHOIS referral traversal (IANA -> RIR), HTTPS RDAP fallback & field enrichment, bounded reverse-DNS PTR resolution, and cancellable streaming `tracert` / `traceroute` execution.
@@ -28,6 +40,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
   - Moved snapshot polling onto an asynchronous worker thread to keep the 33 ms 3D viewport smooth, fixed Remote Host Inspector connection listings and Blast Radius edge dimming (including isolated nodes and selected edges), deflected blocked flows precisely at the perimeter shield ring, and added Flyover/Reset camera controls plus stale-selection recovery.
 - 🛠️ **Desktop UI, Diagnostics & Build Fixes ([`ui/app_win.py`](ui/app_win.py), [`ui/pages/rules.py`](ui/pages/rules.py), [`ui/pages/settings.py`](ui/pages/settings.py), [`backend/chronovault.py`](backend/chronovault.py), [`build/build_win.spec`](build/build_win.spec))**:
   - Respected the `auto_refresh` setting during main window initialization, refreshed the active page immediately after switching profiles, converted Firewall **Block Ping (ICMP)** into a bidirectional block/allow toggle synced with profile configuration, corrected `ChronoVault` active path-snapshot reporting, and fixed bundled browser icon path lookup and PyInstaller bundling (`data/icons/browsers/*.png`, `backend.net_intel`).
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v3.3.4 LadyZi</summary>
@@ -240,7 +254,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 
 ### 8. ALCHEMAP™ Gibson 3D Cyber-City Telemetry Map
 - **Unified Host-to-Edge 3D Graph (`cyber_map_engine.py`, `cyber_map.py`):** Renders an interactive software 3D cityscape connecting local processes, core Windows subsystems, companion daemons, and firewall policy boundaries to inbound, outbound, and internal sockets.
-- **Traffic Lenses & Blast Radius:** Filter live flows by `ALL`, `OUTBOUND`, `INBOUND`, `INTERNAL`, or `THREATS`, highlight multi-hop **Blast Radius** chains across parent/child processes, flows, and remote endpoints, and trigger IP/process firewall actions directly from selected 3D towers.
+- **Traffic Lenses, Zone Filters, HUD & Radar Minimap:** Filter live flows by `ALL`, `OUTBOUND`, `INBOUND`, `INTERNAL`, or `THREATS` and spatial zone (`INSIDE`, `PERIMETER`, `OUTSIDE`), navigate via the click-to-pan 2D radar minimap and keyboard/context-menu controls (`↺ Reset Map` / `R`, camera presets, **Blast Radius** tracing), inspect real-time RX/TX sparkline & EAPM gauges, trigger verified IP/process containment, and export PNG/JSON scene snapshots.
 - **IP WHOIS Lookup & Live 3D Traceroute (`net_intel.py`):** Query structured WHOIS/RDAP ownership, ASN, CIDR, abuse contacts, and reverse-DNS PTR records or stream real-time `tracert` hops projected across the 3D Gibson viewport.
 
 ---
@@ -269,7 +283,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_3_3_5/
+CrazyAlchemy_3_3_6/
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated launcher
 ├── setup.bat / uninstall.bat    # Windows installer & uninstaller wrappers
@@ -289,14 +303,14 @@ CrazyAlchemy_3_3_5/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_3_3_5`).
+1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_3_3_6`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer and all binary wheels into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.bat`.
 
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd D:\Vitorius\CrazyAlchemy_3_3_5
+cd D:\Vitorius\CrazyAlchemy_3_3_6
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -304,7 +318,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.3.5 LadyZi
+# 4. Launch Crazy Alchemy v3.3.6 LadyZi
 python main_win.py
 ```
 
@@ -332,5 +346,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.3.5
+- **Edition:** Crazy Alchemy v3.3.6
 - **License:** Released under the [MIT License](LICENSE).

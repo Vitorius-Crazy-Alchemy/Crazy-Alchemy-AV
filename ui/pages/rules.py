@@ -314,8 +314,9 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
                 proto_match = search_txt in r.get("protocol", "").lower()
                 port_match = search_txt in str(r.get("port", "")).lower()
                 prog_match = search_txt in r.get("program", "").lower()
+                remote_match = search_txt in str(r.get("remote_ip", "")).lower()
                 action_match = search_txt in r.get("action", "").lower()
-                if not (name_match or proto_match or port_match or prog_match or action_match):
+                if not (name_match or proto_match or port_match or prog_match or remote_match or action_match):
                     continue
             filtered.append(r)
 
@@ -331,6 +332,7 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
                     r.get("protocol", ""),
                     str(r.get("port", "") or ""),
                     str(r.get("program", "") or ""),
+                    str(r.get("remote_ip", "") or ""),
                     bool(r.get("enabled", True)),
                 )
                 for r in filtered
@@ -355,7 +357,15 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
                 proto = r.get("protocol", "").upper()
                 port_val = str(r.get("port", "") or "").strip()
                 prog_val = str(r.get("program", "") or "").strip()
-                target_display = prog_val if (port_val.lower() in ("", "any", "*") and prog_val.lower() not in ("", "any", "*")) else (port_val or prog_val or "any")
+                remote_val = str(r.get("remote_ip", "") or "").strip()
+                if port_val.lower() not in ("", "any", "*"):
+                    target_display = port_val
+                elif prog_val.lower() not in ("", "any", "*"):
+                    target_display = prog_val
+                elif remote_val.lower() not in ("", "any", "*"):
+                    target_display = remote_val
+                else:
+                    target_display = port_val or prog_val or remote_val or "any"
                 is_enabled = r.get("enabled", True)
                 if is_enabled:
                     active_cnt += 1
