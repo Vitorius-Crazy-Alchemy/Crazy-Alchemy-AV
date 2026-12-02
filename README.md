@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.3.3 LadyZi
+# ⚡ Crazy Alchemy v3.3.5 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,43 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.3.3 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.3.5 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station requiring ultra-low latency, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without degrading system performance.
 
 ---
 
-## 🚀 What's New in Version 3.3.3 LadyZi
+## 🚀 What's New in Version 3.3.5 LadyZi
+
+- 🌐 **Gibson 3D Map IP WHOIS Lookup & Live 3D Traceroute ([`backend/net_intel.py`](backend/net_intel.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py))**:
+  - Added a pure-stdlib network intelligence engine supporting strict IPv4/IPv6 normalization, offline RFC/LAN/CGNAT detection, TCP port 43 WHOIS referral traversal (IANA -> RIR), HTTPS RDAP fallback & field enrichment, bounded reverse-DNS PTR resolution, and cancellable streaming `tracert` / `traceroute` execution.
+  - Integrated a dedicated **`🌐 WHOIS & Trace`** tab into the Gibson 3D right command drawer alongside direct **WHOIS Lookup** and **Traceroute** shortcuts on `remote_host` nodes, conduit edges, process peer IPs, and intermediate router hops.
+  - Projects live and completed traceroute hops across the 3D Gibson void from `core:citadel` over the Firewall Perimeter Wall to the destination horizon beacon with animated probe particles and raw WHOIS inspection.
+- 🏙️ **Gibson 3D Map Telemetry & Viewport Fixes ([`backend/cyber_map_engine.py`](backend/cyber_map_engine.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py))**:
+  - Repaired `BeaconEntropyShaper` `"proc|ip:port"` parsing, IPv4-mapped IPv6 normalization (`::ffff:x.x.x.x`), IPv6 CIDR rule reconstruction, per-process `LISTEN` directional classification, active TrapNet decoy socket routing, `LineageGuard`/`ExploitShield` node inclusion, top-120 remote monolith prioritization, and snapshot locking.
+  - Moved snapshot polling onto an asynchronous worker thread to keep the 33 ms 3D viewport smooth, fixed Remote Host Inspector connection listings and Blast Radius edge dimming (including isolated nodes and selected edges), deflected blocked flows precisely at the perimeter shield ring, and added Flyover/Reset camera controls plus stale-selection recovery.
+- 🛠️ **Desktop UI, Diagnostics & Build Fixes ([`ui/app_win.py`](ui/app_win.py), [`ui/pages/rules.py`](ui/pages/rules.py), [`ui/pages/settings.py`](ui/pages/settings.py), [`backend/chronovault.py`](backend/chronovault.py), [`build/build_win.spec`](build/build_win.spec))**:
+  - Respected the `auto_refresh` setting during main window initialization, refreshed the active page immediately after switching profiles, converted Firewall **Block Ping (ICMP)** into a bidirectional block/allow toggle synced with profile configuration, corrected `ChronoVault` active path-snapshot reporting, and fixed bundled browser icon path lookup and PyInstaller bundling (`data/icons/browsers/*.png`, `backend.net_intel`).
+
+<details>
+<summary>📋 Earlier Highlights from v3.3.4 LadyZi</summary>
+
+- 🛡️ **Antivirus False-Positive Reduction & Detection Accuracy ([`backend/antivirus.py`](backend/antivirus.py), [`backend/rules/`](backend/rules/))**:
+  - Added Authenticode and Windows SHA-256 catalog trust verification resilient to offline revocation checks, and updated PE heuristic entropy inspection to analyze executable PE sections rather than raw 1 MB blobs or signed resource/installer sections.
+  - Tightened YARA rule patterns across `rules/*.yar` and suppressed `Trojan.Generic` false positives for verified signed binaries and community-mirror entries without corroborated malicious signals.
+  - Fixed cross-process `QuarantineManager` exclusion synchronization between GUI and background service processes, resolved `scan_directory()` scanning behavior on non-suite `rules/` paths, and repaired `ChronoStasis` false positives on Motion Photos, timestomping heuristics, process ghosting checks, and hotspot `PermissionError` handling.
+- 🧠 **Memory, Ransomware, Email & Exploit Shield Precision ([`backend/network_safeguards.py`](backend/network_safeguards.py), [`backend/ghostgate.py`](backend/ghostgate.py), [`backend/email_shield.py`](backend/email_shield.py), [`backend/chronovault.py`](backend/chronovault.py), [`backend/exploit_shield.py`](backend/exploit_shield.py))**:
+  - Unified JIT and dynamic-code runtime exemptions (`JIT_AND_DYNAMIC_CODE_PROCESSES`) including CLR and WebView2 processes across `GhostGate` and memory scans.
+  - Added benign cache exemptions and accurate return-status checks in `EmailClientShield` (Outlook, Olk, Mailbird, eM Client) and protected `ChronoVault` against temporary save files and intact-magic document saves.
+  - Improved `ExploitShield` CLI argument tokenization and `Audit` mitigation preservation, plus tightened `LineageGuard`, `ChainGuard`, `AppPrint`, and `BrowserShield` detection logic.
+- ⚙️ **Defender Compatibility, Telemetry, Deception & Clean Packaging ([`backend/defender_manager.py`](backend/defender_manager.py), [`backend/adaptive_profiles.py`](backend/adaptive_profiles.py), [`backend/honeypot.py`](backend/honeypot.py), [`backend/darkweb_monitor.py`](backend/darkweb_monitor.py), [`backend/uninstaller.py`](backend/uninstaller.py), [`build/`](build/))**:
+  - Fixed `WindowsDefenderManager` registry value handling (`REG_SZ "0"` and `passive_secondary` default compatibility), refined `AegisChameleon` EAPM and `DevLease` firewall rule uniqueness, and improved `TrapNet` honeypot and `DarkWebMonitor` resilience.
+  - Scoped uninstallation cleanly in [`backend/uninstaller.py`](backend/uninstaller.py), [`build/setup_win.py`](build/setup_win.py), [`build/installer.iss`](build/installer.iss), and [`uninstall.bat`](uninstall.bat) so pre-existing OS firewall rules and mitigations are preserved, and disabled UPX packing (`upx=False`) in PyInstaller specs to avoid AV false flags.
+
+</details>
+
+<details>
+<summary>📋 Earlier Highlights from v3.3.3 LadyZi</summary>
 
 - 🏙️ **ALCHEMAP™ Gibson 3D Cyber-City Telemetry Map ([`backend/cyber_map_engine.py`](backend/cyber_map_engine.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py), [`ui/pages/dashboard.py`](ui/pages/dashboard.py), [`ui/pages/monitor.py`](ui/pages/monitor.py))**:
   - OpenGL-free 3D city projection built on PyQt6 `QPainter` that fuses live host processes, companion servers, Windows Firewall zones, internal loopback/IPC links, outbound/inbound sockets, TrapNet decoys, BeaconShaper detections, and ChainGuard alerts into one spatial telemetry graph.
@@ -29,6 +59,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
   - Preserved `"Audit"` exploit protection across restarts when `Gaming` is active ([`main_win.py`](main_win.py)) and protected game/anti-cheat/overlay runtimes from false-positive BYOVD kills, `OpenProcess(PROCESS_VM_READ)` memory probing, and `SuspendThread` inspection.
 - 📦 **Expandable Quarantine Vault UI ([`ui/pages/antivirus.py`](ui/pages/antivirus.py)) & Theme Fix ([`ui/styles.py`](ui/styles.py))**:
   - Removed the `240px` vertical cap on **Quarantine Vault (Isolated Files)** (`360px` default, persistent height, `↕ +200px`, `↕ Fit All`, and a bottom vertical drag handle) and repaired Dark Theme QSS brace formatting.
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v3.2.2 LadyZi</summary>
@@ -170,7 +202,7 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
 ### 2. Tri-Engine Antivirus, Real-Time Shield & Offline Remediator
 - **Local Hash Signature SQLite Database + Full Streaming Sync:** WAL-mode SQLite database seeded with curated baseline threat hashes (SHA-256 and MD5) and updated via complete streaming synchronization (scheduled every 2, 5, 12, or 24 hours, on-demand incremental updates, or Full Database Update) across dynamically discovered community hash shards (`romainmarcoux/malicious-hash` SHA-256/MD5 feeds) and Abuse.ch MalwareBazaar, ThreatFox, and URLhaus repositories, using ETag and Git-SHA verification so unchanged feeds skip cleanly while modified shards stream in full.
 - **YARA Dynamic Heuristic Scanner:** Embedded YARA v4.3+ ruleset tuned for malicious payloads, process injection tools, ransomware ransom notes, infostealers, Discord token extractors, and cryptocurrency miners, reading files with `FILE_SHARE_DELETE` compatibility.
-- **Shannon Entropy & PE Masquerading Analysis:** Deep Portable Executable (PE) inspection calculating file entropy (> 7.45) and flagging masqueraded Windows system binaries executing outside `System32`/`SysWOW64`.
+- **Shannon Entropy & PE Masquerading Analysis:** Deep Portable Executable (PE) inspection calculating executable-section entropy (> 7.45) with Authenticode trust awareness and flagging masqueraded Windows system binaries executing outside `System32`/`SysWOW64`.
 - **Real-Time File System Shield:** Monitors critical entry points (Downloads, Temp, Startup, Desktop) using Windows `ReadDirectoryChangesW` filesystem events (plus polling fallback) to intercept and isolate threats immediately.
 - **Encrypted Quarantine Vault & Locked-File Removal:** Malicious binaries are encrypted in 64 KB chunks using per-sample nonces, HMAC-SHA256 integrity tags, and Windows DPAPI-protected vault keys (`VFWQ2`), while clearing Read-Only/Hidden/System attributes, terminating locking processes (including Restart Manager `rstrtmgr.dll` handle holders and mapped DLL hosts), moving stubborn files into vault tombs, or tracking verified `pending_reboot` removals with automatic post-reboot state reconciliation.
 - **Offline Boot Remediator (Defender-Style):** Schedules an isolated, zero-network sanitization routine executed at system reboot via Windows `RunOnce` and Task Scheduler. Force-terminates persistent rootkits, removes malicious autoruns, and executes low-level `MoveFileExW` boot-time purges.
@@ -208,7 +240,8 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 
 ### 8. ALCHEMAP™ Gibson 3D Cyber-City Telemetry Map
 - **Unified Host-to-Edge 3D Graph (`cyber_map_engine.py`, `cyber_map.py`):** Renders an interactive software 3D cityscape connecting local processes, core Windows subsystems, companion daemons, and firewall policy boundaries to inbound, outbound, and internal sockets.
-- **Traffic Lenses & Blast Radius:** Filter live flows by `ALL`, `OUTBOUND`, `INBOUND`, `INTERNAL`, or `THREATS`, highlight multi-hop **Blast Radius** chains across parent/child processes and remote endpoints, and trigger IP/process firewall actions directly from selected 3D towers.
+- **Traffic Lenses & Blast Radius:** Filter live flows by `ALL`, `OUTBOUND`, `INBOUND`, `INTERNAL`, or `THREATS`, highlight multi-hop **Blast Radius** chains across parent/child processes, flows, and remote endpoints, and trigger IP/process firewall actions directly from selected 3D towers.
+- **IP WHOIS Lookup & Live 3D Traceroute (`net_intel.py`):** Query structured WHOIS/RDAP ownership, ASN, CIDR, abuse contacts, and reverse-DNS PTR records or stream real-time `tracert` hops projected across the 3D Gibson viewport.
 
 ---
 
@@ -218,6 +251,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 | :--- | :--- |
 | **GUI Framework** | PyQt6 with custom dynamic QSS stylesheet engine (9 desktop views) |
 | **3D Telemetry Map** | OpenGL-free software 3D `QPainter` canvas (`cyber_map.py`, `cyber_map_engine.py`) |
+| **IP & Route Intel** | Pure-stdlib TCP:43 WHOIS referral chain, HTTPS RDAP, PTR & streaming `tracert` (`net_intel.py`) |
 | **Target OS** | Windows 11 (21H2, 22H2, 23H2, 24H2) / Windows 10 (64-bit) |
 | **Signature Engine** | SQLite3 (WAL mode) indexed SHA-256 & MD5 DB with full streamed Abuse.ch & community mirror sync |
 | **Heuristics & Rules** | YARA v4.3+ engine with custom rule compiler and `FILE_SHARE_DELETE` reads |
@@ -235,7 +269,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_3_3_3/
+CrazyAlchemy_3_3_5/
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated launcher
 ├── setup.bat / uninstall.bat    # Windows installer & uninstaller wrappers
@@ -243,7 +277,7 @@ CrazyAlchemy_3_3_3/
 ├── build_setup_exe.bat          # Native standalone setup.exe builder
 ├── requirements.txt             # Runtime Python dependencies
 ├── requirements-build.txt       # PyInstaller build dependency
-├── backend/                     # AV engine, signature updater, cyber map, gaming safeguards, firewall & shields
+├── backend/                     # AV engine, signature updater, cyber map, net intel, firewall & shields
 ├── data/                        # Default config, browser extension, icons, YARA rules & clean seed DBs
 ├── service/                     # LocalSystem Windows service & named pipe IPC daemon
 ├── ui/                          # PyQt6 main window, tray, taskbar progress, Gibson 3D Map & page views
@@ -255,14 +289,14 @@ CrazyAlchemy_3_3_3/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_3_3_3`).
+1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_3_3_5`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer and all binary wheels into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.bat`.
 
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd D:\Vitorius\CrazyAlchemy_3_3_3
+cd D:\Vitorius\CrazyAlchemy_3_3_5
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -270,7 +304,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.3.3 LadyZi
+# 4. Launch Crazy Alchemy v3.3.5 LadyZi
 python main_win.py
 ```
 
@@ -298,5 +332,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.3.3
+- **Edition:** Crazy Alchemy v3.3.5
 - **License:** Released under the [MIT License](LICENSE).

@@ -1,6 +1,6 @@
 {
-  "version": "3.3.3 LadyZi",
-  "app_name": "Crazy Alchemy v3.3.3 LadyZi",
+  "version": "3.3.5 LadyZi",
+  "app_name": "Crazy Alchemy v3.3.5 LadyZi",
   "developer": "Crazy Alchemy",
   "license": "MIT",
   "profiles": {
@@ -130,7 +130,7 @@
     "anti_exploit_enabled": true,
     "anti_exploit_profile": "Recommended",
     "anti_exploit_auto_kill": true,
-    "defender_coexistence_mode": "active_coexist",
+    "defender_coexistence_mode": "passive_secondary",
     "sync_settings_with_windows": true,
     "honeypot_enabled": false,
     "honeypot_autostart": false,

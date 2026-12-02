@@ -33,15 +33,15 @@ rule Ransomware_Generic_Note_Patterns
         threat_type = "Ransomware"
 
     strings:
-        $r1 = "All your files have been encrypted!" nocase
-        $r2 = "All your important files are encrypted" nocase
-        $r3 = "To decrypt your files, send" nocase
-        $r4 = "Your personal decryption key" nocase
-        $r5 = "TOR browser" nocase
-        $r6 = ".onion" nocase
-        $r7 = "bitcoin wallet" nocase
-        $r8 = "restore-files.txt" nocase
+        $e1 = "All your files have been encrypted!" nocase
+        $e2 = "All your important files are encrypted" nocase
+        $e3 = "To decrypt your files, send" nocase
+        $e4 = "Your personal decryption key" nocase
+        $p1 = "TOR browser" nocase
+        $p2 = ".onion" nocase
+        $p3 = "bitcoin wallet" nocase
+        $p4 = "restore-files.txt" nocase
 
     condition:
-        3 of ($r*)
+        3 of ($e*) or (2 of ($e*) and 1 of ($p*)) or (1 of ($e*) and 2 of ($p*))
 }

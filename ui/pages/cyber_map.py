@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -20,6 +21,17 @@ from backend.cyber_map_engine import (
     CyberEdge,
     CyberMapTelemetryEngine,
     CyberNode,
+    _stable_unit_hash,
+    _subnet_prefix,
+)
+from backend.net_intel import (
+    TracerouteHop,
+    TracerouteResult,
+    WhoisResult,
+    classify_ip_scope,
+    normalize_target_ip,
+    run_traceroute_ip,
+    whois_lookup_ip,
 )
 
 if HAS_PYQT6:
@@ -36,7 +48,7 @@ if HAS_PYQT6:
         QPolygonF,
         QRadialGradient,
     )
-    from PyQt6.QtWidgets import QSplitter
+    from PyQt6.QtWidgets import QAbstractItemView, QSplitter
 
 
 # Color palette tuned for the Gibson neon cyber-void
@@ -209,6 +221,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
     node_selected = pyqtSignal(str) if HAS_PYQT6 else None
     edge_selected = pyqtSignal(str) if HAS_PYQT6 else None
     node_activated = pyqtSignal(str) if HAS_PYQT6 else None
+    camera_flyover_changed = pyqtSignal(bool) if HAS_PYQT6 else None
 
     def __init__(self, parent=None):
         if HAS_PYQT6:
@@ -227,6 +240,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self.blast_radius_active: bool = False
         self.blast_nodes: Set[str] = set()
         self.blast_edges: Set[str] = set()
+        self._traceroute_overlay: Optional[Dict[str, Any]] = None
 
         self._dragging_orbit = False
         self._dragging_pan = False
@@ -265,8 +279,68 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
     def set_snapshot(self, snapshot: CyberCitySnapshot):
         self.snapshot = snapshot
-        if self.blast_radius_active and self.selected_node_id:
+        if self.blast_radius_active and (self.selected_node_id or self.selected_edge_id):
             self._recompute_blast()
+        if HAS_PYQT6:
+            self.update()
+
+    def set_flyover_enabled(self, enabled: bool):
+        self.camera.flyover_enabled = bool(enabled)
+        if self.camera_flyover_changed:
+            self.camera_flyover_changed.emit(self.camera.flyover_enabled)
+        if HAS_PYQT6:
+            self.update()
+
+    def set_traceroute_overlay(
+        self,
+        target_ip: str,
+        hops: List[Any],
+        running: bool = False,
+        completed: bool = False,
+        reached: bool = False,
+    ):
+        self._traceroute_overlay = {
+            "target_ip": str(target_ip or ""),
+            "hops": list(hops),
+            "running": bool(running),
+            "completed": bool(completed),
+            "reached": bool(reached),
+        }
+        if HAS_PYQT6:
+            self.update()
+
+    def clear_traceroute_overlay(self):
+        self._traceroute_overlay = None
+        if HAS_PYQT6:
+            self.update()
+
+    def _resolve_trace_target_world(
+        self,
+        target_ip: str,
+        node_map: Dict[str, CyberNode],
+    ) -> Tuple[float, float, float, bool]:
+        """Returns (wx, wy, wz, exists_in_city) for a traceroute target IP."""
+        ext_node = node_map.get(f"ext:{target_ip}")
+        if ext_node is not None:
+            return ext_node.x, ext_node.y + ext_node.height * 0.78, ext_node.z, True
+        sub_angle = _stable_unit_hash("subnet:" + _subnet_prefix(target_ip)) * 2.0 * math.pi
+        jitter = (_stable_unit_hash("trace:" + target_ip) - 0.5) * 0.42
+        ang = sub_angle + jitter
+        scope = classify_ip_scope(target_ip)
+        radius = 328.0 if scope in ("LAN", "LINK_LOCAL", "CGNAT", "LOOPBACK") else 455.0
+        return math.cos(ang) * radius, 54.0, math.sin(ang) * radius, False
+
+    def focus_ip_target(self, target_ip: str, dive: bool = True):
+        node_map = {n.node_id: n for n in self.snapshot.nodes} if self.snapshot else {}
+        ext_id = f"ext:{target_ip}"
+        if ext_id in node_map:
+            self.focus_node(ext_id, dive=dive)
+            return
+        tx, ty, tz, _ = self._resolve_trace_target_world(target_ip, node_map)
+        if dive:
+            self.camera.focus_point(tx * 0.6, ty * 0.6 + 24.0, tz * 0.6, dist=360.0)
+            if self.camera_flyover_changed:
+                self.camera_flyover_changed.emit(False)
         if HAS_PYQT6:
             self.update()
 
@@ -287,12 +361,30 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self.update()
 
     def _recompute_blast(self):
-        if not self.blast_radius_active or not self.snapshot or not self.selected_node_id:
+        if not self.blast_radius_active or not self.snapshot:
             self.blast_nodes = set()
             self.blast_edges = set()
             return
-        node_set = {self.selected_node_id}
+
+        node_ids = {n.node_id for n in self.snapshot.nodes}
+        seed_nodes: Set[str] = set()
         edge_set: Set[str] = set()
+
+        if self.selected_edge_id:
+            edge = next((e for e in self.snapshot.edges if e.edge_id == self.selected_edge_id), None)
+            if edge is not None:
+                edge_set.add(edge.edge_id)
+                seed_nodes.update((edge.source_id, edge.target_id))
+
+        if not seed_nodes and self.selected_node_id and self.selected_node_id in node_ids:
+            seed_nodes.add(self.selected_node_id)
+
+        if not seed_nodes:
+            self.blast_nodes = set()
+            self.blast_edges = set()
+            return
+
+        node_set = set(seed_nodes)
         for _ in range(2):
             nxt = set(node_set)
             for e in self.snapshot.edges:
@@ -316,6 +408,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self._recompute_blast()
         if dive:
             self.camera.focus_point(node.x, node.height * 0.45 + node.y, node.z, dist=240.0)
+            if self.camera_flyover_changed:
+                self.camera_flyover_changed.emit(False)
         if HAS_PYQT6:
             self.update()
 
@@ -351,7 +445,10 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             dx = pos.x() - self._last_mouse_pos.x()
             dy = pos.y() - self._last_mouse_pos.y()
             if abs(dx) > 1.0 or abs(dy) > 1.0:
-                self.camera.flyover_enabled = False
+                if self.camera.flyover_enabled:
+                    self.camera.flyover_enabled = False
+                    if self.camera_flyover_changed:
+                        self.camera_flyover_changed.emit(False)
                 self.camera.goal_yaw -= dx * 0.0065
                 self.camera.goal_pitch = max(0.11, min(1.48, self.camera.goal_pitch + dy * 0.0065))
             self._last_mouse_pos = pos
@@ -361,7 +458,10 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         if self._dragging_pan and self._last_mouse_pos is not None:
             dx = pos.x() - self._last_mouse_pos.x()
             dy = pos.y() - self._last_mouse_pos.y()
-            self.camera.flyover_enabled = False
+            if self.camera.flyover_enabled:
+                self.camera.flyover_enabled = False
+                if self.camera_flyover_changed:
+                    self.camera_flyover_changed.emit(False)
             scale = self.camera.distance * 0.0014
             cy = math.cos(self.camera.yaw)
             sy = math.sin(self.camera.yaw)
@@ -403,6 +503,9 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 edge_id = self._pick_edge_at(pos.x(), pos.y())
                 if edge_id:
                     self.selected_edge_id = edge_id
+                    self.selected_node_id = None
+                    if self.blast_radius_active:
+                        self._recompute_blast()
                     if self.edge_selected:
                         self.edge_selected.emit(edge_id)
                     self.update()
@@ -478,7 +581,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         return False
 
     def _node_opacity(self, node: CyberNode, connected_in_lens: Set[str]) -> float:
-        if self.blast_radius_active and self.blast_nodes:
+        if self.blast_radius_active and (self.blast_nodes or self.blast_edges):
             return 1.0 if node.node_id in self.blast_nodes else 0.16
         if self.search_query:
             return 1.0 if self._node_matches_search(node) else 0.18
@@ -586,6 +689,10 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         # 6. Panic Containment Faraday Dome (if active)
         if snap.panic_mode:
             self._draw_panic_dome(painter, w, h)
+
+        # 6b. Active IP Traceroute 3D Hop Overlay
+        if self._traceroute_overlay:
+            self._draw_traceroute_overlay(painter, w, h, node_map)
 
         # 7. Crisp Zoom-Aware & Priority-Ordered Gibson Labels
         self._draw_labels(painter, w, h, label_candidates)
@@ -995,7 +1102,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 continue
 
             opacity = 1.0
-            if self.blast_radius_active and self.blast_edges:
+            if self.blast_radius_active and (self.blast_nodes or self.blast_edges):
                 opacity = 1.0 if edge.edge_id in self.blast_edges else 0.12
             elif self.search_query:
                 opacity = 1.0 if (self._node_matches_search(src) or self._node_matches_search(dst)) else 0.14
@@ -1008,9 +1115,11 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             else:
                 base_col = QColor(EDGE_COLORS.get(edge.direction, "#38bdf8"))
 
-            # Anchor heights & arc heights by direction
-            p0 = (src.x, src.y + src.height * 0.72, src.z)
-            p1 = (dst.x, dst.y + dst.height * 0.72, dst.z)
+            # Anchor heights & arc heights by direction (orbital nodes sit centered at node.y)
+            y0 = src.y if src.kind == "orbital_intel" else src.y + src.height * 0.72
+            y1 = dst.y if dst.kind == "orbital_intel" else dst.y + dst.height * 0.72
+            p0 = (src.x, y0, src.z)
+            p1 = (dst.x, y1, dst.z)
 
             dist_xz = math.hypot(p1[0] - p0[0], p1[2] - p0[2])
             if edge.direction == "INTERNAL":
@@ -1062,9 +1171,24 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             if opacity >= 0.35:
                 seed = (hash(edge.edge_id) & 0xFFFF) / 65535.0
                 num_pkts = 1 if edge.conn_count <= 2 else min(3, 1 + edge.conn_count // 3)
-                # Blocked inbound/outbound flows deflect right at the Firewall Perimeter Wall
+                # Blocked inbound/outbound flows deflect right at the Firewall Perimeter Wall (r = 250)
                 deflected = edge.is_blocked and edge.direction in ("INBOUND", "OUTBOUND")
-                max_t = 0.48 if deflected else 1.0
+                max_t = 0.48
+                if deflected and len(pts_3d) == steps + 1:
+                    wall_r = 250.0
+                    prev_r = math.hypot(pts_3d[0][0], pts_3d[0][2])
+                    for s_idx in range(1, steps + 1):
+                        cur_r = math.hypot(pts_3d[s_idx][0], pts_3d[s_idx][2])
+                        crossed_out = edge.direction == "OUTBOUND" and prev_r < wall_r <= cur_r
+                        crossed_in = edge.direction == "INBOUND" and prev_r > wall_r >= cur_r
+                        if crossed_out or crossed_in:
+                            denom = (cur_r - prev_r) or 1e-6
+                            frac = max(0.0, min(1.0, (wall_r - prev_r) / denom))
+                            max_t = ((s_idx - 1) + frac) / float(steps)
+                            break
+                        prev_r = cur_r
+                elif not deflected:
+                    max_t = 1.0
                 for pk_i in range(num_pkts):
                     t_pkt = ((self._anim_phase * (0.45 * edge.packet_rate) + seed + pk_i / float(num_pkts)) % 1.0) * max_t
                     omt = 1.0 - t_pkt
@@ -1091,6 +1215,183 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                         painter.setPen(QPen(QColor(248, 113, 113, int(210 * opacity)), 1.5))
                         painter.setBrush(Qt.BrushStyle.NoBrush)
                         painter.drawEllipse(QPointF(sp[0], sp[1]), spark_r, spark_r)
+
+    def _draw_traceroute_overlay(
+        self,
+        painter: QPainter,
+        w: float,
+        h: float,
+        node_map: Dict[str, CyberNode],
+    ):
+        """Projects the active/completed IP Traceroute hop chain across the 3D Gibson void."""
+        ov = self._traceroute_overlay
+        if not ov:
+            return
+        target_ip = ov.get("target_ip", "")
+        hops = ov.get("hops") or []
+        if not target_ip:
+            return
+
+        citadel = node_map.get("core:citadel")
+        cx = citadel.x if citadel else 0.0
+        cz = citadel.z if citadel else 0.0
+        cy = (citadel.y + citadel.height * 0.42) if citadel else 64.0
+
+        tx, ty, tz, exists_in_city = self._resolve_trace_target_world(target_ip, node_map)
+
+        # Synthetic destination beacon when tracing an external IP not currently connected in sockets
+        if not exists_in_city:
+            base_p = self.camera.project(tx, 0.0, tz, w, h)
+            top_p = self.camera.project(tx, ty, tz, w, h)
+            if base_p and top_p:
+                painter.setPen(QPen(QColor(16, 185, 129, 130), 1.2, Qt.PenStyle.DashLine))
+                painter.drawLine(QPointF(base_p[0], base_p[1]), QPointF(top_p[0], top_p[1]))
+                pulse = 10.0 + 4.0 * math.sin(self._anim_phase * 3.5)
+                painter.setPen(QPen(QColor(52, 211, 153, 210), 1.8))
+                painter.setBrush(QColor(16, 185, 129, 75))
+                painter.drawEllipse(QPointF(top_p[0], top_p[1]), pulse, pulse)
+
+        dx = tx - cx
+        dz = tz - cz
+        dist_xz = math.hypot(dx, dz) or 1.0
+        ux, uz = dx / dist_xz, dz / dist_xz
+        px_vec, pz_vec = -uz, ux  # perpendicular unit vector for slight serpentine arc
+
+        anchors: List[Tuple[Optional[Any], Tuple[float, float, float]]] = [(None, (cx, cy, cz))]
+        total_slots = max(1, len(hops))
+        reached = bool(ov.get("reached", False))
+        end_reached_slot = reached and hops and getattr(hops[-1], "ip", "") == target_ip
+
+        for idx, hop in enumerate(hops):
+            if end_reached_slot and idx == len(hops) - 1:
+                hx, hy, hz = tx, ty, tz
+            else:
+                denom = float(total_slots) if end_reached_slot else float(total_slots + 1)
+                frac = (idx + 1) / max(1.0, denom)
+                r_pos = 48.0 + (dist_xz - 48.0) * min(0.95, frac)
+                perp_amp = (16.0 if dist_xz > 220.0 else 6.0) * math.sin(frac * math.pi * 2.5)
+                hx = cx + ux * r_pos + px_vec * perp_amp
+                hz = cz + uz * r_pos + pz_vec * perp_amp
+                hy = 48.0 + math.sin(frac * math.pi) * 92.0
+            anchors.append((hop, (hx, hy, hz)))
+
+        if not hops or (not end_reached_slot and not ov.get("running")):
+            anchors.append((None, (tx, ty, tz)))
+
+        # Draw segmented 3D traceroute arcs between consecutive anchors
+        seg_points_3d: List[Tuple[float, float, float]] = []
+        for idx in range(len(anchors) - 1):
+            _, p0 = anchors[idx]
+            hop_dst, p1 = anchors[idx + 1]
+            is_to = bool(hop_dst and getattr(hop_dst, "timed_out", False))
+            is_target = bool(hop_dst and getattr(hop_dst, "ip", "") == target_ip)
+            if is_to:
+                seg_col = QColor(245, 158, 11, 185)
+                pen_style = Qt.PenStyle.DashLine
+            elif is_target:
+                seg_col = QColor(52, 211, 153, 240)
+                pen_style = Qt.PenStyle.SolidLine
+            else:
+                seg_col = QColor(34, 211, 238, 220)
+                pen_style = Qt.PenStyle.SolidLine
+
+            mid = ((p0[0] + p1[0]) * 0.5, max(p0[1], p1[1]) + 14.0, (p0[2] + p1[2]) * 0.5)
+            path = QPainterPath()
+            started = False
+            for s_i in range(9):
+                t = s_i / 8.0
+                omt = 1.0 - t
+                bx = omt * omt * p0[0] + 2 * omt * t * mid[0] + t * t * p1[0]
+                by = omt * omt * p0[1] + 2 * omt * t * mid[1] + t * t * p1[1]
+                bz = omt * omt * p0[2] + 2 * omt * t * mid[2] + t * t * p1[2]
+                seg_points_3d.append((bx, by, bz))
+                pr = self.camera.project(bx, by, bz, w, h)
+                if pr is not None:
+                    if not started:
+                        path.moveTo(QPointF(pr[0], pr[1]))
+                        started = True
+                    else:
+                        path.lineTo(QPointF(pr[0], pr[1]))
+            if started:
+                painter.setPen(QPen(seg_col, 2.4, pen_style))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(path)
+
+        # Animated trace probe riding the whole path
+        if len(seg_points_3d) >= 2:
+            pos_f = ((self._anim_phase * 0.65) % 1.0) * (len(seg_points_3d) - 1)
+            i0 = int(pos_f)
+            i1 = min(len(seg_points_3d) - 1, i0 + 1)
+            f = pos_f - i0
+            px = seg_points_3d[i0][0] * (1.0 - f) + seg_points_3d[i1][0] * f
+            py = seg_points_3d[i0][1] * (1.0 - f) + seg_points_3d[i1][1] * f
+            pz = seg_points_3d[i0][2] * (1.0 - f) + seg_points_3d[i1][2] * f
+            pr_pkt = self.camera.project(px, py, pz, w, h)
+            if pr_pkt:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(52, 211, 153, 130))
+                painter.drawEllipse(QPointF(pr_pkt[0], pr_pkt[1]), 6.5, 6.5)
+                painter.setBrush(QColor("#ffffff"))
+                painter.drawEllipse(QPointF(pr_pkt[0], pr_pkt[1]), 3.0, 3.0)
+
+        # Draw hop beacons, ground drop-tethers, and compact hop tags
+        font = QFont("Consolas", 8, QFont.Weight.Bold)
+        painter.setFont(font)
+        fm = QFontMetrics(font)
+        placed: List[QRectF] = []
+
+        for hop, (hx, hy, hz) in anchors[1:]:
+            pt = self.camera.project(hx, hy, hz, w, h)
+            if pt is None:
+                continue
+            sx, sy, _ = pt
+            g_pt = self.camera.project(hx, 0.0, hz, w, h)
+
+            if hop is None:
+                # Synthetic endpoint beacon label
+                tag = f"🎯 TRACE -> {target_ip}"
+                border_col = QColor("#34d399")
+            else:
+                is_to = bool(getattr(hop, "timed_out", False))
+                is_dst = bool(getattr(hop, "ip", "") == target_ip)
+                scope = str(getattr(hop, "scope", "WAN"))
+                if is_to:
+                    border_col = QColor("#f59e0b")
+                elif is_dst:
+                    border_col = QColor("#34d399")
+                elif scope in ("LAN", "CGNAT", "LOOPBACK"):
+                    border_col = QColor("#2dd4bf")
+                else:
+                    border_col = QColor("#38bdf8")
+
+                if g_pt:
+                    painter.setPen(QPen(QColor(border_col.red(), border_col.green(), border_col.blue(), 85), 1.0, Qt.PenStyle.DotLine))
+                    painter.drawLine(QPointF(sx, sy), QPointF(g_pt[0], g_pt[1]))
+
+                r = 5.2 if is_dst else 4.0
+                painter.setPen(QPen(border_col, 1.8))
+                painter.setBrush(QColor(4, 10, 22, 210) if is_to else border_col)
+                painter.drawEllipse(QPointF(sx, sy), r, r)
+
+                avg_ms = getattr(hop, "avg_rtt_ms", None)
+                rtt_txt = f" {int(round(avg_ms))}ms" if avg_ms is not None else ""
+                hop_lbl = f"#{hop.hop_num} * * *" if is_to else f"#{hop.hop_num} {hop.ip}{rtt_txt}"
+                tag = hop_lbl
+
+            if sx < -40 or sx > w + 40 or sy < 10 or sy > h - 10:
+                continue
+            tw = fm.horizontalAdvance(tag) + 10
+            th = fm.height() + 4
+            rect = QRectF(sx - tw * 0.5, sy - th - 7, tw, th)
+            must_show = (hop is None) or (getattr(hop, "ip", "") == target_ip) or (getattr(hop, "hop_num", 0) in (1, len(hops)))
+            if not must_show and any(rect.intersects(r_ex) for r_ex in placed):
+                continue
+            placed.append(rect)
+            painter.setPen(QPen(border_col, 1.0))
+            painter.setBrush(QColor(4, 10, 22, 200))
+            painter.drawRoundedRect(rect, 3.0, 3.0)
+            painter.setPen(QColor("#f8fafc"))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, tag)
 
     def _draw_labels(
         self,
@@ -1178,7 +1479,13 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
 
 class CyberMapPage(QWidget if HAS_PYQT6 else object):
-    """Gibson 3D Cyber-City Page: Live Topology, Inbound/Outbound/Internal Matrix & Kinetic Controls."""
+    """Gibson 3D Cyber-City Page: Live Topology, WHOIS/Traceroute Intel & Kinetic Controls."""
+
+    snapshot_ready = pyqtSignal(object) if HAS_PYQT6 else None
+    whois_finished = pyqtSignal(int, object) if HAS_PYQT6 else None
+    trace_hop_received = pyqtSignal(int, object) if HAS_PYQT6 else None
+    trace_ptr_updated = pyqtSignal(int, int, str) if HAS_PYQT6 else None
+    trace_finished = pyqtSignal(int, object) if HAS_PYQT6 else None
 
     def __init__(self, main_win):
         if HAS_PYQT6:
@@ -1188,7 +1495,29 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self._snapshot: Optional[CyberCitySnapshot] = None
         self._pending_focus_query: Optional[str] = None
         self._render_sigs: Dict[str, Any] = {}
+
+        self._refresh_lock = threading.Lock()
+        self._refresh_in_flight = False
+        self._queued_force_poll = False
+
+        self._whois_req_id = 0
+        self._last_whois_result: Optional[WhoisResult] = None
+        self._trace_req_id = 0
+        self._trace_cancel_event: Optional[threading.Event] = None
+        self._trace_hops: List[TracerouteHop] = []
+        self._trace_target_ip: str = ""
+        self._trace_running: bool = False
+
         self._init_ui()
+        if HAS_PYQT6:
+            self.snapshot_ready.connect(self._on_snapshot_ready)
+            self.whois_finished.connect(self._on_whois_finished)
+            self.trace_hop_received.connect(self._on_trace_hop_received)
+            self.trace_ptr_updated.connect(self._on_trace_ptr_updated)
+            self.trace_finished.connect(self._on_trace_finished)
+            app_inst = QApplication.instance()
+            if app_inst:
+                app_inst.aboutToQuit.connect(self._cleanup_on_quit)
 
     def _init_ui(self):
         if not HAS_PYQT6:
@@ -1248,19 +1577,34 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Locate PID, app, IP, port, alert...")
+        self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self._on_search_changed)
         self.search_input.returnPressed.connect(self._jump_to_first_match)
         row2.addWidget(self.search_input, stretch=1)
 
         self.combo_camera = QComboBox()
-        self.combo_camera.setMinimumWidth(148)
+        self.combo_camera.setMinimumWidth(142)
         self.combo_camera.addItem("🎥 Gibson Flyover", "flyover")
         self.combo_camera.addItem("🛰️ Orbital 3D", "orbital")
         self.combo_camera.addItem("🧱 Perimeter Wall", "perimeter")
         self.combo_camera.addItem("📡 Top-Down Radar", "topdown")
         self.combo_camera.addItem("🏙️ Street Skyline", "street")
-        self.combo_camera.currentIndexChanged.connect(self._on_camera_preset)
+        self.combo_camera.activated.connect(self._on_camera_preset)
         row2.addWidget(self.combo_camera)
+
+        self.btn_flyover = QPushButton("🎥 Flyover")
+        self.btn_flyover.setCheckable(True)
+        self.btn_flyover.setChecked(True)
+        self.btn_flyover.setToolTip("Toggle automatic Gibson orbital flyover autopilot")
+        self.btn_flyover.clicked.connect(self._toggle_flyover)
+        repolish_widget(self.btn_flyover, "suggested-action")
+        row2.addWidget(self.btn_flyover)
+
+        self.btn_reset_cam = QPushButton("↺")
+        self.btn_reset_cam.setFixedWidth(30)
+        self.btn_reset_cam.setToolTip("Reset camera to Gibson Flyover center")
+        self.btn_reset_cam.clicked.connect(self._reset_camera)
+        row2.addWidget(self.btn_reset_cam)
 
         self.btn_blast = QPushButton("💥 Trace Blast Radius")
         self.btn_blast.setCheckable(True)
@@ -1275,15 +1619,17 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
         self.canvas = GibsonCity3DWidget(self)
-        self.canvas.node_selected.connect(self._on_node_selected)
-        self.canvas.edge_selected.connect(self._on_edge_selected)
+        self.canvas.node_selected.connect(self._on_canvas_node_selected)
+        self.canvas.edge_selected.connect(self._on_canvas_edge_selected)
+        self.canvas.node_activated.connect(self._on_node_activated)
+        self.canvas.camera_flyover_changed.connect(self._on_canvas_flyover_changed)
         splitter.addWidget(self.canvas)
 
         # Right Kinetic Command & Telemetry Drawer
         drawer = QFrame()
         drawer.setProperty("class", "stat-card")
         drawer.setMinimumWidth(365)
-        drawer.setMaximumWidth(460)
+        drawer.setMaximumWidth(465)
         d_lay = QVBoxLayout(drawer)
         d_lay.setContentsMargins(10, 10, 10, 10)
         d_lay.setSpacing(8)
@@ -1344,6 +1690,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         self.drawer_tabs.addTab(tab_matrix, "📡 Directory")
 
+        # Tab 3: IP WHOIS Lookup & Live 3D Traceroute
+        self.drawer_tabs.addTab(self._build_whois_trace_tab(), "🌐 WHOIS & Trace")
+
         d_lay.addWidget(self.drawer_tabs)
         splitter.addWidget(drawer)
         splitter.setStretchFactor(0, 3)
@@ -1351,11 +1700,124 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         root.addWidget(splitter, stretch=1)
 
+    def _build_whois_trace_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setSpacing(7)
+
+        lbl_hdr = QLabel("IP WHOIS & 3D Route Trace:")
+        lbl_hdr.setStyleSheet("font-weight: bold; font-size: 12px; color: #38bdf8;")
+        lay.addWidget(lbl_hdr)
+
+        self.intel_ip_input = QLineEdit()
+        self.intel_ip_input.setPlaceholderText("Enter IPv4 / IPv6 (e.g. 8.8.8.8, 1.1.1.1)...")
+        self.intel_ip_input.setClearButtonEnabled(True)
+        self.intel_ip_input.textChanged.connect(self._sync_intel_block_button)
+        self.intel_ip_input.returnPressed.connect(self._on_click_whois)
+        lay.addWidget(self.intel_ip_input)
+
+        btn_row1 = QHBoxLayout()
+        btn_row1.setSpacing(5)
+        self.btn_whois = QPushButton("🔍 WHOIS")
+        self.btn_whois.setProperty("class", "suggested-action")
+        self.btn_whois.setToolTip("Query RIR WHOIS, RDAP, and Reverse DNS for target IP")
+        self.btn_whois.clicked.connect(self._on_click_whois)
+        btn_row1.addWidget(self.btn_whois)
+
+        self.btn_trace = QPushButton("🛰️ Traceroute")
+        self.btn_trace.setToolTip("Run live traceroute and project hops onto the Gibson 3D map")
+        self.btn_trace.clicked.connect(self._on_click_traceroute)
+        btn_row1.addWidget(self.btn_trace)
+
+        self.btn_trace_stop = QPushButton("⏹ Stop")
+        self.btn_trace_stop.setEnabled(False)
+        self.btn_trace_stop.clicked.connect(lambda: self.stop_traceroute(quiet=False))
+        btn_row1.addWidget(self.btn_trace_stop)
+
+        self.btn_trace_clear = QPushButton("🧹")
+        self.btn_trace_clear.setFixedWidth(32)
+        self.btn_trace_clear.setToolTip("Clear traceroute path from table and 3D map")
+        self.btn_trace_clear.clicked.connect(self.clear_traceroute)
+        btn_row1.addWidget(self.btn_trace_clear)
+        lay.addLayout(btn_row1)
+
+        btn_row2 = QHBoxLayout()
+        btn_row2.setSpacing(5)
+        self.btn_intel_focus = QPushButton("🎯 Focus 3D")
+        self.btn_intel_focus.setToolTip("Fly camera to this IP on the Gibson 3D canvas")
+        self.btn_intel_focus.clicked.connect(self._on_click_focus_intel_ip)
+        btn_row2.addWidget(self.btn_intel_focus)
+
+        self.btn_intel_block = QPushButton("🚫 Block IP")
+        self.btn_intel_block.setProperty("class", "destructive-action")
+        self.btn_intel_block.clicked.connect(self._on_click_block_intel_ip)
+        btn_row2.addWidget(self.btn_intel_block)
+
+        self.btn_whois_raw = QPushButton("📄 Raw")
+        self.btn_whois_raw.setCheckable(True)
+        self.btn_whois_raw.setToolTip("Toggle between structured WHOIS summary and raw RIR record")
+        self.btn_whois_raw.toggled.connect(lambda _: self._render_whois_text())
+        btn_row2.addWidget(self.btn_whois_raw)
+        lay.addLayout(btn_row2)
+
+        self.lbl_whois_status = QLabel("Select a Remote Host, conduit, or enter an IP.")
+        self.lbl_whois_status.setProperty("class", "subtitle-text")
+        self.lbl_whois_status.setStyleSheet("font-size: 11px;")
+        self.lbl_whois_status.setWordWrap(True)
+        lay.addWidget(self.lbl_whois_status)
+
+        self.txt_whois_summary = QTextEdit()
+        self.txt_whois_summary.setReadOnly(True)
+        self.txt_whois_summary.setMinimumHeight(135)
+        self.txt_whois_summary.setMaximumHeight(195)
+        self.txt_whois_summary.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10.5px;")
+        self.txt_whois_summary.setPlainText("WHOIS output will appear here.")
+        lay.addWidget(self.txt_whois_summary)
+
+        self.lbl_trace_status = QLabel("🛰️ Traceroute idle.")
+        self.lbl_trace_status.setProperty("class", "subtitle-text")
+        self.lbl_trace_status.setStyleSheet("font-size: 11px; font-weight: bold;")
+        self.lbl_trace_status.setWordWrap(True)
+        lay.addWidget(self.lbl_trace_status)
+
+        self.trace_table = QTableWidget(0, 4)
+        self.trace_table.setHorizontalHeaderLabels(["#", "Hop IP", "RTT", "Scope / Host"])
+        vh = self.trace_table.verticalHeader()
+        if vh:
+            vh.setVisible(False)
+            vh.setDefaultSectionSize(22)
+        self.trace_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.trace_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.trace_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10.5px;")
+        hdr = self.trace_table.horizontalHeader()
+        if hdr:
+            hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.trace_table.cellDoubleClicked.connect(self._on_trace_hop_double_clicked)
+        lay.addWidget(self.trace_table, stretch=1)
+
+        lbl_hint = QLabel("Tip: Double-click any non-timeout hop to run WHOIS on that router.")
+        lbl_hint.setProperty("class", "subtitle-text")
+        lbl_hint.setStyleSheet("font-size: 10px;")
+        lay.addWidget(lbl_hint)
+
+        return tab
+
     # ── Navigation & Focus API ──────────────────────────────────────────
 
     def set_animation_active(self, active: bool):
         if HAS_PYQT6 and hasattr(self, "canvas"):
             self.canvas.set_animation_active(active)
+
+    def _cleanup_on_quit(self):
+        self.stop_traceroute(quiet=True)
+
+    def closeEvent(self, event):
+        self._cleanup_on_quit()
+        if HAS_PYQT6:
+            super().closeEvent(event)
 
     def focus_query(self, query: str, lens: Optional[str] = None):
         """Focuses the Gibson 3D Map on a process name, PID, IP, or port."""
@@ -1364,8 +1826,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self._pending_focus_query = (query or "").strip()
         if HAS_PYQT6 and hasattr(self, "search_input"):
             self.search_input.setText(self._pending_focus_query)
+        if self._snapshot:
+            self._jump_to_first_match()
         self.refresh(force_poll=True)
-        self._jump_to_first_match()
 
     def _set_lens(self, lens_id: str):
         for k, btn in self.lens_buttons.items():
@@ -1383,12 +1846,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         if not q:
             return
         for n in self._snapshot.nodes:
-            if (
-                q in n.label.lower()
-                or q in str(n.metadata.get("pid", "")).lower()
-                or q in str(n.metadata.get("ip", "")).lower()
-                or q in n.node_id.lower()
-            ):
+            if self.canvas._node_matches_search(n):
                 self.canvas.focus_node(n.node_id, dive=True)
                 self._on_node_selected(n.node_id)
                 return
@@ -1397,23 +1855,76 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         preset = self.combo_camera.currentData()
         if preset:
             self.canvas.camera.apply_preset(preset)
+            if HAS_PYQT6 and hasattr(self, "btn_flyover"):
+                self._sync_flyover_button(preset == "flyover")
+
+    def _toggle_flyover(self, checked: bool):
+        self.canvas.set_flyover_enabled(bool(checked))
+
+    def _reset_camera(self):
+        if HAS_PYQT6 and hasattr(self, "combo_camera"):
+            self.combo_camera.setCurrentIndex(0)
+        self.canvas.camera.apply_preset("flyover")
+        self._sync_flyover_button(True)
+
+    def _on_canvas_flyover_changed(self, active: bool):
+        self._sync_flyover_button(active)
+
+    def _sync_flyover_button(self, active: bool):
+        if not HAS_PYQT6 or not hasattr(self, "btn_flyover"):
+            return
+        self.btn_flyover.blockSignals(True)
+        self.btn_flyover.setChecked(bool(active))
+        self.btn_flyover.blockSignals(False)
+        repolish_widget(self.btn_flyover, "suggested-action" if active else "")
 
     def _on_blast_toggled(self, checked: bool):
         repolish_widget(self.btn_blast, "suggested-action" if checked else "")
         self.canvas.set_blast_radius(checked)
 
-    # ── Refresh & Telemetry Binding ─────────────────────────────────────
+    # ── Refresh & Telemetry Binding (Non-blocking background worker) ─────
 
     def refresh(self, force_poll: bool = False):
         if not HAS_PYQT6:
             return
-        if force_poll and hasattr(self.main_win, "monitor") and hasattr(self.main_win.monitor, "refresh_now"):
-            try:
-                self.main_win.monitor.refresh_now()
-            except Exception:
-                pass
+        with self._refresh_lock:
+            if self._refresh_in_flight:
+                if force_poll:
+                    self._queued_force_poll = True
+                return
+            self._refresh_in_flight = True
 
-        snap = self.telemetry.build_snapshot()
+        def _worker():
+            snap = None
+            try:
+                if force_poll and hasattr(self.main_win, "monitor") and hasattr(self.main_win.monitor, "refresh_now"):
+                    try:
+                        self.main_win.monitor.refresh_now()
+                    except Exception:
+                        pass
+                snap = self.telemetry.build_snapshot()
+            except Exception:
+                snap = None
+            finally:
+                try:
+                    self.snapshot_ready.emit(snap)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True, name="gibson_snapshot_worker").start()
+
+    def _on_snapshot_ready(self, snap: Optional[CyberCitySnapshot]):
+        with self._refresh_lock:
+            self._refresh_in_flight = False
+            rerun = self._queued_force_poll
+            self._queued_force_poll = False
+
+        if snap is not None:
+            self._apply_snapshot(snap)
+        if rerun:
+            self.refresh(force_poll=True)
+
+    def _apply_snapshot(self, snap: CyberCitySnapshot):
         self._snapshot = snap
         self.canvas.set_snapshot(snap)
 
@@ -1435,6 +1946,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self._on_edge_selected(self.canvas.selected_edge_id)
         elif self.canvas.selected_node_id:
             self._on_node_selected(self.canvas.selected_node_id)
+
+        self._sync_intel_block_button()
 
         if self._pending_focus_query:
             q = self._pending_focus_query
@@ -1489,6 +2002,29 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         if nid:
             self.canvas.focus_node(nid, dive=True)
             self._on_node_selected(nid)
+            if hasattr(self, "drawer_tabs"):
+                self.drawer_tabs.setCurrentIndex(0)
+
+    def _on_canvas_node_selected(self, node_id: str):
+        self._on_node_selected(node_id)
+        if hasattr(self, "drawer_tabs") and self.drawer_tabs.currentIndex() == 1:
+            self.drawer_tabs.setCurrentIndex(0)
+
+    def _on_canvas_edge_selected(self, edge_id: str):
+        self._on_edge_selected(edge_id)
+        if hasattr(self, "drawer_tabs") and self.drawer_tabs.currentIndex() == 1:
+            self.drawer_tabs.setCurrentIndex(0)
+
+    def _on_node_activated(self, node_id: str):
+        if not self._snapshot:
+            return
+        node = next((n for n in self._snapshot.nodes if n.node_id == node_id), None)
+        if node and node.kind == "remote_host":
+            ip = str(node.metadata.get("ip", "") or node.label)
+            if ip:
+                self.whois_for_ip(ip, switch_tab=True)
+        elif hasattr(self, "drawer_tabs"):
+            self.drawer_tabs.setCurrentIndex(0)
 
     # ── Inspector & Kinetic Controls ────────────────────────────────────
 
@@ -1504,16 +2040,37 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             return
         node = next((n for n in self._snapshot.nodes if n.node_id == node_id), None)
         if not node:
-            return
+            # Recover gracefully if selected transient process/host left the snapshot
+            fallback = next((n for n in self._snapshot.nodes if n.node_id == "core:citadel"), None)
+            if fallback and node_id != "core:citadel":
+                self.canvas.selected_node_id = fallback.node_id
+                self.canvas.selected_edge_id = None
+                if self.canvas.blast_radius_active:
+                    self.canvas._recompute_blast()
+                node = fallback
+                node_id = fallback.node_id
+            else:
+                return
 
         self.lbl_sel_title.setText(node.label)
         flags_txt = " • ".join(node.status_flags) if node.status_flags else node.zone
         self.lbl_sel_badges.setText(f"[{node.zone}] {node.kind.upper()} • {flags_txt}")
 
-        # Build rich connected-edges report (Inbound, Outbound, Internal)
-        in_edges = [e for e in self._snapshot.edges if e.target_id == node_id and e.direction == "INBOUND"]
-        out_edges = [e for e in self._snapshot.edges if e.source_id == node_id and e.direction == "OUTBOUND"]
-        int_edges = [e for e in self._snapshot.edges if (e.source_id == node_id or e.target_id == node_id) and e.direction == "INTERNAL"]
+        node_labels = {n.node_id: n.label for n in self._snapshot.nodes}
+
+        # Match edges where this node is either source OR target (fixes remote_host flow lists!)
+        in_edges = [
+            e for e in self._snapshot.edges
+            if (e.target_id == node_id or e.source_id == node_id) and e.direction == "INBOUND"
+        ]
+        out_edges = [
+            e for e in self._snapshot.edges
+            if (e.source_id == node_id or e.target_id == node_id) and e.direction == "OUTBOUND"
+        ]
+        int_edges = [
+            e for e in self._snapshot.edges
+            if (e.source_id == node_id or e.target_id == node_id) and e.direction == "INTERNAL"
+        ]
 
         lines: List[str] = [
             f"Summary : {node.subtitle}",
@@ -1542,10 +2099,19 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             if md.get("appprint"):
                 ap = md["appprint"]
                 lines.append(f"AppPrint: {int(ap.get('confidence_score', 0)*100)}% DNA • Avg {ap.get('avg_conns', 0)} conns")
+            if md.get("beacon"):
+                b = md["beacon"]
+                lines.append(f"C2 Beacon: ~{b.get('interval_sec')}s | Peak={b.get('spectral_peak')} | {b.get('action_taken', '')}")
             if md.get("chainguard"):
                 cg = md["chainguard"]
                 lines.append(f"ChainGuard ALERT: {' -> '.join(cg.get('full_chain', []))}")
                 lines.append(f"  Reason: {' | '.join(cg.get('suspicion_reasons', []))}")
+            if md.get("lineage_guard"):
+                lg = md["lineage_guard"]
+                lines.append(f"LineageGuard: {lg.get('reason') or lg.get('rule') or 'Ancestry violation'}")
+            if md.get("exploit"):
+                ex = md["exploit"]
+                lines.append(f"ExploitShield: {ex.get('attack_type') or ex.get('reason') or 'Blocked exploit'}")
             if md.get("ghostgate"):
                 gg = md["ghostgate"]
                 lines.append(f"GhostGate RIP: {gg.get('rip_address')} ({gg.get('memory_protection')})")
@@ -1573,16 +2139,21 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         if out_edges:
             lines.append("\n── OUTBOUND (Inside → Outside) ──")
             for e in out_edges[:10]:
-                lines.append(f"  ↗ {e.target_id.replace('ext:', '')} {e.label}" + (" [BLOCKED]" if e.is_blocked else ""))
+                peer_id = e.target_id if e.source_id == node_id else e.source_id
+                peer_lbl = node_labels.get(peer_id, peer_id.replace("ext:", ""))
+                lines.append(f"  ↗ {peer_lbl} {e.label}" + (" [BLOCKED]" if e.is_blocked else ""))
         if in_edges:
             lines.append("\n── INBOUND (Outside → Inside) ──")
             for e in in_edges[:10]:
-                lines.append(f"  ↙ {e.source_id.replace('ext:', '')} {e.label}" + (" [BLOCKED]" if e.is_blocked else ""))
+                peer_id = e.source_id if e.target_id == node_id else e.target_id
+                peer_lbl = node_labels.get(peer_id, peer_id.replace("ext:", ""))
+                lines.append(f"  ↙ {peer_lbl} {e.label}" + (" [BLOCKED]" if e.is_blocked else ""))
         if int_edges:
             lines.append("\n── INTERNAL (Inside ↔ Inside) ──")
             for e in int_edges[:10]:
-                peer = e.target_id if e.source_id == node_id else e.source_id
-                lines.append(f"  🔁 {peer} ({e.category}): {e.label}")
+                peer_id = e.target_id if e.source_id == node_id else e.source_id
+                peer_lbl = node_labels.get(peer_id, peer_id)
+                lines.append(f"  🔁 {peer_lbl} ({e.category}): {e.label}")
 
         insp_text = "\n".join(lines)
         if self._render_sigs.get("insp_text") != ("node", node_id, insp_text):
@@ -1592,13 +2163,18 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.txt_inspector.setPlainText(insp_text)
             if vbar:
                 vbar.setValue(min(spos, vbar.maximum()))
-        self._build_node_actions(node)
+        self._build_node_actions(node, out_edges + in_edges)
 
     def _on_edge_selected(self, edge_id: str):
         if not self._snapshot:
             return
         edge = next((e for e in self._snapshot.edges if e.edge_id == edge_id), None)
         if not edge:
+            # Edge closed on refresh -> fall back gracefully to citadel or node
+            self.canvas.selected_edge_id = None
+            target = self.canvas.selected_node_id or "core:citadel"
+            self.canvas.selected_node_id = target
+            self._on_node_selected(target)
             return
         self.lbl_sel_title.setText(f"CONDUIT: {edge.direction}")
         self.lbl_sel_badges.setText(f"{edge.protocol} • {edge.category.upper()} • {edge.state}")
@@ -1619,26 +2195,33 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.txt_inspector.setPlainText(insp_text)
 
         rip = str(edge.metadata.get("remote_ip", "") or "")
-        act_sig = ("edge", edge_id, rip)
+        ext_node = next((n for n in self._snapshot.nodes if n.node_id == f"ext:{rip}"), None)
+        ip_is_blocked = bool(ext_node.metadata.get("is_blocked")) if ext_node else bool(edge.is_blocked)
+        act_sig = ("edge", edge_id, rip, ip_is_blocked)
         if self._render_sigs.get("actions") == act_sig:
             return
         self._render_sigs["actions"] = act_sig
         self._clear_action_buttons()
-        r_idx = 0
-        if rip and not rip.startswith("127."):
-            btn_blk = QPushButton(f"🚫 Block IP {rip}")
-            btn_blk.setProperty("class", "destructive-action")
-            btn_blk.clicked.connect(lambda _=False, ip=rip: self._action_block_ip(ip, True))
-            self.actions_grid.addWidget(btn_blk, 0, 0)
-            r_idx = 1
-        btn_src = QPushButton("🎯 Focus Source")
-        btn_src.clicked.connect(lambda _=False, nid=edge.source_id: self.canvas.focus_node(nid, dive=True))
-        btn_dst = QPushButton("🎯 Focus Target")
-        btn_dst.clicked.connect(lambda _=False, nid=edge.target_id: self.canvas.focus_node(nid, dive=True))
-        self.actions_grid.addWidget(btn_src, r_idx, 0)
-        self.actions_grid.addWidget(btn_dst, r_idx, 1)
 
-    def _build_node_actions(self, node: CyberNode):
+        btns: List[Tuple[str, str, Any]] = []
+        if rip and classify_ip_scope(rip) != "LOOPBACK":
+            if ip_is_blocked:
+                btns.append((f"🟢 Unblock {rip}", "suggested-action", lambda _=False, ip=rip: self._action_block_ip(ip, False)))
+            else:
+                btns.append((f"🚫 Block IP {rip}", "destructive-action", lambda _=False, ip=rip: self._action_block_ip(ip, True)))
+            btns.append(("🔍 WHOIS Lookup", "suggested-action", lambda _=False, ip=rip: self.whois_for_ip(ip, switch_tab=True)))
+            btns.append(("🛰️ Traceroute", "", lambda _=False, ip=rip: self.traceroute_for_ip(ip, switch_tab=True)))
+        btns.append(("🎯 Focus Source", "", lambda _=False, nid=edge.source_id: self.canvas.focus_node(nid, dive=True)))
+        btns.append(("🎯 Focus Target", "", lambda _=False, nid=edge.target_id: self.canvas.focus_node(nid, dive=True)))
+
+        for idx, (text, css_cls, cb) in enumerate(btns):
+            btn = QPushButton(text)
+            if css_cls:
+                btn.setProperty("class", css_cls)
+            btn.clicked.connect(cb)
+            self.actions_grid.addWidget(btn, idx // 2, idx % 2)
+
+    def _build_node_actions(self, node: CyberNode, connected_remote_edges: Optional[List[CyberEdge]] = None):
         md = node.metadata
         buttons: List[Tuple[str, str, Any]] = []
 
@@ -1663,10 +2246,21 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                     buttons.append(("✅ Whitelist Chain", "suggested-action", lambda _=False, ch=chash, pr=prog: self._action_whitelist_chain(ch, pr)))
             if md.get("appprint"):
                 buttons.append(("🧬 Reset DNA", "", lambda _=False, pr=prog: self._action_reset_appprint(pr)))
+
+            # Quick WHOIS / Traceroute shortcut for the busiest connected remote IP
+            if connected_remote_edges:
+                top_edge = max(connected_remote_edges, key=lambda e: e.conn_count)
+                top_rip = str(top_edge.metadata.get("remote_ip", "") or "")
+                if top_rip and classify_ip_scope(top_rip) != "LOOPBACK":
+                    buttons.append((f"🔍 WHOIS {top_rip}", "", lambda _=False, ip=top_rip: self.whois_for_ip(ip, switch_tab=True)))
+                    buttons.append((f"🛰️ Trace {top_rip}", "", lambda _=False, ip=top_rip: self.traceroute_for_ip(ip, switch_tab=True)))
+
             buttons.append(("📡 In Net Monitor", "", lambda _=False: self.main_win.navigate_to("monitor", tab_index=0)))
 
         elif node.kind == "remote_host":
             ip = str(md.get("ip", "") or node.label)
+            buttons.append(("🔍 WHOIS Lookup", "suggested-action", lambda _=False, target=ip: self.whois_for_ip(target, switch_tab=True)))
+            buttons.append(("🛰️ Traceroute", "suggested-action", lambda _=False, target=ip: self.traceroute_for_ip(target, switch_tab=True)))
             if md.get("is_blocked"):
                 buttons.append((f"🟢 Unblock {ip}", "suggested-action", lambda _=False, target=ip: self._action_block_ip(target, False)))
             else:
@@ -1725,6 +2319,311 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 btn.setProperty("class", css_cls)
             btn.clicked.connect(cb)
             self.actions_grid.addWidget(btn, idx // 2, idx % 2)
+
+    # ── IP WHOIS Lookup & Live Traceroute Engine Binding ────────────────
+
+    def _is_ip_currently_blocked(self, ip_str: str) -> bool:
+        if not self._snapshot:
+            return False
+        ext_node = next((n for n in self._snapshot.nodes if n.node_id == f"ext:{ip_str}"), None)
+        return bool(ext_node and ext_node.metadata.get("is_blocked"))
+
+    def _sync_intel_block_button(self, *_args):
+        if not HAS_PYQT6 or not hasattr(self, "btn_intel_block"):
+            return
+        raw = self.intel_ip_input.text().strip()
+        try:
+            ip_str = normalize_target_ip(raw)
+        except ValueError:
+            self.btn_intel_block.setText("🚫 Block IP")
+            self.btn_intel_block.setEnabled(False)
+            return
+
+        if classify_ip_scope(ip_str) == "LOOPBACK":
+            self.btn_intel_block.setText("🚫 Loopback")
+            self.btn_intel_block.setEnabled(False)
+            return
+
+        self.btn_intel_block.setEnabled(True)
+        blocked = self._is_ip_currently_blocked(ip_str)
+        if blocked:
+            self.btn_intel_block.setText(f"🟢 Unblock {ip_str}")
+            repolish_widget(self.btn_intel_block, "suggested-action")
+        else:
+            self.btn_intel_block.setText(f"🚫 Block {ip_str}")
+            repolish_widget(self.btn_intel_block, "destructive-action")
+
+    def _on_click_whois(self):
+        self.whois_for_ip(self.intel_ip_input.text(), switch_tab=False)
+
+    def _on_click_traceroute(self):
+        self.traceroute_for_ip(self.intel_ip_input.text(), switch_tab=False)
+
+    def _on_click_focus_intel_ip(self):
+        try:
+            ip_str = normalize_target_ip(self.intel_ip_input.text())
+        except ValueError as exc:
+            self.lbl_whois_status.setText(f"⚠️ {exc}")
+            return
+        self.canvas.focus_ip_target(ip_str, dive=True)
+
+    def _on_click_block_intel_ip(self):
+        try:
+            ip_str = normalize_target_ip(self.intel_ip_input.text())
+        except ValueError:
+            return
+        blocked = self._is_ip_currently_blocked(ip_str)
+        self._action_block_ip(ip_str, not blocked)
+        self._sync_intel_block_button()
+
+    def _on_trace_hop_double_clicked(self, row: int, _col: int):
+        if 0 <= row < len(self._trace_hops):
+            hop = self._trace_hops[row]
+            if hop.ip:
+                self.whois_for_ip(hop.ip, switch_tab=False)
+
+    def whois_for_ip(self, raw_ip: str, switch_tab: bool = True):
+        """Starts a non-blocking WHOIS + RDAP + PTR lookup for an IPv4/IPv6 address."""
+        if not HAS_PYQT6:
+            return
+        try:
+            ip_str = normalize_target_ip(raw_ip)
+        except ValueError as exc:
+            if switch_tab and hasattr(self, "drawer_tabs"):
+                self.drawer_tabs.setCurrentIndex(2)
+            self.lbl_whois_status.setText(f"⚠️ {exc}")
+            return
+
+        if switch_tab and hasattr(self, "drawer_tabs"):
+            self.drawer_tabs.setCurrentIndex(2)
+        if self.intel_ip_input.text().strip() != ip_str:
+            self.intel_ip_input.setText(ip_str)
+        self._sync_intel_block_button()
+
+        self._whois_req_id += 1
+        req_id = self._whois_req_id
+        self.lbl_whois_status.setText(f"⏳ Querying WHOIS / RDAP / PTR for {ip_str}...")
+        self.btn_whois.setEnabled(False)
+
+        def _worker():
+            res = whois_lookup_ip(ip_str)
+            try:
+                self.whois_finished.emit(req_id, res)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="gibson_whois_worker").start()
+
+    def _on_whois_finished(self, req_id: int, res: WhoisResult):
+        if req_id != self._whois_req_id:
+            return
+        self.btn_whois.setEnabled(True)
+        self._last_whois_result = res
+        if not res.success:
+            self.lbl_whois_status.setText(f"⚠️ WHOIS failed for {res.ip}: {res.error}")
+            self.txt_whois_summary.setPlainText(f"Lookup error for {res.ip}:\n{res.error}")
+            return
+
+        cache_tag = " [cached]" if res.cached else ""
+        self.lbl_whois_status.setText(
+            f"✅ {res.ip} • {res.registry or res.scope} ({res.source}){cache_tag}"
+        )
+        self._render_whois_text()
+
+    def _render_whois_text(self):
+        res = self._last_whois_result
+        if res is None:
+            return
+        if self.btn_whois_raw.isChecked():
+            self.txt_whois_summary.setPlainText(res.raw_text or "(No raw WHOIS text returned)")
+            return
+
+        abuse_str = ", ".join(res.abuse_emails) if res.abuse_emails else "—"
+        lines = [
+            f"IP Address   : {res.ip} (IPv{res.ip_version} • {res.scope})",
+            f"PTR Hostname : {res.ptr_hostname or '—'}",
+            f"Organization : {res.org_name or '—'}",
+            f"Network Name : {res.network_name or '—'}",
+            f"CIDR Range   : {res.cidr or '—'}",
+            f"ASN / Route  : {res.asn or '—'}" + (f" ({res.as_name})" if res.as_name else ""),
+            f"Country / RIR: {res.country or '—'} | {res.registry or '—'}",
+            f"Abuse Email  : {abuse_str}",
+            f"WHOIS Server : {res.whois_server or '—'}",
+            f"Created / Upd: {res.created or '—'} / {res.updated or '—'}",
+        ]
+        self.txt_whois_summary.setPlainText("\n".join(lines))
+
+    def traceroute_for_ip(self, raw_ip: str, switch_tab: bool = True):
+        """Starts a live-streaming traceroute and projects the path onto the 3D Gibson map."""
+        if not HAS_PYQT6:
+            return
+        try:
+            ip_str = normalize_target_ip(raw_ip)
+        except ValueError as exc:
+            if switch_tab and hasattr(self, "drawer_tabs"):
+                self.drawer_tabs.setCurrentIndex(2)
+            self.lbl_trace_status.setText(f"⚠️ {exc}")
+            return
+
+        self.stop_traceroute(quiet=True)
+
+        if switch_tab and hasattr(self, "drawer_tabs"):
+            self.drawer_tabs.setCurrentIndex(2)
+        if self.intel_ip_input.text().strip() != ip_str:
+            self.intel_ip_input.setText(ip_str)
+        self._sync_intel_block_button()
+
+        self._trace_req_id += 1
+        req_id = self._trace_req_id
+        cancel_ev = threading.Event()
+        self._trace_cancel_event = cancel_ev
+        self._trace_target_ip = ip_str
+        self._trace_hops = []
+        self._trace_running = True
+
+        self.trace_table.setRowCount(0)
+        self.btn_trace.setEnabled(False)
+        self.btn_trace_stop.setEnabled(True)
+        self.lbl_trace_status.setText(f"🛰️ Tracing route to {ip_str} (max 30 hops)...")
+        self.canvas.set_traceroute_overlay(ip_str, [], running=True, completed=False, reached=False)
+        self.canvas.focus_ip_target(ip_str, dive=True)
+
+        def _on_hop(hop: TracerouteHop):
+            try:
+                self.trace_hop_received.emit(req_id, hop)
+            except RuntimeError:
+                pass
+
+        def _on_ptr(hop_num: int, host: str):
+            try:
+                self.trace_ptr_updated.emit(req_id, hop_num, host)
+            except RuntimeError:
+                pass
+
+        def _worker():
+            res = run_traceroute_ip(
+                ip_str,
+                max_hops=30,
+                timeout_ms=1500,
+                on_hop=_on_hop,
+                on_ptr=_on_ptr,
+                cancel_event=cancel_ev,
+                resolve_ptr=True,
+            )
+            try:
+                self.trace_finished.emit(req_id, res)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="gibson_trace_worker").start()
+
+    def stop_traceroute(self, quiet: bool = False):
+        if self._trace_cancel_event is not None:
+            self._trace_cancel_event.set()
+        self._trace_running = False
+        if HAS_PYQT6 and hasattr(self, "btn_trace"):
+            self.btn_trace.setEnabled(True)
+            self.btn_trace_stop.setEnabled(False)
+            if not quiet and self._trace_target_ip:
+                self.lbl_trace_status.setText(f"⏹ Cancelling trace to {self._trace_target_ip}...")
+
+    def clear_traceroute(self):
+        self.stop_traceroute(quiet=True)
+        self._trace_req_id += 1
+        self._trace_hops = []
+        self._trace_target_ip = ""
+        if HAS_PYQT6 and hasattr(self, "trace_table"):
+            self.trace_table.setRowCount(0)
+            self.lbl_trace_status.setText("🛰️ Traceroute idle.")
+        self.canvas.clear_traceroute_overlay()
+
+    def _on_trace_hop_received(self, req_id: int, hop: TracerouteHop):
+        if req_id != self._trace_req_id:
+            return
+        self._trace_hops.append(hop)
+        row = self.trace_table.rowCount()
+        self.trace_table.insertRow(row)
+
+        if hop.timed_out:
+            ip_txt = "* * *"
+            rtt_txt = "—"
+            host_txt = "Timed Out"
+        else:
+            ip_txt = hop.ip
+            if hop.avg_rtt_ms is not None:
+                rtt_txt = "<1 ms" if hop.avg_rtt_ms < 1.0 else f"{int(round(hop.avg_rtt_ms))} ms"
+            else:
+                rtt_txt = "—"
+            host_txt = f"[{hop.scope}] {hop.hostname}" if hop.hostname else f"[{hop.scope}]"
+
+        items = [
+            QTableWidgetItem(str(hop.hop_num)),
+            QTableWidgetItem(ip_txt),
+            QTableWidgetItem(rtt_txt),
+            QTableWidgetItem(host_txt),
+        ]
+        probe_detail = " / ".join(("*" if r is None else f"{r:g} ms") for r in hop.rtts_ms)
+        tooltip = f"Hop #{hop.hop_num}\nIP: {ip_txt}\nProbes: {probe_detail or '—'}\nRaw: {hop.raw_line}"
+        for col_idx, it in enumerate(items):
+            it.setToolTip(tooltip)
+            if hop.timed_out:
+                it.setForeground(QColor("#f59e0b"))
+            elif hop.ip == self._trace_target_ip:
+                it.setForeground(QColor("#34d399"))
+            self.trace_table.setItem(row, col_idx, it)
+        self.trace_table.scrollToBottom()
+
+        self.lbl_trace_status.setText(
+            f"🛰️ Tracing {self._trace_target_ip}... {len(self._trace_hops)} hop(s)"
+        )
+        self.canvas.set_traceroute_overlay(
+            self._trace_target_ip,
+            self._trace_hops,
+            running=True,
+            completed=False,
+            reached=(hop.ip == self._trace_target_ip),
+        )
+
+    def _on_trace_ptr_updated(self, req_id: int, hop_num: int, hostname: str):
+        if req_id != self._trace_req_id:
+            return
+        for row, hop in enumerate(self._trace_hops):
+            if hop.hop_num == hop_num:
+                hop.hostname = hostname
+                cell = self.trace_table.item(row, 3)
+                if cell:
+                    cell.setText(f"[{hop.scope}] {hostname}")
+                break
+
+    def _on_trace_finished(self, req_id: int, res: TracerouteResult):
+        if req_id != self._trace_req_id:
+            return
+        self._trace_running = False
+        self.btn_trace.setEnabled(True)
+        self.btn_trace_stop.setEnabled(False)
+
+        if res.cancelled:
+            self.lbl_trace_status.setText(
+                f"⏹ Cancelled trace to {res.target_ip} ({len(self._trace_hops)} hop(s), {res.elapsed_sec:.1f}s)"
+            )
+        elif res.reached_target:
+            self.lbl_trace_status.setText(
+                f"✅ Reached {res.target_ip} in {len(self._trace_hops)} hop(s) ({res.elapsed_sec:.1f}s)"
+            )
+        elif res.hops:
+            self.lbl_trace_status.setText(
+                f"⚠️ Finished {len(self._trace_hops)} hop(s) to {res.target_ip} (destination did not echo ICMP, {res.elapsed_sec:.1f}s)"
+            )
+        else:
+            self.lbl_trace_status.setText(f"⚠️ Traceroute failed: {res.error or 'No response'}")
+
+        self.canvas.set_traceroute_overlay(
+            res.target_ip,
+            self._trace_hops or res.hops,
+            running=False,
+            completed=res.completed,
+            reached=res.reached_target,
+        )
 
     # ── Direct App Backend Actions ──────────────────────────────────────
 

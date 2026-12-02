@@ -112,7 +112,8 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             self.gui_ipc_requested.connect(self._handle_gui_ipc_command)
             self.refresh_timer = QTimer(self)
             self.refresh_timer.timeout.connect(self._on_timer_tick)
-            self.refresh_timer.start(4000)
+            if self.profiles.get_setting("auto_refresh", True):
+                self.refresh_timer.start(4000)
 
         # Single-instance local IPC endpoint for Explorer right-click --scan & window activation
         self.gui_ipc = None
@@ -530,10 +531,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v3.3.3 LadyZi</h2>"
+            "<h2>Crazy Alchemy v3.3.5 LadyZi</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
             "<p>Featuring ALCHEMAP™ Gibson 3D Map, TrapNet Deception Decoy Ports, ChainGuard Ancestry Validation, and AppPrint Network DNA.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.3.3 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.3.5 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
@@ -579,6 +580,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             })
             self.tray.show_notification("Profile Changed", f"Security posture set to {name}")
             self._update_status_ui()
+            if HAS_PYQT6 and hasattr(self, "stack") and self.stack:
+                current_page = self.stack.currentWidget()
+                if current_page and hasattr(current_page, "refresh"):
+                    current_page.refresh()
 
     def _update_status_ui(self, force_refresh: bool = False):
         if not HAS_PYQT6:

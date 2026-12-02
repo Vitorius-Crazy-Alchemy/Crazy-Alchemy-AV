@@ -46,8 +46,8 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
         btn_app_rule = QPushButton("+ Application (.exe)")
         btn_app_rule.clicked.connect(self._dialog_app_rule)
 
-        btn_block_icmp = QPushButton("Block Ping (ICMP)")
-        btn_block_icmp.clicked.connect(self._toggle_icmp)
+        self.btn_block_icmp = QPushButton("Block Ping (ICMP)")
+        self.btn_block_icmp.clicked.connect(self._toggle_icmp)
 
         btn_export = QPushButton("💾 Export Policy")
         btn_export.clicked.connect(self._dialog_export_policy)
@@ -59,7 +59,7 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
         btn_row.addWidget(btn_block_port)
         btn_row.addWidget(btn_block_ip)
         btn_row.addWidget(btn_app_rule)
-        btn_row.addWidget(btn_block_icmp)
+        btn_row.addWidget(self.btn_block_icmp)
         btn_row.addStretch()
         btn_row.addWidget(btn_export)
         btn_row.addWidget(btn_import)
@@ -110,15 +110,41 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
 
         self.setWidget(container)
 
+    def _is_icmp_blocked(self, rules: Optional[List[Dict[str, Any]]] = None) -> bool:
+        rule_list = rules if rules is not None else self.app_core.list_all_rules(vitorius_only=True)
+        for r in rule_list:
+            if (
+                r.get("name", "").startswith("VitoriusFW_Block_ICMP")
+                and r.get("action") == "block"
+                and bool(r.get("enabled", True))
+            ):
+                return True
+        return False
+
     def _toggle_icmp(self):
-        if not self.main_win.authorize_admin_change("block ICMP (ping) requests"):
+        currently_blocked = self._is_icmp_blocked()
+        target_block = not currently_blocked
+        verb = "block" if target_block else "unblock"
+        if not self.main_win.authorize_admin_change(f"{verb} ICMP (ping) requests"):
             return
-        if self.app_core.block_icmp(True):
-            self.main_win.fw_logger.log_event("icmp_blocked", "warning", "Inbound ICMP echo requests (Ping) blocked on Windows 11")
-            QMessageBox.information(self, "ICMP Blocked", "Inbound ICMP echo requests (Ping) are now dropped across all network profiles.")
+        if self.app_core.block_icmp(target_block):
+            profiles = getattr(self.main_win, "profiles", None)
+            if profiles:
+                profiles.update_settings({"block_icmp": target_block})
+                active_prof = profiles.get_active_profile()
+                prof_data = profiles.get_profile(active_prof)
+                if isinstance(prof_data, dict):
+                    prof_data["icmp_block"] = target_block
+                    profiles.save_config()
+            if target_block:
+                self.main_win.fw_logger.log_event("icmp_blocked", "warning", "Inbound ICMP echo requests (Ping) blocked on Windows 11")
+                QMessageBox.information(self, "ICMP Blocked", "Inbound ICMP echo requests (Ping) are now dropped across all network profiles.")
+            else:
+                self.main_win.fw_logger.log_event("icmp_allowed", "info", "Inbound ICMP echo requests (Ping) unblocked on Windows 11")
+                QMessageBox.information(self, "ICMP Allowed", "Inbound ICMP echo requests (Ping) are now allowed.")
             self.refresh()
         else:
-            QMessageBox.warning(self, "ICMP Block Failed", "Could not add ICMP block rule. Verify Administrator elevation or Background Service.")
+            QMessageBox.warning(self, "ICMP Update Failed", f"Could not {verb} ICMP rule. Verify Administrator elevation or Background Service.")
 
     def _dialog_add_port(self):
         if not self.main_win.authorize_admin_change("add an inbound firewall allow port rule"):
@@ -272,6 +298,10 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
         search_txt = self.search_input.text().strip().lower()
 
         rules = self.app_core.list_all_rules(vitorius_only=vitorius_only)
+        if hasattr(self, "btn_block_icmp") and self.btn_block_icmp:
+            icmp_blocked = self._is_icmp_blocked(rules if vitorius_only else None)
+            self.btn_block_icmp.setText("Allow Ping (ICMP)" if icmp_blocked else "Block Ping (ICMP)")
+            repolish_widget(self.btn_block_icmp, "suggested-action" if icmp_blocked else "")
 
         filtered = []
         for r in rules:

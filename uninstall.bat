@@ -4,7 +4,7 @@ title Crazy Alchemy - Local Uninstaller
 color 0C
 
 echo ===============================================================================
-echo   Crazy Alchemy v3.3.3 LadyZi - Local Uninstaller
+echo   Crazy Alchemy v3.3.5 LadyZi - Local Uninstaller
 echo   Cleanly Remove Windows Service, Firewall Rules, Shortcuts, and Program Files
 echo ===============================================================================
 echo.
@@ -185,7 +185,7 @@ if "!UNINST_SUCCESS!"=="0" (
     netsh advfirewall firewall delete rule name="VFW_PANIC_OUT" >nul 2>&1
     netsh advfirewall firewall delete rule name="CrazyAlchemy_Service" >nul 2>&1
     netsh advfirewall firewall delete rule name="CrazyAlchemy_UI" >nul 2>&1
-    netsh advfirewall reset >nul 2>&1
+    powershell -NoProfile -NonInteractive -Command "Remove-NetFirewallRule -DisplayName 'VitoriusFW_*','VFW_*','CrazyAlchemy*' -ErrorAction SilentlyContinue" >nul 2>&1
     netsh advfirewall set allprofiles state on >nul 2>&1
     netsh advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound >nul 2>&1
 
@@ -194,7 +194,7 @@ if "!UNINST_SUCCESS!"=="0" (
     reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection" /f >nul 2>&1
     reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" /v "DisableAntiSpyware" /f >nul 2>&1
     reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" /v "DisableAntiVirus" /f >nul 2>&1
-    powershell -NoProfile -NonInteractive -Command "Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue; Set-ProcessMitigation -System -Reset -ErrorAction SilentlyContinue" >nul 2>&1
+    powershell -NoProfile -NonInteractive -Command "Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue" >nul 2>&1
     ipconfig /flushdns >nul 2>&1
     netsh interface ip delete arpcache >nul 2>&1
     nbtstat -R >nul 2>&1

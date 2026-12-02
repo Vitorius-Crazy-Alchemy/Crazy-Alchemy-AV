@@ -17,11 +17,16 @@ rule Infostealer_Browser_Vault_Targeting
         $b3 = "Cookies" ascii wide nocase
         $b4 = "key4.db" ascii wide nocase
         $b5 = "logins.json" ascii wide nocase
+        $v1 = "os_crypt" ascii wide
+        $v2 = "encrypted_key" ascii wide
+        $v3 = "\\Google\\Chrome\\User Data" ascii wide nocase
+        $v4 = "\\Microsoft\\Edge\\User Data" ascii wide nocase
+        $v5 = "\\BraveSoftware\\" ascii wide nocase
         $api1 = "CryptUnprotectData" ascii wide
         $api2 = "BCryptDecrypt" ascii wide
 
     condition:
-        2 of ($b*) and ($api1 or $api2)
+        (3 of ($b*) or (2 of ($b*) and any of ($v*))) and ($api1 or $api2)
 }
 
 rule Infostealer_Discord_Telegram_Exfiltration
@@ -39,7 +44,9 @@ rule Infostealer_Discord_Telegram_Exfiltration
         $kw1 = "IP Address:" ascii wide nocase
         $kw2 = "System Info" ascii wide nocase
         $kw3 = "Passwords Found:" ascii wide nocase
+        $kw4 = "Cookies Found:" ascii wide nocase
+        $kw5 = "Wallets Found:" ascii wide nocase
 
     condition:
-        any of ($d*, $t*) and any of ($kw*)
+        any of ($d*, $t*) and ($kw3 or $kw4 or $kw5 or 2 of ($kw*))
 }

@@ -1581,7 +1581,13 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         # 2. Bundled official high-resolution icon
         if pix is None or pix.isNull():
             icon_file = info.get("icon_file", f"{browser_id}.png")
-            bundled_path = Path(__file__).resolve().parent.parent / "data" / "icons" / "browsers" / icon_file
+            try:
+                from backend.paths import get_resource_dir
+                bundled_path = get_resource_dir() / "data" / "icons" / "browsers" / icon_file
+            except Exception:
+                bundled_path = Path(__file__).resolve().parent.parent.parent / "data" / "icons" / "browsers" / icon_file
+            if not bundled_path.exists():
+                bundled_path = Path(__file__).resolve().parent.parent.parent / "data" / "icons" / "browsers" / icon_file
             if bundled_path.exists():
                 try:
                     from PyQt6.QtGui import QPixmap
