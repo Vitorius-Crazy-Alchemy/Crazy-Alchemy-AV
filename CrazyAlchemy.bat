@@ -1,6 +1,6 @@
 @echo off
 rem ===============================================================================
-rem Crazy Alchemy v3.3.8 LadyZi - 1-Click Silent Elevated Launcher (Zero UAC Prompt)
+rem Crazy Alchemy v3.4.0 LadyZi - 1-Click Silent Elevated Launcher (Zero UAC Prompt)
 rem ===============================================================================
 
 if not "%~1"=="" goto :check_minimized

@@ -12,12 +12,12 @@ import subprocess
 from pathlib import Path
 import logging
 
-__version__ = '3.3.8'
+__version__ = '3.4.0'
 __codename__ = 'LadyZi'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.3.8 LadyZi'
+__full_title__ = 'Crazy Alchemy v3.4.0 LadyZi'
 
 # Ensure project root is in sys.path
 from backend.paths import get_resource_dir, ensure_seeded_data
@@ -87,8 +87,13 @@ def check_and_request_elevation() -> bool:
             task_to_run = "CrazyAlchemyAutostart" if "--minimized" in sys.argv else "CrazyAlchemy"
 
             # Check if Task Scheduler bypass task exists and dispatch silently ONLY when
-            # no dynamic path arguments like --scan would be lost by schtasks /run.
-            if "--scan" not in sys.argv and dispatch_elevated_bypass_task(task_to_run):
+            # no dynamic path arguments like --scan would be lost by schtasks /run,
+            # and skip re-checking when the native launcher already verified a miss.
+            if (
+                "--scan" not in sys.argv
+                and os.environ.get("CRAZY_ALCHEMY_TASK_MISS") != "1"
+                and dispatch_elevated_bypass_task(task_to_run, expected_dir=str(PROJECT_DIR))
+            ):
                 sys.exit(0)
 
             # Task not registered yet (or --scan needs arguments preserved): Request elevation ONCE

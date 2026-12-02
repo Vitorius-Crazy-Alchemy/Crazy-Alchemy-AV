@@ -40,9 +40,28 @@ from backend.net_intel import (
     run_traceroute_ip,
     whois_lookup_ip,
 )
+from backend.geo_intel import (
+    AttackOriginCountryRow,
+    AttackOriginReport,
+    COUNTRY_CATALOG,
+    CountryProfile,
+    GeoIpResult,
+    GeolocationRiskRow,
+    WORLD_MAP_POLYGONS,
+    build_ranked_geolocations,
+    check_attack_origins_to_known_networks,
+    clear_manual_geo_override,
+    danger_tier_for_score,
+    fetch_country_cidrs,
+    geolocate_ip,
+    get_cached_geo,
+    get_country_profile,
+    get_last_attack_report,
+    set_manual_geo_override,
+)
 
 if HAS_PYQT6:
-    from PyQt6.QtCore import QPointF, QRectF
+    from PyQt6.QtCore import QLineF, QPointF, QRectF
     from PyQt6.QtGui import (
         QAction,
         QBrush,
@@ -53,6 +72,7 @@ if HAS_PYQT6:
         QPainter,
         QPainterPath,
         QPen,
+        QPixmap,
         QPolygonF,
         QRadialGradient,
     )
@@ -88,6 +108,19 @@ EDGE_COLORS: Dict[str, str] = {
     "INTERNAL": "#34d399",
     "INTEL": "#c084fc",
 }
+
+if HAS_PYQT6:
+    _ROLE_QCOLORS: Dict[str, Tuple[QColor, QColor]] = {
+        role: (QColor(c_hex), QColor(g_hex))
+        for role, (c_hex, g_hex) in ROLE_COLORS.items()
+    }
+    _EDGE_QCOLORS: Dict[str, QColor] = {
+        direction: QColor(c_hex)
+        for direction, c_hex in EDGE_COLORS.items()
+    }
+else:
+    _ROLE_QCOLORS = {}
+    _EDGE_QCOLORS = {}
 
 
 def _wrap_angle_delta(target: float, current: float) -> float:
@@ -305,6 +338,669 @@ class CyberCamera3D:
 
 
 def _point_to_segment_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    vx, vy = x2 - x1, y2 - y1
+    wx, wy = px - x1, py - y1
+    len_sq = vx * vx + vy * vy
+    if len_sq <= 1e-6:
+        return math.hypot(wx, wy)
+    t = max(0.0, min(1.0, (wx * vx + wy * vy) / len_sq))
+    proj_x, proj_y = x1 + t * vx, y1 + t * vy
+    return math.hypot(px - proj_x, py - proj_y)
+
+
+class _WorldMapCanvas(QWidget if HAS_PYQT6 else object):
+    """Lightweight equirectangular vector World Map canvas with animated IP origin pins and attack hotspots."""
+
+    country_clicked = pyqtSignal(str) if HAS_PYQT6 else None
+
+    def __init__(self, parent=None):
+        if HAS_PYQT6:
+            super().__init__(parent)
+            self.setMouseTracking(True)
+            self.setMinimumSize(240, 108)
+            self.setFixedHeight(114)
+        self._active_geo: Optional[GeoIpResult] = None
+        self._pending_ip: str = ""
+        self._manual_only: bool = True
+        self._busy: bool = False
+        self._show_hotspots: bool = True
+        self._hotspots: List[Dict[str, Any]] = []  # {cc, name, lat, lon, risk, attacks, blocked}
+        self._host_nodes: List[Dict[str, Any]] = []  # cached remote hosts with lat/lon
+        self._hotspot_pts: List[Tuple[QPointF, Dict[str, Any]]] = []
+        self._hovered_cc: str = ""
+        self._anim_phase: float = 0.0
+        self._local_anchor: Tuple[float, float] = (10.0, 50.0)  # fallback anchor when host public geo unknown
+        self._base_pixmap: Optional[QPixmap] = None
+        self._base_sig: Any = None
+        self._base_dirty: bool = True
+
+        if HAS_PYQT6:
+            self._font_map = QFont("Consolas", 7, QFont.Weight.Bold)
+            self._fm_map = QFontMetrics(self._font_map)
+            self._font_hint = QFont("Consolas", 7)
+            self._fm_hint = QFontMetrics(self._font_hint)
+
+    def set_anim_phase(self, phase: float):
+        self._anim_phase = float(phase)
+        if HAS_PYQT6 and self.isVisible() and (
+            (self._active_geo and self._active_geo.latitude is not None) or self._busy
+        ):
+            self.update()
+
+    def set_geo_result(self, res: Optional[GeoIpResult], pending_ip: str = "", manual_only: bool = True, busy: bool = False):
+        self._active_geo = res
+        self._pending_ip = str(pending_ip or "")
+        self._manual_only = bool(manual_only)
+        self._busy = bool(busy)
+        if HAS_PYQT6:
+            self.update()
+
+    def set_hotspots(self, hotspots: List[Dict[str, Any]], host_nodes: Optional[List[Dict[str, Any]]] = None):
+        self._hotspots = list(hotspots or [])
+        if host_nodes is not None:
+            self._host_nodes = list(host_nodes)
+        self._base_dirty = True
+        if HAS_PYQT6:
+            self.update()
+
+    def set_show_hotspots(self, enabled: bool):
+        if bool(enabled) == self._show_hotspots:
+            return
+        self._show_hotspots = bool(enabled)
+        self._base_dirty = True
+        if HAS_PYQT6:
+            self.update()
+
+    @staticmethod
+    def _project(lon: float, lat: float, rect: QRectF) -> QPointF:
+        x = rect.left() + ((max(-180.0, min(180.0, lon)) + 180.0) / 360.0) * rect.width()
+        y = rect.top() + ((90.0 - max(-85.0, min(85.0, lat))) / 180.0) * rect.height()
+        return QPointF(x, y)
+
+    def mouseMoveEvent(self, event):
+        if not HAS_PYQT6:
+            return
+        pos = event.position()
+        best_hs = None
+        best_d = 9.0
+        for pt, hs in self._hotspot_pts:
+            d = math.hypot(pos.x() - pt.x(), pos.y() - pt.y())
+            if d < best_d:
+                best_d = d
+                best_hs = hs
+        best_cc = str(best_hs.get("cc", "")) if best_hs else ""
+        if best_cc and best_hs is not None:
+            atk = best_hs.get("attacks", 0)
+            blk_tag = " [GEO BLOCKED]" if best_hs.get("blocked") else ""
+            self.setToolTip(
+                f"{best_cc} • {best_hs.get('name', '')}{blk_tag}\n"
+                f"Danger Score: {best_hs.get('risk', 0)}/100"
+                + (f" • Attacks: {atk:,}" if atk else "")
+                + "\nClick to open in Geo Blocker"
+            )
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.setToolTip("")
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        if best_cc != self._hovered_cc:
+            self._hovered_cc = best_cc
+            self._base_dirty = True
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if not HAS_PYQT6:
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position()
+            for pt, hs in self._hotspot_pts:
+                if math.hypot(pos.x() - pt.x(), pos.y() - pt.y()) <= 9.0:
+                    if self.country_clicked:
+                        self.country_clicked.emit(str(hs.get("cc", "")))
+                    return
+        super().mouseReleaseEvent(event)
+
+    def _ensure_base_pixmap(self, rect: QRectF) -> None:
+        w = max(1, self.width())
+        h = max(1, self.height())
+        base_sig = (w, h, self._show_hotspots, self._hovered_cc)
+        if not self._base_dirty and self._base_pixmap is not None and self._base_sig == base_sig:
+            return
+        self._base_dirty = False
+        self._base_sig = base_sig
+
+        pix = QPixmap(w, h)
+        pix.fill(Qt.GlobalColor.transparent)
+        bp = QPainter(pix)
+        bp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        # Cyber ocean backdrop
+        bp.setPen(QPen(QColor(56, 189, 248, 80), 0.9))
+        bp.setBrush(QColor(2, 9, 23, 240))
+        bp.drawRoundedRect(rect, 4.0, 4.0)
+
+        # Latitude / longitude graticule
+        pen_grid = QPen(QColor(56, 189, 248, 18), 0.7)
+        pen_pm = QPen(QColor(56, 189, 248, 30), 0.7)
+        pen_eq = QPen(QColor(56, 189, 248, 42), 0.7)
+        for lon in range(-150, 180, 30):
+            p1 = self._project(float(lon), 85.0, rect)
+            p2 = self._project(float(lon), -85.0, rect)
+            bp.setPen(pen_pm if lon == 0 else pen_grid)
+            bp.drawLine(p1, p2)
+        for lat in (-60, -30, 0, 30, 60):
+            p1 = self._project(-180.0, float(lat), rect)
+            p2 = self._project(180.0, float(lat), rect)
+            bp.setPen(pen_eq if lat == 0 else pen_grid)
+            bp.drawLine(p1, p2)
+
+        # Vector continent & island polygons
+        bp.setPen(QPen(QColor(56, 189, 248, 125), 0.85))
+        bp.setBrush(QColor(13, 38, 66, 205))
+        for poly_coords in WORLD_MAP_POLYGONS:
+            poly = QPolygonF([self._project(lon, lat, rect) for lon, lat in poly_coords])
+            bp.drawPolygon(poly)
+
+        self._hotspot_pts = []
+
+        # Subtle markers for active snapshot remote hosts that already have geolocations
+        bp.setPen(Qt.PenStyle.NoPen)
+        for hn in self._host_nodes:
+            lat = hn.get("lat")
+            lon = hn.get("lon")
+            if lat is None or lon is None:
+                continue
+            pt = self._project(float(lon), float(lat), rect)
+            col = QColor("#ef4444" if hn.get("is_blocked") else ("#f59e0b" if hn.get("risk", 0) >= 0.5 else "#38bdf8"))
+            col.setAlpha(155)
+            bp.setBrush(col)
+            bp.drawEllipse(pt, 2.1, 2.1)
+
+        # Threat / Attack Hotspots
+        if self._show_hotspots:
+            for hs in self._hotspots[:28]:
+                lat = hs.get("lat")
+                lon = hs.get("lon")
+                if lat is None or lon is None:
+                    continue
+                pt = self._project(float(lon), float(lat), rect)
+                self._hotspot_pts.append((pt, hs))
+                risk = int(hs.get("risk", 0) or 0)
+                atk = int(hs.get("attacks", 0) or 0)
+                is_blk = bool(hs.get("blocked", False))
+                if is_blk:
+                    c = QColor("#a855f7")
+                elif risk >= 80 or atk >= 500:
+                    c = QColor("#ef4444")
+                elif risk >= 62 or atk > 0:
+                    c = QColor("#f59e0b")
+                else:
+                    c = QColor("#38bdf8")
+
+                r = 3.8 if (atk > 0 or risk >= 80) else 2.6
+                if hs.get("cc") == self._hovered_cc:
+                    r += 1.6
+                bp.setPen(Qt.PenStyle.NoPen)
+                bp.setBrush(QColor(c.red(), c.green(), c.blue(), 65))
+                bp.drawEllipse(pt, r + 2.5, r + 2.5)
+                bp.setBrush(c)
+                bp.drawEllipse(pt, r, r)
+
+        bp.end()
+        self._base_pixmap = pix
+
+    def paintEvent(self, event):
+        if not HAS_PYQT6:
+            return
+        rect = QRectF(1.0, 1.0, float(self.width()) - 2.0, float(self.height()) - 2.0)
+        self._ensure_base_pixmap(rect)
+
+        painter = QPainter(self)
+        if self._base_pixmap is not None:
+            painter.drawPixmap(0, 0, self._base_pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        # Active IP Origin Pin + Geodesic Arc
+        geo = self._active_geo
+        if geo is not None and geo.success and geo.scope != "WAN":
+            badge = QRectF(rect.center().x() - 96.0, rect.center().y() - 12.0, 192.0, 24.0)
+            painter.setPen(QPen(QColor("#2dd4bf"), 1.0))
+            painter.setBrush(QColor(4, 15, 28, 225))
+            painter.drawRoundedRect(badge, 4.0, 4.0)
+            painter.setFont(self._font_map)
+            painter.setPen(QColor("#99f6e4"))
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, f"🏠 LOCAL {geo.scope} ({geo.ip})")
+        elif geo is not None and geo.success and geo.latitude is not None and geo.longitude is not None:
+            tgt_pt = self._project(float(geo.longitude), float(geo.latitude), rect)
+            src_pt = self._project(self._local_anchor[0], self._local_anchor[1], rect)
+
+            # Curved geodesic arc from IP origin -> Host
+            ctrl_x = (tgt_pt.x() + src_pt.x()) * 0.5
+            ctrl_y = max(rect.top() + 6.0, min(tgt_pt.y(), src_pt.y()) - 22.0)
+            arc = QPainterPath(tgt_pt)
+            arc.quadTo(QPointF(ctrl_x, ctrl_y), src_pt)
+
+            if geo.danger_score >= 80:
+                pin_col = QColor("#ef4444")
+            elif geo.danger_score >= 62:
+                pin_col = QColor("#f59e0b")
+            elif geo.danger_score <= 33:
+                pin_col = QColor("#34d399")
+            else:
+                pin_col = QColor("#38bdf8")
+
+            painter.setPen(QPen(QColor(pin_col.red(), pin_col.green(), pin_col.blue(), 170), 1.3, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(arc)
+
+            # Animated packet along geodesic arc
+            pkt_t = (self._anim_phase * 0.55) % 1.0
+            pkt_pt = arc.pointAtPercent(pkt_t)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#ffffff"))
+            painter.drawEllipse(pkt_pt, 2.3, 2.3)
+
+            # Host anchor dot
+            painter.setBrush(QColor("#22d3ee"))
+            painter.drawEllipse(src_pt, 2.6, 2.6)
+
+            # Pulsing radar ring at IP origin
+            pulse_r = 5.5 + 5.0 * (0.5 + 0.5 * math.sin(self._anim_phase * 4.2))
+            painter.setPen(QPen(QColor(pin_col.red(), pin_col.green(), pin_col.blue(), 180), 1.2))
+            painter.setBrush(QColor(pin_col.red(), pin_col.green(), pin_col.blue(), 45))
+            painter.drawEllipse(tgt_pt, pulse_r, pulse_r)
+
+            painter.setPen(QPen(QColor("#ffffff"), 1.0))
+            painter.setBrush(pin_col)
+            painter.drawEllipse(tgt_pt, 4.0, 4.0)
+
+            # Crisp location pill near origin pin
+            tag_loc = geo.city or geo.country_name or geo.country_code
+            tag = f"{geo.country_code} • {tag_loc}" if geo.country_code else tag_loc
+            if len(tag) > 22:
+                tag = tag[:20] + ".."
+            fm = self._fm_map
+            tw = fm.horizontalAdvance(tag) + 10.0
+            th = fm.height() + 4.0
+            lx = tgt_pt.x() + 8.0
+            if lx + tw > rect.right() - 4.0:
+                lx = max(rect.left() + 4.0, tgt_pt.x() - tw - 8.0)
+            ly = tgt_pt.y() - th - 4.0
+            if ly < rect.top() + 3.0:
+                ly = min(rect.bottom() - th - 3.0, tgt_pt.y() + 6.0)
+            pill = QRectF(lx, ly, tw, th)
+            painter.setPen(QPen(pin_col, 1.0))
+            painter.setBrush(QColor(4, 11, 24, 232))
+            painter.drawRoundedRect(pill, 3.0, 3.0)
+            painter.setFont(self._font_map)
+            painter.setPen(QColor("#f8fafc"))
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, tag)
+        else:
+            # Waiting / Manual check banner
+            if self._busy:
+                msg = f"⏳ Locating {self._pending_ip}..."
+            elif self._pending_ip:
+                msg = f"🎯 {self._pending_ip} • Click Check to locate" if self._manual_only else f"🎯 {self._pending_ip}"
+            else:
+                msg = "Select an IP & click Check Origin"
+            fm = self._fm_hint
+            tw = min(rect.width() - 16.0, fm.horizontalAdvance(msg) + 14.0)
+            pill = QRectF(rect.center().x() - tw * 0.5, rect.bottom() - 22.0, tw, 17.0)
+            painter.setPen(QPen(QColor(56, 189, 248, 90), 0.8))
+            painter.setBrush(QColor(4, 11, 24, 215))
+            painter.drawRoundedRect(pill, 3.0, 3.0)
+            painter.setFont(self._font_hint)
+            painter.setPen(QColor("#cbd5e1"))
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, msg)
+        painter.end()
+
+
+class GibsonWorldMapOverlay(QFrame if HAS_PYQT6 else object):
+    """Top-right tactical World Map HUD embedded inside the Gibson 3D canvas."""
+
+    check_ip_requested = pyqtSignal(str) if HAS_PYQT6 else None
+    manual_mode_toggled = pyqtSignal(bool) if HAS_PYQT6 else None
+    manual_country_assign_requested = pyqtSignal(str, str) if HAS_PYQT6 else None
+    manual_country_clear_requested = pyqtSignal(str) if HAS_PYQT6 else None
+    country_inspect_requested = pyqtSignal(str) if HAS_PYQT6 else None
+    visibility_toggled = pyqtSignal(bool) if HAS_PYQT6 else None
+
+    def __init__(self, parent=None, manual_only: bool = True):
+        if HAS_PYQT6:
+            super().__init__(parent)
+        self._manual_only = bool(manual_only)
+        self._collapsed = False
+        self._current_ip = ""
+        self._current_geo: Optional[GeoIpResult] = None
+        self._busy = False
+        self._init_ui()
+
+    def _init_ui(self):
+        if not HAS_PYQT6:
+            return
+        self.setObjectName("GibsonWorldMapOverlay")
+        self.setStyleSheet(
+            """
+            QFrame#GibsonWorldMapOverlay {
+                background-color: rgba(4, 11, 24, 222);
+                border: 1px solid rgba(56, 189, 248, 155);
+                border-radius: 6px;
+            }
+            QFrame#GibsonWorldMapOverlay QLabel {
+                color: #e2e8f0;
+                background: transparent;
+            }
+            QFrame#GibsonWorldMapOverlay QPushButton {
+                background-color: rgba(15, 23, 42, 220);
+                color: #e2e8f0;
+                border: 1px solid rgba(56, 189, 248, 110);
+                border-radius: 4px;
+                padding: 2px 6px;
+                font-size: 10px;
+                font-family: 'Consolas', monospace;
+            }
+            QFrame#GibsonWorldMapOverlay QPushButton:hover {
+                background-color: rgba(14, 116, 144, 160);
+                border-color: #38bdf8;
+            }
+            QFrame#GibsonWorldMapOverlay QPushButton:checked {
+                background-color: rgba(8, 145, 178, 190);
+                color: #ffffff;
+                border-color: #22d3ee;
+            }
+            QFrame#GibsonWorldMapOverlay QComboBox {
+                background-color: rgba(8, 16, 33, 235);
+                color: #f8fafc;
+                border: 1px solid rgba(56, 189, 248, 115);
+                border-radius: 4px;
+                padding: 1px 6px;
+                font-size: 10px;
+                font-family: 'Consolas', monospace;
+                min-height: 20px;
+            }
+            """
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(7, 6, 7, 6)
+        root.setSpacing(5)
+
+        # Header Bar
+        hdr = QHBoxLayout()
+        hdr.setSpacing(4)
+        self.lbl_title = QLabel("🌍 WORLD ORIGIN")
+        self.lbl_title.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10.5px; font-weight: bold; color: #38bdf8;")
+        hdr.addWidget(self.lbl_title)
+        hdr.addStretch(1)
+
+        self.btn_mode = QPushButton("Manual" if self._manual_only else "Auto")
+        self.btn_mode.setCheckable(True)
+        self.btn_mode.setChecked(self._manual_only)
+        self.btn_mode.setFixedHeight(20)
+        self.btn_mode.setToolTip(
+            "Manual (ON): Choose an IP and click Check manually.\n"
+            "Auto (OFF): Automatically locate selected WAN IPs on World Map."
+        )
+        self.btn_mode.toggled.connect(self._on_mode_toggled)
+        hdr.addWidget(self.btn_mode)
+
+        self.btn_collapse = QPushButton("▾")
+        self.btn_collapse.setFixedSize(20, 20)
+        self.btn_collapse.setToolTip("Collapse / Expand World Map")
+        self.btn_collapse.clicked.connect(self._toggle_collapsed)
+        hdr.addWidget(self.btn_collapse)
+
+        self.btn_close = QPushButton("✕")
+        self.btn_close.setFixedSize(20, 20)
+        self.btn_close.setToolTip("Hide World Map overlay (press G to toggle)")
+        self.btn_close.clicked.connect(self._on_close_clicked)
+        hdr.addWidget(self.btn_close)
+        root.addLayout(hdr)
+
+        # Body container (collapsible)
+        self.body_widget = QWidget()
+        body = QVBoxLayout(self.body_widget)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(5)
+
+        # Manual IP Selector Row
+        sel_row = QHBoxLayout()
+        sel_row.setSpacing(4)
+        self.combo_ip = QComboBox()
+        self.combo_ip.setEditable(True)
+        self.combo_ip.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        if self.combo_ip.lineEdit():
+            self.combo_ip.lineEdit().setPlaceholderText("Select or type IP...")
+            self.combo_ip.lineEdit().returnPressed.connect(self._on_check_clicked)
+        self.combo_ip.activated.connect(self._on_combo_ip_activated)
+        self.combo_ip.setToolTip("Manually choose an IP from the selected node or active traffic to locate on the World Map")
+        sel_row.addWidget(self.combo_ip, stretch=1)
+
+        self.btn_check = QPushButton("📍 Check")
+        self.btn_check.setFixedHeight(22)
+        self.btn_check.setToolTip("Locate the selected IP's geographic origin on the World Map")
+        self.btn_check.clicked.connect(self._on_check_clicked)
+        sel_row.addWidget(self.btn_check)
+
+        self.btn_manual_geo = QPushButton("🏳️")
+        self.btn_manual_geo.setFixedSize(24, 22)
+        self.btn_manual_geo.setToolTip("Manually assign/override country or toggle attack hotspots")
+        self._geo_opts_menu = QMenu(self.btn_manual_geo)
+        self._geo_opts_menu.aboutToShow.connect(self._populate_geo_opts_menu)
+        self.btn_manual_geo.setMenu(self._geo_opts_menu)
+        sel_row.addWidget(self.btn_manual_geo)
+        body.addLayout(sel_row)
+
+        # World Map Vector Canvas
+        self.map_canvas = _WorldMapCanvas(self.body_widget)
+        self.map_canvas.country_clicked.connect(self._on_map_country_clicked)
+        body.addWidget(self.map_canvas)
+
+        # Status / Origin Info Readout
+        self.lbl_info = QLabel("Manual mode: select IP and click Check")
+        self.lbl_info.setStyleSheet("font-family: 'Consolas', monospace; font-size: 9.5px; color: #cbd5e1;")
+        self.lbl_info.setWordWrap(True)
+        body.addWidget(self.lbl_info)
+
+        root.addWidget(self.body_widget)
+        self._update_geometry_size()
+
+    def _update_geometry_size(self):
+        if not HAS_PYQT6:
+            return
+        if self._collapsed:
+            self.setFixedSize(228, 34)
+        else:
+            self.setFixedSize(300, 224)
+
+    def _toggle_collapsed(self):
+        self._collapsed = not self._collapsed
+        if HAS_PYQT6:
+            self.body_widget.setVisible(not self._collapsed)
+            self.btn_collapse.setText("▸" if self._collapsed else "▾")
+            self._update_geometry_size()
+            if self.parent() and hasattr(self.parent(), "_layout_world_map_overlay"):
+                self.parent()._layout_world_map_overlay()
+
+    def _on_close_clicked(self):
+        if self.visibility_toggled:
+            self.visibility_toggled.emit(False)
+
+    def _on_mode_toggled(self, checked: bool):
+        self._manual_only = bool(checked)
+        if HAS_PYQT6:
+            self.btn_mode.setText("Manual" if self._manual_only else "Auto")
+            self.map_canvas.set_geo_result(
+                self._current_geo, pending_ip=self._current_ip, manual_only=self._manual_only, busy=self._busy
+            )
+        if self.manual_mode_toggled:
+            self.manual_mode_toggled.emit(self._manual_only)
+
+    def set_manual_mode(self, manual_only: bool):
+        self._manual_only = bool(manual_only)
+        if HAS_PYQT6:
+            self.btn_mode.blockSignals(True)
+            self.btn_mode.setChecked(self._manual_only)
+            self.btn_mode.setText("Manual" if self._manual_only else "Auto")
+            self.btn_mode.blockSignals(False)
+            self.map_canvas.set_geo_result(
+                self._current_geo, pending_ip=self._current_ip, manual_only=self._manual_only, busy=self._busy
+            )
+
+    def _on_combo_ip_activated(self, _idx: int):
+        ip_txt = self.combo_ip.currentText().strip()
+        if not ip_txt:
+            return
+        self._current_ip = ip_txt
+        cached = get_cached_geo(ip_txt)
+        if cached:
+            self.set_geo_result(cached)
+        else:
+            self.set_pending_ip(ip_txt)
+        if not self._manual_only and self.check_ip_requested:
+            self.check_ip_requested.emit(ip_txt)
+
+    def _on_check_clicked(self):
+        ip_txt = self.combo_ip.currentText().strip()
+        if not ip_txt:
+            return
+        self._current_ip = ip_txt
+        if self.check_ip_requested:
+            self.check_ip_requested.emit(ip_txt)
+
+    def _on_map_country_clicked(self, cc: str):
+        if cc and self.country_inspect_requested:
+            self.country_inspect_requested.emit(cc)
+
+    def _populate_geo_opts_menu(self):
+        menu = self._geo_opts_menu
+        menu.clear()
+        ip_txt = self.combo_ip.currentText().strip() or self._current_ip
+        act_assign = menu.addAction(
+            f"🏳️ Manually Choose Country for {ip_txt or 'IP'}...",
+            lambda _=False, target=ip_txt: self._prompt_manual_country(target),
+        )
+        act_assign.setEnabled(bool(ip_txt))
+        act_clr = menu.addAction(
+            f"🧹 Clear Manual Country Pin ({ip_txt or 'IP'})",
+            lambda _=False, target=ip_txt: self.manual_country_clear_requested.emit(target) if self.manual_country_clear_requested else None,
+        )
+        act_clr.setEnabled(bool(ip_txt))
+        menu.addSeparator()
+        act_hot = menu.addAction("🔥 Show Threat/Attack Hotspots")
+        act_hot.setCheckable(True)
+        act_hot.setChecked(self.map_canvas._show_hotspots)
+        act_hot.triggered.connect(self.map_canvas.set_show_hotspots)
+
+    def _prompt_manual_country(self, ip_txt: str):
+        if not ip_txt or not HAS_PYQT6:
+            return
+        choices = [
+            f"{prof.code} — {prof.name} (Risk {prof.baseline_risk})"
+            for prof in sorted(COUNTRY_CATALOG.values(), key=lambda p: (-p.baseline_risk, p.name))
+        ]
+        sel, ok = QInputDialog.getItem(
+            self,
+            "Manually Choose Origin Geolocation",
+            f"Assign or inspect origin country for IP {ip_txt}:",
+            choices,
+            0,
+            False,
+        )
+        if ok and sel:
+            cc = sel.split("—", 1)[0].strip()
+            if cc and self.manual_country_assign_requested:
+                self.manual_country_assign_requested.emit(ip_txt, cc)
+
+    def set_candidate_ips(self, selected_ip: str, candidate_ips: List[str]):
+        """Updates manual IP chooser dropdown when a 3D node or conduit is selected."""
+        if not HAS_PYQT6:
+            return
+        seen: Set[str] = set()
+        ordered: List[str] = []
+        for raw in [selected_ip] + list(candidate_ips or []):
+            s = str(raw or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                ordered.append(s)
+
+        prev = self.combo_ip.currentText().strip()
+        self.combo_ip.blockSignals(True)
+        self.combo_ip.clear()
+        for ip_s in ordered[:40]:
+            self.combo_ip.addItem(ip_s)
+        target = selected_ip.strip() if selected_ip else (ordered[0] if ordered else prev)
+        if target:
+            idx = self.combo_ip.findText(target)
+            if idx >= 0:
+                self.combo_ip.setCurrentIndex(idx)
+            else:
+                self.combo_ip.setEditText(target)
+        self.combo_ip.blockSignals(False)
+
+    def set_pending_ip(self, ip_str: str):
+        self._current_ip = str(ip_str or "").strip()
+        self._busy = False
+        cached = get_cached_geo(self._current_ip) if self._current_ip else None
+        self._current_geo = cached
+        if not HAS_PYQT6:
+            return
+        if cached and cached.success:
+            self.set_geo_result(cached)
+            return
+        self.map_canvas.set_geo_result(None, pending_ip=self._current_ip, manual_only=self._manual_only, busy=False)
+        if self._current_ip:
+            self.lbl_info.setText(
+                f"Target: {self._current_ip} • Manual mode — click 📍 Check"
+                if self._manual_only else f"Selected: {self._current_ip}"
+            )
+        else:
+            self.lbl_info.setText("Select an IP on map or dropdown, then click 📍 Check.")
+
+    def set_busy(self, ip_str: str):
+        self._current_ip = str(ip_str or "").strip()
+        self._busy = True
+        if HAS_PYQT6:
+            self.btn_check.setEnabled(False)
+            self.map_canvas.set_geo_result(
+                self._current_geo, pending_ip=self._current_ip, manual_only=self._manual_only, busy=True
+            )
+            self.lbl_info.setText(f"⏳ Geolocating {self._current_ip}...")
+
+    def set_geo_result(self, res: GeoIpResult):
+        self._busy = False
+        self._current_ip = res.ip
+        self._current_geo = res if res.success else None
+        if not HAS_PYQT6:
+            return
+        self.btn_check.setEnabled(True)
+        if self.combo_ip.currentText().strip() != res.ip and res.ip:
+            self.combo_ip.blockSignals(True)
+            idx = self.combo_ip.findText(res.ip)
+            if idx >= 0:
+                self.combo_ip.setCurrentIndex(idx)
+            else:
+                self.combo_ip.setEditText(res.ip)
+            self.combo_ip.blockSignals(False)
+
+        self.map_canvas.set_geo_result(
+            self._current_geo, pending_ip=res.ip, manual_only=self._manual_only, busy=False
+        )
+        if not res.success:
+            self.lbl_info.setText(f"⚠️ {res.ip}: {res.error or 'Origin unresolved'}")
+            return
+        if res.scope != "WAN":
+            self.lbl_info.setText(f"🏠 {res.ip} • {res.country_name} ({res.source})")
+            return
+        org_txt = f" • {res.org_name[:22]}" if res.org_name else ""
+        tag = " [MANUAL]" if res.manual_override else ""
+        self.lbl_info.setText(
+            f"📍 {res.ip} → {res.display_location}{tag}\n"
+            f"Risk: {res.danger_tier} ({res.danger_score}/100) {res.asn}{org_txt}".strip()
+        )
+
+
+def _point_to_segment_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
     dx = x2 - x1
     dy = y2 - y1
     seg_sq = dx * dx + dy * dy
@@ -345,6 +1041,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self._traceroute_overlay: Optional[Dict[str, Any]] = None
 
         self.show_minimap: bool = True
+        self.show_world_map: bool = True
         self.show_labels: bool = True
         self.show_grid: bool = True
         self._bw_history: deque = deque(maxlen=48)
@@ -363,6 +1060,19 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         # Frame picking buffers: (z_cam, face_polys, bbox_rect, node_id)
         self._hit_nodes: List[Tuple[float, List[QPolygonF], QRectF, str]] = []
         self._hit_edges: List[Tuple[List[Tuple[float, float]], str]] = []
+        self.world_map_overlay: Optional[GibsonWorldMapOverlay] = None
+
+        # Precomputed snapshot & frame render caches
+        self._bg_pixmap: Optional[QPixmap] = None
+        self._bg_sig: Any = None
+        self._node_map: Dict[str, CyberNode] = {}
+        self._node_seeds: Dict[str, int] = {}
+        self._edge_geom_cache: Dict[str, Tuple[Any, ...]] = {}
+        self._visible_edges: List[CyberEdge] = []
+        self._connected_ids: Set[str] = set()
+        self._filter_dirty: bool = True
+        self._edge_proj_sig: Any = None
+        self._edge_proj_cache: Dict[str, Tuple[Optional[QPolygonF], List[Tuple[float, float]], Optional[Tuple[float, float]]]] = {}
 
         if HAS_PYQT6:
             self._font_label = QFont("Consolas", 8, QFont.Weight.Bold)
@@ -372,16 +1082,48 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self._fm_hud = QFontMetrics(self._font_hud)
             self._font_init = QFont("Consolas", 13, QFont.Weight.Bold)
 
+            self.world_map_overlay = GibsonWorldMapOverlay(self, manual_only=True)
+            self.world_map_overlay.visibility_toggled.connect(
+                lambda vis: self.context_action_requested.emit("toggle_world_map", {"visible": bool(vis)})
+                if self.context_action_requested else self.set_world_map_visible(vis)
+            )
+            self._layout_world_map_overlay()
+
             self._anim_timer = QTimer(self)
             self._anim_timer.timeout.connect(self._on_anim_frame)
-            self._anim_timer.start(33)
+            self._anim_timer.start(40)
+
+    def _layout_world_map_overlay(self):
+        if not HAS_PYQT6 or not getattr(self, "world_map_overlay", None):
+            return
+        w = self.width()
+        h = self.height()
+        too_small = (w < 540 or h < 310)
+        should_show = bool(self.show_world_map and not too_small)
+        self.world_map_overlay.setVisible(should_show)
+        if should_show:
+            ov_w = self.world_map_overlay.width()
+            x = max(16, w - ov_w - 16)
+            self.world_map_overlay.move(x, 16)
+            self.world_map_overlay.raise_()
+
+    def set_world_map_visible(self, visible: bool):
+        self.show_world_map = bool(visible)
+        self._layout_world_map_overlay()
+        if HAS_PYQT6:
+            self.update()
+
+    def resizeEvent(self, event):
+        if HAS_PYQT6:
+            super().resizeEvent(event)
+            self._layout_world_map_overlay()
 
     def set_animation_active(self, active: bool):
         if not HAS_PYQT6 or not hasattr(self, "_anim_timer"):
             return
         if active and not self._anim_timer.isActive():
             self._last_tick = time.time()
-            self._anim_timer.start(33)
+            self._anim_timer.start(40)
         elif not active and self._anim_timer.isActive():
             self._anim_timer.stop()
 
@@ -395,9 +1137,120 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self.set_animation_active(False)
             super().hideEvent(event)
 
+    def _rebuild_snapshot_caches(self) -> None:
+        snap = self.snapshot
+        if snap is None:
+            self._node_map = {}
+            self._node_seeds = {}
+            self._edge_geom_cache = {}
+            self._visible_edges = []
+            self._connected_ids = set()
+            self._edge_proj_cache = {}
+            self._edge_proj_sig = None
+            self._filter_dirty = False
+            return
+
+        node_map = {n.node_id: n for n in snap.nodes}
+        self._node_map = node_map
+        self._node_seeds = {n.node_id: int(_stable_unit_hash(n.node_id) * 10000) for n in snap.nodes}
+
+        edge_cache: Dict[str, Tuple[Any, ...]] = {}
+        steps = 7
+        inv_steps = 1.0 / float(steps)
+        wall_r = 250.0
+        for edge in snap.edges:
+            src = node_map.get(edge.source_id)
+            dst = node_map.get(edge.target_id)
+            if not src or not dst:
+                continue
+            y0 = src.y if src.kind == "orbital_intel" else src.y + src.height * 0.72
+            y1 = dst.y if dst.kind == "orbital_intel" else dst.y + dst.height * 0.72
+            p0 = (src.x, y0, src.z)
+            p1 = (dst.x, y1, dst.z)
+
+            dist_xz = math.hypot(p1[0] - p0[0], p1[2] - p0[2])
+            if edge.direction == "INTERNAL":
+                arc_boost = 18.0 + min(45.0, dist_xz * 0.14)
+            elif edge.direction == "INBOUND":
+                arc_boost = 44.0 + min(95.0, dist_xz * 0.18)
+            else:
+                arc_boost = 55.0 + min(120.0, dist_xz * 0.22)
+
+            ctrl = (
+                (p0[0] + p1[0]) * 0.5,
+                max(p0[1], p1[1]) + arc_boost,
+                (p0[2] + p1[2]) * 0.5,
+            )
+            pts_3d: List[Tuple[float, float, float]] = []
+            for s_idx in range(steps + 1):
+                t = s_idx * inv_steps
+                omt = 1.0 - t
+                w0 = omt * omt
+                w1 = 2.0 * omt * t
+                w2 = t * t
+                pts_3d.append((
+                    w0 * p0[0] + w1 * ctrl[0] + w2 * p1[0],
+                    w0 * p0[1] + w1 * ctrl[1] + w2 * p1[1],
+                    w0 * p0[2] + w1 * ctrl[2] + w2 * p1[2],
+                ))
+
+            deflected = bool(edge.is_blocked and edge.direction in ("INBOUND", "OUTBOUND"))
+            max_t = 0.48 if deflected else 1.0
+            if deflected:
+                prev_r = math.hypot(pts_3d[0][0], pts_3d[0][2])
+                for s_idx in range(1, steps + 1):
+                    cur_r = math.hypot(pts_3d[s_idx][0], pts_3d[s_idx][2])
+                    crossed_out = edge.direction == "OUTBOUND" and prev_r < wall_r <= cur_r
+                    crossed_in = edge.direction == "INBOUND" and prev_r > wall_r >= cur_r
+                    if crossed_out or crossed_in:
+                        denom = (cur_r - prev_r) or 1e-6
+                        frac = max(0.0, min(1.0, (wall_r - prev_r) / denom))
+                        max_t = ((s_idx - 1) + frac) * inv_steps
+                        break
+                    prev_r = cur_r
+                omt_w = 1.0 - max_t
+                w0_w = omt_w * omt_w
+                w1_w = 2.0 * omt_w * max_t
+                w2_w = max_t * max_t
+                spark_3d: Optional[Tuple[float, float, float]] = (
+                    w0_w * p0[0] + w1_w * ctrl[0] + w2_w * p1[0],
+                    w0_w * p0[1] + w1_w * ctrl[1] + w2_w * p1[1],
+                    w0_w * p0[2] + w1_w * ctrl[2] + w2_w * p1[2],
+                )
+            else:
+                spark_3d = None
+
+            if edge.is_blocked or edge.severity in ("critical", "blocked"):
+                base_col = _ROLE_QCOLORS["blocked"][0] if HAS_PYQT6 else "#ef4444"
+            elif edge.severity == "warning":
+                base_col = _ROLE_QCOLORS["warning"][0] if HAS_PYQT6 else "#fbbf24"
+            else:
+                base_col = _EDGE_QCOLORS.get(edge.direction, _EDGE_QCOLORS.get("OUTBOUND")) if HAS_PYQT6 else EDGE_COLORS.get(edge.direction, "#38bdf8")
+
+            seed = _stable_unit_hash(edge.edge_id)
+            edge_cache[edge.edge_id] = (p0, p1, ctrl, tuple(pts_3d), deflected, max_t, spark_3d, seed, base_col)
+
+        self._edge_geom_cache = edge_cache
+        self._edge_proj_cache = {}
+        self._edge_proj_sig = None
+        self._filter_dirty = True
+
+    def _ensure_filter_cache(self) -> None:
+        if not self._filter_dirty or self.snapshot is None:
+            return
+        self._filter_dirty = False
+        visible_edges = [e for e in self.snapshot.edges if self._edge_visible(e)]
+        connected_ids: Set[str] = set()
+        for e in visible_edges:
+            connected_ids.add(e.source_id)
+            connected_ids.add(e.target_id)
+        self._visible_edges = visible_edges
+        self._connected_ids = connected_ids
+
     def set_snapshot(self, snapshot: CyberCitySnapshot):
         self.snapshot = snapshot
         self._bw_history.append((float(snapshot.bandwidth_rx_kbps), float(snapshot.bandwidth_tx_kbps)))
+        self._rebuild_snapshot_caches()
         if self.blast_radius_active and (self.selected_node_id or self.selected_edge_id):
             self._recompute_blast()
         if HAS_PYQT6:
@@ -485,26 +1338,31 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
     def set_traffic_lens(self, lens: str):
         self.traffic_lens = lens
+        self._filter_dirty = True
         if HAS_PYQT6:
             self.update()
 
     def set_zone_filter(self, zone: str):
         self.zone_filter = zone if zone in ("ALL", "INSIDE", "PERIMETER", "OUTSIDE") else "ALL"
+        self._filter_dirty = True
         if HAS_PYQT6:
             self.update()
 
     def set_search_query(self, query: str):
         self.search_query = (query or "").strip().lower()
+        self._filter_dirty = True
         if HAS_PYQT6:
             self.update()
 
     def set_blast_radius(self, enabled: bool):
         self.blast_radius_active = bool(enabled)
         self._recompute_blast()
+        self._filter_dirty = True
         if HAS_PYQT6:
             self.update()
 
     def _recompute_blast(self):
+        self._filter_dirty = True
         if not self.blast_radius_active or not self.snapshot:
             self.blast_nodes = set()
             self.blast_edges = set()
@@ -533,11 +1391,19 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self.update()
 
     def _on_anim_frame(self):
+        if HAS_PYQT6:
+            if not self.isVisible():
+                return
+            win = self.window()
+            if win is not None and win.isMinimized():
+                return
         now = time.time()
         dt = min(0.1, max(0.005, now - self._last_tick))
         self._last_tick = now
         self._anim_phase += dt
         self.camera.step(dt)
+        if self.world_map_overlay is not None:
+            self.world_map_overlay.map_canvas.set_anim_phase(self._anim_phase)
         self.update()
 
     # ── Mouse, Radar Minimap, Keyboard & Context Controls ───────────────
@@ -726,6 +1592,13 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self.show_minimap = not self.show_minimap
             self.update()
             return
+        if key == Qt.Key.Key_G:
+            new_vis = not self.show_world_map
+            if self.context_action_requested:
+                self.context_action_requested.emit("toggle_world_map", {"visible": new_vis})
+            else:
+                self.set_world_map_visible(new_vis)
+            return
         if key == Qt.Key.Key_L:
             self.show_labels = not self.show_labels
             self.update()
@@ -860,6 +1733,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 if node.kind == "remote_host":
                     ip = str(md.get("ip", "") or node.label)
                     menu.addSeparator()
+                    menu.addAction(f"🌍 Check Origin in World Map ({ip})", lambda _c=False, t=ip: _emit("check_world_map", {"ip": t}))
                     menu.addAction(f"🎯 Scan Target IP ({ip})", lambda _c=False, t=ip: _emit("scan_ip", {"ip": t}))
                     menu.addAction(f"🔍 Manual WHOIS ({ip})", lambda _c=False, t=ip: _emit("whois_ip", {"ip": t}))
                     menu.addAction(f"🛰️ Manual 3D Traceroute ({ip})", lambda _c=False, t=ip: _emit("trace_ip", {"ip": t}))
@@ -917,6 +1791,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 rip = str(edge.metadata.get("remote_ip", "") or "")
                 if rip and classify_ip_scope(rip) != "LOOPBACK":
                     ip_blk = _is_ip_blocked(rip, fallback=False)
+                    menu.addAction(f"🌍 Check Origin in World Map ({rip})", lambda _c=False, t=rip: _emit("check_world_map", {"ip": t}))
                     menu.addAction(f"🎯 Scan Target IP ({rip})", lambda _c=False, t=rip: _emit("scan_ip", {"ip": t}))
                     menu.addAction(f"🔍 Manual WHOIS {rip}", lambda _c=False, t=rip: _emit("whois_ip", {"ip": t}))
                     menu.addAction(f"🛰️ Manual Traceroute {rip}", lambda _c=False, t=rip: _emit("trace_ip", {"ip": t}))
@@ -944,6 +1819,14 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             cam_menu.addAction(lbl, lambda p=preset_id: _emit("set_preset", {"preset": p}))
 
         view_menu = menu.addMenu("🗺️ Map Layers")
+        a_world = view_menu.addAction("🌍 Origin World Map (G)")
+        a_world.setCheckable(True)
+        a_world.setChecked(self.show_world_map)
+        a_world.triggered.connect(
+            lambda c: self.context_action_requested.emit("toggle_world_map", {"visible": bool(c)})
+            if self.context_action_requested else self.set_world_map_visible(c)
+        )
+
         a_mini = view_menu.addAction("📡 Tactical Radar Minimap (M)")
         a_mini.setCheckable(True)
         a_mini.setChecked(self.show_minimap)
@@ -1059,16 +1942,48 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         w: float,
         h: float,
     ):
-        for i in range(len(pts_3d) - 1):
-            seg = self.camera.project_clipped_segment(pts_3d[i], pts_3d[i + 1], w, h)
-            if seg is not None:
-                painter.drawLine(QPointF(seg[0][0], seg[0][1]), QPointF(seg[1][0], seg[1][1]))
+        poly, _ = self._project_polyline_cached(tuple(pts_3d), w, h)
+        if poly is not None:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPolyline(poly)
+
+    def _ensure_backdrop_pixmap(self, w: float, h: float, panic: bool, high_eapm: bool) -> QPixmap:
+        iw = max(1, int(w))
+        ih = max(1, int(h))
+        sig = (iw, ih, panic, high_eapm)
+        if self._bg_pixmap is not None and self._bg_sig == sig:
+            return self._bg_pixmap
+        self._bg_sig = sig
+        pix = QPixmap(iw, ih)
+        bp = QPainter(pix)
+        bg = QLinearGradient(0, 0, 0, h)
+        if panic:
+            bg.setColorAt(0.0, QColor("#150308"))
+            bg.setColorAt(0.45, QColor("#1f0612"))
+            bg.setColorAt(1.0, QColor("#090206"))
+        elif high_eapm:
+            bg.setColorAt(0.0, QColor("#0d0818"))
+            bg.setColorAt(0.50, QColor("#1d0c1e"))
+            bg.setColorAt(1.0, QColor("#06050e"))
+        else:
+            bg.setColorAt(0.0, QColor("#02050d"))
+            bg.setColorAt(0.45, QColor("#07152b"))
+            bg.setColorAt(1.0, QColor("#030812"))
+        bp.fillRect(0, 0, iw, ih, bg)
+
+        glow = QRadialGradient(w * 0.5, h * 0.42, max(w, h) * 0.55)
+        glow_col = QColor(239, 68, 68, 42) if panic else QColor(14, 165, 233, 38)
+        glow.setColorAt(0.0, glow_col)
+        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
+        bp.fillRect(0, 0, iw, ih, glow)
+        bp.end()
+        self._bg_pixmap = pix
+        return pix
 
     def paintEvent(self, event):
         if not HAS_PYQT6:
             return
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         w = float(self.width())
         h = float(self.height())
         self._hit_nodes = []
@@ -1079,28 +1994,10 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         panic = snap.panic_mode if snap else False
         eapm = float(snap.eapm.get("eapm_score", 0.05)) if snap else 0.05
 
-        # 1. Deep Gibson Cyber-Void Backdrop
-        bg = QLinearGradient(0, 0, 0, h)
-        if panic:
-            bg.setColorAt(0.0, QColor("#150308"))
-            bg.setColorAt(0.45, QColor("#1f0612"))
-            bg.setColorAt(1.0, QColor("#090206"))
-        elif eapm >= 0.60:
-            bg.setColorAt(0.0, QColor("#0d0818"))
-            bg.setColorAt(0.50, QColor("#1d0c1e"))
-            bg.setColorAt(1.0, QColor("#06050e"))
-        else:
-            bg.setColorAt(0.0, QColor("#02050d"))
-            bg.setColorAt(0.45, QColor("#07152b"))
-            bg.setColorAt(1.0, QColor("#030812"))
-        painter.fillRect(self.rect(), bg)
-
-        # Subtle horizon cyber-glow
-        glow = QRadialGradient(w * 0.5, h * 0.42, max(w, h) * 0.55)
-        glow_col = QColor(239, 68, 68, 42) if panic else QColor(14, 165, 233, 38)
-        glow.setColorAt(0.0, glow_col)
-        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-        painter.fillRect(self.rect(), glow)
+        # 1. Deep Gibson Cyber-Void Backdrop (cached per size/panic/tier)
+        bg_pix = self._ensure_backdrop_pixmap(w, h, bool(panic), eapm >= 0.60)
+        painter.drawPixmap(0, 0, bg_pix)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         # 2. Infinite Perspective Cyber-Grid & Zone Rings
         if self.show_grid:
@@ -1113,12 +2010,10 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             painter.end()
             return
 
-        node_map = {n.node_id: n for n in snap.nodes}
-        visible_edges = [e for e in snap.edges if self._edge_visible(e)]
-        connected_ids: Set[str] = set()
-        for e in visible_edges:
-            connected_ids.add(e.source_id)
-            connected_ids.add(e.target_id)
+        self._ensure_filter_cache()
+        node_map = self._node_map
+        visible_edges = self._visible_edges
+        connected_ids = self._connected_ids
 
         # 3. Perimeter Wall, Financial Bastion Halo & Firewall Shield Ring (radius ~250)
         self._draw_perimeter_ring(painter, w, h, snap)
@@ -1128,8 +2023,9 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
         # 5. Depth-Sort All 3D Structures (Back-to-Front Painter's Algorithm)
         sorted_nodes: List[Tuple[float, CyberNode]] = []
+        world_to_cam = self.camera.world_to_cam
         for n in snap.nodes:
-            _, _, zc = self.camera.world_to_cam(n.x, n.y + n.height * 0.5, n.z)
+            _, _, zc = world_to_cam(n.x, n.y + n.height * 0.5, n.z)
             # Keep nodes whose bounding volume may straddle the near plane
             if zc > -max(n.width, n.depth, n.height):
                 sorted_nodes.append((zc, n))
@@ -1182,35 +2078,44 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         step = 45.0
         base_rgb = (244, 63, 94) if panic else ((245, 158, 11) if eapm >= 0.6 else (14, 165, 233))
 
+        minor_lines: List[QLineF] = []
+        major_lines: List[QLineF] = []
+        project_seg = self.camera.project_clipped_segment
         v = -extent
         idx = 0
         while v <= extent + 1e-4:
             is_major = (idx % 3 == 0)
-            alpha = 46 if is_major else 18
-            painter.setPen(QPen(QColor(base_rgb[0], base_rgb[1], base_rgb[2], alpha), 1.1 if is_major else 0.7))
+            target_list = major_lines if is_major else minor_lines
 
-            seg_z = self.camera.project_clipped_segment((v, 0.0, -extent), (v, 0.0, extent), w, h)
+            seg_z = project_seg((v, 0.0, -extent), (v, 0.0, extent), w, h)
             if seg_z:
-                painter.drawLine(QPointF(seg_z[0][0], seg_z[0][1]), QPointF(seg_z[1][0], seg_z[1][1]))
+                target_list.append(QLineF(seg_z[0][0], seg_z[0][1], seg_z[1][0], seg_z[1][1]))
 
-            seg_x = self.camera.project_clipped_segment((-extent, 0.0, v), (extent, 0.0, v), w, h)
+            seg_x = project_seg((-extent, 0.0, v), (extent, 0.0, v), w, h)
             if seg_x:
-                painter.drawLine(QPointF(seg_x[0][0], seg_x[0][1]), QPointF(seg_x[1][0], seg_x[1][1]))
+                target_list.append(QLineF(seg_x[0][0], seg_x[0][1], seg_x[1][0], seg_x[1][1]))
 
             v += step
             idx += 1
 
+        if minor_lines:
+            painter.setPen(QPen(QColor(base_rgb[0], base_rgb[1], base_rgb[2], 18), 0.7))
+            painter.drawLines(minor_lines)
+        if major_lines:
+            painter.setPen(QPen(QColor(base_rgb[0], base_rgb[1], base_rgb[2], 46), 1.1))
+            painter.drawLines(major_lines)
+
         # Concentric Cyber-Zone Rings (Core, Inner City, Perimeter Wall, LAN, Outer WAN)
-        ring_specs = [
+        ring_specs = (
             (66.0, QColor(52, 211, 153, 85), 1.2),
             (196.0, QColor(56, 189, 248, 70), 1.1),
             (254.0, QColor(244, 63, 94, 110) if panic else QColor(251, 191, 36, 95), 1.6),
             (366.0, QColor(45, 212, 191, 55), 1.0),
             (545.0, QColor(129, 140, 248, 45), 1.0),
-        ]
+        )
         for rad, col, width in ring_specs:
             painter.setPen(QPen(col, width))
-            pts_3d = [(rad * cos_a, 0.0, rad * sin_a) for cos_a, sin_a in _UNIT_CIRCLE_56]
+            pts_3d = [(rad * cos_a, 0.0, rad * sin_a) for cos_a, sin_a in _UNIT_CIRCLE_36]
             self._draw_clipped_world_polyline(painter, pts_3d, w, h)
 
         # Subtle ground-plane zone markers
@@ -1302,18 +2207,19 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         z_cam: float,
         is_gate: bool = False,
     ) -> Optional[Tuple[float, float]]:
-        """Renders a 3D Gibson glass skyscraper with near-plane clipping, floor bands, and exact face picking."""
+        """Renders a 3D Gibson glass skyscraper with single-pass corner projection & near-plane fallback."""
         hw = node.width * 0.5
         hd = node.depth * 0.5
         y0 = node.y
         y1 = node.y + node.height
 
-        c_hex, g_hex = ROLE_COLORS.get(node.color_role, ROLE_COLORS["trusted"])
-        primary = QColor(c_hex)
-        glow_c = QColor(g_hex)
+        primary, glow_c = _ROLE_QCOLORS.get(node.color_role, _ROLE_QCOLORS["trusted"])
+        cam = self.camera
+        world_to_cam = cam.world_to_cam
+        near = cam.NEAR_PLANE
 
         # Corner vertices: bottom 0..3, top 4..7
-        world_corners = [
+        world_corners = (
             (node.x - hw, y0, node.z - hd),  # 0: -x, -z
             (node.x + hw, y0, node.z - hd),  # 1: +x, -z
             (node.x + hw, y0, node.z + hd),  # 2: +x, +z
@@ -1322,13 +2228,17 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             (node.x + hw, y1, node.z - hd),  # 5
             (node.x + hw, y1, node.z + hd),  # 6
             (node.x - hw, y1, node.z + hd),  # 7
-        ]
-        cam_depths = [self.camera.world_to_cam(cx, cy, cz)[2] for (cx, cy, cz) in world_corners]
+        )
+        cam_corners = [world_to_cam(cx, cy, cz) for cx, cy, cz in world_corners]
+        min_zc = min(c[2] for c in cam_corners)
+        max_zc = max(c[2] for c in cam_corners)
+        if max_zc <= near:
+            return None
 
         # Backface visibility relative to camera
-        vx = self.camera.cam_x - node.x
-        vy = self.camera.cam_y - (y0 + node.height * 0.5)
-        vz = self.camera.cam_z - node.z
+        vx = cam.cam_x - node.x
+        vy = cam.cam_y - (y0 + node.height * 0.5)
+        vz = cam.cam_z - node.z
 
         faces: List[Tuple[Tuple[int, int, int, int], float, bool]] = []
         if vz < -hd:
@@ -1345,64 +2255,129 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         if not faces:
             return None
 
-        faces_sorted = sorted(
-            faces,
-            key=lambda f: -sum(cam_depths[idx] for idx in f[0]) / 4.0,
-        )
+        faces.sort(key=lambda f: -(cam_corners[f[0][0]][2] + cam_corners[f[0][1]][2] + cam_corners[f[0][2]][2] + cam_corners[f[0][3]][2]))
 
         face_polys: List[QPolygonF] = []
-        full_poly_pts: List[QPointF] = []
+        full_xs: List[float] = []
+        full_ys: List[float] = []
         edge_alpha = int(235 * opacity) if not (is_selected or is_hovered) else 255
         fill_alpha = int((98 if is_selected else 62) * opacity)
-        seed_bits = int(_stable_unit_hash(node.node_id) * 10000)
+        seed_bits = self._node_seeds.get(node.node_id, 0)
+        p_r, p_g, p_b = primary.red(), primary.green(), primary.blue()
+        g_r, g_g, g_b = glow_c.red(), glow_c.green(), glow_c.blue()
+        border_pen = QPen(
+            QColor(p_r, p_g, p_b, edge_alpha),
+            2.2 if (is_selected or is_hovered) else (1.5 if node.kind == "citadel" else 1.1),
+        )
+        phase_tick = int(self._anim_phase * 2.0)
 
-        for (i0, i1, i2, i3), shade, is_roof in faces_sorted:
-            clipped = self.camera.project_clipped_polygon(
-                [world_corners[i0], world_corners[i1], world_corners[i2], world_corners[i3]], w, h
-            )
-            if not clipped:
-                continue
-            q_pts = [QPointF(px, py) for px, py in clipped]
-            poly = QPolygonF(q_pts)
+        half_w = w * 0.5
+        half_h = h * 0.5
+        focal = min(w, h) * cam.fov_factor
+        all_in_front = (min_zc >= near)
+
+        if all_in_front:
+            scr_xy = [
+                (half_w + (xc / zc) * focal, half_h - (yc / zc) * focal)
+                for xc, yc, zc in cam_corners
+            ]
+            min_sx = min(p[0] for p in scr_xy)
+            max_sx = max(p[0] for p in scr_xy)
+            min_sy = min(p[1] for p in scr_xy)
+            max_sy = max(p[1] for p in scr_xy)
+            if max_sx < -40.0 or min_sx > w + 40.0 or max_sy < -40.0 or min_sy > h + 40.0:
+                return None
+            scr_pts = [QPointF(px, py) for px, py in scr_xy]
+            approx_h = max_sy - min_sy
+            draw_floors = (node.height >= 34.0 and opacity >= 0.45 and approx_h >= 22.0 and z_cam <= 680.0)
+        else:
+            scr_xy = []
+            scr_pts = []
+            draw_floors = (node.height >= 34.0 and opacity >= 0.45)
+
+        for (i0, i1, i2, i3), shade, is_roof in faces:
+            if all_in_front:
+                q_pts = [scr_pts[i0], scr_pts[i1], scr_pts[i2], scr_pts[i3]]
+                poly = QPolygonF(q_pts)
+                full_xs.extend((scr_xy[i0][0], scr_xy[i1][0], scr_xy[i2][0], scr_xy[i3][0]))
+                full_ys.extend((scr_xy[i0][1], scr_xy[i1][1], scr_xy[i2][1], scr_xy[i3][1]))
+            else:
+                clipped = cam.project_clipped_polygon(
+                    [world_corners[i0], world_corners[i1], world_corners[i2], world_corners[i3]], w, h
+                )
+                if not clipped:
+                    continue
+                q_pts = [QPointF(px, py) for px, py in clipped]
+                poly = QPolygonF(q_pts)
+                full_xs.extend(px for px, _ in clipped)
+                full_ys.extend(py for _, py in clipped)
+
             face_polys.append(poly)
-            full_poly_pts.extend(q_pts)
-
             face_col = QColor(
-                int(glow_c.red() * 0.55 + primary.red() * 0.45 * shade),
-                int(glow_c.green() * 0.55 + primary.green() * 0.45 * shade),
-                int(glow_c.blue() * 0.55 + primary.blue() * 0.45 * shade),
+                int(g_r * 0.55 + p_r * 0.45 * shade),
+                int(g_g * 0.55 + p_g * 0.45 * shade),
+                int(g_b * 0.55 + p_b * 0.45 * shade),
                 fill_alpha if not is_roof else int(fill_alpha * 1.35),
             )
-            border_col = QColor(primary.red(), primary.green(), primary.blue(), edge_alpha)
-            painter.setPen(QPen(border_col, 2.2 if (is_selected or is_hovered) else (1.5 if node.kind == "citadel" else 1.1)))
+            painter.setPen(border_pen)
             painter.setBrush(face_col)
             painter.drawPolygon(poly)
 
-            # Gibson glowing floor-slice lines on vertical walls (near-plane clipped in 3D)
-            if not is_roof and node.height >= 34.0 and opacity >= 0.45:
-                floors = min(10, max(3, int(node.height / 14.0)))
-                c0, c1, c2, c3 = world_corners[i0], world_corners[i1], world_corners[i2], world_corners[i3]
-                for fl in range(1, floors):
-                    t = fl / float(floors)
-                    w_l = (c0[0] + (c3[0] - c0[0]) * t, c0[1] + (c3[1] - c0[1]) * t, c0[2] + (c3[2] - c0[2]) * t)
-                    w_r = (c1[0] + (c2[0] - c1[0]) * t, c1[1] + (c2[1] - c1[1]) * t, c1[2] + (c2[2] - c1[2]) * t)
-                    seg = self.camera.project_clipped_segment(w_l, w_r, w, h)
-                    if seg is not None:
-                        flicker = ((seed_bits + fl + int(self._anim_phase * 2.0)) % 5) == 0
-                        slice_alpha = int((135 if flicker else 55) * opacity)
-                        painter.setPen(QPen(QColor(primary.red(), primary.green(), primary.blue(), slice_alpha), 0.9))
-                        painter.drawLine(QPointF(seg[0][0], seg[0][1]), QPointF(seg[1][0], seg[1][1]))
+            # Gibson glowing floor-slice lines on vertical walls
+            if not is_roof and draw_floors:
+                floors = min(7, max(3, int(node.height / 16.0)))
+                if all_in_front:
+                    c0x, c0y, c0z = cam_corners[i0]
+                    c1x, c1y, c1z = cam_corners[i1]
+                    c2x, c2y, c2z = cam_corners[i2]
+                    c3x, c3y, c3z = cam_corners[i3]
+                    dlx, dly, dlz = c3x - c0x, c3y - c0y, c3z - c0z
+                    drx, dry, drz = c2x - c1x, c2y - c1y, c2z - c1z
+                    dim_lines: List[QLineF] = []
+                    bright_lines: List[QLineF] = []
+                    inv_fl = 1.0 / float(floors)
+                    for fl in range(1, floors):
+                        t = fl * inv_fl
+                        zl = c0z + dlz * t
+                        zr = c1z + drz * t
+                        p1 = QPointF(half_w + ((c0x + dlx * t) / zl) * focal, half_h - ((c0y + dly * t) / zl) * focal)
+                        p2 = QPointF(half_w + ((c1x + drx * t) / zr) * focal, half_h - ((c1y + dry * t) / zr) * focal)
+                        if ((seed_bits + fl + phase_tick) % 5) == 0:
+                            bright_lines.append(QLineF(p1, p2))
+                        else:
+                            dim_lines.append(QLineF(p1, p2))
+                    if dim_lines:
+                        painter.setPen(QPen(QColor(p_r, p_g, p_b, int(55 * opacity)), 0.9))
+                        painter.drawLines(dim_lines)
+                    if bright_lines:
+                        painter.setPen(QPen(QColor(p_r, p_g, p_b, int(135 * opacity)), 0.9))
+                        painter.drawLines(bright_lines)
+                else:
+                    c0, c1, c2, c3 = world_corners[i0], world_corners[i1], world_corners[i2], world_corners[i3]
+                    for fl in range(1, floors):
+                        t = fl / float(floors)
+                        w_l = (c0[0] + (c3[0] - c0[0]) * t, c0[1] + (c3[1] - c0[1]) * t, c0[2] + (c3[2] - c0[2]) * t)
+                        w_r = (c1[0] + (c2[0] - c1[0]) * t, c1[1] + (c2[1] - c1[1]) * t, c1[2] + (c2[2] - c1[2]) * t)
+                        seg = cam.project_clipped_segment(w_l, w_r, w, h)
+                        if seg is not None:
+                            flicker = ((seed_bits + fl + phase_tick) % 5) == 0
+                            slice_alpha = int((135 if flicker else 55) * opacity)
+                            painter.setPen(QPen(QColor(p_r, p_g, p_b, slice_alpha), 0.9))
+                            painter.drawLine(QPointF(seg[0][0], seg[0][1]), QPointF(seg[1][0], seg[1][1]))
 
             # Blocked X-cage overlay
             if node.color_role == "blocked" and opacity >= 0.4 and not is_roof:
-                cage_col = QColor(248, 113, 113, int(200 * opacity))
-                painter.setPen(QPen(cage_col, 1.4, Qt.PenStyle.DashLine))
-                s_a = self.camera.project_clipped_segment(world_corners[i0], world_corners[i2], w, h)
-                s_b = self.camera.project_clipped_segment(world_corners[i1], world_corners[i3], w, h)
-                if s_a:
-                    painter.drawLine(QPointF(s_a[0][0], s_a[0][1]), QPointF(s_a[1][0], s_a[1][1]))
-                if s_b:
-                    painter.drawLine(QPointF(s_b[0][0], s_b[0][1]), QPointF(s_b[1][0], s_b[1][1]))
+                painter.setPen(QPen(QColor(248, 113, 113, int(200 * opacity)), 1.4, Qt.PenStyle.DashLine))
+                if all_in_front:
+                    painter.drawLine(scr_pts[i0], scr_pts[i2])
+                    painter.drawLine(scr_pts[i1], scr_pts[i3])
+                else:
+                    s_a = cam.project_clipped_segment(world_corners[i0], world_corners[i2], w, h)
+                    s_b = cam.project_clipped_segment(world_corners[i1], world_corners[i3], w, h)
+                    if s_a:
+                        painter.drawLine(QPointF(s_a[0][0], s_a[0][1]), QPointF(s_a[1][0], s_a[1][1]))
+                    if s_b:
+                        painter.drawLine(QPointF(s_b[0][0], s_b[0][1]), QPointF(s_b[1][0], s_b[1][1]))
 
         # Citadel / Listening Tower / Dev Lease rooftop beacon spires
         roof_center = self.camera.project(node.x, y1, node.z, w, h)
@@ -1444,10 +2419,13 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                         painter.setBrush(Qt.BrushStyle.NoBrush)
                         painter.drawEllipse(QPointF(tip[0], tip[1]), ring_r, ring_r * 0.55)
 
-        if full_poly_pts:
-            xs = [p.x() for p in full_poly_pts]
-            ys = [p.y() for p in full_poly_pts]
-            bbox = QRectF(min(xs), min(ys), max(1.0, max(xs) - min(xs)), max(1.0, max(ys) - min(ys)))
+        if full_xs:
+            bbox = QRectF(
+                min(full_xs),
+                min(full_ys),
+                max(1.0, max(full_xs) - min(full_xs)),
+                max(1.0, max(full_ys) - min(full_ys)),
+            )
             self._hit_nodes.append((z_cam, face_polys, bbox, node.node_id))
 
             if is_selected or is_hovered:
@@ -1583,6 +2561,46 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             painter.drawLine(QPointF(cx, cy), QPointF(cx + sx * arm, cy))
             painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + sy * arm))
 
+    def _project_polyline_cached(
+        self,
+        pts_3d: Tuple[Tuple[float, float, float], ...],
+        w: float,
+        h: float,
+    ) -> Tuple[Optional[QPolygonF], List[Tuple[float, float]]]:
+        cam = self.camera
+        near = cam.NEAR_PLANE
+        world_to_cam = cam.world_to_cam
+        half_w = w * 0.5
+        half_h = h * 0.5
+        focal = min(w, h) * cam.fov_factor
+
+        cam_pts = [world_to_cam(pt[0], pt[1], pt[2]) for pt in pts_3d]
+        min_z = min(c[2] for c in cam_pts)
+        max_z = max(c[2] for c in cam_pts)
+        if max_z <= near:
+            return None, []
+
+        if min_z >= near:
+            pts_2d = [(half_w + (xc / zc) * focal, half_h - (yc / zc) * focal) for xc, yc, zc in cam_pts]
+            poly = QPolygonF([QPointF(px, py) for px, py in pts_2d])
+            return poly, pts_2d
+
+        pts_2d = []
+        q_pts: List[QPointF] = []
+        n_pts = len(pts_3d)
+        for s_idx in range(n_pts - 1):
+            seg = cam.project_clipped_segment(pts_3d[s_idx], pts_3d[s_idx + 1], w, h)
+            if seg is None:
+                continue
+            if not pts_2d:
+                pts_2d.append(seg[0])
+                q_pts.append(QPointF(seg[0][0], seg[0][1]))
+            pts_2d.append(seg[1])
+            q_pts.append(QPointF(seg[1][0], seg[1][1]))
+        if len(pts_2d) < 2:
+            return None, []
+        return QPolygonF(q_pts), pts_2d
+
     def _draw_edges(
         self,
         painter: QPainter,
@@ -1593,7 +2611,34 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         panic_mode: bool,
     ):
         """Renders 3D Bezier cyber-conduits and animated directional telemetry packets."""
+        cam = self.camera
+        cam_sig = (
+            int(w),
+            int(h),
+            round(cam.cam_x, 3),
+            round(cam.cam_y, 3),
+            round(cam.cam_z, 3),
+            round(cam._fx, 5),
+            round(cam._fy, 5),
+            round(cam._fz, 5),
+        )
+        proj_cache = self._edge_proj_cache
+        if self._edge_proj_sig != cam_sig:
+            proj_cache.clear()
+            self._edge_proj_sig = cam_sig
+
+        half_w = w * 0.5
+        half_h = h * 0.5
+        focal = min(w, h) * cam.fov_factor
+        near = cam.NEAR_PLANE
+        world_to_cam = cam.world_to_cam
+        white_pkt = QColor("#ffffff")
+        blk_pkt = QColor("#fca5a5")
+
         for edge in edges:
+            geom = self._edge_geom_cache.get(edge.edge_id)
+            if geom is None:
+                continue
             src = node_map.get(edge.source_id)
             dst = node_map.get(edge.target_id)
             if not src or not dst:
@@ -1608,122 +2653,65 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 if not (self._node_in_zone_filter(src) or self._node_in_zone_filter(dst)):
                     opacity = 0.14
 
-            is_sel = (edge.edge_id == self.selected_edge_id)
-            is_hov = (edge.edge_id == self.hovered_edge_id)
-            if edge.is_blocked or edge.severity in ("critical", "blocked"):
-                base_col = QColor("#ef4444")
-            elif edge.severity == "warning":
-                base_col = QColor("#fbbf24")
+            p0, p1, ctrl, pts_3d, deflected, max_t, spark_3d, seed, base_col = geom
+            cached_proj = proj_cache.get(edge.edge_id)
+            if cached_proj is None:
+                poly, pts_2d = self._project_polyline_cached(pts_3d, w, h)
+                spark_2d = None
+                if spark_3d is not None and poly is not None:
+                    sp = cam.project(spark_3d[0], spark_3d[1], spark_3d[2], w, h)
+                    if sp is not None:
+                        spark_2d = (sp[0], sp[1])
+                cached_proj = (poly, pts_2d, spark_2d)
+                proj_cache[edge.edge_id] = cached_proj
             else:
-                base_col = QColor(EDGE_COLORS.get(edge.direction, "#38bdf8"))
+                poly, pts_2d, spark_2d = cached_proj
 
-            y0 = src.y if src.kind == "orbital_intel" else src.y + src.height * 0.72
-            y1 = dst.y if dst.kind == "orbital_intel" else dst.y + dst.height * 0.72
-            p0 = (src.x, y0, src.z)
-            p1 = (dst.x, y1, dst.z)
-
-            dist_xz = math.hypot(p1[0] - p0[0], p1[2] - p0[2])
-            if edge.direction == "INTERNAL":
-                arc_boost = 18.0 + min(45.0, dist_xz * 0.14)
-            elif edge.direction == "INBOUND":
-                arc_boost = 44.0 + min(95.0, dist_xz * 0.18)
-            else:
-                arc_boost = 55.0 + min(120.0, dist_xz * 0.22)
-
-            ctrl = (
-                (p0[0] + p1[0]) * 0.5,
-                max(p0[1], p1[1]) + arc_boost,
-                (p0[2] + p1[2]) * 0.5,
-            )
-
-            # Sample 3D quadratic Bezier curve with near-plane clipping
-            steps = 14
-            pts_3d: List[Tuple[float, float, float]] = []
-            for s_idx in range(steps + 1):
-                t = s_idx / float(steps)
-                omt = 1.0 - t
-                pts_3d.append((
-                    omt * omt * p0[0] + 2 * omt * t * ctrl[0] + t * t * p1[0],
-                    omt * omt * p0[1] + 2 * omt * t * ctrl[1] + t * t * p1[1],
-                    omt * omt * p0[2] + 2 * omt * t * ctrl[2] + t * t * p1[2],
-                ))
-
-            pts_2d: List[Tuple[float, float]] = []
-            path = QPainterPath()
-            started = False
-            for s_idx in range(steps):
-                seg = self.camera.project_clipped_segment(pts_3d[s_idx], pts_3d[s_idx + 1], w, h)
-                if seg is None:
-                    started = False
-                    continue
-                if not started:
-                    path.moveTo(QPointF(seg[0][0], seg[0][1]))
-                    pts_2d.append(seg[0])
-                    started = True
-                path.lineTo(QPointF(seg[1][0], seg[1][1]))
-                pts_2d.append(seg[1])
-
-            if len(pts_2d) < 2:
+            if poly is None or len(pts_2d) < 2:
                 continue
 
             self._hit_edges.append((pts_2d, edge.edge_id))
 
+            is_sel = (edge.edge_id == self.selected_edge_id)
+            is_hov = (edge.edge_id == self.hovered_edge_id)
             line_alpha = int((240 if (is_sel or is_hov) else (175 if edge.severity in ("critical", "blocked", "elevated") else 115)) * opacity)
-            line_col = QColor(base_col.red(), base_col.green(), base_col.blue(), line_alpha)
+            b_r, b_g, b_b = base_col.red(), base_col.green(), base_col.blue()
             pen_style = Qt.PenStyle.DashLine if edge.is_blocked else Qt.PenStyle.SolidLine
             line_w = 2.8 if (is_sel or is_hov) else (1.9 if edge.conn_count > 2 or edge.is_beacon else 1.2)
-            painter.setPen(QPen(line_col, line_w, pen_style))
+            painter.setPen(QPen(QColor(b_r, b_g, b_b, line_alpha), line_w, pen_style))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(path)
+            painter.drawPolyline(poly)
 
             # Animated directional telemetry packets!
             if opacity >= 0.35:
-                seed = _stable_unit_hash(edge.edge_id)
-                num_pkts = 1 if edge.conn_count <= 2 else min(3, 1 + edge.conn_count // 3)
-                # Blocked inbound/outbound flows deflect right at the Firewall Perimeter Wall (r = 250)
-                deflected = edge.is_blocked and edge.direction in ("INBOUND", "OUTBOUND")
-                max_t = 0.48
-                if deflected and len(pts_3d) == steps + 1:
-                    wall_r = 250.0
-                    prev_r = math.hypot(pts_3d[0][0], pts_3d[0][2])
-                    for s_idx in range(1, steps + 1):
-                        cur_r = math.hypot(pts_3d[s_idx][0], pts_3d[s_idx][2])
-                        crossed_out = edge.direction == "OUTBOUND" and prev_r < wall_r <= cur_r
-                        crossed_in = edge.direction == "INBOUND" and prev_r > wall_r >= cur_r
-                        if crossed_out or crossed_in:
-                            denom = (cur_r - prev_r) or 1e-6
-                            frac = max(0.0, min(1.0, (wall_r - prev_r) / denom))
-                            max_t = ((s_idx - 1) + frac) / float(steps)
-                            break
-                        prev_r = cur_r
-                elif not deflected:
-                    max_t = 1.0
+                num_pkts = 1 if edge.conn_count <= 2 else 2
+                halo_col = QColor(b_r, b_g, b_b, int(120 * opacity))
+                base_pkt = blk_pkt if edge.is_blocked else white_pkt
+                pkt_col = QColor(base_pkt.red(), base_pkt.green(), base_pkt.blue(), int(240 * opacity))
+                painter.setPen(Qt.PenStyle.NoPen)
+                phase_rate = self._anim_phase * (0.45 * edge.packet_rate) + seed
+                inv_pkts = 1.0 / float(num_pkts)
                 for pk_i in range(num_pkts):
-                    t_pkt = ((self._anim_phase * (0.45 * edge.packet_rate) + seed + pk_i / float(num_pkts)) % 1.0) * max_t
+                    t_pkt = ((phase_rate + pk_i * inv_pkts) % 1.0) * max_t
                     omt = 1.0 - t_pkt
-                    px = omt * omt * p0[0] + 2 * omt * t_pkt * ctrl[0] + t_pkt * t_pkt * p1[0]
-                    py = omt * omt * p0[1] + 2 * omt * t_pkt * ctrl[1] + t_pkt * t_pkt * p1[1]
-                    pz = omt * omt * p0[2] + 2 * omt * t_pkt * ctrl[2] + t_pkt * t_pkt * p1[2]
-                    pr = self.camera.project(px, py, pz, w, h)
-                    if pr is not None:
-                        pkt_col = QColor("#fca5a5") if edge.is_blocked else QColor("#ffffff")
-                        pkt_col.setAlpha(int(240 * opacity))
-                        painter.setPen(Qt.PenStyle.NoPen)
-                        painter.setBrush(QColor(base_col.red(), base_col.green(), base_col.blue(), int(120 * opacity)))
-                        painter.drawEllipse(QPointF(pr[0], pr[1]), 5.2, 5.2)
+                    w0 = omt * omt
+                    w1 = 2.0 * omt * t_pkt
+                    w2 = t_pkt * t_pkt
+                    px = w0 * p0[0] + w1 * ctrl[0] + w2 * p1[0]
+                    py = w0 * p0[1] + w1 * ctrl[1] + w2 * p1[1]
+                    pz = w0 * p0[2] + w1 * ctrl[2] + w2 * p1[2]
+                    xc, yc, zc = world_to_cam(px, py, pz)
+                    if zc > near:
+                        pt_s = QPointF(half_w + (xc / zc) * focal, half_h - (yc / zc) * focal)
+                        painter.setBrush(halo_col)
+                        painter.drawEllipse(pt_s, 5.2, 5.2)
                         painter.setBrush(pkt_col)
-                        painter.drawEllipse(QPointF(pr[0], pr[1]), 2.5, 2.5)
-                if deflected:
-                    omt = 1.0 - max_t
-                    sx_w = omt * omt * p0[0] + 2 * omt * max_t * ctrl[0] + max_t * max_t * p1[0]
-                    sy_w = omt * omt * p0[1] + 2 * omt * max_t * ctrl[1] + max_t * max_t * p1[1]
-                    sz_w = omt * omt * p0[2] + 2 * omt * max_t * ctrl[2] + max_t * max_t * p1[2]
-                    sp = self.camera.project(sx_w, sy_w, sz_w, w, h)
-                    if sp is not None:
-                        spark_r = 4.5 + 2.5 * abs(math.sin(self._anim_phase * 5.0 + seed * 6.0))
-                        painter.setPen(QPen(QColor(248, 113, 113, int(210 * opacity)), 1.5))
-                        painter.setBrush(Qt.BrushStyle.NoBrush)
-                        painter.drawEllipse(QPointF(sp[0], sp[1]), spark_r, spark_r)
+                        painter.drawEllipse(pt_s, 2.5, 2.5)
+                if deflected and spark_2d is not None:
+                    spark_r = 4.5 + 2.5 * abs(math.sin(self._anim_phase * 5.0 + seed * 6.0))
+                    painter.setPen(QPen(QColor(248, 113, 113, int(210 * opacity)), 1.5))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(QPointF(spark_2d[0], spark_2d[1]), spark_r, spark_r)
 
     def _draw_traceroute_overlay(
         self,
@@ -2183,6 +3171,10 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
     trace_ptr_updated = pyqtSignal(int, int, str) if HAS_PYQT6 else None
     trace_finished = pyqtSignal(int, object) if HAS_PYQT6 else None
     wan_enriched = pyqtSignal() if HAS_PYQT6 else None
+    geo_lookup_finished = pyqtSignal(int, object) if HAS_PYQT6 else None
+    geo_block_finished = pyqtSignal(str, bool, str) if HAS_PYQT6 else None
+    attack_check_progress = pyqtSignal(int, str) if HAS_PYQT6 else None
+    attack_check_finished = pyqtSignal(int, object) if HAS_PYQT6 else None
 
     def __init__(self, main_win):
         if HAS_PYQT6:
@@ -2196,6 +3188,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self._refresh_lock = threading.Lock()
         self._refresh_in_flight = False
         self._queued_force_poll = False
+        self._pending_geo_payload: Optional[Tuple[Dict[str, Any], List[GeolocationRiskRow]]] = None
+        self._geo_table_dirty: bool = True
 
         self._whois_req_id = 0
         self._last_whois_result: Optional[WhoisResult] = None
@@ -2205,11 +3199,22 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self._trace_target_ip: str = ""
         self._trace_running: bool = False
 
+        self._geo_req_id = 0
+        self._last_geo_result: Optional[GeoIpResult] = None
+        self._geo_ranked_rows: List[GeolocationRiskRow] = []
+        self._geo_selected_cc: str = ""
+        self._geo_block_busy: bool = False
+        self._attack_req_id = 0
+        self._last_attack_report: Optional[AttackOriginReport] = get_last_attack_report()
+        self._attack_selected_cc: str = ""
+
         # Passive / manual-only defaults so navigating, clicking, or double-clicking
-        # never triggers automatic WHOIS, RDAP, PTR, or Traceroute scans.
+        # never triggers automatic WHOIS, RDAP, PTR, GeoIP, or Traceroute scans.
         self._manual_scan_only: bool = bool(self._get_map_setting("gibson_manual_ip_scan_only", True))
         self._trace_resolve_ptr: bool = bool(self._get_map_setting("gibson_trace_resolve_ptr", False))
         self._whois_include_ptr: bool = bool(self._get_map_setting("gibson_whois_include_ptr", False))
+        self._world_map_manual_only: bool = bool(self._get_map_setting("gibson_world_map_manual_only", True))
+        self._world_map_visible: bool = bool(self._get_map_setting("gibson_world_map_visible", True))
 
         self._wan_enrich_enabled: bool = False
         self._wan_enrich_lock = threading.Lock()
@@ -2224,9 +3229,15 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.trace_ptr_updated.connect(self._on_trace_ptr_updated)
             self.trace_finished.connect(self._on_trace_finished)
             self.wan_enriched.connect(self._on_wan_enriched)
+            self.geo_lookup_finished.connect(self._on_geo_lookup_finished)
+            self.geo_block_finished.connect(self._on_geo_block_finished)
+            self.attack_check_progress.connect(self._on_attack_check_progress)
+            self.attack_check_finished.connect(self._on_attack_check_finished)
             app_inst = QApplication.instance()
             if app_inst:
                 app_inst.aboutToQuit.connect(self._cleanup_on_quit)
+            # Defer Geo Blocker table population until first background snapshot or tab activation
+            self._geo_table_dirty = True
 
     def _get_map_setting(self, key: str, default: Any = None) -> Any:
         profs = getattr(self.main_win, "profiles", None)
@@ -2381,6 +3392,19 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.btn_blast.setToolTip("Highlight the full inside+outside causal web of the selected skyscraper/IP (B)")
         self.btn_blast.toggled.connect(self._on_blast_toggled)
         row3.addWidget(self.btn_blast)
+
+        self.btn_world_map = QPushButton("🌍 World Map")
+        self.btn_world_map.setCheckable(True)
+        self.btn_world_map.setChecked(self._world_map_visible)
+        self.btn_world_map.setToolTip("Show/Hide the top-right Origin World Map HUD overlay (G)")
+        self.btn_world_map.toggled.connect(self._on_toggle_world_map_overlay)
+        repolish_widget(self.btn_world_map, "suggested-action" if self._world_map_visible else "")
+        row3.addWidget(self.btn_world_map)
+
+        self.btn_geo_attacks = QPushButton("🛡️ Geo & Attacks")
+        self.btn_geo_attacks.setToolTip("Open Geolocation IP Blocker (Most → Least Dangerous) & Known-Network Attack Checker")
+        self.btn_geo_attacks.clicked.connect(lambda: self._open_geo_attacks_tab(0))
+        row3.addWidget(self.btn_geo_attacks)
         row3.addStretch(1)
 
         cmd_lay.addLayout(row3)
@@ -2391,6 +3415,15 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         self.canvas = GibsonCity3DWidget(self)
         self.canvas.ip_block_checker = self._is_ip_currently_blocked
+        self.canvas.set_world_map_visible(self._world_map_visible)
+        if self.canvas.world_map_overlay is not None:
+            wm = self.canvas.world_map_overlay
+            wm.set_manual_mode(self._world_map_manual_only)
+            wm.check_ip_requested.connect(lambda ip: self.check_ip_in_world_map(ip, ensure_visible=True))
+            wm.manual_mode_toggled.connect(self._on_world_map_manual_mode_toggled)
+            wm.manual_country_assign_requested.connect(self._on_world_map_assign_country)
+            wm.manual_country_clear_requested.connect(self._on_world_map_clear_override)
+            wm.country_inspect_requested.connect(self._on_world_map_country_clicked)
         self.canvas.node_selected.connect(self._on_canvas_node_selected)
         self.canvas.edge_selected.connect(self._on_canvas_edge_selected)
         self.canvas.node_activated.connect(self._on_node_activated)
@@ -2401,8 +3434,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         # Right Kinetic Command & Telemetry Drawer
         drawer = QFrame()
         drawer.setProperty("class", "stat-card")
-        drawer.setMinimumWidth(330)
-        drawer.setMaximumWidth(465)
+        drawer.setMinimumWidth(350)
+        drawer.setMaximumWidth(510)
         d_lay = QVBoxLayout(drawer)
         d_lay.setContentsMargins(10, 10, 10, 10)
         d_lay.setSpacing(8)
@@ -2467,6 +3500,10 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         # Tab 3: IP WHOIS Lookup & Live 3D Traceroute
         self.drawer_tabs.addTab(self._build_whois_trace_tab(), "🌐 WHOIS & Trace")
 
+        # Tab 4: Geolocation IP Blocker & Known-Network Attack-Origin Checker
+        self.drawer_tabs.addTab(self._build_geo_attacks_tab(), "🌍 Geo & Attacks")
+        self.drawer_tabs.currentChanged.connect(self._on_geo_tab_visibility_changed)
+
         d_lay.addWidget(self.drawer_tabs)
         splitter.addWidget(drawer)
         splitter.setStretchFactor(0, 3)
@@ -2528,6 +3565,11 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.btn_intel_focus.setToolTip("Fly camera to this IP on the Gibson 3D canvas")
         self.btn_intel_focus.clicked.connect(self._on_click_focus_intel_ip)
         btn_row2.addWidget(self.btn_intel_focus)
+
+        self.btn_world_map_check = QPushButton("🌍 World Map")
+        self.btn_world_map_check.setToolTip("Check where this IP originates on the top-right World Map")
+        self.btn_world_map_check.clicked.connect(self._on_click_world_map_intel_ip)
+        btn_row2.addWidget(self.btn_world_map_check)
 
         self.btn_intel_block = QPushButton("🚫 Block IP")
         self.btn_intel_block.setProperty("class", "destructive-action")
@@ -2605,6 +3647,223 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         lay.addWidget(lbl_hint)
 
         return tab
+
+    def _build_geo_attacks_tab(self) -> QWidget:
+        """Builds Right-Panel Tab 4: Geolocation IP Blocker (Most→Least Dangerous) & Known-Network Attack Checker."""
+        tab = QWidget()
+        root = QVBoxLayout(tab)
+        root.setContentsMargins(2, 4, 2, 2)
+        root.setSpacing(6)
+
+        self.geo_subtabs = QTabWidget()
+
+        # ── Sub-Tab 0: Geolocation IP Blocker (Most Dangerous -> Least Dangerous) ──
+        tab_blk = QWidget()
+        bl_lay = QVBoxLayout(tab_blk)
+        bl_lay.setSpacing(6)
+
+        lbl_b_hdr = QLabel("🛡️ Geolocation IP Blocker (Most → Least Dangerous):")
+        lbl_b_hdr.setStyleSheet("font-weight: bold; font-size: 11.5px; color: #38bdf8;")
+        lbl_b_hdr.setWordWrap(True)
+        bl_lay.addWidget(lbl_b_hdr)
+
+        flt_row = QHBoxLayout()
+        flt_row.setSpacing(5)
+        self.geo_search_input = QLineEdit()
+        self.geo_search_input.setPlaceholderText("Filter country, code, region...")
+        self.geo_search_input.setClearButtonEnabled(True)
+        self.geo_search_input.textChanged.connect(lambda _: self._populate_geo_blocker_table())
+        flt_row.addWidget(self.geo_search_input, stretch=1)
+
+        self.combo_geo_filter = QComboBox()
+        self.combo_geo_filter.addItem("🔥 Dangerous → Safe (All)", "ALL")
+        self.combo_geo_filter.addItem("🚨 Critical & High (≥62)", "HIGH")
+        self.combo_geo_filter.addItem("⚡ Active on Host / Attacks", "ACTIVE")
+        self.combo_geo_filter.addItem("🚫 Geo-Blocked Only", "BLOCKED")
+        self.combo_geo_filter.activated.connect(lambda _: self._populate_geo_blocker_table())
+        flt_row.addWidget(self.combo_geo_filter)
+
+        self.btn_geo_refresh = QPushButton("🔄")
+        self.btn_geo_refresh.setFixedWidth(30)
+        self.btn_geo_refresh.setToolTip("Refresh geolocation danger ranking & firewall block state")
+        self.btn_geo_refresh.clicked.connect(self._refresh_geo_blocker_table)
+        flt_row.addWidget(self.btn_geo_refresh)
+        bl_lay.addLayout(flt_row)
+
+        self.geo_table = QTableWidget(0, 4)
+        self.geo_table.setHorizontalHeaderLabels(["Danger", "Geolocation", "Hits/IPs", "Status"])
+        gvh = self.geo_table.verticalHeader()
+        if gvh:
+            gvh.setVisible(False)
+            gvh.setDefaultSectionSize(23)
+        self.geo_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.geo_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.geo_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.geo_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10.5px;")
+        ghdr = self.geo_table.horizontalHeader()
+        if ghdr:
+            ghdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            ghdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            ghdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            ghdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.geo_table.itemSelectionChanged.connect(self._on_geo_row_selected)
+        self.geo_table.cellDoubleClicked.connect(lambda r, _c: self._pin_geo_row_to_world_map(r))
+        bl_lay.addWidget(self.geo_table, stretch=1)
+
+        self.lbl_geo_status = QLabel("Sorted descending: most dangerous attack-origin geolocations at top.")
+        self.lbl_geo_status.setProperty("class", "subtitle-text")
+        self.lbl_geo_status.setStyleSheet("font-size: 10.5px;")
+        self.lbl_geo_status.setWordWrap(True)
+        bl_lay.addWidget(self.lbl_geo_status)
+
+        self.txt_geo_detail = QTextEdit()
+        self.txt_geo_detail.setReadOnly(True)
+        self.txt_geo_detail.setMaximumHeight(92)
+        self.txt_geo_detail.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10px;")
+        self.txt_geo_detail.setPlainText("Select a geolocation row above to inspect risk breakdown and block options.")
+        bl_lay.addWidget(self.txt_geo_detail)
+
+        gbtn_r1 = QHBoxLayout()
+        gbtn_r1.setSpacing(5)
+        self.btn_geo_pin_world = QPushButton("🌍 World Map")
+        self.btn_geo_pin_world.setToolTip("Highlight selected geolocation on the top-right World Map")
+        self.btn_geo_pin_world.clicked.connect(self._on_click_geo_pin_world)
+        gbtn_r1.addWidget(self.btn_geo_pin_world)
+
+        self.btn_geo_block_cidrs = QPushButton("🚫 Block Geo CIDRs")
+        self.btn_geo_block_cidrs.setProperty("class", "destructive-action")
+        self.btn_geo_block_cidrs.setToolTip("Download official RIR CIDR ranges for this country and block them in Windows Firewall")
+        self.btn_geo_block_cidrs.clicked.connect(self._on_click_block_geo_cidrs)
+        gbtn_r1.addWidget(self.btn_geo_block_cidrs)
+
+        self.btn_geo_unblock = QPushButton("🟢 Unblock Geo")
+        self.btn_geo_unblock.setProperty("class", "suggested-action")
+        self.btn_geo_unblock.setToolTip("Remove all Vitorius Geo-Block firewall rules for this country")
+        self.btn_geo_unblock.clicked.connect(self._on_click_unblock_geo)
+        gbtn_r1.addWidget(self.btn_geo_unblock)
+        bl_lay.addLayout(gbtn_r1)
+
+        gbtn_r2 = QHBoxLayout()
+        gbtn_r2.setSpacing(5)
+        self.btn_geo_block_observed = QPushButton("⚡ Block Threat IPs in Geo")
+        self.btn_geo_block_observed.setToolTip("Immediately block active/attacking IPs observed from this geolocation")
+        self.btn_geo_block_observed.clicked.connect(self._on_click_block_geo_observed)
+        gbtn_r2.addWidget(self.btn_geo_block_observed)
+
+        self.btn_geo_block_top_crit = QPushButton("🛡️ Block Top Critical Geos")
+        self.btn_geo_block_top_crit.setToolTip("Block highest-danger critical geolocations (with confirmation)")
+        self.btn_geo_block_top_crit.clicked.connect(self._on_click_block_top_critical_geos)
+        gbtn_r2.addWidget(self.btn_geo_block_top_crit)
+        bl_lay.addLayout(gbtn_r2)
+
+        self.geo_subtabs.addTab(tab_blk, "🚫 Geo Blocker")
+
+        # ── Sub-Tab 1: Known-Network Attack-Origin Checker ("Try Harder") ──
+        tab_atk = QWidget()
+        ak_lay = QVBoxLayout(tab_atk)
+        ak_lay.setSpacing(6)
+
+        lbl_a_hdr = QLabel("🔥 Attack-Origin Checker (Known Networks):")
+        lbl_a_hdr.setStyleSheet("font-weight: bold; font-size: 11.5px; color: #fb7185;")
+        ak_lay.addWidget(lbl_a_hdr)
+
+        self.combo_attack_scope = QComboBox()
+        self.combo_attack_scope.addItem("🌐 All Known Networks (Local + Global Sensors)", "ALL")
+        self.combo_attack_scope.addItem("💻 This Host & Local Subnets (TrapNet/Mirage/FW)", "LOCAL")
+        self.combo_attack_scope.addItem("🔑 SSH & Remote Access Nets (:22/:23/:3389)", "SSH_RDP")
+        self.combo_attack_scope.addItem("🤖 Botnet C2 & Malware Nets (Feodo/Beacons)", "BOTNET_C2")
+        self.combo_attack_scope.addItem("🧱 Web & Login Brute-Force Portals", "BRUTEFORCE")
+        self.combo_attack_scope.addItem("🎯 Custom Network / CIDR / Keyword", "CUSTOM")
+        ak_lay.addWidget(self.combo_attack_scope)
+
+        self.attack_custom_input = QLineEdit()
+        self.attack_custom_input.setPlaceholderText("Optional filter: CIDR (e.g. 192.168.1.0/24), IP, or vector...")
+        self.attack_custom_input.setClearButtonEnabled(True)
+        ak_lay.addWidget(self.attack_custom_input)
+
+        ak_opt_row = QHBoxLayout()
+        ak_opt_row.setSpacing(6)
+        self.chk_attack_deep = QCheckBox("Try Harder (Multi-Feed + RDAP/WHOIS Fallback)")
+        self.chk_attack_deep.setChecked(True)
+        self.chk_attack_deep.setToolTip(
+            "Queries SANS ISC DShield, Abuse.ch Feodo Tracker, Blocklist.de + local shields, "
+            "then falls back to RDAP/WHOIS for any unresolved attacker IPs."
+        )
+        ak_opt_row.addWidget(self.chk_attack_deep, stretch=1)
+
+        self.btn_run_attack_check = QPushButton("🔥 Check Attacks")
+        self.btn_run_attack_check.setProperty("class", "suggested-action")
+        self.btn_run_attack_check.clicked.connect(self._on_click_run_attack_check)
+        ak_opt_row.addWidget(self.btn_run_attack_check)
+        ak_lay.addLayout(ak_opt_row)
+
+        self.lbl_attack_status = QLabel("Click '🔥 Check Attacks' to analyze which geolocations originate the most attacks.")
+        self.lbl_attack_status.setProperty("class", "subtitle-text")
+        self.lbl_attack_status.setStyleSheet("font-size: 10.5px;")
+        self.lbl_attack_status.setWordWrap(True)
+        ak_lay.addWidget(self.lbl_attack_status)
+
+        self.attack_table = QTableWidget(0, 4)
+        self.attack_table.setHorizontalHeaderLabels(["Geolocation", "Attacks", "IPs", "Targeted Nets / Feeds"])
+        avh = self.attack_table.verticalHeader()
+        if avh:
+            avh.setVisible(False)
+            avh.setDefaultSectionSize(23)
+        self.attack_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.attack_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.attack_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.attack_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10.5px;")
+        ahdr = self.attack_table.horizontalHeader()
+        if ahdr:
+            ahdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            ahdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            ahdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            ahdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.attack_table.itemSelectionChanged.connect(self._on_attack_row_selected)
+        self.attack_table.cellDoubleClicked.connect(lambda r, _c: self._inspect_attack_row_in_world_map(r))
+        ak_lay.addWidget(self.attack_table, stretch=1)
+
+        self.txt_attack_detail = QTextEdit()
+        self.txt_attack_detail.setReadOnly(True)
+        self.txt_attack_detail.setMaximumHeight(105)
+        self.txt_attack_detail.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10px;")
+        self.txt_attack_detail.setPlainText("Run attack checker to inspect top offending IPs, ASNs, and targeted networks.")
+        ak_lay.addWidget(self.txt_attack_detail)
+
+        abtn_row = QHBoxLayout()
+        abtn_row.setSpacing(5)
+        self.btn_atk_world_map = QPushButton("🌍 Check Top IP on Map")
+        self.btn_atk_world_map.clicked.connect(self._on_click_attack_check_world_map)
+        abtn_row.addWidget(self.btn_atk_world_map)
+
+        self.btn_atk_block_ips = QPushButton("🚫 Block Top IPs")
+        self.btn_atk_block_ips.setProperty("class", "destructive-action")
+        self.btn_atk_block_ips.clicked.connect(self._on_click_block_attack_top_ips)
+        abtn_row.addWidget(self.btn_atk_block_ips)
+
+        self.btn_atk_open_blocker = QPushButton("🛡️ Geo Blocker")
+        self.btn_atk_open_blocker.clicked.connect(self._on_click_attack_open_geo_blocker)
+        abtn_row.addWidget(self.btn_atk_open_blocker)
+        ak_lay.addLayout(abtn_row)
+
+        self.geo_subtabs.addTab(tab_atk, "🔥 Attack Checker")
+        self.geo_subtabs.currentChanged.connect(self._on_geo_tab_visibility_changed)
+        root.addWidget(self.geo_subtabs)
+        return tab
+
+    def _is_geo_blocker_visible(self) -> bool:
+        if not HAS_PYQT6 or not hasattr(self, "drawer_tabs") or not hasattr(self, "geo_subtabs"):
+            return False
+        return self.drawer_tabs.currentIndex() == 3 and self.geo_subtabs.currentIndex() == 0
+
+    def _on_geo_tab_visibility_changed(self, *_args):
+        if not self._is_geo_blocker_visible() or not self._geo_table_dirty:
+            return
+        if self._geo_ranked_rows:
+            self._geo_table_dirty = False
+            self._populate_geo_blocker_table()
+        else:
+            self._refresh_geo_blocker_table()
 
     # ── Navigation & Focus API ──────────────────────────────────────────
 
@@ -2737,6 +3996,14 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 self.search_input.clear()
         elif action == "scan_ip" and data.get("ip"):
             self.scan_target_ip(str(data["ip"]), include_whois=True, include_traceroute=True, switch_tab=True)
+        elif action == "check_world_map" and data.get("ip"):
+            self.check_ip_in_world_map(str(data["ip"]), ensure_visible=True)
+        elif action == "toggle_world_map":
+            vis = bool(data.get("visible", not self._world_map_visible))
+            if HAS_PYQT6 and hasattr(self, "btn_world_map"):
+                self.btn_world_map.setChecked(vis)
+            else:
+                self._on_toggle_world_map_overlay(vis)
         elif action == "whois_ip" and data.get("ip"):
             self.whois_for_ip(str(data["ip"]), switch_tab=True)
         elif action == "trace_ip" and data.get("ip"):
@@ -2849,6 +4116,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 self.lbl_whois_status.setText(
                     f"🎯 Target {ip_str} ({reason}) — auto-scan skipped. Click Scan Target / WHOIS / Traceroute manually."
                 )
+        self._sync_world_map_target_selection(ip_str, auto_trigger=(not self._world_map_manual_only))
         return ip_str
 
     def _populate_scan_target_menu(self):
@@ -2858,6 +4126,10 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         menu.clear()
         cand = self._current_target_ip_candidate()
         suffix = f" ({cand})" if cand else " (Select or Enter IP)"
+        menu.addAction(
+            f"🌍 Check Origin in World Map{suffix}",
+            lambda _=False, ip=cand: self.check_ip_in_world_map(ip, ensure_visible=True) if ip else self._open_manual_scan_tab(),
+        )
         menu.addAction(
             f"🎯 Scan Target IP — WHOIS + Traceroute{suffix}",
             lambda _=False: self._trigger_toolbar_target_scan(True, True),
@@ -2987,6 +4259,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         def _worker():
             snap = None
+            geo_payload = None
             try:
                 if force_poll and hasattr(self.main_win, "monitor") and hasattr(self.main_win.monitor, "refresh_now"):
                     try:
@@ -2994,9 +4267,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                     except Exception:
                         pass
                 snap = self.telemetry.build_snapshot()
+                geo_payload = self._compute_geo_ranking(snap=snap)
             except Exception:
                 snap = None
             finally:
+                with self._refresh_lock:
+                    self._pending_geo_payload = geo_payload
                 try:
                     self.snapshot_ready.emit(snap)
                 except RuntimeError:
@@ -3009,13 +4285,19 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self._refresh_in_flight = False
             rerun = self._queued_force_poll
             self._queued_force_poll = False
+            geo_payload = self._pending_geo_payload
+            self._pending_geo_payload = None
 
         if snap is not None:
-            self._apply_snapshot(snap)
+            self._apply_snapshot(snap, geo_payload=geo_payload)
         if rerun:
             self.refresh(force_poll=True)
 
-    def _apply_snapshot(self, snap: CyberCitySnapshot):
+    def _apply_snapshot(
+        self,
+        snap: CyberCitySnapshot,
+        geo_payload: Optional[Tuple[Dict[str, Any], List[GeolocationRiskRow]]] = None,
+    ):
         self._snapshot = snap
         self.canvas.set_snapshot(snap)
 
@@ -3039,6 +4321,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self._on_node_selected(self.canvas.selected_node_id, sync_target=False)
 
         self._sync_intel_block_button()
+        if geo_payload is not None:
+            b_geos, ranked = geo_payload
+        else:
+            b_geos, ranked = self._compute_geo_ranking(snap=snap)
+        self._sync_world_map_hotspots(ranked=ranked, blocked_geos=b_geos)
+        self._refresh_geo_blocker_table(ranked=ranked, blocked_geos=b_geos, defer_if_hidden=True)
 
         if self._pending_focus_query:
             q = self._pending_focus_query
@@ -3261,12 +4549,28 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             if md.get("ghostgate"):
                 gg = md["ghostgate"]
                 lines.append(f"GhostGate RIP: {gg.get('rip_address')} ({gg.get('memory_protection')})")
+            if sync_target:
+                proc_ips: List[str] = []
+                for e in out_edges + in_edges:
+                    e_ip = str(e.metadata.get("remote_ip", "") or "").strip()
+                    if e_ip and classify_ip_scope(e_ip) != "LOOPBACK" and e_ip not in proc_ips:
+                        proc_ips.append(e_ip)
+                if proc_ips:
+                    self._sync_world_map_target_selection(proc_ips[0], extra_ips=proc_ips, auto_trigger=False)
         elif node.kind == "remote_host":
             rip = str(md.get("ip", "") or node.label)
             if sync_target:
                 self._load_target_ip_passively(rip, reason="selected")
+            cached_g = get_cached_geo(rip)
+            if cached_g and cached_g.success:
+                origin_str = f"{cached_g.display_location} [{cached_g.country_code}] • {cached_g.danger_tier} ({cached_g.danger_score}/100)"
+            elif md.get("geo_country_name") or md.get("country"):
+                origin_str = f"{md.get('geo_city') or ''} {md.get('geo_country_name') or md.get('country')} [{md.get('country') or ''}]".strip()
+            else:
+                origin_str = "Not checked — click '🌍 Check in World Map'"
             lines.extend([
                 f"Remote IP: {md.get('ip')} ({'LAN' if md.get('is_lan') else 'WAN'} /16={md.get('subnet')})",
+                f"Origin   : {origin_str}",
                 f"Firewall : {'IP BLOCKED' if md.get('is_blocked') else 'PERMITTED'}",
                 f"Flows    : OUT={md.get('outbound_count', 0)} | IN={md.get('inbound_count', 0)}",
                 f"Intel    : {'SKIPPED AUTOMATICALLY (Manual Scan Only)' if self._manual_scan_only else 'Auto-WHOIS on Double-Click'}",
@@ -3442,7 +4746,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 btns.append((f"🟢 Unblock {rip}", "suggested-action", lambda _=False, ip=rip: self._action_block_ip(ip, False)))
             else:
                 btns.append((f"🚫 Block IP {rip}", "destructive-action", lambda _=False, ip=rip: self._action_block_ip(ip, True)))
-            btns.append(("🎯 Scan Target IP", "suggested-action", lambda _=False, ip=rip: self.scan_target_ip(ip, include_whois=True, include_traceroute=True, switch_tab=True)))
+            btns.append(("🌍 Check in World Map", "suggested-action", lambda _=False, ip=rip: self.check_ip_in_world_map(ip, ensure_visible=True)))
+            btns.append(("🎯 Scan Target IP", "", lambda _=False, ip=rip: self.scan_target_ip(ip, include_whois=True, include_traceroute=True, switch_tab=True)))
             btns.append(("🔍 Manual WHOIS", "", lambda _=False, ip=rip: self.whois_for_ip(ip, switch_tab=True)))
             btns.append(("🛰️ Manual Traceroute", "", lambda _=False, ip=rip: self.traceroute_for_ip(ip, switch_tab=True)))
         btns.append(("🎯 Focus Source", "", lambda _=False, nid=edge.source_id: self.canvas.focus_node(nid, dive=True)))
@@ -3481,11 +4786,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             if md.get("appprint"):
                 buttons.append(("🧬 Reset DNA", "", lambda _=False, pr=prog: self._action_reset_appprint(pr)))
 
-            # Quick WHOIS / Traceroute shortcut for the busiest connected remote IP
+            # Quick WHOIS / Traceroute / World Map shortcut for the busiest connected remote IP
             if connected_remote_edges:
                 top_edge = max(connected_remote_edges, key=lambda e: e.conn_count)
                 top_rip = str(top_edge.metadata.get("remote_ip", "") or "")
                 if top_rip and classify_ip_scope(top_rip) != "LOOPBACK":
+                    buttons.append((f"🌍 World Map {top_rip}", "suggested-action", lambda _=False, ip=top_rip: self.check_ip_in_world_map(ip, ensure_visible=True)))
                     buttons.append((f"🔍 WHOIS {top_rip}", "", lambda _=False, ip=top_rip: self.whois_for_ip(ip, switch_tab=True)))
                     buttons.append((f"🛰️ Trace {top_rip}", "", lambda _=False, ip=top_rip: self.traceroute_for_ip(ip, switch_tab=True)))
 
@@ -3493,7 +4799,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         elif node.kind == "remote_host":
             ip = str(md.get("ip", "") or node.label)
-            buttons.append(("🎯 Scan Target IP", "suggested-action", lambda _=False, target=ip: self.scan_target_ip(target, include_whois=True, include_traceroute=True, switch_tab=True)))
+            buttons.append(("🌍 Check in World Map", "suggested-action", lambda _=False, target=ip: self.check_ip_in_world_map(target, ensure_visible=True)))
+            buttons.append(("🎯 Scan Target IP", "", lambda _=False, target=ip: self.scan_target_ip(target, include_whois=True, include_traceroute=True, switch_tab=True)))
             buttons.append(("🔍 Manual WHOIS", "", lambda _=False, target=ip: self.whois_for_ip(target, switch_tab=True)))
             buttons.append(("🛰️ Manual Traceroute", "", lambda _=False, target=ip: self.traceroute_for_ip(target, switch_tab=True)))
             if self._is_ip_currently_blocked(ip, fallback=bool(md.get("is_blocked", False))):
@@ -3737,6 +5044,13 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 self.canvas.update()
                 if self.canvas.selected_node_id == ext_node.node_id:
                     self._on_node_selected(ext_node.node_id, sync_target=False)
+        if res.country and HAS_PYQT6 and hasattr(self, "canvas") and self.canvas.world_map_overlay is not None:
+            cached_g = get_cached_geo(res.ip)
+            if cached_g and cached_g.success:
+                wm = self.canvas.world_map_overlay
+                if wm._current_ip == res.ip or not wm._current_ip:
+                    wm.set_geo_result(cached_g)
+                self._sync_world_map_hotspots()
 
     def _render_whois_text(self):
         res = self._last_whois_result
@@ -4104,3 +5418,787 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 adaptive.grant_dev_port_lease(port=port, protocol="TCP", duration_sec=3600, process_name="dev_server")
                 self.main_win.fw_logger.log_event("dev_lease_granted", "info", f"Granted 1h Ephemeral Dev-Port Lease on :{port}/TCP via Gibson Map")
                 self.refresh()
+
+    # ── Top-Right World Map Overlay & Geolocation Inspection ────────────
+
+    def _on_toggle_world_map_overlay(self, checked: bool):
+        self._world_map_visible = bool(checked)
+        self._set_map_setting("gibson_world_map_visible", self._world_map_visible)
+        if HAS_PYQT6:
+            if hasattr(self, "btn_world_map"):
+                self.btn_world_map.blockSignals(True)
+                self.btn_world_map.setChecked(self._world_map_visible)
+                self.btn_world_map.blockSignals(False)
+                repolish_widget(self.btn_world_map, "suggested-action" if self._world_map_visible else "")
+            if hasattr(self, "canvas"):
+                self.canvas.set_world_map_visible(self._world_map_visible)
+
+    def _on_world_map_manual_mode_toggled(self, manual_only: bool):
+        self._world_map_manual_only = bool(manual_only)
+        self._set_map_setting("gibson_world_map_manual_only", self._world_map_manual_only)
+
+    def _compute_geo_ranking(
+        self,
+        snap: Optional[CyberCitySnapshot] = None,
+    ) -> Tuple[Dict[str, Any], List[GeolocationRiskRow]]:
+        fw = getattr(self.main_win, "fw_core", None)
+        b_geos = fw.get_blocked_geos() if fw and hasattr(fw, "get_blocked_geos") else {}
+        hp = getattr(self.main_win, "honeypot_mgr", None)
+        ranked = build_ranked_geolocations(
+            snapshot=snap if snap is not None else self._snapshot,
+            blocked_geos=b_geos,
+            attack_report=self._last_attack_report,
+            honeypot_mgr=hp,
+        )
+        return b_geos, ranked
+
+    def _sync_geo_and_world_views(self, force_table: bool = True) -> None:
+        """Computes geolocation risk ranking once and updates both World Map hotspots and Geo Blocker."""
+        b_geos, ranked = self._compute_geo_ranking()
+        self._sync_world_map_hotspots(ranked=ranked, blocked_geos=b_geos)
+        self._refresh_geo_blocker_table(ranked=ranked, blocked_geos=b_geos, defer_if_hidden=not force_table)
+
+    def _on_world_map_assign_country(self, ip_str: str, country_code: str):
+        res = set_manual_geo_override(ip_str, country_code)
+        if res and HAS_PYQT6 and hasattr(self, "canvas") and self.canvas.world_map_overlay is not None:
+            self._last_geo_result = res
+            self.canvas.world_map_overlay.set_geo_result(res)
+            self._sync_geo_and_world_views(force_table=False)
+            if self._snapshot is not None and self.canvas.selected_node_id == f"ext:{res.ip}":
+                self._on_node_selected(self.canvas.selected_node_id, sync_target=False)
+
+    def _on_world_map_clear_override(self, ip_str: str):
+        clear_manual_geo_override(ip_str)
+        if HAS_PYQT6 and hasattr(self, "canvas") and self.canvas.world_map_overlay is not None:
+            self.canvas.world_map_overlay.set_pending_ip(ip_str)
+        self._sync_geo_and_world_views(force_table=False)
+
+    def _on_world_map_country_clicked(self, country_code: str):
+        cc = str(country_code or "").strip().upper()
+        if not cc:
+            return
+        self._open_geo_attacks_tab(0)
+        self._select_country_in_geo_blocker(cc)
+
+    def _open_geo_attacks_tab(self, sub_idx: int = 0):
+        if not HAS_PYQT6:
+            return
+        if hasattr(self, "drawer_tabs") and self.drawer_tabs.count() >= 4:
+            self.drawer_tabs.setCurrentIndex(3)
+        if hasattr(self, "geo_subtabs"):
+            self.geo_subtabs.setCurrentIndex(max(0, min(1, int(sub_idx))))
+        if sub_idx == 0:
+            self._refresh_geo_blocker_table(defer_if_hidden=False)
+
+    def _sync_world_map_target_selection(
+        self,
+        selected_ip: str,
+        extra_ips: Optional[List[str]] = None,
+        auto_trigger: bool = False,
+    ):
+        if not HAS_PYQT6 or not hasattr(self, "canvas") or self.canvas.world_map_overlay is None:
+            return
+        wm = self.canvas.world_map_overlay
+        candidates: List[str] = list(extra_ips or [])
+        if self._snapshot:
+            for n in self._snapshot.nodes:
+                if n.kind == "remote_host":
+                    ip_c = str(n.metadata.get("ip", "") or n.label).strip()
+                    if ip_c and ip_c not in candidates:
+                        candidates.append(ip_c)
+        wm.set_candidate_ips(selected_ip, candidates)
+        wm.set_pending_ip(selected_ip)
+        if auto_trigger and selected_ip and classify_ip_scope(selected_ip) == "WAN":
+            cached = get_cached_geo(selected_ip)
+            if not (cached and cached.success):
+                self.check_ip_in_world_map(selected_ip, ensure_visible=False)
+
+    def _on_click_world_map_intel_ip(self):
+        self.check_ip_in_world_map(self.intel_ip_input.text(), ensure_visible=True)
+
+    def check_ip_in_world_map(self, raw_ip: str, ensure_visible: bool = True):
+        """Resolves IP origin geolocation in a background thread and pins it on the top-right World Map."""
+        if not HAS_PYQT6:
+            return
+        try:
+            ip_str = normalize_target_ip(raw_ip)
+        except ValueError as exc:
+            if hasattr(self, "canvas") and self.canvas.world_map_overlay is not None:
+                self.canvas.world_map_overlay.lbl_info.setText(f"⚠️ {exc}")
+            if hasattr(self, "lbl_whois_status"):
+                self.lbl_whois_status.setText(f"⚠️ {exc}")
+            return
+
+        if ensure_visible and not self._world_map_visible:
+            self._on_toggle_world_map_overlay(True)
+
+        if hasattr(self, "canvas") and self.canvas.world_map_overlay is not None:
+            wm = self.canvas.world_map_overlay
+            if wm._collapsed:
+                wm._toggle_collapsed()
+            self._sync_world_map_target_selection(ip_str, auto_trigger=False)
+            cached = get_cached_geo(ip_str)
+            if cached and cached.success and not cached.manual_override and cached.latitude is not None:
+                self._last_geo_result = cached
+                wm.set_geo_result(cached)
+                self._sync_world_map_hotspots()
+                return
+            wm.set_busy(ip_str)
+
+        self._geo_req_id += 1
+        req_id = self._geo_req_id
+
+        def _worker():
+            res = geolocate_ip(ip_str, allow_network=True, deep_fallback=True)
+            try:
+                self.geo_lookup_finished.emit(req_id, res)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="gibson_geo_worker").start()
+
+    def _on_geo_lookup_finished(self, req_id: int, res: GeoIpResult):
+        if req_id != self._geo_req_id:
+            return
+        if not res.success and self._snapshot is not None:
+            ext_node = next((n for n in self._snapshot.nodes if n.node_id == f"ext:{res.ip}"), None)
+            if ext_node is not None:
+                md = ext_node.metadata
+                cc_fb = str(md.get("country") or "").strip().upper()
+                prof = get_country_profile(cc_fb) if cc_fb else None
+                if prof is not None:
+                    res = GeoIpResult(
+                        ip=res.ip,
+                        success=True,
+                        country_code=prof.code,
+                        country_name=prof.name,
+                        region=prof.region,
+                        city=str(md.get("geo_city") or "(Telemetry Country)"),
+                        latitude=md.get("geo_lat") if md.get("geo_lat") is not None else prof.lat,
+                        longitude=md.get("geo_lon") if md.get("geo_lon") is not None else prof.lon,
+                        asn=str(md.get("asn") or ""),
+                        org_name=str(md.get("org_name") or ""),
+                        source="Cached Node Telemetry",
+                        scope=res.scope,
+                        danger_score=prof.baseline_risk,
+                        danger_tier=danger_tier_for_score(prof.baseline_risk),
+                        fetched_at=time.time(),
+                    )
+        self._last_geo_result = res
+        if hasattr(self, "canvas") and self.canvas.world_map_overlay is not None:
+            self.canvas.world_map_overlay.set_geo_result(res)
+        if res.success and self._snapshot is not None:
+            ext_node = next((n for n in self._snapshot.nodes if n.node_id == f"ext:{res.ip}"), None)
+            if ext_node is not None:
+                md = ext_node.metadata
+                if res.country_code and res.country_code != "LOCAL":
+                    md["country"] = res.country_code
+                if res.country_name:
+                    md["geo_country_name"] = res.country_name
+                if res.city:
+                    md["geo_city"] = res.city
+                if res.latitude is not None:
+                    md["geo_lat"] = res.latitude
+                if res.longitude is not None:
+                    md["geo_lon"] = res.longitude
+                if res.org_name and not md.get("org_name"):
+                    md["org_name"] = res.org_name
+                if res.asn and not md.get("asn"):
+                    md["asn"] = res.asn
+                self.canvas.update()
+                if self.canvas.selected_node_id == ext_node.node_id:
+                    self._on_node_selected(ext_node.node_id, sync_target=False)
+        self._sync_geo_and_world_views(force_table=False)
+
+    def _sync_world_map_hotspots(
+        self,
+        ranked: Optional[List[GeolocationRiskRow]] = None,
+        blocked_geos: Optional[Dict[str, Any]] = None,
+    ):
+        if not HAS_PYQT6 or not hasattr(self, "canvas") or self.canvas.world_map_overlay is None:
+            return
+        if ranked is None:
+            _, ranked = self._compute_geo_ranking()
+        hotspots: List[Dict[str, Any]] = []
+        for row in ranked:
+            if (
+                row.live_host_hits > 0
+                or row.global_attack_hits > 0
+                or row.is_geo_blocked
+                or row.baseline_risk >= 80
+            ):
+                hotspots.append({
+                    "cc": row.country_code,
+                    "name": row.country_name,
+                    "lat": row.lat,
+                    "lon": row.lon,
+                    "risk": row.dynamic_risk,
+                    "attacks": row.live_host_hits + row.global_attack_hits,
+                    "blocked": row.is_geo_blocked,
+                })
+        host_nodes: List[Dict[str, Any]] = []
+        if self._snapshot:
+            for n in self._snapshot.nodes:
+                if n.kind != "remote_host":
+                    continue
+                md = n.metadata
+                lat = md.get("geo_lat")
+                lon = md.get("geo_lon")
+                if (lat is None or lon is None) and md.get("country"):
+                    prof = get_country_profile(str(md.get("country")))
+                    if prof:
+                        lat, lon = prof.lat, prof.lon
+                if lat is not None and lon is not None:
+                    host_nodes.append({
+                        "ip": md.get("ip"),
+                        "lat": lat,
+                        "lon": lon,
+                        "risk": n.risk_score,
+                        "is_blocked": bool(md.get("is_blocked")),
+                    })
+        self.canvas.world_map_overlay.map_canvas.set_hotspots(hotspots[:30], host_nodes=host_nodes)
+        wm = self.canvas.world_map_overlay
+        if wm.combo_ip.count() == 0 and self._snapshot:
+            snap_ips = [
+                str(n.metadata.get("ip", "") or n.label).strip()
+                for n in self._snapshot.nodes
+                if n.kind == "remote_host"
+            ]
+            if snap_ips:
+                wm.set_candidate_ips("", snap_ips)
+
+    # ── Geolocation IP Blocker (Most Dangerous -> Least Dangerous) ──────
+
+    def _refresh_geo_blocker_table(
+        self,
+        *_args,
+        ranked: Optional[List[GeolocationRiskRow]] = None,
+        blocked_geos: Optional[Dict[str, Any]] = None,
+        defer_if_hidden: bool = False,
+    ):
+        if not HAS_PYQT6 or not hasattr(self, "geo_table"):
+            return
+        if ranked is None:
+            _, ranked = self._compute_geo_ranking()
+        self._geo_ranked_rows = ranked
+        if defer_if_hidden and not self._is_geo_blocker_visible():
+            self._geo_table_dirty = True
+            return
+        self._geo_table_dirty = False
+        self._populate_geo_blocker_table()
+
+    def _populate_geo_blocker_table(self):
+        if not HAS_PYQT6 or not hasattr(self, "geo_table"):
+            return
+        q = self.geo_search_input.text().strip().lower() if hasattr(self, "geo_search_input") else ""
+        flt = self.combo_geo_filter.currentData() if hasattr(self, "combo_geo_filter") else "ALL"
+
+        visible: List[GeolocationRiskRow] = []
+        for r in self._geo_ranked_rows:
+            if flt == "HIGH" and r.dynamic_risk < 62:
+                continue
+            if flt == "ACTIVE" and not (r.live_host_hits > 0 or r.global_attack_hits > 0 or r.active_ips or r.threat_ips):
+                continue
+            if flt == "BLOCKED" and not r.is_geo_blocked:
+                continue
+            if q:
+                blob = f"{r.country_code} {r.country_name} {r.region} {r.threat_notes}".lower()
+                if q not in blob:
+                    continue
+            visible.append(r)
+
+        sig = (
+            flt,
+            q,
+            tuple(
+                (r.country_code, r.dynamic_risk, r.live_host_hits, r.global_attack_hits, r.is_geo_blocked, len(r.threat_ips))
+                for r in visible
+            ),
+        )
+        if self._render_sigs.get("geo_table") == sig:
+            return
+        self._render_sigs["geo_table"] = sig
+
+        self._geo_table_dirty = False
+        self.geo_table.setUpdatesEnabled(False)
+        try:
+            self.geo_table.setRowCount(len(visible))
+            for r_idx, row in enumerate(visible):
+                rank_idx = r_idx + 1
+                tier_short = row.danger_tier[:4]
+                it_risk = QTableWidgetItem(f"#{rank_idx:<3} {row.dynamic_risk:>2} {tier_short}")
+                it_geo = QTableWidgetItem(f"{row.country_code} — {row.country_name}")
+                hits_tot = row.live_host_hits + row.global_attack_hits
+                ips_tot = max(len(row.threat_ips), len(row.active_ips), row.global_attacker_ips)
+                it_hits = QTableWidgetItem(f"{hits_tot:,}/{ips_tot}" if (hits_tot or ips_tot) else "0")
+                it_stat = QTableWidgetItem(f"🚫 BLK({row.geo_blocked_rules})" if row.is_geo_blocked else "Open")
+
+                tip = (
+                    f"{row.country_code} — {row.country_name} ({row.region})\n"
+                    f"Dynamic Danger: {row.dynamic_risk}/100 ({row.danger_tier}) • Baseline: {row.baseline_risk}/100\n"
+                    f"Botnet/Scan: {row.scanner_botnet} | Abuse Hosting: {row.abuse_hosting} | C2: {row.malware_c2} | BruteForce: {row.bruteforce}\n"
+                    f"Live Host Hits: {row.live_host_hits} | Global Feed Attacks: {row.global_attack_hits:,}\n"
+                    f"Intel: {row.threat_notes}"
+                )
+                it_risk.setData(Qt.ItemDataRole.UserRole, row.country_code)
+
+                if row.dynamic_risk >= 80:
+                    risk_col = QColor("#fb7185")
+                elif row.dynamic_risk >= 62:
+                    risk_col = QColor("#fb923c")
+                elif row.dynamic_risk >= 45:
+                    risk_col = QColor("#fbbf24")
+                else:
+                    risk_col = QColor("#34d399")
+                it_risk.setForeground(risk_col)
+                if row.is_geo_blocked:
+                    it_stat.setForeground(QColor("#c084fc"))
+                elif row.live_host_hits > 0:
+                    it_hits.setForeground(QColor("#fb7185"))
+
+                for c_idx, it in enumerate((it_risk, it_geo, it_hits, it_stat)):
+                    it.setToolTip(tip)
+                    self.geo_table.setItem(r_idx, c_idx, it)
+        finally:
+            self.geo_table.setUpdatesEnabled(True)
+
+        if self._geo_selected_cc:
+            self._select_country_in_geo_blocker(self._geo_selected_cc, switch_only_row=True)
+
+    def _select_country_in_geo_blocker(self, cc: str, switch_only_row: bool = False):
+        if not HAS_PYQT6 or not hasattr(self, "geo_table"):
+            return
+        cc_up = str(cc or "").strip().upper()
+        for r in range(self.geo_table.rowCount()):
+            it = self.geo_table.item(r, 0)
+            if it and it.data(Qt.ItemDataRole.UserRole) == cc_up:
+                self.geo_table.selectRow(r)
+                self.geo_table.scrollToItem(it)
+                if not switch_only_row:
+                    self._on_geo_row_selected()
+                return
+
+    def _selected_geo_row(self) -> Optional[GeolocationRiskRow]:
+        if not HAS_PYQT6 or not hasattr(self, "geo_table"):
+            return None
+        row_idx = self.geo_table.currentRow()
+        if row_idx < 0:
+            return None
+        it = self.geo_table.item(row_idx, 0)
+        cc = str(it.data(Qt.ItemDataRole.UserRole) or "") if it else ""
+        return next((r for r in self._geo_ranked_rows if r.country_code == cc), None)
+
+    def _on_geo_row_selected(self):
+        row = self._selected_geo_row()
+        if row is None:
+            return
+        self._geo_selected_cc = row.country_code
+        sample_ips = ", ".join((row.threat_ips or row.active_ips)[:5]) or "None observed yet"
+        detail_lines = [
+            f"{row.country_code} • {row.country_name} ({row.region}) | Danger: {row.dynamic_risk}/100 [{row.danger_tier}]",
+            f"Factors : Scan/Bot={row.scanner_botnet} | AbuseHost={row.abuse_hosting} | C2={row.malware_c2} | Brute={row.bruteforce}",
+            f"Firewall: {'GEO-BLOCKED (' + str(row.geo_blocked_rules) + ' rules)' if row.is_geo_blocked else 'NOT GEO-BLOCKED'} | LocalHits={row.live_host_hits} | Global={row.global_attack_hits:,}",
+            f"Notes   : {row.threat_notes}",
+            f"IPs     : {sample_ips}",
+        ]
+        self.txt_geo_detail.setPlainText("\n".join(detail_lines))
+
+    def _pin_geo_row_to_world_map(self, row_idx: int):
+        if not HAS_PYQT6 or not hasattr(self, "geo_table"):
+            return
+        it = self.geo_table.item(row_idx, 0)
+        cc = str(it.data(Qt.ItemDataRole.UserRole) or "") if it else ""
+        row = next((r for r in self._geo_ranked_rows if r.country_code == cc), None)
+        if row is None:
+            return
+        if not self._world_map_visible:
+            self._on_toggle_world_map_overlay(True)
+        if hasattr(self, "canvas") and self.canvas.world_map_overlay is not None:
+            wm = self.canvas.world_map_overlay
+            if wm._collapsed:
+                wm._toggle_collapsed()
+            target_ip = (row.threat_ips or row.active_ips or [""])[0]
+            if target_ip:
+                self.check_ip_in_world_map(target_ip, ensure_visible=True)
+            else:
+                pin_res = GeoIpResult(
+                    ip=f"GEO:{row.country_code}",
+                    success=True,
+                    country_code=row.country_code,
+                    country_name=row.country_name,
+                    region=row.region,
+                    city=f"Centroid ({row.danger_tier})",
+                    latitude=row.lat,
+                    longitude=row.lon,
+                    source="Geo Blocker Pin",
+                    scope="WAN",
+                    danger_score=row.dynamic_risk,
+                    danger_tier=row.danger_tier,
+                )
+                wm.set_geo_result(pin_res)
+
+    def _on_click_geo_pin_world(self):
+        row_idx = self.geo_table.currentRow()
+        if row_idx >= 0:
+            self._pin_geo_row_to_world_map(row_idx)
+
+    def _on_click_block_geo_cidrs(self):
+        row = self._selected_geo_row()
+        if row is None:
+            self.lbl_geo_status.setText("⚠️ Select a geolocation row first.")
+            return
+        if self._geo_block_busy:
+            return
+        major_cloud = {"US", "DE", "NL", "GB", "FR", "SG", "IE", "AU", "CA", "JP"}
+        warn_extra = (
+            f"\n\n⚠️ CAUTION: {row.country_name} ({row.country_code}) hosts major cloud, CDN, browser, "
+            "and OS update servers. Full-country blocking may interrupt websites or updates (public DNS resolvers are auto-excluded)."
+            if row.country_code in major_cloud else ""
+        )
+        confirm = QMessageBox.question(
+            self,
+            f"Block Geolocation {row.country_code} ({row.country_name})",
+            f"Fetch official RIR IPv4 CIDR allocations for {row.country_name} ({row.country_code}) "
+            f"[Danger {row.dynamic_risk}/100 - {row.danger_tier}] and block them in Windows Firewall?"
+            f"{warn_extra}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+        if not self.main_win.authorize_admin_change(f"block geolocation {row.country_code} ({row.country_name})"):
+            return
+
+        self._geo_block_busy = True
+        self.btn_geo_block_cidrs.setEnabled(False)
+        self.lbl_geo_status.setText(f"⏳ Fetching RIR CIDR ranges for {row.country_code} ({row.country_name}) and applying Windows Firewall rules...")
+        fw = self.main_win.fw_core
+        cc = row.country_code
+        cname = row.country_name
+
+        def _worker():
+            ok_fetch, cidrs, src_msg = fetch_country_cidrs(cc, include_ipv6=False)
+            if not ok_fetch or not cidrs:
+                try:
+                    self.geo_block_finished.emit(cc, False, src_msg or f"No CIDRs fetched for {cc}")
+                except RuntimeError:
+                    pass
+                return
+            ok_blk, rule_pairs = fw.block_geo_cidrs(cc, cidrs, replace_existing=True)
+            if ok_blk:
+                msg = f"Geo-blocked {cc} ({cname}): {len(cidrs)} collapsed CIDRs across {rule_pairs * 2} firewall rules ({src_msg})."
+            else:
+                msg = f"Failed to apply firewall Geo-block for {cc}. Verify Administrator elevation or Background Service."
+            try:
+                self.geo_block_finished.emit(cc, ok_blk, msg)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="gibson_geo_block_worker").start()
+
+    def _on_click_block_geo_observed(self):
+        row = self._selected_geo_row()
+        if row is None:
+            self.lbl_geo_status.setText("⚠️ Select a geolocation row first.")
+            return
+        targets = list(dict.fromkeys(row.threat_ips + row.active_ips))
+        if not targets:
+            self.lbl_geo_status.setText(
+                f"ℹ️ No active/attacking IPs currently observed from {row.country_code}. "
+                "Run '🔥 Attack Checker' first or use '🚫 Block Geo CIDRs'."
+            )
+            return
+        if not self.main_win.authorize_admin_change(f"block {len(targets)} observed IP(s) from {row.country_code}"):
+            return
+        fw = self.main_win.fw_core
+        ok_blk, rule_pairs = fw.block_geo_cidrs(row.country_code, targets, replace_existing=False)
+        if ok_blk:
+            self.main_win.fw_logger.log_event(
+                "geo_blocked", "warning",
+                f"Gibson Geo-Blocker blocked {len(targets)} observed IP(s) from {row.country_code} ({row.country_name})"
+            )
+            self.lbl_geo_status.setText(f"✅ Blocked {len(targets)} observed IP(s) from {row.country_code} ({rule_pairs * 2} rules).")
+            self._sync_geo_and_world_views(force_table=True)
+            self.refresh(force_poll=True)
+        else:
+            QMessageBox.warning(self, "Geo Block Failed", f"Could not block observed IPs from {row.country_code}. Verify Administrator privileges.")
+
+    def _on_click_unblock_geo(self):
+        row = self._selected_geo_row()
+        if row is None:
+            return
+        if not row.is_geo_blocked:
+            self.lbl_geo_status.setText(f"ℹ️ {row.country_code} ({row.country_name}) has no active Geo-Block rules.")
+            return
+        if not self.main_win.authorize_admin_change(f"remove Geo-Block rules for {row.country_code} ({row.country_name})"):
+            return
+        ok, removed = self.main_win.fw_core.unblock_geo(row.country_code)
+        if ok:
+            self.main_win.fw_logger.log_event("geo_unblocked", "info", f"Removed Geo-Block rules for {row.country_code} ({removed} rules)")
+            self.lbl_geo_status.setText(f"🟢 Unblocked geolocation {row.country_code} ({removed} rules removed).")
+            self._sync_geo_and_world_views(force_table=True)
+            self.refresh(force_poll=True)
+        else:
+            QMessageBox.warning(self, "Unblock Geo Failed", f"Could not remove Geo-Block rules for {row.country_code}.")
+
+    def _on_click_block_top_critical_geos(self):
+        top_crit = [r for r in self._geo_ranked_rows if r.dynamic_risk >= 82 and not r.is_geo_blocked][:5]
+        if not top_crit:
+            self.lbl_geo_status.setText("✅ Top critical-danger geolocations are already Geo-Blocked.")
+            return
+        names = ", ".join(f"{r.country_code} ({r.country_name} {r.dynamic_risk})" for r in top_crit)
+        confirm = QMessageBox.question(
+            self,
+            "Block Top Critical Geolocations",
+            f"Fetch official RIR CIDRs and block the top {len(top_crit)} critical-danger geolocations?\n\n{names}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+        if not self.main_win.authorize_admin_change(f"block top {len(top_crit)} critical geolocations"):
+            return
+
+        self._geo_block_busy = True
+        self.btn_geo_block_cidrs.setEnabled(False)
+        self.lbl_geo_status.setText(f"⏳ Blocking top {len(top_crit)} critical geolocations...")
+        fw = self.main_win.fw_core
+
+        def _worker():
+            ok_cnt = 0
+            last_err = ""
+            for r in top_crit:
+                ok_f, cidrs, msg = fetch_country_cidrs(r.country_code, include_ipv6=False)
+                if ok_f and cidrs:
+                    ok_b, _ = fw.block_geo_cidrs(r.country_code, cidrs, replace_existing=True)
+                    if ok_b:
+                        ok_cnt += 1
+                    else:
+                        last_err = f"Firewall error on {r.country_code}"
+                else:
+                    last_err = msg
+            done_msg = (
+                f"✅ Geo-blocked {ok_cnt}/{len(top_crit)} critical geolocations."
+                if ok_cnt else f"⚠️ Batch Geo-block failed: {last_err}"
+            )
+            try:
+                self.geo_block_finished.emit(",".join(r.country_code for r in top_crit), ok_cnt > 0, done_msg)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="gibson_geo_batch_worker").start()
+
+    def _on_geo_block_finished(self, cc: str, ok: bool, msg: str):
+        self._geo_block_busy = False
+        if HAS_PYQT6 and hasattr(self, "btn_geo_block_cidrs"):
+            self.btn_geo_block_cidrs.setEnabled(True)
+        if HAS_PYQT6 and hasattr(self, "lbl_geo_status"):
+            self.lbl_geo_status.setText(("✅ " if ok and not msg.startswith("✅") else "") + msg)
+        if ok:
+            self.main_win.fw_logger.log_event("geo_blocked", "warning", msg)
+            self._sync_geo_and_world_views(force_table=True)
+            self.refresh(force_poll=True)
+        else:
+            QMessageBox.warning(self, "Geo-Block Notice", msg)
+
+    # ── Known-Network Attack-Origin Checker ("Try Harder") ──────────────
+
+    def _on_click_run_attack_check(self):
+        if not HAS_PYQT6:
+            return
+        scope = str(self.combo_attack_scope.currentData() or "ALL")
+        custom_txt = self.attack_custom_input.text().strip() if hasattr(self, "attack_custom_input") else ""
+        deep = bool(self.chk_attack_deep.isChecked()) if hasattr(self, "chk_attack_deep") else True
+
+        self._attack_req_id += 1
+        req_id = self._attack_req_id
+        self.btn_run_attack_check.setEnabled(False)
+        self.lbl_attack_status.setText("⏳ Starting deep multi-source attack-origin check...")
+
+        snap = self._snapshot
+        hp = getattr(self.main_win, "honeypot_mgr", None)
+        fw = getattr(self.main_win, "fw_core", None)
+        fw_log = getattr(self.main_win, "fw_logger", None)
+
+        def _prog(msg: str):
+            try:
+                self.attack_check_progress.emit(req_id, msg)
+            except RuntimeError:
+                pass
+
+        def _worker():
+            rep = check_attack_origins_to_known_networks(
+                target_scope=scope,
+                custom_filter=custom_txt,
+                snapshot=snap,
+                honeypot_mgr=hp,
+                fw_core=fw,
+                fw_logger=fw_log,
+                deep_mode=deep,
+                progress_cb=_prog,
+            )
+            try:
+                self.attack_check_finished.emit(req_id, rep)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="gibson_attack_checker").start()
+
+    def _on_attack_check_progress(self, req_id: int, msg: str):
+        if req_id != self._attack_req_id or not HAS_PYQT6:
+            return
+        self.lbl_attack_status.setText(f"⏳ {msg}")
+
+    def _on_attack_check_finished(self, req_id: int, rep: AttackOriginReport):
+        if req_id != self._attack_req_id or not HAS_PYQT6:
+            return
+        self.btn_run_attack_check.setEnabled(True)
+        self._last_attack_report = rep
+
+        feeds_ok = ", ".join(rep.feeds_succeeded)
+        fail_note = f" | {len(rep.feeds_failed)} feed timeout" if rep.feeds_failed else ""
+        self.lbl_attack_status.setText(
+            f"✅ {rep.mode}: {len(rep.countries)} geolocations • {rep.total_attacks:,} attack hits across "
+            f"{rep.total_ips_geolocated}/{rep.total_ips_analyzed} geolocated IPs ({feeds_ok}{fail_note})."
+        )
+        self._populate_attack_table(rep)
+        self._sync_geo_and_world_views(force_table=True)
+
+    def _populate_attack_table(self, rep: AttackOriginReport):
+        if not HAS_PYQT6 or not hasattr(self, "attack_table"):
+            return
+        self.attack_table.setUpdatesEnabled(False)
+        self.attack_table.setRowCount(0)
+        for row in rep.countries:
+            r_idx = self.attack_table.rowCount()
+            self.attack_table.insertRow(r_idx)
+
+            it_geo = QTableWidgetItem(f"{row.country_code} • {row.country_name}")
+            it_atk = QTableWidgetItem(f"{row.total_attacks:,}" + (f" (L:{row.local_hits})" if row.local_hits else ""))
+            it_ips = QTableWidgetItem(str(row.unique_attacker_ips))
+            vec_txt = " | ".join(row.targeted_networks[:2]) or ", ".join(row.sources_matched[:2])
+            it_vec = QTableWidgetItem(vec_txt)
+
+            it_geo.setData(Qt.ItemDataRole.UserRole, row.country_code)
+            if row.local_hits > 0 or row.danger_score >= 80:
+                it_geo.setForeground(QColor("#fb7185"))
+                it_atk.setForeground(QColor("#fb7185"))
+            elif row.danger_score >= 62:
+                it_geo.setForeground(QColor("#fbbf24"))
+
+            tip = (
+                f"{row.country_code} — {row.country_name} ({row.region})\n"
+                f"Total Attacks: {row.total_attacks:,} (Local Host: {row.local_hits}, Global Nets: {row.global_hits:,})\n"
+                f"Unique Attacking IPs: {row.unique_attacker_ips} • Danger: {row.danger_score}/100 ({row.danger_tier})\n"
+                f"Sources: {', '.join(row.sources_matched)}\n"
+                f"Targeted Nets: {', '.join(row.targeted_networks)}"
+            )
+            for c_idx, it in enumerate((it_geo, it_atk, it_ips, it_vec)):
+                it.setToolTip(tip)
+                self.attack_table.setItem(r_idx, c_idx, it)
+        self.attack_table.setUpdatesEnabled(True)
+
+        if rep.countries:
+            self.attack_table.selectRow(0)
+            self._on_attack_row_selected()
+        else:
+            self.txt_attack_detail.setPlainText(rep.notes or "No attacks found for this filter.")
+
+    def _selected_attack_row(self) -> Optional[AttackOriginCountryRow]:
+        if not HAS_PYQT6 or not self._last_attack_report or not hasattr(self, "attack_table"):
+            return None
+        r_idx = self.attack_table.currentRow()
+        if r_idx < 0:
+            return None
+        it = self.attack_table.item(r_idx, 0)
+        cc = str(it.data(Qt.ItemDataRole.UserRole) or "") if it else ""
+        return next((c for c in self._last_attack_report.countries if c.country_code == cc), None)
+
+    def _on_attack_row_selected(self):
+        row = self._selected_attack_row()
+        if row is None:
+            return
+        self._attack_selected_cc = row.country_code
+        lines = [
+            f"{row.country_code} • {row.country_name} | Attacks={row.total_attacks:,} (Local={row.local_hits}) | IPs={row.unique_attacker_ips} | Risk={row.danger_score}/100",
+            f"Targeted: {', '.join(row.targeted_networks[:4])}",
+            f"Sources : {', '.join(row.sources_matched)}",
+            "Top Offending IPs:",
+        ]
+        for ip_rec in row.top_ips[:6]:
+            blk = " [BLOCKED]" if ip_rec.get("is_blocked") else ""
+            org = f" ({ip_rec['org'][:22]})" if ip_rec.get("org") else ""
+            lines.append(f"  • {ip_rec['ip']}{blk} — {ip_rec['attacks']} hits • {ip_rec.get('vector', '')}{org}")
+        self.txt_attack_detail.setPlainText("\n".join(lines))
+
+    def _inspect_attack_row_in_world_map(self, row_idx: int):
+        if not self._last_attack_report or row_idx < 0 or not hasattr(self, "attack_table"):
+            return
+        it = self.attack_table.item(row_idx, 0)
+        cc = str(it.data(Qt.ItemDataRole.UserRole) or "") if it else ""
+        row = next((c for c in self._last_attack_report.countries if c.country_code == cc), None)
+        if row is None:
+            return
+        if row.top_ips:
+            top_ip = str(row.top_ips[0]["ip"])
+            self.check_ip_in_world_map(top_ip, ensure_visible=True)
+            if hasattr(self, "canvas") and self.canvas.world_map_overlay is not None:
+                self.canvas.world_map_overlay.set_candidate_ips(
+                    top_ip, [str(x["ip"]) for x in row.top_ips]
+                )
+        else:
+            pin_res = GeoIpResult(
+                ip=f"ATTACK:{row.country_code}",
+                success=True,
+                country_code=row.country_code,
+                country_name=row.country_name,
+                region=row.region,
+                city=f"{row.total_attacks:,} attacks",
+                latitude=row.lat,
+                longitude=row.lon,
+                source="Attack Origin Checker",
+                scope="WAN",
+                danger_score=row.danger_score,
+                danger_tier=row.danger_tier,
+            )
+            if not self._world_map_visible:
+                self._on_toggle_world_map_overlay(True)
+            if hasattr(self, "canvas") and self.canvas.world_map_overlay is not None:
+                self.canvas.world_map_overlay.set_geo_result(pin_res)
+
+    def _on_click_attack_check_world_map(self):
+        r_idx = self.attack_table.currentRow()
+        if r_idx >= 0:
+            self._inspect_attack_row_in_world_map(r_idx)
+
+    def _on_click_block_attack_top_ips(self):
+        row = self._selected_attack_row()
+        if row is None or not row.top_ips:
+            return
+        ips = [str(x["ip"]) for x in row.top_ips[:15] if x.get("ip") and not x.get("is_blocked")]
+        if not ips:
+            self.lbl_attack_status.setText(f"✅ Top attacking IPs from {row.country_code} are already blocked.")
+            return
+        if not self.main_win.authorize_admin_change(f"block {len(ips)} attacking IP(s) from {row.country_code}"):
+            return
+        ok, _ = self.main_win.fw_core.block_geo_cidrs(row.country_code, ips, replace_existing=False)
+        if ok:
+            for ip_rec in row.top_ips[:15]:
+                if ip_rec.get("ip") in ips:
+                    ip_rec["is_blocked"] = True
+            self._on_attack_row_selected()
+            self._sync_geo_and_world_views(force_table=True)
+            self.main_win.fw_logger.log_event(
+                "geo_attack_ips_blocked", "warning",
+                f"Gibson Attack Checker blocked {len(ips)} top attacker IP(s) from {row.country_code}"
+            )
+            self.lbl_attack_status.setText(f"✅ Blocked {len(ips)} top attacker IP(s) from {row.country_code}.")
+            self.refresh(force_poll=True)
+        else:
+            QMessageBox.warning(self, "Block Failed", f"Could not block attacker IPs from {row.country_code}.")
+
+    def _on_click_attack_open_geo_blocker(self):
+        row = self._selected_attack_row()
+        if hasattr(self, "geo_subtabs"):
+            self.geo_subtabs.setCurrentIndex(0)
+        self._refresh_geo_blocker_table()
+        if row is not None:
+            self._select_country_in_geo_blocker(row.country_code)

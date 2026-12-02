@@ -363,7 +363,7 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
                 elif prog_val.lower() not in ("", "any", "*"):
                     target_display = prog_val
                 elif remote_val.lower() not in ("", "any", "*"):
-                    target_display = remote_val
+                    target_display = remote_val if len(remote_val) <= 96 else (remote_val[:93] + "...")
                 else:
                     target_display = port_val or prog_val or remote_val or "any"
                 is_enabled = r.get("enabled", True)
@@ -376,7 +376,10 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
                 self.rules_table.setItem(row, 1, QTableWidgetItem(direction))
                 self.rules_table.setItem(row, 2, QTableWidgetItem(action))
                 self.rules_table.setItem(row, 3, QTableWidgetItem(proto))
-                self.rules_table.setItem(row, 4, QTableWidgetItem(target_display))
+                tgt_item = QTableWidgetItem(target_display)
+                if len(remote_val) > 96 and target_display.endswith("..."):
+                    tgt_item.setToolTip(remote_val[:1024])
+                self.rules_table.setItem(row, 4, tgt_item)
                 self.rules_table.setRowHeight(row, 36)
 
                 # Column 5: Enabled toggle button

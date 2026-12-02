@@ -4,7 +4,7 @@ title Crazy Alchemy - Local Uninstaller
 color 0C
 
 echo ===============================================================================
-echo   Crazy Alchemy v3.3.8 LadyZi - Local Uninstaller
+echo   Crazy Alchemy v3.4.0 LadyZi - Local Uninstaller
 echo   Cleanly Remove Windows Service, Firewall Rules, Taskbar Pins, and Traces
 echo ===============================================================================
 echo.
@@ -191,7 +191,7 @@ if "!UNINST_SUCCESS!"=="0" (
     reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection" /v "DisableScriptScanning" /f >nul 2>&1
     reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" /v "DisableAntiSpyware" /f >nul 2>&1
     reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" /v "DisableAntiVirus" /f >nul 2>&1
-    powershell -NoProfile -NonInteractive -Command "$p = (Get-MpPreference).ExclusionPath | Where-Object { $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius|HoneyToken' }; if ($p) { Remove-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }; $pr = (Get-MpPreference).ExclusionProcess | Where-Object { $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }; if ($pr) { Remove-MpPreference -ExclusionProcess $pr -ErrorAction SilentlyContinue }; Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue" >nul 2>&1
+    powershell -NoProfile -NonInteractive -Command "$p = (Get-MpPreference).ExclusionPath | Where-Object { $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius|HoneyToken' }; if ($p) { Remove-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }; $pr = (Get-MpPreference).ExclusionProcess | Where-Object { $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }; if ($pr) { Remove-MpPreference -ExclusionProcess $pr -ErrorAction SilentlyContinue }; $asr = (Get-MpPreference).AttackSurfaceReductionOnlyExclusions | Where-Object { $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }; if ($asr) { Remove-MpPreference -AttackSurfaceReductionOnlyExclusions $asr -ErrorAction SilentlyContinue }; $b = Join-Path $env:ProgramData 'CrazyAlchemy\asr_baseline.json'; if (Test-Path -LiteralPath $b) { try { $j = Get-Content -Raw -LiteralPath $b | ConvertFrom-Json; $ids = (Get-MpPreference).AttackSurfaceReductionRules_Ids; $keep = @(); if ($j.rules) { $keep = @($j.rules.PSObject.Properties.Name) }; $rm = @($ids | Where-Object { $_ -notin $keep }); if ($rm) { Remove-MpPreference -AttackSurfaceReductionRules_Ids $rm -ErrorAction SilentlyContinue }; if ($keep.Count -gt 0) { $acts = @($keep | ForEach-Object { [int]$j.rules.$_ }); Add-MpPreference -AttackSurfaceReductionRules_Ids $keep -AttackSurfaceReductionRules_Actions $acts -ErrorAction SilentlyContinue } } catch {} } else { $ids = (Get-MpPreference).AttackSurfaceReductionRules_Ids; if ($ids -and $ids.Count -ge 16 -and ($ids -contains '01443614-cd74-433a-b99e-2ecdc07bfc25')) { Remove-MpPreference -AttackSurfaceReductionRules_Ids '01443614-cd74-433a-b99e-2ecdc07bfc25' -ErrorAction SilentlyContinue } }; $st = Get-MpComputerStatus -ErrorAction SilentlyContinue; if ($st -and -not $st.IsTamperProtected -and -not $st.RealTimeProtectionEnabled) { Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue }" >nul 2>&1
     ipconfig /flushdns >nul 2>&1
     netsh interface ip delete arpcache >nul 2>&1
     nbtstat -R >nul 2>&1
@@ -249,6 +249,8 @@ if "!UNINST_SUCCESS!"=="0" (
         reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\%%~K.exe" /f >nul 2>&1
         reg delete "HKCR\Applications\%%~K.exe" /f >nul 2>&1
     )
+    reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.3.4.0" /f >nul 2>&1
+    reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.3.3.9" /f >nul 2>&1
     reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.3.3.8" /f >nul 2>&1
     reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.3.3.7" /f >nul 2>&1
 

@@ -55,6 +55,8 @@ class CoreServiceDaemon:
         "REMOVE_PORT_RULE",
         "BLOCK_IP",
         "UNBLOCK_IP",
+        "BLOCK_GEO",
+        "UNBLOCK_GEO",
         "DELETE_RULE",
         "SET_ICMP",
         "KILL_PID",
@@ -461,6 +463,16 @@ class CoreServiceDaemon:
             elif action == "UNBLOCK_IP":
                 ok = self.fw_core.unblock_ip(str(req.get("ip", "")).strip())
                 return {"status": "ok" if ok else "error"}
+            elif action == "BLOCK_GEO":
+                cc = str(req.get("country_code", "")).strip()
+                cidrs = req.get("cidrs") if isinstance(req.get("cidrs"), list) else []
+                replace_ex = bool(req.get("replace", True))
+                ok, cnt = self.fw_core.block_geo_cidrs(cc, cidrs, replace_existing=replace_ex)
+                return {"status": "ok" if ok else "error", "rule_pairs": cnt}
+            elif action == "UNBLOCK_GEO":
+                cc = str(req.get("country_code", "")).strip()
+                ok, cnt = self.fw_core.unblock_geo(cc)
+                return {"status": "ok" if ok else "error", "removed": cnt}
             elif action == "DELETE_RULE":
                 rule_name = str(req.get("rule_name", "")).strip()
                 ok = bool(rule_name) and self.fw_core.delete_rule_by_name(rule_name)
