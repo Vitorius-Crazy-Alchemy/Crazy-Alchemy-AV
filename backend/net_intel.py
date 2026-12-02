@@ -191,6 +191,20 @@ def _describe_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address)
     return scope, "Reserved / Special-Use Block", cidr, "IANA Special-Purpose Registry"
 
 
+def get_cached_ptr(raw_ip: str) -> str:
+    """Returns a cached reverse-DNS PTR hostname without performing network I/O."""
+    try:
+        norm = normalize_target_ip(raw_ip)
+    except ValueError:
+        return ""
+    now = time.monotonic()
+    with _ptr_cache_lock:
+        entry = _ptr_cache.get(norm)
+        if entry and (now - entry[0]) < _PTR_CACHE_TTL_SEC:
+            return entry[1]
+    return ""
+
+
 def reverse_dns_lookup(ip_str: str, timeout: float = 1.2) -> str:
     """Performs a bounded-timeout reverse DNS PTR lookup with an in-memory TTL cache."""
     try:
@@ -553,7 +567,7 @@ def _query_rdap(ip_str: str, timeout: float = 5.0) -> Tuple[Dict[str, Any], str]
         url,
         headers={
             "Accept": "application/rdap+json, application/json",
-            "User-Agent": "VitoriusCrazyAlchemy/3.3.5",
+            "User-Agent": "VitoriusCrazyAlchemy/3.3.6",
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -736,6 +750,20 @@ def whois_lookup_ip(raw_ip: str, timeout: float = 5.5, use_cache: bool = True) -
     if use_cache:
         _store_whois_cache(ip_str, res)
     return res
+
+
+def get_cached_whois(raw_ip: str) -> Optional[WhoisResult]:
+    """Returns a cached WhoisResult if still fresh, without performing network I/O."""
+    try:
+        norm = normalize_target_ip(raw_ip)
+    except ValueError:
+        return None
+    now = time.monotonic()
+    with _whois_cache_lock:
+        entry = _whois_cache.get(norm)
+        if entry and (now - entry[0]) < _WHOIS_CACHE_TTL_SEC:
+            return replace(entry[1], cached=True)
+    return None
 
 
 def _store_whois_cache(ip_str: str, res: WhoisResult) -> None:

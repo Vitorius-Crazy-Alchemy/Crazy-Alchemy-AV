@@ -17,6 +17,11 @@ from typing import Optional, List, Dict, Any, Tuple, Set
 
 import sys
 
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
 from backend.lineage_guard import LineageGuardEngine
 from backend.beacon_shaper import BeaconEntropyShaper
 from backend.network_safeguards import (
@@ -199,22 +204,212 @@ def _run_cmd_elevated(cmd_str: str, timeout: int = 30) -> bool:
         return False
 
 
-def is_valid_ip_or_cidr(ip_str: str) -> bool:
-    """Validates that the provided string is a legitimate IPv4/IPv6 address or CIDR range."""
-    if not ip_str or not isinstance(ip_str, str):
-        return False
-    clean = ip_str.strip()
-    if not clean or any(ch.isspace() for ch in clean):
+def _normalize_ip_or_cidr(raw: str) -> str:
+    """
+    Normalizes an IPv4/IPv6 address or CIDR string (stripping brackets, port, %zone,
+    unwrapping ::ffff:x.x.x.x, and collapsing /32 or /128 host masks). Returns '' if invalid.
+    """
+    if not raw or not isinstance(raw, str):
+        return ""
+    cand = raw.strip()
+    if not cand or any(ch.isspace() for ch in cand):
+        return ""
+
+    if cand.startswith("["):
+        end_idx = cand.find("]")
+        if end_idx <= 1:
+            return ""
+        cand = cand[1:end_idx]
+    elif cand.count(":") == 1 and "/" not in cand:
+        host_part, port_part = cand.rsplit(":", 1)
+        if port_part.isdigit():
+            cand = host_part
+
+    if "%" in cand:
+        cand = cand.split("%", 1)[0].strip()
+
+    try:
+        if "/" in cand:
+            net = ipaddress.ip_network(cand, strict=False)
+            if isinstance(net, ipaddress.IPv6Network) and net.network_address.ipv4_mapped is not None and net.prefixlen >= 96:
+                v4_prefix = net.prefixlen - 96
+                v4_net = ipaddress.ip_network(f"{net.network_address.ipv4_mapped}/{v4_prefix}", strict=False)
+                return str(v4_net.network_address) if v4_net.prefixlen == 32 else str(v4_net)
+            if (isinstance(net, ipaddress.IPv4Network) and net.prefixlen == 32) or (
+                isinstance(net, ipaddress.IPv6Network) and net.prefixlen == 128
+            ):
+                return str(net.network_address)
+            return str(net)
+        addr = ipaddress.ip_address(cand)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return str(addr)
+    except ValueError:
+        return ""
+
+
+def _safe_netsh_rule_token(val: str) -> bool:
+    """Returns True when a rule name or IP token contains only safe shell-literal characters."""
+    return bool(val and re.fullmatch(r"[A-Za-z0-9_.:/\- ]+", val))
+
+
+def _format_com_remote_addresses(raw: Any) -> str:
+    """Formats COM HNetCfg.FwPolicy2 RemoteAddresses into readable IP/CIDR or 'any'."""
+    s = str(raw or "").strip()
+    if not s or s == "*":
+        return "any"
+    out: List[str] = []
+    for part in s.split(","):
+        tok = part.strip()
+        if not tok or tok == "*":
+            continue
+        norm = _normalize_ip_or_cidr(tok)
+        out.append(norm or tok)
+    return ",".join(out) if out else "any"
+
+
+def _enable_se_debug_privilege() -> bool:
+    """Best-effort enable SeDebugPrivilege on the current Windows process token."""
+    if sys.platform != "win32":
         return False
     try:
-        ipaddress.ip_network(clean, strict=False)
-        return True
-    except ValueError:
+        import ctypes
+        from ctypes import wintypes
+
+        SE_PRIVILEGE_ENABLED = 0x00000002
+        TOKEN_ADJUST_PRIVILEGES = 0x0020
+        TOKEN_QUERY = 0x0008
+
+        class LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class LUID_AND_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [("Luid", LUID), ("Attributes", wintypes.DWORD)]
+
+        class TOKEN_PRIVILEGES(ctypes.Structure):
+            _fields_ = [("PrivilegeCount", wintypes.DWORD), ("Privileges", LUID_AND_ATTRIBUTES * 1)]
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(LUID)]
+        advapi32.LookupPrivilegeValueW.restype = wintypes.BOOL
+        advapi32.AdjustTokenPrivileges.argtypes = [
+            wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(TOKEN_PRIVILEGES),
+            wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        advapi32.AdjustTokenPrivileges.restype = wintypes.BOOL
+
+        h_token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, ctypes.byref(h_token)):
+            return False
+        try:
+            luid = LUID()
+            if not advapi32.LookupPrivilegeValueW(None, "SeDebugPrivilege", ctypes.byref(luid)):
+                return False
+            tp = TOKEN_PRIVILEGES()
+            tp.PrivilegeCount = 1
+            tp.Privileges[0].Luid = luid
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
+            advapi32.AdjustTokenPrivileges(h_token, False, ctypes.byref(tp), 0, None, None)
+            return ctypes.get_last_error() == 0
+        finally:
+            kernel32.CloseHandle(h_token)
+    except Exception:
         return False
+
+
+def terminate_process_pid(
+    pid: int,
+    allow_ipc: bool = True,
+    allow_uac: bool = True,
+) -> Tuple[bool, str]:
+    """
+    Reliably terminates a target PID on Windows with verification:
+      1. Validates PID > 4 and != current PID.
+      2. Enables SeDebugPrivilege (best-effort) and calls psutil terminate/kill + wait.
+      3. Escalates to taskkill /F, Background Service IPC (KILL_PID), and UAC taskkill if needed.
+      4. Verifies the process no longer exists before returning True.
+    """
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False, "Invalid process ID."
+    if pid_int <= 4 or pid_int == os.getpid():
+        return False, f"Refused to terminate protected/current PID {pid_int}."
+
+    if psutil is None:
+        return False, "psutil is not available."
+
+    def _is_dead() -> bool:
+        try:
+            if not psutil.pid_exists(pid_int):
+                return True
+            p_chk = psutil.Process(pid_int)
+            return p_chk.status() == getattr(psutil, "STATUS_ZOMBIE", "zombie")
+        except psutil.NoSuchProcess:
+            return True
+        except psutil.AccessDenied:
+            return False
+        except Exception:
+            return not psutil.pid_exists(pid_int)
+
+    if _is_dead():
+        return False, f"Process PID {pid_int} is not running."
+
+    _enable_se_debug_privilege()
+
+    last_err = ""
+    try:
+        proc = psutil.Process(pid_int)
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.5)
+        except psutil.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=1.0)
+            except psutil.TimeoutExpired:
+                pass
+        if _is_dead():
+            return True, f"Terminated process PID {pid_int}."
+    except psutil.NoSuchProcess:
+        return True, f"Terminated process PID {pid_int}."
+    except psutil.AccessDenied as exc:
+        last_err = str(exc) or "Access denied"
+    except Exception as exc:
+        last_err = str(exc)
+
+    if sys.platform == "win32":
+        res = _safe_run_cmd(["taskkill", "/F", "/PID", str(pid_int)], timeout=10)
+        if res.returncode == 0 or _is_dead():
+            return True, f"Force-terminated process PID {pid_int}."
+
+        if allow_ipc:
+            ipc_resp = _send_service_ipc({"action": "KILL_PID", "pid": pid_int})
+            if ipc_resp and ipc_resp.get("status") == "ok" and _is_dead():
+                return True, f"Terminated process PID {pid_int} via Background Service."
+            if ipc_resp and ipc_resp.get("status") == "unauthorized":
+                last_err = ipc_resp.get("message", "Administrator authorization required.")
+
+        if allow_uac and not _is_process_elevated():
+            if _run_cmd_elevated(f"taskkill /F /PID {pid_int}", timeout=20) and _is_dead():
+                return True, f"Terminated process PID {pid_int} with Administrator privileges."
+
+    return False, f"Could not terminate PID {pid_int}: {last_err or 'process is protected or access denied.'}"
+
+
+def is_valid_ip_or_cidr(ip_str: str) -> bool:
+    """Validates that the provided string is a legitimate IPv4/IPv6 address or CIDR range."""
+    return bool(_normalize_ip_or_cidr(ip_str))
 
 
 PROTECTED_IPS: Set[str] = {
-    "127.0.0.1", "::1", "localhost", "0.0.0.0"
+    "127.0.0.1", "::1", "localhost", "0.0.0.0", "255.255.255.255"
 }
 
 PROTECTED_DEV_PROCESSES: Set[str] = {
@@ -225,11 +420,16 @@ PROTECTED_DEV_PROCESSES: Set[str] = {
 
 
 def is_protected_ip(ip_str: str) -> bool:
-    """Checks if an IP or CIDR is protected (loopback, link-local, multicast, or protected subnet) and must never be blocked."""
+    """Checks if an IP or CIDR is protected (loopback, link-local, multicast, or unspecified) and must never be blocked."""
     if not ip_str:
         return True
-    clean = ip_str.strip().lower()
-    if clean in PROTECTED_IPS:
+    raw_low = ip_str.strip().lower()
+    if raw_low in PROTECTED_IPS:
+        return True
+    clean = _normalize_ip_or_cidr(ip_str)
+    if not clean:
+        return raw_low.startswith("127.") or raw_low in PROTECTED_IPS
+    if clean.lower() in PROTECTED_IPS:
         return True
     try:
         ip_obj = ipaddress.ip_network(clean, strict=False)
@@ -237,6 +437,7 @@ def is_protected_ip(ip_str: str) -> bool:
             ip_obj.is_loopback or
             ip_obj.is_link_local or
             ip_obj.is_multicast or
+            ip_obj.is_unspecified or
             clean.startswith("127.") or
             clean == "::1"
         )
@@ -991,19 +1192,88 @@ class WindowsFirewallCore:
                 return True
 
             # 3. Fallback to LocalSystem Background Service IPC if running unelevated
-            return self._exec_fw_ipc({
+            if self._exec_fw_ipc({
                 "action": "TOGGLE_RULE",
                 "rule_name": rule_name,
                 "enabled": bool(enabled)
-            })
+            }):
+                return True
+
+            # 4. Fallback to elevated UAC netsh if service isn't running
+            if not self._is_elevated_or_service() and _safe_netsh_rule_token(rule_name):
+                if _run_cmd_elevated(f'netsh advfirewall firewall set rule name="{rule_name}" new enable={val}'):
+                    self.invalidate_cache()
+                    return True
+            return False
         except Exception as e:
             logger.error(f"Failed to toggle rule {rule_name}: {e}")
             return False
 
+    def is_ip_blocked(self, ip_or_cidr: str) -> bool:
+        """Returns True if an active Vitorius IP/CIDR block rule currently covers ip_or_cidr."""
+        clean_ip = _normalize_ip_or_cidr(ip_or_cidr)
+        if not clean_ip:
+            return False
+        try:
+            target_net = ipaddress.ip_network(clean_ip, strict=False)
+        except ValueError:
+            return False
+
+        safe_name = clean_ip.replace('/', '_').replace(':', '_')
+        in_rule = f"{RULE_PREFIX}Block_IP_{safe_name}_IN"
+        out_rule = f"{RULE_PREFIX}Block_IP_{safe_name}_OUT"
+
+        for r in self.list_vitorius_rules():
+            if not r.get("enabled", True) or r.get("action") != "block":
+                continue
+            rname = r.get("name", "")
+            if rname in (in_rule, out_rule):
+                return True
+            prog_val = str(r.get("program", "any") or "any").strip().lower()
+            port_val = str(r.get("port", "any") or "any").strip().lower()
+            if not rname.startswith(f"{RULE_PREFIX}Block_IP_") and (
+                prog_val not in ("", "any", "*") or port_val not in ("", "any", "*")
+            ):
+                continue
+            rip_spec = str(r.get("remote_ip", "") or "").strip()
+            if rip_spec and rip_spec.lower() not in ("any", "*"):
+                for part in rip_spec.split(","):
+                    norm_part = _normalize_ip_or_cidr(part)
+                    if not norm_part:
+                        continue
+                    try:
+                        r_net = ipaddress.ip_network(norm_part, strict=False)
+                        if r_net.version == target_net.version and target_net.subnet_of(r_net):
+                            return True
+                    except ValueError:
+                        continue
+        return False
+
+    def _find_block_ip_rules(self, clean_ip: str) -> List[str]:
+        """Finds canonical and normalized-alias VitoriusFW_Block_IP_* rule names for clean_ip."""
+        safe_name = clean_ip.replace('/', '_').replace(':', '_')
+        canonical = [
+            f"{RULE_PREFIX}Block_IP_{safe_name}_IN",
+            f"{RULE_PREFIX}Block_IP_{safe_name}_OUT",
+        ]
+        found: List[str] = []
+        for rn in canonical:
+            if self._rule_exists(rn):
+                found.append(rn)
+        for r in self.list_vitorius_rules():
+            rn = r.get("name", "")
+            if not rn.startswith(f"{RULE_PREFIX}Block_IP_") or rn in found:
+                continue
+            rip_spec = str(r.get("remote_ip", "") or "")
+            parts = [_normalize_ip_or_cidr(p) for p in rip_spec.split(",") if p.strip()]
+            if clean_ip in parts:
+                found.append(rn)
+        return found
+
     def block_ip(self, ip_or_cidr: str) -> bool:
         """Block an IPv4/IPv6 address or CIDR range in both inbound and outbound directions."""
-        clean_ip = (ip_or_cidr or "").strip()
-        if not is_valid_ip_or_cidr(clean_ip):
+        clean_ip = _normalize_ip_or_cidr(ip_or_cidr)
+        if not clean_ip:
             logger.warning(f"Rejected invalid IP/CIDR for block_ip: {ip_or_cidr!r}")
             return False
         if is_protected_ip(clean_ip):
@@ -1036,6 +1306,18 @@ class WindowsFirewallCore:
             if self._exec_fw_ipc({"action": "BLOCK_IP", "ip": clean_ip}):
                 logger.info(f"Blocked IP/Subnet via Service IPC: {clean_ip}")
                 return True
+            if not self._is_elevated_or_service() and _safe_netsh_rule_token(clean_ip):
+                elev_cmd = (
+                    f'netsh advfirewall firewall delete rule name="{in_rule}" & '
+                    f'netsh advfirewall firewall delete rule name="{out_rule}" & '
+                    f'netsh advfirewall firewall add rule name="{in_rule}" dir=in action=block remoteip={clean_ip} profile=any & '
+                    f'netsh advfirewall firewall add rule name="{out_rule}" dir=out action=block remoteip={clean_ip} profile=any'
+                )
+                if _run_cmd_elevated(elev_cmd):
+                    self.invalidate_cache()
+                    if self._rule_exists(in_rule) and self._rule_exists(out_rule):
+                        logger.info(f"Blocked IP/Subnet via UAC elevation: {clean_ip}")
+                        return True
             logger.error(f"Failed to block IP {clean_ip}: rc_in={res_in.returncode}, rc_out={res_out.returncode}")
             return False
         except Exception as e:
@@ -1043,8 +1325,9 @@ class WindowsFirewallCore:
             return False
 
     def unblock_ip(self, ip_or_cidr: str) -> bool:
-        clean_ip = (ip_or_cidr or "").strip()
-        if not is_valid_ip_or_cidr(clean_ip):
+        """Removes inbound and outbound Vitorius block rules for ip_or_cidr and verifies removal."""
+        clean_ip = _normalize_ip_or_cidr(ip_or_cidr)
+        if not clean_ip:
             logger.warning(f"Rejected invalid IP/CIDR for unblock_ip: {ip_or_cidr!r}")
             return False
         safe_name = clean_ip.replace('/', '_').replace(':', '_')
@@ -1052,13 +1335,43 @@ class WindowsFirewallCore:
         out_rule = f"{RULE_PREFIX}Block_IP_{safe_name}_OUT"
 
         try:
-            res_in = _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={in_rule}'])
-            res_out = _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={out_rule}'])
+            targets = self._find_block_ip_rules(clean_ip)
+            had_rules = bool(targets)
+            to_delete = list(dict.fromkeys([in_rule, out_rule] + targets))
+
+            deleted_any = False
+            for rn in to_delete:
+                res = _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rn}'])
+                if res.returncode == 0:
+                    deleted_any = True
             self.invalidate_cache()
-            if res_in.returncode == 0 or res_out.returncode == 0:
+
+            remaining = self._find_block_ip_rules(clean_ip)
+            if not remaining and (deleted_any or had_rules):
                 return True
-            if self._rule_exists(in_rule) or self._rule_exists(out_rule):
-                return self._exec_fw_ipc({"action": "UNBLOCK_IP", "ip": clean_ip})
+
+            if remaining:
+                self._exec_fw_ipc({"action": "UNBLOCK_IP", "ip": clean_ip})
+                for rn in list(remaining):
+                    if rn not in (in_rule, out_rule):
+                        self._exec_fw_ipc({"action": "DELETE_RULE", "rule_name": rn})
+                self.invalidate_cache()
+                remaining = self._find_block_ip_rules(clean_ip)
+                if not remaining:
+                    return True
+
+                if not self._is_elevated_or_service():
+                    safe_rns = [rn for rn in remaining if _safe_netsh_rule_token(rn)]
+                    if safe_rns:
+                        elev_cmd = " & ".join(
+                            f'netsh advfirewall firewall delete rule name="{rn}"' for rn in safe_rns
+                        )
+                        if _run_cmd_elevated(elev_cmd):
+                            self.invalidate_cache()
+                            remaining = self._find_block_ip_rules(clean_ip)
+                            if not remaining:
+                                return True
+
             return False
         except Exception as e:
             logger.error(f"Failed to unblock IP {clean_ip}: {e}")
@@ -1358,6 +1671,7 @@ class WindowsFirewallCore:
                         "protocol": proto,
                         "port": str(r.LocalPorts or "any"),
                         "program": str(r.ApplicationName or "any"),
+                        "remote_ip": _format_com_remote_addresses(getattr(r, "RemoteAddresses", "*")),
                         "enabled": bool(r.Enabled),
                         "is_vitorius": is_vit,
                     })
@@ -1437,6 +1751,7 @@ class WindowsFirewallCore:
                             "protocol": "any",
                             "port": "any",
                             "program": "any",
+                            "remote_ip": "any",
                             "enabled": True,
                             "is_vitorius": val.startswith(RULE_PREFIX)
                         }
@@ -1458,6 +1773,8 @@ class WindowsFirewallCore:
                             current_rule["port"] = val
                         elif key in ("program", "service", "programm", "programa", "programme", "programma"):
                             current_rule["program"] = val
+                        elif key in ("remoteip", "remote_ip", "remote_addresses", "remotenetzwerkadresse", "ip_remota", "adresse_ip_distante"):
+                            current_rule["remote_ip"] = _format_com_remote_addresses(val)
 
             if current_rule and "name" in current_rule:
                 is_vit = current_rule["name"].startswith(RULE_PREFIX)
@@ -1485,7 +1802,12 @@ class WindowsFirewallCore:
             if res.returncode == 0:
                 return True
             if self._rule_exists(rule_name):
-                return self._exec_fw_ipc({"action": "DELETE_RULE", "rule_name": rule_name})
+                if self._exec_fw_ipc({"action": "DELETE_RULE", "rule_name": rule_name}):
+                    return True
+                if not self._is_elevated_or_service() and _safe_netsh_rule_token(rule_name):
+                    if _run_cmd_elevated(f'netsh advfirewall firewall delete rule name="{rule_name}"'):
+                        self.invalidate_cache()
+                        return not self._rule_exists(rule_name)
             return False
         except Exception as e:
             logger.error(f"Failed to delete rule {rule_name}: {e}")

@@ -282,7 +282,7 @@ class DarkWebMonitor:
         try:
             req = urllib.request.Request(
                 XPOSEDORNOT_BREACHES_API,
-                headers={"User-Agent": "Crazy-Alchemy-Enterprise/3.3.5"}
+                headers={"User-Agent": "Crazy-Alchemy-Enterprise/3.3.6"}
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
@@ -341,7 +341,7 @@ class DarkWebMonitor:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Crazy-Alchemy-Enterprise/3.3.5",
+                "User-Agent": "Crazy-Alchemy-Enterprise/3.3.6",
                 "Accept": "application/json"
             }
         )

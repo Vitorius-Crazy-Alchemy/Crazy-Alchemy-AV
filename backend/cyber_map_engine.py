@@ -174,6 +174,69 @@ def _ip_in_blocked_map(ip: str, blocked_ips_map: Dict[str, Any], blocked_network
         return False
 
 
+def _extract_rule_blocked_ips(rule: Dict[str, Any]) -> List[str]:
+    """Extracts normalized IP / CIDR targets from a firewall block rule dict."""
+    results: List[str] = []
+    remote_raw = str(rule.get("remote_ip", "") or "").strip()
+    if remote_raw and remote_raw.lower() not in (
+        "any", "*", "localsubnet", "dns", "dhcp", "wins", "defaultgateway"
+    ):
+        for tok in remote_raw.split(","):
+            t = tok.strip().strip("[]")
+            if not t:
+                continue
+            if "%" in t and "/" not in t:
+                t = t.split("%", 1)[0].strip()
+            try:
+                net = ipaddress.ip_network(t, strict=False)
+                results.append(
+                    _normalize_ip(str(net.network_address)) if net.num_addresses == 1 else str(net)
+                )
+                continue
+            except ValueError:
+                pass
+            if "-" in t:
+                a_s, b_s = [p.strip() for p in t.split("-", 1)]
+                try:
+                    a_ip = ipaddress.ip_address(a_s)
+                    b_ip = ipaddress.ip_address(b_s)
+                    if a_ip.version == b_ip.version and int(a_ip) <= int(b_ip):
+                        for s_net in ipaddress.summarize_address_range(a_ip, b_ip):
+                            results.append(
+                                _normalize_ip(str(s_net.network_address))
+                                if s_net.num_addresses == 1 else str(s_net)
+                            )
+                except ValueError:
+                    pass
+    if not results:
+        rname = str(rule.get("name", "") or "")
+        if rname.startswith("VitoriusFW_Block_IP_"):
+            parsed = _parse_blocked_ip_rule_name(rname)
+            if parsed:
+                if "/" in parsed:
+                    try:
+                        net = ipaddress.ip_network(parsed, strict=False)
+                        results.append(
+                            _normalize_ip(str(net.network_address))
+                            if net.num_addresses == 1 else str(net)
+                        )
+                    except ValueError:
+                        results.append(_normalize_ip(parsed))
+                else:
+                    results.append(_normalize_ip(parsed))
+    return results
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Returns False if pid (>4) has definitely exited; avoids ghost skyscrapers."""
+    if not pid or pid <= 4 or not HAS_PSUTIL:
+        return True
+    try:
+        return bool(psutil.pid_exists(pid))
+    except Exception:
+        return True
+
+
 def _stable_unit_hash(key: str) -> float:
     digest = hashlib.sha1(key.encode("utf-8", errors="ignore")).digest()
     val = int.from_bytes(digest[:4], "big")
@@ -418,14 +481,19 @@ class CyberMapTelemetryEngine:
                 continue
             if rname.startswith("VitoriusFW_Block_ICMP"):
                 icmp_blocked = True
-            elif rname.startswith("VitoriusFW_Block_IP_"):
-                ip_guess = _parse_blocked_ip_rule_name(rname)
-                blocked_ips_map.setdefault(ip_guess, []).append(r)
-                if "/" in ip_guess:
-                    try:
-                        blocked_networks.append(ipaddress.ip_network(ip_guess, strict=False))
-                    except ValueError:
-                        pass
+            elif rname.startswith("VitoriusFW_Block_IP_") or (
+                r.get("action") == "block"
+                and str(r.get("remote_ip", "any") or "any").strip().lower() not in ("any", "*", "")
+                and str(r.get("program", "any") or "any").strip().lower() in ("any", "*", "")
+                and str(r.get("port", "any") or "any").strip().lower() in ("any", "*", "")
+            ):
+                for ip_guess in _extract_rule_blocked_ips(r):
+                    blocked_ips_map.setdefault(ip_guess, []).append(r)
+                    if "/" in ip_guess:
+                        try:
+                            blocked_networks.append(ipaddress.ip_network(ip_guess, strict=False))
+                        except ValueError:
+                            pass
             elif r.get("action") == "block" and (rname.startswith("VitoriusFW_App_") or r.get("program", "any") not in ("any", "*", "")):
                 prog_p = str(r.get("program", "") or "").strip()
                 if prog_p and prog_p.lower() not in ("any", "*"):
@@ -569,6 +637,9 @@ class CyberMapTelemetryEngine:
                 "eapm": eapm_stats,
                 "rx_kbps": round(rx_kbps, 1),
                 "tx_kbps": round(tx_kbps, 1),
+                "interfaces": interfaces,
+                "realtime_av": rt_active,
+                "miragenet": mirage_stats,
                 "total_rules": len(all_rules),
                 "vitorius_rules": len(vitorius_rules),
                 "quarantined_count": len(quarantined_items),
@@ -732,6 +803,8 @@ class CyberMapTelemetryEngine:
 
         # Ensure suspicious ChainGuard / LineageGuard / ExploitShield / GhostGate / Blocked scanner apps appear even without current sockets
         for pid, cg_chain in cg_by_pid.items():
+            if not _is_pid_alive(pid):
+                continue
             p_key = f"proc:pid:{pid}"
             if p_key not in proc_buckets:
                 proc_buckets[p_key] = {
@@ -744,6 +817,8 @@ class CyberMapTelemetryEngine:
                     "internal": 0,
                 }
         for pid, lg_evt in lg_by_pid.items():
+            if not _is_pid_alive(pid):
+                continue
             p_key = f"proc:pid:{pid}"
             if p_key not in proc_buckets:
                 proc_buckets[p_key] = {
@@ -756,6 +831,8 @@ class CyberMapTelemetryEngine:
                     "internal": 0,
                 }
         for pid, ex_f in ex_by_pid.items():
+            if not _is_pid_alive(pid):
+                continue
             p_key = f"proc:pid:{pid}"
             if p_key not in proc_buckets:
                 proc_buckets[p_key] = {
@@ -768,6 +845,8 @@ class CyberMapTelemetryEngine:
                     "internal": 0,
                 }
         for pid, gg_f in gg_by_pid.items():
+            if not _is_pid_alive(pid):
+                continue
             p_key = f"proc:pid:{pid}"
             if p_key not in proc_buckets:
                 proc_buckets[p_key] = {
@@ -1117,6 +1196,7 @@ class CyberMapTelemetryEngine:
                     "appprint_anomalies": ap_anom_by_ip.get(clean, []),
                     "trap_events": [],
                     "canary_poison": None,
+                    "mirage_sessions": [],
                 }
                 remote_ip_info[clean] = info
             return info
@@ -1226,6 +1306,24 @@ class CyberMapTelemetryEngine:
             agg_k = (f"ext:{aip}", "core:citadel", "INBOUND", "CANARY", 0, 0)
             rec = edge_agg.setdefault(agg_k, {"count": 1, "state": "DE-ANONYMIZED", "category": "canary", "rip": aip, "mirage": ma})
 
+        # Add MirageNet TuringHoneypot Virtual Shell Sessions
+        for ms in mirage_sessions:
+            ms_ip = _normalize_ip(str(ms.get("remote_ip", "") or ""))
+            if not ms_ip or _is_loopback_or_unspecified(ms_ip):
+                continue
+            r_info = _ensure_remote_info(ms_ip)
+            r_info["mirage_sessions"].append(ms)
+            r_info["inbound_count"] += 1
+            r_info["hit_count"] += 1
+            ms_port = int(ms.get("remote_port", 0) or 0)
+            target_decoy = f"decoy:{ms_port}" if f"decoy:{ms_port}" in nodes else "core:citadel"
+            agg_k = (f"ext:{ms_ip}", target_decoy, "INBOUND", "SSH/TEL", ms_port, ms_port)
+            rec = edge_agg.setdefault(
+                agg_k,
+                {"count": 0, "state": "SHELL TRAPPED", "category": "turing_shell", "rip": ms_ip, "mirage_session": ms},
+            )
+            rec["count"] += 1
+
         # Ensure active C2 Beacon destinations appear even between polling bursts
         for b_ip in list(beacon_by_ip.keys())[:20]:
             if b_ip and not _is_loopback_or_unspecified(b_ip):
@@ -1236,11 +1334,22 @@ class CyberMapTelemetryEngine:
             if b_ip and not _is_loopback_or_unspecified(b_ip):
                 _ensure_remote_info(b_ip)
 
+        try:
+            from backend.net_intel import get_cached_ptr, get_cached_whois
+        except Exception:
+            get_cached_ptr = None
+            get_cached_whois = None
+
         # Spawn External Horizon Monoliths (LAN vs WAN), prioritized and capped at 120 to keep FPS smooth
         sorted_remotes = sorted(
             remote_ip_info.items(),
             key=lambda kv: (
-                not (kv[1]["trap_events"] or kv[1]["canary_poison"] or kv[1].get("trap_active")),
+                not (
+                    kv[1]["trap_events"]
+                    or kv[1]["canary_poison"]
+                    or kv[1]["mirage_sessions"]
+                    or kv[1].get("trap_active")
+                ),
                 not bool(kv[1]["beacon"]),
                 not kv[1]["is_blocked"],
                 -kv[1]["hit_count"],
@@ -1255,6 +1364,7 @@ class CyberMapTelemetryEngine:
             anoms = r_info["appprint_anomalies"]
             traps = r_info["trap_events"]
             poison = r_info["canary_poison"]
+            ms_list = r_info["mirage_sessions"]
 
             # Cluster remote WAN nodes by /16 subnet sector so CDNs & cloud pools form constellations
             subnet = _subnet_prefix(rip)
@@ -1290,24 +1400,39 @@ class CyberMapTelemetryEngine:
                 crole = "alert"
                 risk = 1.0
                 flags.append("CANARYPOISON")
+            if ms_list:
+                crole = "alert"
+                risk = 1.0
+                flags.append(f"MIRAGENET SHELL ({len(ms_list)})")
             if anoms and crole not in ("alert", "blocked"):
                 crole = "warning"
                 risk = 0.65
                 flags.append("APPPRINT DRIFT")
 
+            cached_whois = get_cached_whois(rip) if get_cached_whois else None
+            cached_ptr = (cached_whois.ptr_hostname if cached_whois and cached_whois.ptr_hostname else "") or (
+                get_cached_ptr(rip) if get_cached_ptr else ""
+            )
+            org_name = cached_whois.org_name if cached_whois else ""
+            asn = cached_whois.asn if cached_whois else ""
+            country = cached_whois.country if cached_whois else ""
+
             ports_sorted = sorted(p for p in r_info["ports"] if p)
             port_summary = ", ".join(str(p) for p in ports_sorted[:3]) or "—"
-            height = min(130.0, 34.0 + r_info["hit_count"] * 10.0 + (26.0 if (beacon or traps or r_info["is_blocked"]) else 0.0))
+            height = min(
+                130.0,
+                34.0 + r_info["hit_count"] * 10.0 + (26.0 if (beacon or traps or ms_list or r_info["is_blocked"]) else 0.0),
+            )
 
             nodes[r_id] = CyberNode(
                 node_id=r_id,
                 kind="remote_host",
                 zone="LAN" if is_lan else "OUTSIDE",
                 label=rip,
-                subtitle=f"Ports: {port_summary} • {r_info['hit_count']} flows",
+                subtitle=f"Ports: {port_summary} • {r_info['hit_count']} flows" + (f" • {org_name[:20]}" if org_name else ""),
                 x=rx, y=0.0, z=rz,
-                width=16.0 if not (traps or beacon) else 20.0,
-                depth=16.0 if not (traps or beacon) else 20.0,
+                width=16.0 if not (traps or beacon or ms_list) else 20.0,
+                depth=16.0 if not (traps or beacon or ms_list) else 20.0,
                 height=height,
                 color_role=crole,
                 risk_score=risk,
@@ -1325,6 +1450,11 @@ class CyberMapTelemetryEngine:
                     "appprint_anomalies": anoms[:5],
                     "trap_events": traps[:5],
                     "canary_poison": poison,
+                    "mirage_sessions": ms_list[:5],
+                    "ptr_hostname": cached_ptr,
+                    "org_name": org_name,
+                    "asn": asn,
+                    "country": country,
                 },
             )
             if risk >= 0.85:
@@ -1355,7 +1485,7 @@ class CyberMapTelemetryEngine:
             if is_blk:
                 severity = "blocked"
                 blocked_flows += rec["count"]
-            elif beacon or rec.get("category") in ("trapnet", "canary"):
+            elif beacon or rec.get("category") in ("trapnet", "canary", "turing_shell"):
                 severity = "critical"
             elif src_node.risk_score >= 0.8 or dst_node.risk_score >= 0.8:
                 severity = "critical"
@@ -1390,7 +1520,12 @@ class CyberMapTelemetryEngine:
                 packet_rate=min(4.0, 0.9 + math.log1p(rec["count"]) * 0.85),
                 conn_count=rec["count"],
                 label=f"{proto} :{port_lbl} ({rec['state']})" + (f" x{rec['count']}" if rec["count"] > 1 else ""),
-                metadata={"remote_ip": rip, "trap_event": rec.get("trap_event"), "beacon": beacon},
+                metadata={
+                    "remote_ip": rip,
+                    "trap_event": rec.get("trap_event"),
+                    "beacon": beacon,
+                    "mirage_session": rec.get("mirage_session"),
+                },
             )
 
         # Update process nodes with directional flow counts
@@ -1478,6 +1613,8 @@ class CyberMapTelemetryEngine:
             "browser_ads": browser_ads,
             "darkweb_breaches": dw_comp,
             "dev_leases": len(dev_leases),
+            "mirage_sessions": len(mirage_sessions),
+            "mirage_tarpit_hits": int(mirage_stats.get("tarpit_requests_trapped", 0) or 0),
         }
 
         snap = CyberCitySnapshot(
@@ -1500,14 +1637,34 @@ class CyberMapTelemetryEngine:
             self._last_snapshot = snap
         return snap
 
-    def compute_blast_radius(self, snapshot: CyberCitySnapshot, root_node_id: str) -> Tuple[Set[str], Set[str]]:
+    @staticmethod
+    def compute_blast_radius(
+        snapshot: CyberCitySnapshot,
+        root_node_id: Optional[str] = None,
+        root_edge_id: Optional[str] = None,
+    ) -> Tuple[Set[str], Set[str]]:
         """
-        Traces the full causal inside+outside blast radius from a selected node:
+        Traces the full causal inside+outside blast radius from a selected node or edge:
         returns (highlighted_node_ids, highlighted_edge_ids) across up to 2 hops
         (e.g. Grandparent -> Process -> Loopback Bridge / Remote IP -> Trap/Beacon).
         """
-        node_set: Set[str] = {root_node_id}
+        node_ids = {n.node_id for n in snapshot.nodes}
+        seed_nodes: Set[str] = set()
         edge_set: Set[str] = set()
+
+        if root_edge_id:
+            edge = next((e for e in snapshot.edges if e.edge_id == root_edge_id), None)
+            if edge is not None:
+                edge_set.add(edge.edge_id)
+                seed_nodes.update((edge.source_id, edge.target_id))
+
+        if not seed_nodes and root_node_id and root_node_id in node_ids:
+            seed_nodes.add(root_node_id)
+
+        if not seed_nodes:
+            return set(), set()
+
+        node_set: Set[str] = set(seed_nodes)
         for _ in range(2):
             next_nodes: Set[str] = set(node_set)
             for e in snapshot.edges:
