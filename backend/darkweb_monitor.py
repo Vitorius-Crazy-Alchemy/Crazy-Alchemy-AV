@@ -282,7 +282,7 @@ class DarkWebMonitor:
         try:
             req = urllib.request.Request(
                 XPOSEDORNOT_BREACHES_API,
-                headers={"User-Agent": "Crazy-Alchemy-Enterprise/3.3.3"}
+                headers={"User-Agent": "Crazy-Alchemy-Enterprise/3.3.5"}
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
@@ -341,7 +341,7 @@ class DarkWebMonitor:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Crazy-Alchemy-Enterprise/3.3.3",
+                "User-Agent": "Crazy-Alchemy-Enterprise/3.3.5",
                 "Accept": "application/json"
             }
         )
@@ -349,28 +349,34 @@ class DarkWebMonitor:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
-                    lookup_ok = True
                     raw = resp.read().decode('utf-8')
                     result = json.loads(raw)
-                    breaches_raw = result.get("breaches", [])
-                    if isinstance(breaches_raw, list):
-                        # Some endpoints return [["Breach1", "Breach2"]] or ["Breach1", "Breach2"]
-                        if breaches_raw and isinstance(breaches_raw[0], list):
-                            names = breaches_raw[0]
-                        else:
-                            names = breaches_raw
+                    if isinstance(result, dict) and "breaches" in result:
+                        lookup_ok = True
+                        breaches_raw = result.get("breaches", [])
+                        if isinstance(breaches_raw, list):
+                            # Some endpoints return [["Breach1", "Breach2"]] or ["Breach1", "Breach2"]
+                            if breaches_raw and isinstance(breaches_raw[0], list):
+                                names = breaches_raw[0]
+                            else:
+                                names = breaches_raw
 
-                        for b_name in names:
-                            if isinstance(b_name, str) and b_name.strip():
-                                b_clean = b_name.strip()
-                                meta = self._breach_catalog_cache.get(b_clean.lower(), {})
-                                discovered_breaches.append({
-                                    "breach_name": b_clean,
-                                    "domain": meta.get("domain", "Unknown"),
-                                    "breach_date": meta.get("breach_date", "Recent"),
-                                    "leaked_data": meta.get("leaked_data", "Credentials, Passwords, PII"),
-                                    "description": meta.get("description", "Exposed in verified dark web paste/database leak.")
-                                })
+                            with self._lock:
+                                catalog_snap = dict(self._breach_catalog_cache)
+                            for b_name in names:
+                                if isinstance(b_name, str) and b_name.strip():
+                                    b_clean = b_name.strip()
+                                    meta = catalog_snap.get(b_clean.lower(), {})
+                                    discovered_breaches.append({
+                                        "breach_name": b_clean,
+                                        "domain": meta.get("domain", "Unknown"),
+                                        "breach_date": meta.get("breach_date", "Recent"),
+                                        "leaked_data": meta.get("leaked_data", "Credentials, Passwords, PII"),
+                                        "description": meta.get("description", "Exposed in verified dark web paste/database leak.")
+                                    })
+                    else:
+                        last_error = str(result.get("Error") or result.get("error") or "Unexpected response format")
+                        logger.warning(f"Live breach check returned unexpected payload for {clean_email}: {last_error}")
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 # 404 means email is clean in database!

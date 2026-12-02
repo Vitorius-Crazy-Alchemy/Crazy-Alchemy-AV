@@ -146,6 +146,10 @@ class AegisChameleonEngine:
             if active == self._financial_bastion_active:
                 return True
 
+            prev_active = self._financial_bastion_active
+            prev_trigger = self._bastion_triggered_by
+            prev_saved_profile = self._prev_profile_before_bastion
+
             self._financial_bastion_active = active
             self._bastion_triggered_by = reason if active else ""
             if active:
@@ -163,9 +167,15 @@ class AegisChameleonEngine:
 
         if self.profile_mgr and hasattr(self.profile_mgr, "apply_profile"):
             try:
-                self.profile_mgr.apply_profile(target_profile)
+                ok = self.profile_mgr.apply_profile(target_profile)
+                if ok is False:
+                    raise RuntimeError(f"apply_profile('{target_profile}') returned False")
             except Exception as e:
                 logger.error(f"Failed to apply profile '{target_profile}' during Financial Bastion toggle: {e}")
+                with self._lock:
+                    self._financial_bastion_active = prev_active
+                    self._bastion_triggered_by = prev_trigger
+                    self._prev_profile_before_bastion = prev_saved_profile
                 return False
 
         return True
@@ -186,7 +196,8 @@ class AegisChameleonEngine:
         with self._lock:
             self._lease_counter += 1
             lease_id = f"devlease_{int(time.time())}_{self._lease_counter}"
-            rule_name = f"VitoriusFW_DevLease_{port}_{protocol.upper()}"
+            # Include lease counter in rule_name so overlapping leases on the same port cannot collide
+            rule_name = f"VitoriusFW_DevLease_{port}_{protocol.upper()}_{self._lease_counter}"
 
             lease = DevPortLease(
                 lease_id=lease_id,
@@ -213,8 +224,12 @@ class AegisChameleonEngine:
                     logger.info(f"⏳ [AegisChameleon] Granted Dev-Port Lease: Port {port}/{protocol} for {duration_sec}s ({process_name})")
                 else:
                     logger.warning(f"Dev-Port Lease firewall rule creation returned False for {port}/{protocol}")
+                    with self._lock:
+                        lease.is_active = False
             except Exception as e:
                 logger.error(f"Failed to add dev port lease rule: {e}")
+                with self._lock:
+                    lease.is_active = False
 
         return lease_id
 
@@ -242,13 +257,18 @@ class AegisChameleonEngine:
         """Background thread updating EAPM pressure and checking dev lease expiry."""
         while self._running:
             try:
-                # 1. Collect expired dev-port leases under lock, delete rules outside lock
+                # 1. Collect expired dev-port leases under lock and prune inactive history
                 expired_leases: List[DevPortLease] = []
                 with self._lock:
-                    for lease in self._leases.values():
+                    stale_ids = []
+                    for lid, lease in self._leases.items():
                         if lease.is_active and lease.remaining_sec <= 0:
                             lease.is_active = False
                             expired_leases.append(lease)
+                        elif not lease.is_active:
+                            stale_ids.append(lid)
+                    for lid in stale_ids:
+                        self._leases.pop(lid, None)
 
                 for lease in expired_leases:
                     if self.fw_core and hasattr(self.fw_core, "delete_rule_by_name"):
@@ -271,8 +291,9 @@ class AegisChameleonEngine:
 
     def _check_financial_processes(self):
         """Auto-triggers Financial Bastion if crypto wallets or password managers are active (opt-in only)."""
-        if self._financial_bastion_active:
-            return
+        with self._lock:
+            if self._financial_bastion_active:
+                return
 
         # Do not automatically hijack profiles unless explicitly enabled in user settings
         if self.profile_mgr and hasattr(self.profile_mgr, "get_setting"):
@@ -300,17 +321,18 @@ class AegisChameleonEngine:
                 blocked += int(self.fw_core.lineage_guard.get_stats().get("blocked_chains", 0) or 0)
             if self.chainguard_engine and hasattr(self.chainguard_engine, "get_stats"):
                 cg_stats = self.chainguard_engine.get_stats() or {}
-                blocked += int(cg_stats.get("anomalies_detected", cg_stats.get("alerts_triggered", 0)) or 0)
+                blocked += int(cg_stats.get("anomalies_detected", cg_stats.get("active_suspicious_count", 0)) or 0)
             ancestry_pressure = min(1.0, blocked * 0.25)
         except Exception:
             pass
 
         try:
             hp = self.honeypot_mgr or (getattr(self.fw_core, "honeypot_mgr", None) if self.fw_core else None)
-            if hp and hasattr(hp, "get_stats"):
-                hp_stats = hp.get_stats() or {}
-                hits = int(hp_stats.get("total_hits", 0) or 0)
-                active_bans = int(hp_stats.get("active_bans", 0) or 0)
+            if hp:
+                hp_stats = hp.get_trap_stats() if hasattr(hp, "get_trap_stats") else (hp.get_stats() if hasattr(hp, "get_stats") else {})
+                hp_stats = hp_stats or {}
+                hits = int(hp_stats.get("total_traps", hp_stats.get("total_hits", 0)) or 0)
+                active_bans = int(hp_stats.get("auto_blocked_count", hp_stats.get("active_bans", 0)) or 0)
                 trapnet_pressure = min(1.0, hits * 0.08 + active_bans * 0.15)
         except Exception:
             pass

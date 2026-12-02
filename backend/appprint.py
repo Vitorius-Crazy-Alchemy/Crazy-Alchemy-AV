@@ -11,10 +11,18 @@ import time
 import json
 import sqlite3
 import logging
+import ipaddress
 import threading
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Callable, Set, Tuple, Any
+
+from backend.network_safeguards import (
+    is_gaming_or_anticheat_process,
+    is_jit_or_dynamic_runtime_process,
+    is_non_routable_or_critical_ip,
+    is_trusted_signed_binary_cached,
+)
 
 logger = logging.getLogger('vitorius.win.appprint')
 
@@ -26,9 +34,13 @@ except ImportError:
     logger.warning("psutil not available: AppPrint will run in mock mode.")
 
 
+# Genuine C2/backdoor/Tor/stratum indicators (excludes normal dev/proxy/game ports like 8888, 5555, 7777, 3333, 9001)
 SUSPICIOUS_OUTBOUND_PORTS: Set[int] = {
-    1337, 31337, 4444, 5555, 6667, 7777, 8888, 9001, 9050, 9051, 14444, 3333
+    1337, 31337, 4444, 9050, 9051, 14444
 }
+
+# Well-known benign ports exempted from "new_port" alerts after baseline stabilizes
+_BENIGN_COMMON_PORTS: Set[int] = {53, 80, 123, 443, 3478, 8080, 8443}
 
 
 @dataclass
@@ -169,25 +181,26 @@ class AppPrintEngine:
     def _save_fingerprint(self, fp: AppFingerprint):
         with self._lock:
             self._fingerprints[fp.app_name] = fp
+            snap = (
+                fp.app_name,
+                fp.exe_path,
+                json.dumps(sorted(fp.typical_remote_ports)),
+                json.dumps(sorted(fp.typical_protocols)),
+                json.dumps(sorted(fp.typical_subnets)),
+                fp.avg_conns,
+                fp.first_seen,
+                fp.last_seen,
+                fp.samples_count,
+                fp.confidence_score,
+            )
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
             cur = conn.cursor()
             cur.execute("""
                 INSERT OR REPLACE INTO fingerprints
                 (app_name, exe_path, typical_ports, typical_protocols, typical_subnets, avg_conns, first_seen, last_seen, samples_count, confidence_score)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                fp.app_name,
-                fp.exe_path,
-                json.dumps(list(fp.typical_remote_ports)),
-                json.dumps(list(fp.typical_protocols)),
-                json.dumps(list(fp.typical_subnets)),
-                fp.avg_conns,
-                fp.first_seen,
-                fp.last_seen,
-                fp.samples_count,
-                fp.confidence_score
-            ))
+            """, snap)
             conn.commit()
             conn.close()
         except Exception as e:
@@ -218,10 +231,17 @@ class AppPrintEngine:
         logger.info("AppPrint Network DNA Engine stopped.")
 
     def _get_subnet_prefix(self, ip: str) -> str:
-        parts = ip.split(".")
+        clean = (ip or "").strip()
+        if ":" in clean:
+            try:
+                net = ipaddress.ip_network(f"{clean}/48", strict=False)
+                return str(net.network_address) + "/48"
+            except ValueError:
+                return clean
+        parts = clean.split(".")
         if len(parts) >= 2:
             return f"{parts[0]}.{parts[1]}"
-        return ip
+        return clean
 
     def _learning_loop(self):
         while self._running:
@@ -251,18 +271,26 @@ class AppPrintEngine:
         except Exception:
             return
 
+        # Identify listening server sockets per (pid, local_port) to exclude inbound ephemeral client ports
+        listen_ports: Set[Tuple[int, int]] = set()
+        for c in conns:
+            if c.pid and c.laddr and getattr(c, "status", "") == "LISTEN":
+                listen_ports.add((c.pid, c.laddr.port))
+
         # Group by application
         app_activity: Dict[str, Dict[str, Any]] = {}
 
         for c in conns:
             if not c.pid or not c.raddr:
                 continue
+            if c.laddr and (c.pid, c.laddr.port) in listen_ports:
+                continue
 
             r_ip = c.raddr.ip
             r_port = c.raddr.port
             proto = "TCP" if c.type == 1 else "UDP"
 
-            if r_ip in ("127.0.0.1", "0.0.0.0", "::1"):
+            if is_non_routable_or_critical_ip(r_ip, include_private=True):
                 continue
 
             cached_meta = pid_cache.get(c.pid)
@@ -292,6 +320,11 @@ class AppPrintEngine:
             connections = data["conns"]
             exe_path = data["exe_path"]
             conn_count = len(connections)
+            is_trusted_app = (
+                is_gaming_or_anticheat_process(app_name, exe_path)
+                or is_jit_or_dynamic_runtime_process(app_name, exe_path)
+                or (bool(exe_path) and is_trusted_signed_binary_cached(exe_path))
+            )
 
             with self._lock:
                 fp = self._fingerprints.get(app_name)
@@ -307,12 +340,10 @@ class AppPrintEngine:
                 known_protos = set(fp.typical_protocols)
                 confidence = fp.confidence_score
 
-            # Anomaly Evaluation (only active if confidence >= 0.3 or for critical ports)
+            # Anomaly Evaluation (noise suppressed on signed/trusted apps, standard ports, and ephemeral ports)
             for r_ip, r_port, proto in connections:
-                subnet = self._get_subnet_prefix(r_ip)
-
-                # Check 1: Known C2 / Trojan / Mining Ports
-                if r_port in SUSPICIOUS_OUTBOUND_PORTS and r_port not in known_ports:
+                # Check 1: Known C2 / Trojan / Tor / Stratum Ports on non-trusted binaries
+                if r_port in SUSPICIOUS_OUTBOUND_PORTS and r_port not in known_ports and not is_trusted_app:
                     self._raise_anomaly(
                         app_name=app_name,
                         anomaly_type="suspicious_port",
@@ -321,10 +352,9 @@ class AppPrintEngine:
                         r_ip=r_ip, r_port=r_port, proto=proto
                     )
 
-                # Check 2: Deviating port after learning phase
-                if confidence >= 0.5 and r_port not in known_ports:
-                    # If app has over 10 samples and uses a completely unseen port
-                    if len(known_ports) > 0 and r_port not in (80, 443):
+                # Check 2: Deviating non-ephemeral port after learning phase (skip trusted multi-port browsers/games)
+                if not is_trusted_app and confidence >= 0.65 and r_port not in known_ports:
+                    if len(known_ports) > 0 and r_port not in _BENIGN_COMMON_PORTS and r_port < 49152:
                         self._raise_anomaly(
                             app_name=app_name,
                             anomaly_type="new_port",
@@ -333,8 +363,8 @@ class AppPrintEngine:
                             r_ip=r_ip, r_port=r_port, proto=proto
                         )
 
-                # Check 3: Unusual protocol
-                if confidence >= 0.6 and proto not in known_protos:
+                # Check 3: Unusual protocol (skip trusted dual-stack HTTP/3 browsers & QUIC clients)
+                if not is_trusted_app and confidence >= 0.7 and proto not in known_protos:
                     self._raise_anomaly(
                         app_name=app_name,
                         anomaly_type="new_protocol",
@@ -344,6 +374,9 @@ class AppPrintEngine:
                     )
 
             with self._lock:
+                if app_name not in self._fingerprints:
+                    # Baseline was reset concurrently via reset_fingerprint(); don't re-insert stale object
+                    continue
                 for r_ip, r_port, proto in connections:
                     fp.typical_remote_ports.add(r_port)
                     fp.typical_protocols.add(proto)
@@ -469,8 +502,12 @@ class AppPrintEngine:
             conn.close()
         except Exception:
             with self._lock:
+                cutoff_24h = time.time() - 86400
                 total_anomalies = len(self._recent_anomalies)
-                critical_24h = sum(1 for a in self._recent_anomalies if a.severity == 'critical')
+                critical_24h = sum(
+                    1 for a in self._recent_anomalies
+                    if a.severity == 'critical' and a.detected_at >= cutoff_24h
+                )
 
         return {
             "total_apps_profiled": total_apps,

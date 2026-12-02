@@ -3,7 +3,7 @@
 ; Generates standalone setup.exe with Desktop Icon and System Tray Startup
 
 #define MyAppName "Crazy Alchemy"
-#define MyAppVersion "3.3.3"
+#define MyAppVersion "3.3.5"
 #define MyAppCodename "LadyZi"
 #define MyAppPublisher "Crazy Alchemy"
 #define MyAppExeName "CrazyAlchemy.exe"
@@ -99,19 +99,19 @@ Filename: "net"; Parameters: "stop CrazyAlchemyService"; Flags: runhidden
 Filename: "sc"; Parameters: "delete CrazyAlchemyService"; Flags: runhidden
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--service remove"; Flags: runhidden
 
-; Reset Windows Firewall to factory defaults
+; Remove Crazy Alchemy managed Windows Firewall rules only (preserve existing user/enterprise rules)
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=all profile=any program=""{app}\{#MyAppExeName}"""; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=VitoriusFW_PANIC_IN"; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=VitoriusFW_PANIC_OUT"; Flags: runhidden
-Filename: "netsh"; Parameters: "advfirewall reset"; Flags: runhidden
+Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""Remove-NetFirewallRule -DisplayName 'VitoriusFW_*','VFW_*','CrazyAlchemy*' -ErrorAction SilentlyContinue"""; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall set allprofiles state on"; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound"; Flags: runhidden
 
-; Revert Windows Defender & Exploit Guard to factory defaults
+; Revert Windows Defender coexistence policies without resetting pre-existing user ASR/system mitigations
 Filename: "reg"; Parameters: "delete ""HKLM\SOFTWARE\Policies\Microsoft\Windows Advanced Threat Protection"" /v ""ForceDefenderPassiveMode"" /f"; Flags: runhidden
 Filename: "reg"; Parameters: "delete ""HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions"" /f"; Flags: runhidden
 Filename: "reg"; Parameters: "delete ""HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection"" /f"; Flags: runhidden
-Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue; Set-ProcessMitigation -System -Reset -ErrorAction SilentlyContinue; Set-MpPreference -AttackSurfaceReductionRules_Ids @() -AttackSurfaceReductionRules_Actions @() -ErrorAction SilentlyContinue"""; Flags: runhidden
+Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue"""; Flags: runhidden
 Filename: "ipconfig"; Parameters: "/flushdns"; Flags: runhidden
 Filename: "netsh"; Parameters: "interface ip delete arpcache"; Flags: runhidden
 

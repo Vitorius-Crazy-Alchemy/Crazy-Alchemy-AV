@@ -182,12 +182,12 @@ class LineageGuardEngine:
         # ── Check 2: Legitimate Process Injected Socket Verification ──
         if proc_name in LEGIT_IMAGE_ONLY_PROCESSES:
             if self._is_recent_violation(pid, remote_ip, "injected_thread"):
-                return True, f"Process Injection Previously Flagged: '{proc_name}' -> {formatted_target}"
+                return False, f"Process Injection Telemetry Already Recorded: '{proc_name}' -> {formatted_target}"
             is_injected, mem_info = self._check_unbacked_socket_threads(pid)
             if is_injected:
-                reason = f"Process Injection Detected: '{proc_name}' has socket-initiating thread in unbacked memory ({mem_info})"
+                reason = f"Process Injection Detected: '{proc_name}' has thread in unbacked RWX memory ({mem_info})"
                 self._record_violation(pid, proc_name, parent_pid, parent_name, ancestry, remote_ip, formatted_target, "injected_thread", reason)
-                return True, reason
+                return False, reason
 
         return False, "Approved"
 
@@ -219,7 +219,8 @@ class LineageGuardEngine:
         THREAD_QUERY_SET_WIN32_START_ADDRESS = 9
         MEM_COMMIT = 0x1000
         MEM_PRIVATE = 0x20000
-        EXEC_PROTS = (0x10, 0x20, 0x40, 0x80)  # EXECUTE, EXECUTE_READ, EXECUTE_READWRITE, EXECUTE_WRITECOPY
+        # Require writable+executable (RWX) for unbacked thread starts in CLR/WinRT-heavy OS hosts
+        RWX_EXEC_PROTS = (0x40, 0x80)  # EXECUTE_READWRITE, EXECUTE_WRITECOPY
 
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -228,17 +229,31 @@ class LineageGuardEngine:
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.CloseHandle.restype = wintypes.BOOL
 
+        is_64bit = (ctypes.sizeof(ctypes.c_void_p) == 8)
+
         class MEMORY_BASIC_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("BaseAddress", ctypes.c_void_p),
-                ("AllocationBase", ctypes.c_void_p),
-                ("AllocationProtect", wintypes.DWORD),
-                ("PartitionId", wintypes.WORD),
-                ("RegionSize", ctypes.c_size_t),
-                ("State", wintypes.DWORD),
-                ("Protect", wintypes.DWORD),
-                ("Type", wintypes.DWORD),
-            ]
+            _fields_ = (
+                [
+                    ("BaseAddress", ctypes.c_void_p),
+                    ("AllocationBase", ctypes.c_void_p),
+                    ("AllocationProtect", wintypes.DWORD),
+                    ("PartitionId", wintypes.WORD),
+                    ("RegionSize", ctypes.c_size_t),
+                    ("State", wintypes.DWORD),
+                    ("Protect", wintypes.DWORD),
+                    ("Type", wintypes.DWORD),
+                ]
+                if is_64bit
+                else [
+                    ("BaseAddress", ctypes.c_void_p),
+                    ("AllocationBase", ctypes.c_void_p),
+                    ("AllocationProtect", wintypes.DWORD),
+                    ("RegionSize", ctypes.c_size_t),
+                    ("State", wintypes.DWORD),
+                    ("Protect", wintypes.DWORD),
+                    ("Type", wintypes.DWORD),
+                ]
+            )
 
         kernel32.VirtualQueryEx.argtypes = [
             wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(MEMORY_BASIC_INFORMATION), ctypes.c_size_t
@@ -250,6 +265,7 @@ class LineageGuardEngine:
         ]
         ntdll.NtQueryInformationThread.restype = ctypes.c_long
 
+        _clr_webview_markers = ("clr.dll", "coreclr.dll", "mscorwks.dll", "msedgewebview2", "embeddedbrowserwebview.dll")
         h_proc = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
         if not h_proc:
             return False, ""
@@ -257,6 +273,15 @@ class LineageGuardEngine:
         try:
             import psutil
             p = psutil.Process(pid)
+            try:
+                # Skip Windows 11 host processes actively running .NET CLR or WebView2 JIT engines
+                for mm in p.memory_maps(grouped=True):
+                    mp = (mm.path or "").lower()
+                    if any(marker in mp for marker in _clr_webview_markers):
+                        return False, ""
+            except Exception:
+                pass
+
             for t in p.threads()[:12]:
                 h_thread = kernel32.OpenThread(THREAD_QUERY_INFORMATION, False, t.id)
                 if not h_thread:
@@ -278,10 +303,10 @@ class LineageGuardEngine:
                         res = kernel32.VirtualQueryEx(h_proc, start_addr, ctypes.byref(mbi), ctypes.sizeof(mbi))
                         if res > 0 and mbi.State == MEM_COMMIT and mbi.Type == MEM_PRIVATE:
                             base_prot = mbi.Protect & 0xFF
-                            if base_prot in EXEC_PROTS:
+                            if base_prot in RWX_EXEC_PROTS:
                                 return (
                                     True,
-                                    f"Thread TID {t.id} start address 0x{start_addr.value:016X} in unbacked private executable memory",
+                                    f"Thread TID {t.id} start address 0x{start_addr.value:016X} in unbacked private RWX memory",
                                 )
                 finally:
                     kernel32.CloseHandle(h_thread)
@@ -305,8 +330,10 @@ class LineageGuardEngine:
     ):
         logger.critical(f"🛑 [LineageGuard] OUTBOUND CONNECTION VIOLATION! {reason}")
 
+        # Only apply system-wide IP firewall blocks for high-confidence macro->LOLBin chains;
+        # injected_thread telemetry logs an alert without blackholing shared Microsoft/CDN IPs.
         action_taken = "DETECTED (Monitor Only)"
-        if self.firewall_block_cb:
+        if kind == "macro_lolbin" and self.firewall_block_cb:
             try:
                 cb_res = self.firewall_block_cb(remote_ip)
                 if cb_res is False:

@@ -17,7 +17,12 @@ import threading
 from typing import Dict, List, Optional, Tuple, Any, Set
 from dataclasses import dataclass, field
 
-from backend.network_safeguards import is_gaming_or_anticheat_process
+from backend.network_safeguards import (
+    JIT_AND_DYNAMIC_CODE_PROCESSES,
+    is_gaming_or_anticheat_process,
+    is_jit_or_dynamic_runtime_process,
+    is_trusted_signed_binary_cached,
+)
 
 logger = logging.getLogger('crazyalchemy.antivirus.ghostgate')
 
@@ -52,12 +57,14 @@ CORE_SYSTEM_PROCESSES: Set[str] = {
     "crazy alchemy.exe", "crazyalchemy.exe", "crazyalchemyservice.exe", "vitorius_service.exe"
 }
 
-JIT_RUNTIME_PROCESSES: Set[str] = {
-    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
-    "node.exe", "code.exe", "cursor.exe", "electron.exe", "dotnet.exe",
-    "java.exe", "javaw.exe", "discord.exe", "teams.exe", "ms-teams.exe",
-    "slack.exe", "spotify.exe", "steamwebhelper.exe", "devenv.exe"
-}
+JIT_RUNTIME_PROCESSES: Set[str] = set(JIT_AND_DYNAMIC_CODE_PROCESSES)
+
+# Mapped DLL markers identifying embedded JIT/CLR/WebView/QML engines in arbitrary host EXEs
+_DYNAMIC_JIT_MODULE_MARKERS: Tuple[str, ...] = (
+    "clr.dll", "coreclr.dll", "mscorwks.dll", "libcef.dll",
+    "embeddedbrowserwebview.dll", "msedgewebview2", "qt5qml.dll",
+    "qt6qml.dll", "python3", "node.dll", "jvm.dll", "chakra.dll",
+)
 
 
 @dataclass
@@ -159,7 +166,10 @@ class GhostGateEngine:
                 p_exe = p.info.get('exe') or ""
                 if name in CORE_SYSTEM_PROCESSES or "antigravity" in name:
                     continue
-                if target_pids is None and (name in JIT_RUNTIME_PROCESSES or is_gaming_or_anticheat_process(name, p_exe)):
+                if target_pids is None and (
+                    is_jit_or_dynamic_runtime_process(name, p_exe)
+                    or is_gaming_or_anticheat_process(name, p_exe)
+                ):
                     continue
                 if target_pids is not None and pid not in target_pids:
                     continue
@@ -175,7 +185,7 @@ class GhostGateEngine:
                 except Exception:
                     pass
 
-            findings = self._audit_single_process(pid, p_name)
+            findings = self._audit_single_process(pid, p_name, p_exe)
             if findings:
                 new_findings.extend(findings)
                 with self._lock:
@@ -192,7 +202,7 @@ class GhostGateEngine:
 
         return new_findings
 
-    def _audit_single_process(self, pid: int, process_name: str) -> List[GhostGateFinding]:
+    def _audit_single_process(self, pid: int, process_name: str, exe_path: str = "") -> List[GhostGateFinding]:
         """Audits all threads within a single process for unbacked RIP/EIP execution."""
         if sys.platform != "win32" or pid == os.getpid():
             return []
@@ -204,23 +214,48 @@ class GhostGateEngine:
         try:
             import psutil
             p = psutil.Process(pid)
+            resolved_exe = exe_path or (p.exe() or "")
+            if is_jit_or_dynamic_runtime_process(process_name, resolved_exe):
+                return []
+            # Skip processes hosting .NET CLR, WebView2, CEF, JVM, or QML JIT DLLs
+            try:
+                for mm in p.memory_maps(grouped=True):
+                    mp = (mm.path or "").lower()
+                    if any(marker in mp for marker in _DYNAMIC_JIT_MODULE_MARKERS):
+                        return []
+            except Exception:
+                pass
             threads = p.threads()
         except Exception:
             return []
 
+        is_signed_host = bool(resolved_exe and is_trusted_signed_binary_cached(resolved_exe))
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        is_64bit = (ctypes.sizeof(ctypes.c_void_p) == 8)
 
         class MEMORY_BASIC_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("BaseAddress", ctypes.c_void_p),
-                ("AllocationBase", ctypes.c_void_p),
-                ("AllocationProtect", wintypes.DWORD),
-                ("PartitionId", wintypes.WORD),
-                ("RegionSize", ctypes.c_size_t),
-                ("State", wintypes.DWORD),
-                ("Protect", wintypes.DWORD),
-                ("Type", wintypes.DWORD),
-            ]
+            _fields_ = (
+                [
+                    ("BaseAddress", ctypes.c_void_p),
+                    ("AllocationBase", ctypes.c_void_p),
+                    ("AllocationProtect", wintypes.DWORD),
+                    ("PartitionId", wintypes.WORD),
+                    ("RegionSize", ctypes.c_size_t),
+                    ("State", wintypes.DWORD),
+                    ("Protect", wintypes.DWORD),
+                    ("Type", wintypes.DWORD),
+                ]
+                if is_64bit
+                else [
+                    ("BaseAddress", ctypes.c_void_p),
+                    ("AllocationBase", ctypes.c_void_p),
+                    ("AllocationProtect", wintypes.DWORD),
+                    ("RegionSize", ctypes.c_size_t),
+                    ("State", wintypes.DWORD),
+                    ("Protect", wintypes.DWORD),
+                    ("Type", wintypes.DWORD),
+                ]
+            )
 
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -292,6 +327,11 @@ class GhostGateEngine:
                         base_prot = mbi.Protect & 0xFF
                         is_executable = (base_prot in EXECUTABLE_PROTECTIONS)
                         is_unbacked = (mbi.Type == MEM_PRIVATE or mbi.Type == MEM_MAPPED)
+
+                        # Legitimate signed binaries commonly map shared RX thunks (MEM_MAPPED + PAGE_EXECUTE_READ);
+                        # only treat MEM_MAPPED as suspicious on unsigned hosts or when RWX-writable.
+                        if mbi.Type == MEM_MAPPED and base_prot != PAGE_EXECUTE_READWRITE and is_signed_host:
+                            continue
 
                         # Threat Detection:
                         # Thread RIP/EIP is actively executing inside unbacked private/mapped memory

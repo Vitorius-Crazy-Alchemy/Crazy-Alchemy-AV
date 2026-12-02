@@ -16,6 +16,12 @@ from pathlib import Path
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Callable, Set, Tuple
 
+from backend.network_safeguards import (
+    is_non_routable_or_critical_ip,
+    is_path_in_untrusted_staging_dir,
+    is_trusted_signed_binary_cached,
+)
+
 logger = logging.getLogger('vitorius.win.chainguard')
 
 try:
@@ -229,7 +235,7 @@ class ChainGuardEngine:
         try:
             conns = psutil.net_connections(kind='inet')
             for c in conns:
-                if c.pid and c.raddr:
+                if c.pid and c.raddr and not is_non_routable_or_critical_ip(c.raddr.ip, include_private=False):
                     endpoint = f"[{c.raddr.ip}]:{c.raddr.port}" if ":" in c.raddr.ip else f"{c.raddr.ip}:{c.raddr.port}"
                     active_pids.setdefault(c.pid, []).append(endpoint)
         except Exception as e:
@@ -237,22 +243,39 @@ class ChainGuardEngine:
             return
 
         current_suspicious = {}
-        lineage_cache: Dict[int, tuple] = getattr(self, "_lineage_cache", None)
-        if lineage_cache is None:
-            lineage_cache = {}
-            self._lineage_cache = lineage_cache
-        now_ts = time.time()
-        if len(lineage_cache) > 2048:
-            lineage_cache.clear()
+        with self._lock:
+            lineage_cache: Dict[int, tuple] = getattr(self, "_lineage_cache", None)
+            if lineage_cache is None:
+                lineage_cache = {}
+                self._lineage_cache = lineage_cache
+            now_ts = time.time()
+            if len(lineage_cache) > 2048:
+                lineage_cache.clear()
         ancestor_sweep_cache: Dict[int, Tuple[str, int]] = {}
 
+        new_alerts: List[ProcessChain] = []
         for pid, endpoints in active_pids.items():
             chain = self._get_chain_for_pid_cached(pid, endpoints, now_ts, lineage_cache, ancestor_sweep_cache)
             if chain and chain.is_suspicious:
                 current_suspicious[pid] = chain
+                alert_key = f"{pid}:{chain.chain_hash}"
+                with self._lock:
+                    if alert_key not in self._seen_chain_alerts:
+                        self._seen_chain_alerts.add(alert_key)
+                        if len(self._seen_chain_alerts) > 2048:
+                            self._seen_chain_alerts = set(list(self._seen_chain_alerts)[-1024:])
+                        new_alerts.append(chain)
 
         with self._lock:
             self._suspicious_active = current_suspicious
+
+        for chain in new_alerts:
+            self._record_event(chain)
+            if self.alert_callback:
+                try:
+                    self.alert_callback(chain)
+                except Exception as cb_err:
+                    logger.debug(f"ChainGuard alert callback error: {cb_err}")
 
     def _get_chain_for_pid_cached(
         self,
@@ -271,22 +294,28 @@ class ChainGuardEngine:
             if p_name in ("crazy alchemy.exe", "crazyalchemy.exe", "crazyalchemyservice.exe", "vitorius_service.exe"):
                 return None
 
-            cached = lineage_cache.get(pid)
-            if cached and (now_ts - cached[0]) < 12.0 and cached[1] == p_name:
+            try:
+                cur_ppid = proc.ppid()
+            except Exception:
+                cur_ppid = 0
+            with self._lock:
+                cached = lineage_cache.get(pid)
+            if cached and (now_ts - cached[0]) < 12.0 and cached[1] == p_name and cached[3] == cur_ppid:
                 _, _, exe_path, ppid_val, full_chain, chain_hash, reasons = cached
             else:
                 chain = self._build_chain_for_proc(proc, p_name, endpoints, ancestor_sweep_cache)
                 if chain is None:
                     return None
-                lineage_cache[pid] = (
-                    now_ts,
-                    p_name,
-                    chain.exe_path,
-                    chain.parent_pid,
-                    tuple(chain.full_chain),
-                    chain.chain_hash,
-                    tuple(chain.suspicion_reasons),
-                )
+                with self._lock:
+                    lineage_cache[pid] = (
+                        now_ts,
+                        p_name,
+                        chain.exe_path,
+                        chain.parent_pid,
+                        tuple(chain.full_chain),
+                        chain.chain_hash,
+                        tuple(chain.suspicion_reasons),
+                    )
                 return chain
 
             parent_name = full_chain[-2] if len(full_chain) >= 2 else "None"
@@ -388,30 +417,52 @@ class ChainGuardEngine:
 
         # Run suspicion heuristics
         reasons = []
+        is_whitelisted_pair = (parent_name, p_name) in WHITELISTED_CHAINS
+        has_office_ancestor = any(anc in OFFICE_PROCESSES for anc in full_chain[:-1])
+        is_signed_non_staging = bool(
+            exe_path
+            and not is_path_in_untrusted_staging_dir(exe_path)
+            and is_trusted_signed_binary_cached(exe_path)
+        )
+        ide_or_dev_hosts = {
+            "explorer.exe", "devenv.exe", "code.exe", "cursor.exe", "windsurf.exe",
+            "rider64.exe", "idea64.exe", "pycharm64.exe", "dotnet.exe",
+            "wt.exe", "windowsterminal.exe", "services.exe", "svchost.exe",
+        }
+        has_dev_ancestor = any(anc in ide_or_dev_hosts for anc in full_chain[:-1])
 
-        # 1. Office or PDF app spawning shell or script engine
-        for ancestor in full_chain[:-1]:
-            if ancestor in OFFICE_PROCESSES and p_name in SCRIPT_SHELLS:
-                reasons.append(f"Document application ({ancestor}) spawned script shell ({p_name}) with network access")
-            if ancestor in OFFICE_PROCESSES and p_name in LOLBINS_NETWORK:
-                reasons.append(f"Document application ({ancestor}) spawned LOLBin proxy ({p_name})")
+        if not is_whitelisted_pair:
+            # 1. Office or PDF app spawning shell or script engine
+            if has_office_ancestor:
+                office_src = next((anc for anc in full_chain[:-1] if anc in OFFICE_PROCESSES), "document")
+                if p_name in SCRIPT_SHELLS:
+                    reasons.append(f"Document application ({office_src}) spawned script shell ({p_name}) with network access")
+                if p_name in LOLBINS_NETWORK:
+                    reasons.append(f"Document application ({office_src}) spawned LOLBin proxy ({p_name})")
 
-        # 2. LOLBins making direct network connections
-        if p_name in LOLBINS_NETWORK:
-            if parent_name not in ("explorer.exe", "devenv.exe", "code.exe"):
-                reasons.append(f"Living-off-the-Land binary ({p_name}) active with socket connections")
+            # 2. LOLBins making direct network connections (allow signed IDE/build/service invocations)
+            if p_name in LOLBINS_NETWORK:
+                if parent_name not in (ide_or_dev_hosts | {"cmd.exe", "powershell.exe", "pwsh.exe"}) or not is_signed_non_staging:
+                    if not (is_signed_non_staging and has_dev_ancestor and not has_office_ancestor):
+                        reasons.append(f"Living-off-the-Land binary ({p_name}) active with socket connections")
 
-        # 3. Script host running as network client
-        if p_name in {"wscript.exe", "cscript.exe", "mshta.exe"}:
-            reasons.append(f"Windows Script Host engine ({p_name}) making direct outbound connections")
+            # 3. Script host running as network client (skip legitimate non-Office signed Windows logon/admin scripts)
+            if p_name in {"wscript.exe", "cscript.exe", "mshta.exe"}:
+                if has_office_ancestor or not is_signed_non_staging or p_name == "mshta.exe":
+                    reasons.append(f"Windows Script Host engine ({p_name}) making direct outbound connections")
 
-        # 4. svchost.exe parent verification
-        if p_name == "svchost.exe" and parent_name not in ("services.exe", "None"):
-            reasons.append(f"svchost.exe spawned by illegitimate parent: {parent_name}")
+            # 4. svchost.exe parent & System32 path verification
+            if p_name == "svchost.exe":
+                exe_low = (exe_path or "").lower().replace("/", "\\")
+                bad_path = bool(exe_low and "\\system32\\" not in exe_low and "\\syswow64\\" not in exe_low)
+                if bad_path or (parent_name not in ("services.exe", "None")):
+                    reasons.append(f"svchost.exe anomalous path/parent: {parent_name}")
 
-        # 5. Excessive nesting depth paired with script/LOLBin execution or extreme depth (>= 9)
-        if len(full_chain) >= 9 or (len(full_chain) >= 6 and p_name in (SCRIPT_SHELLS | LOLBINS_NETWORK)):
-            reasons.append(f"Unusually deep execution tree depth ({len(full_chain)} levels)")
+            # 5. Deep execution tree anomalies (avoid flagging normal terminal/IDE build shells)
+            if len(full_chain) >= 10 and not has_dev_ancestor:
+                reasons.append(f"Unusually deep execution tree depth ({len(full_chain)} levels)")
+            elif len(full_chain) >= 6 and p_name in (SCRIPT_SHELLS | LOLBINS_NETWORK) and not has_dev_ancestor:
+                reasons.append(f"Unusually deep execution tree depth ({len(full_chain)} levels)")
 
         with self._lock:
             is_whitelisted = chain_hash in self._whitelisted_hashes
@@ -484,6 +535,8 @@ class ChainGuardEngine:
             return {
                 "is_running": is_running,
                 "active_suspicious_count": active_suspicious_count,
+                "anomalies_detected": active_suspicious_count,
+                "alerts_triggered": total_events,
                 "total_historical_events": total_events,
                 "unique_suspicious_chains": unique_chains,
                 "events_24h": events_24h,
@@ -496,6 +549,8 @@ class ChainGuardEngine:
             return {
                 "is_running": is_running,
                 "active_suspicious_count": active_suspicious_count,
+                "anomalies_detected": active_suspicious_count,
+                "alerts_triggered": 0,
                 "total_historical_events": 0,
                 "unique_suspicious_chains": 0,
                 "events_24h": 0,

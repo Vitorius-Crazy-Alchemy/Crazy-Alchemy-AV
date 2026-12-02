@@ -98,6 +98,22 @@ GAMING_INSTALL_PATH_MARKERS: Tuple[str, ...] = (
     "\\modrinth\\",
 )
 
+# Legitimate JIT, WebView2, Electron, CLR, JVM, Python, and IDE runtimes that allocate
+# MEM_PRIVATE / MEM_MAPPED executable pages during normal code execution.
+JIT_AND_DYNAMIC_CODE_PROCESSES: Set[str] = {
+    "chrome.exe", "msedge.exe", "msedgewebview2.exe", "firefox.exe", "brave.exe",
+    "opera.exe", "opera_gx.exe", "vivaldi.exe", "thorium.exe", "waterfox.exe",
+    "node.exe", "code.exe", "cursor.exe", "windsurf.exe", "electron.exe",
+    "dotnet.exe", "java.exe", "javaw.exe", "python.exe", "pythonw.exe", "py.exe",
+    "powershell.exe", "pwsh.exe", "devenv.exe", "msbuild.exe", "rider64.exe",
+    "idea64.exe", "pycharm64.exe", "webstorm64.exe", "clion64.exe", "goland64.exe",
+    "rust-analyzer.exe", "antigravity.exe",
+    "discord.exe", "discordptb.exe", "discordcanary.exe",
+    "teams.exe", "ms-teams.exe", "slack.exe", "spotify.exe", "steamwebhelper.exe",
+    "zoom.exe", "notion.exe", "obsidian.exe", "figma.exe", "postman.exe",
+    "telegram.exe", "whatsapp.exe", "signal.exe",
+}
+
 UNTRUSTED_STAGING_MARKERS: Tuple[str, ...] = (
     "\\temp\\",
     "\\tmp\\",
@@ -112,6 +128,15 @@ _cached_dns_ts: float = 0.0
 
 _sig_cache_lock = threading.Lock()
 _sig_cache: Dict[str, Tuple[bool, float]] = {}
+
+
+def is_jit_or_dynamic_runtime_process(process_name: str = "", exe_path: str = "") -> bool:
+    """Returns True for known JIT, WebView2, CLR, script runtime, and Electron/CEF processes outside staging dirs."""
+    norm_path = (exe_path or "").strip().lower().replace("/", "\\")
+    if norm_path and is_path_in_untrusted_staging_dir(norm_path):
+        return False
+    pname = (process_name or "").strip().lower()
+    return pname in JIT_AND_DYNAMIC_CODE_PROCESSES
 
 
 def is_gaming_or_anticheat_process(process_name: str = "", exe_path: str = "") -> bool:

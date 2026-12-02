@@ -394,6 +394,7 @@ class WindowsDefenderManager:
 
     def __init__(self, fw_logger: Optional[FirewallLogger] = None, defer_os_sync: bool = False):
         self.fw_logger = fw_logger or FirewallLogger()
+        self._lock = threading.RLock()
         self._current_mode = DEFENDER_MODE_ACTIVE
         self._simulated_state: Dict[str, Any] = {
             "realtime_monitoring": True,
@@ -520,18 +521,24 @@ class WindowsDefenderManager:
                     0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY
                 ) as k:
                     val, _ = winreg.QueryValueEx(k, "TamperProtection")
-                    self._simulated_state["tamper_protection_active"] = int(val) not in (0, 2)
+                    with self._lock:
+                        self._simulated_state["tamper_protection_active"] = int(val) not in (0, 2)
             except Exception:
                 pass
 
         # Debounce background PowerShell refresh every 15s so GUI never stalls
         now = time.time()
-        last_refresh = getattr(self, "_last_async_status_refresh", 0.0)
-        if (now - last_refresh) >= 15.0:
-            self._last_async_status_refresh = now
+        should_spawn = False
+        with self._lock:
+            last_refresh = getattr(self, "_last_async_status_refresh", 0.0)
+            if (now - last_refresh) >= 15.0:
+                self._last_async_status_refresh = now
+                should_spawn = True
+            snap = dict(self._simulated_state)
+        if should_spawn:
             threading.Thread(target=self._refresh_live_status_bg, daemon=True, name="defender-status-bg").start()
 
-        return dict(self._simulated_state)
+        return snap
 
     def _refresh_live_status_bg(self):
         try:
@@ -542,8 +549,17 @@ class WindowsDefenderManager:
     def get_live_status(self) -> Dict[str, Any]:
         """Queries and returns live OS-level Windows Defender status."""
         live = get_live_defender_status()
-        self._simulated_state["tamper_protection_active"] = live.get("tamper_protection_active", False)
-        self._simulated_state["am_running_mode"] = live.get("am_running_mode", _AM_MODE_UNKNOWN)
+        with self._lock:
+            self._simulated_state["tamper_protection_active"] = live.get("tamper_protection_active", False)
+            self._simulated_state["am_running_mode"] = live.get("am_running_mode", _AM_MODE_UNKNOWN)
+            if "realtime_protection_enabled" in live:
+                self._simulated_state["realtime_monitoring"] = bool(live["realtime_protection_enabled"])
+            if "behavior_monitoring_enabled" in live:
+                self._simulated_state["behavior_monitoring"] = bool(live["behavior_monitoring_enabled"])
+            if "ioav_protection_enabled" in live:
+                self._simulated_state["ioav_protection"] = bool(live["ioav_protection_enabled"])
+            if "passive_mode" in live:
+                self._simulated_state["passive_mode"] = bool(live["passive_mode"])
         return live
 
     def set_defender_mode(self, mode: str) -> bool:
@@ -556,9 +572,10 @@ class WindowsDefenderManager:
             return False
 
         logger.info(f"Setting Windows Defender coexistence mode to: '{mode}'")
-        self._current_mode = mode
-        self._simulated_state["mode"] = mode
-        self._sync_simulated_state_for_mode(mode)
+        with self._lock:
+            self._current_mode = mode
+            self._simulated_state["mode"] = mode
+            self._sync_simulated_state_for_mode(mode)
 
         success = self._apply_mode_os(mode)
 
@@ -581,8 +598,9 @@ class WindowsDefenderManager:
         reg_ok = True
         try:
             import winreg
-            path_vals = {p: 0 for p in paths}
-            proc_vals = {pr: 0 for pr in procs}
+            # Defender Group Policy Exclusions require REG_SZ string "0" per Windows Defender ADMX schema
+            path_vals = {p: "0" for p in paths}
+            proc_vals = {pr: "0" for pr in procs}
             ok1 = _write_policy_registry(winreg.HKEY_LOCAL_MACHINE, _POLICY_EXCLUSIONS + r"\Paths", path_vals)
             ok2 = _write_policy_registry(winreg.HKEY_LOCAL_MACHINE, _POLICY_EXCLUSIONS + r"\Processes", proc_vals)
             reg_ok = ok1 and ok2

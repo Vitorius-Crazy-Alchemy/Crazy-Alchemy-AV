@@ -54,6 +54,34 @@ STRUCTURED_MAGIC_HEADERS: Dict[str, bytes] = {
 }
 
 
+# Pre-compressed archive formats whose legitimate writes natively exhibit high entropy (7.5-8.0)
+_COMPRESSED_ARCHIVE_EXTS: Set[str] = {".zip", ".tar", ".gz", ".7z", ".rar"}
+
+# Scratch / temporary / browser cache path markers that should never trigger CoW document rollbacks
+_CHRONOVAULT_SKIP_MARKERS: Tuple[str, ...] = (
+    "\\appdata\\local\\temp\\",
+    "\\windows\\temp\\",
+    "\\tmp\\",
+    "\\node_modules\\",
+    "\\.git\\",
+    "\\cache\\",
+    "\\code cache\\",
+)
+
+
+def _is_chronovault_ignored_path(file_path: str) -> bool:
+    """Skips OS temp folders, package managers, and caches to avoid rolling back transient writes."""
+    norm = (file_path or "").strip().lower().replace("/", "\\")
+    if not norm:
+        return True
+    if any(m in norm for m in _CHRONOVAULT_SKIP_MARKERS):
+        return True
+    env_tmp = (os.environ.get("TEMP") or "").strip().lower().replace("/", "\\").rstrip("\\")
+    if env_tmp and (norm == env_tmp or norm.startswith(env_tmp + "\\")):
+        return True
+    return False
+
+
 def calculate_entropy(data: bytes) -> float:
     """Calculates standard Shannon entropy (0.0 to 8.0) of a byte stream."""
     if not data:
@@ -151,7 +179,7 @@ class ChronoVaultEngine:
                 "total_rollbacks": self._total_rollbacks,
                 "total_interceptions": self._total_interceptions,
                 "total_bytes_saved": self._total_bytes_saved,
-                "active_snapshots": sum(len(q) for q in self._process_snapshots.values()),
+                "active_snapshots": sum(len(q) for q in self._process_snapshots.values()) + len(self._path_snapshots),
                 "buffered_ram_mb": round(self._current_buffer_bytes / (1024 * 1024), 2),
                 "blackholed_pids_count": len(self._blackholed_pids),
                 "recent_alerts_count": len(self._alerts)
@@ -166,7 +194,7 @@ class ChronoVaultEngine:
         Creates an instantaneous in-RAM pre-commit snapshot of a file prior to modification.
         Stored in a circular memory ring buffer for zero-loss micro-rollback.
         """
-        if not self._is_enabled:
+        if not self._is_enabled or _is_chronovault_ignored_path(file_path):
             return False
 
         try:
@@ -243,7 +271,7 @@ class ChronoVaultEngine:
         2. Restores original uncorrupted blocks from RAM with zero data loss when available.
         3. Traps attributed malicious PIDs (>4) inside the in-RAM black-hole set.
         """
-        if not self._is_enabled:
+        if not self._is_enabled or _is_chronovault_ignored_path(file_path):
             return False, None
 
         if pid > 4:
@@ -285,12 +313,13 @@ class ChronoVaultEngine:
             expected_magic = STRUCTURED_MAGIC_HEADERS.get(ext)
             has_valid_magic = bool(expected_magic and new_chunk.startswith(expected_magic))
 
-            # Compressed archives/images/PDFs with valid headers legitimately exceed H=7.5
-            if orig_snapshot is None and has_valid_magic:
+            # If a structured container format (.docx/.pdf/.jpg/.png/.sqlite/.zip/.7z) still has its intact
+            # magic header, an unattributed watcher write (pid<=4) is a legitimate save, not ransomware encryption.
+            if expected_magic and has_valid_magic and (orig_snapshot is None or pid <= 4):
                 return False, None
 
             orig_entropy = orig_snapshot.original_entropy if orig_snapshot else (
-                new_entropy if ext in (".zip", ".gz", ".rar", ".tar", ".7z", ".png", ".jpg", ".jpeg") else 4.0
+                new_entropy if ext in _COMPRESSED_ARCHIVE_EXTS | {".png", ".jpg", ".jpeg"} else 4.0
             )
             entropy_delta = new_entropy - orig_entropy
 
@@ -317,12 +346,15 @@ class ChronoVaultEngine:
             is_threat = False
             trigger_reason = ""
 
-            if new_entropy >= 7.55 and entropy_delta >= 1.8:
-                is_threat = True
-                trigger_reason = f"Critical Entropy Spike: H={new_entropy:.2f} (ΔH=+{entropy_delta:.2f})"
-            elif magic_corrupted and new_entropy >= 7.20:
+            if magic_corrupted and new_entropy >= 7.20:
                 is_threat = True
                 trigger_reason = f"Header Decapitation + High Entropy: Magic destroyed, H={new_entropy:.2f}"
+            elif pid > 4 and new_entropy >= 7.55 and entropy_delta >= 1.8 and ext not in _COMPRESSED_ARCHIVE_EXTS:
+                is_threat = True
+                trigger_reason = f"Critical Entropy Spike: H={new_entropy:.2f} (ΔH=+{entropy_delta:.2f})"
+            elif pid <= 4 and ext not in _COMPRESSED_ARCHIVE_EXTS | {".json", ".js", ".ts", ".py"} and new_entropy >= 7.80 and entropy_delta >= 2.2:
+                is_threat = True
+                trigger_reason = f"Critical Entropy Spike: H={new_entropy:.2f} (ΔH=+{entropy_delta:.2f})"
             elif pid > 4 and burst_count >= 3 and new_entropy >= 7.30 and entropy_delta >= 1.0:
                 is_threat = True
                 trigger_reason = f"Burst Encryption Pattern: {burst_count} docs/3s, H={new_entropy:.2f}"

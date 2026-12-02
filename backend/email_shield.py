@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 logger = logging.getLogger('vitorius.win.email_shield')
 
-from backend.antivirus import AntivirusEngine, ThreatDetection
+from backend.antivirus import AntivirusEngine, ThreatDetection, verify_file_signature
 from backend.profiles_win import FirewallLogger
 
 try:
@@ -45,7 +45,19 @@ INTERNAL_MAIL_CLIENT_EXTS: Set[str] = {
     ".msf", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".db", ".mozlz4", ".lock", ".ost", ".pst"
 }
 INTERNAL_MAIL_PROFILE_DIR_MARKERS: Tuple[str, ...] = (
-    "\\thunderbird\\profiles\\", "\\extensions\\", "\\storage\\", "\\crashes\\", "\\minidumps\\"
+    "\\thunderbird\\profiles\\", "\\extensions\\", "\\storage\\", "\\crashes\\", "\\minidumps\\",
+    "\\ebwebview\\", "\\webview2\\", "\\code cache\\", "\\service worker\\",
+    "\\gpucache\\", "\\dawngpucache\\", "\\grshadercache\\", "\\indexeddb\\",
+    "\\cef\\", "\\cache_data\\", "\\inetcache\\ie\\",
+)
+INTERNAL_MAIL_APP_STATE_DIRS: Tuple[str, ...] = (
+    "\\microsoft\\olk\\",
+    "\\microsoft.windowscommunicationsapps_8wekyb3d8bbwe\\",
+    "\\em client\\",
+    "\\mailbird\\",
+)
+INTERNAL_MAIL_ATTACHMENT_SUBDIRS: Tuple[str, ...] = (
+    "\\attachments\\", "\\attachment\\", "\\temp\\", "\\tmp\\", "\\downloads\\"
 )
 
 # Dangerous extensions commonly weaponized in phishing & email-borne attacks
@@ -312,13 +324,20 @@ class EmailClientShield:
         norm_path = os.path.abspath(file_path).lower().replace("/", "\\")
         ext = os.path.splitext(file_name)[1].lower()
 
-        # Skip mail-client configuration files, mail databases, and browser/profile internal JS scripts
+        # Skip mail-client configuration files, mail databases, and browser/WebView2/profile internal JS/state
+        if self.av_engine.is_excluded(file_path):
+            return None
         if name_lower in INTERNAL_MAIL_CLIENT_FILES or ext in INTERNAL_MAIL_CLIENT_EXTS:
             return None
-        if ext == ".js" and any(marker in norm_path for marker in INTERNAL_MAIL_PROFILE_DIR_MARKERS):
-            return None
-        if "\\thunderbird\\profiles\\" in norm_path and ext in {"", ".ini", ".rdf", ".json", ".dat", ".tmp", ".css", ".js"}:
-            return None
+        if any(marker in norm_path for marker in INTERNAL_MAIL_PROFILE_DIR_MARKERS):
+            if ext in {"", ".js", ".mjs", ".css", ".json", ".ini", ".rdf", ".dat", ".tmp", ".log", ".pak", ".bin", ".pma"}:
+                return None
+        if any(app_dir in norm_path for app_dir in INTERNAL_MAIL_APP_STATE_DIRS):
+            # Inside Outlook/Olk/Mailbird/eM Client profile folders, only apply heuristic attachment rules to
+            # actual attachment/temp subdirs; non-attachment internal client files (UI/WebView2/shortcuts) are skipped.
+            if not any(sub in norm_path for sub in INTERNAL_MAIL_ATTACHMENT_SUBDIRS):
+                if ext in {"", ".js", ".mjs", ".css", ".json", ".ini", ".dat", ".tmp", ".lnk", ".reg", ".msc"}:
+                    return None
 
         with self._lock:
             self._attachments_scanned += 1
@@ -349,20 +368,22 @@ class EmailClientShield:
                     detected_at=time.time()
                 )
 
-            # Check 2b: Dangerous script/executable attachment extension
+            # Check 2b: Dangerous script/executable attachment extension (skip valid signed files)
             elif ext in DANGEROUS_EXTENSIONS:
-                heur_reason = f"High-risk executable/script email attachment ({ext})"
-                threat = ThreatDetection(
-                    file_path=file_path,
-                    file_name=file_name,
-                    threat_name=f"Email.HighRiskAttachment{ext.upper()}",
-                    threat_category="Email.BlockedPayload",
-                    severity="high",
-                    detection_engine="email_heuristic",
-                    hash_sha256="",
-                    hash_md5="",
-                    detected_at=time.time()
-                )
+                is_signed, _ = verify_file_signature(file_path)
+                if not is_signed:
+                    heur_reason = f"High-risk executable/script email attachment ({ext})"
+                    threat = ThreatDetection(
+                        file_path=file_path,
+                        file_name=file_name,
+                        threat_name=f"Email.HighRiskAttachment{ext.upper()}",
+                        threat_category="Email.BlockedPayload",
+                        severity="high",
+                        detection_engine="email_heuristic",
+                        hash_sha256="",
+                        hash_md5="",
+                        detected_at=time.time()
+                    )
 
             # Check 2c: Disguised PE binary (PE header 'MZ' inside document extension)
             elif ext in {".pdf", ".docx", ".xlsx", ".pptx", ".jpg", ".png", ".txt", ".csv"}:
@@ -385,8 +406,13 @@ class EmailClientShield:
                 except Exception:
                     pass
 
-        # If malicious or high-risk, remediate immediately
+        # If malicious or high-risk, remediate cleanly (respect quarantine signature/exclusion abort)
         if threat:
+            q_ok = self.av_engine.quarantine.quarantine_file(file_path, threat)
+            if not q_ok:
+                logger.info(f"EMAIL SHIELD SUPPRESSED/ABORTED: {threat.threat_name} on {file_path} ({self.av_engine.quarantine.last_error})")
+                return None
+
             with self._lock:
                 self._threats_intercepted += 1
                 ev = {
@@ -404,9 +430,6 @@ class EmailClientShield:
             logger.critical(
                 f"EMAIL SHIELD INTERCEPTED: {threat.threat_name} from {client_name} -> {file_path}"
             )
-
-            # Isolate file in Quarantine Vault
-            self.av_engine.quarantine.quarantine_file(file_path, threat)
 
             # Log to firewall audit stream
             self.fw_logger.log_event(

@@ -1,5 +1,5 @@
 """
-Crazy Alchemy v3.3.3 LadyZi - Standalone Windows Uninstaller Engine
+Crazy Alchemy v3.3.5 LadyZi - Standalone Windows Uninstaller Engine
 Enterprise-Grade Windows 11 Endpoint Security Suite Uninstaller
 
 Handles comprehensive, clean, and complete uninstallation:
@@ -31,7 +31,7 @@ if not logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.3.3"
+APP_VERSION = "3.3.5"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
@@ -170,9 +170,16 @@ def revert_windows_default_configuration(target_dir: Optional[Path] = None):
         except Exception:
             pass
 
-    # Reset Windows Firewall to factory default configuration
+    # Remove Crazy Alchemy / Vitorius managed firewall rules ONLY (preserve user & Windows rules)
     try:
-        subprocess.run(["netsh.exe", "advfirewall", "reset"], capture_output=True, creationflags=CREATE_NO_WINDOW)
+        ps_fw_clean = (
+            "Remove-NetFirewallRule -DisplayName 'VitoriusFW_*','VFW_*','CrazyAlchemy*' "
+            "-ErrorAction SilentlyContinue"
+        )
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_fw_clean],
+            capture_output=True, creationflags=CREATE_NO_WINDOW
+        )
         subprocess.run(["netsh.exe", "advfirewall", "set", "allprofiles", "state", "on"], capture_output=True, creationflags=CREATE_NO_WINDOW)
         subprocess.run(["netsh.exe", "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,allowoutbound"], capture_output=True, creationflags=CREATE_NO_WINDOW)
     except Exception:
@@ -219,12 +226,11 @@ def revert_windows_default_configuration(target_dir: Optional[Path] = None):
         except Exception:
             pass
 
-    # Remove PowerShell Defender exclusions, re-enable Defender Real-Time Monitoring, and reset Exploit Guard
+    # Remove PowerShell Defender exclusions and re-enable Defender Real-Time Monitoring (do not wipe user system mitigations)
     ps_commands = [
         "$p = (Get-MpPreference).ExclusionPath | Where-Object { $_ -match 'CrazyAlchemy|Vitorius|HoneyToken' }; if ($p) { Remove-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }",
         "$pr = (Get-MpPreference).ExclusionProcess | Where-Object { $_ -match 'CrazyAlchemy|Vitorius' }; if ($pr) { Remove-MpPreference -ExclusionProcess $pr -ErrorAction SilentlyContinue }",
         "Set-MpPreference -DisableRealtimeMonitoring $false -MAPSReporting Advanced -SubmitSamplesConsent SendAllSamples -ErrorAction SilentlyContinue",
-        "Set-ProcessMitigation -System -Reset -ErrorAction SilentlyContinue",
     ]
     full_ps = "; ".join(ps_commands)
     try:

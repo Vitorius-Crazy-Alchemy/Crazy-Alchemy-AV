@@ -326,8 +326,8 @@ class WindowsProfileManager:
 
         if not loaded_from_default:
             self._config = {
-                "version": "3.3.3 LadyZi",
-                "app_name": "Crazy Alchemy v3.3.3 LadyZi",
+                "version": "3.3.5 LadyZi",
+                "app_name": "Crazy Alchemy v3.3.5 LadyZi",
                 "active_profile": "Home",
                 "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
                 "settings": {
@@ -560,7 +560,7 @@ class WindowsProfileManager:
             return False
         payload = {
             "format": "crazy_alchemy_profile",
-            "version": "3.3.3",
+            "version": "3.3.5",
             "exported_at": datetime.now(timezone.utc).isoformat(),
             "profile_name": name,
             "profile_data": prof

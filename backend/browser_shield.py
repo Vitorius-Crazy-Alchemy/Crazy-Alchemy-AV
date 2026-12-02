@@ -298,7 +298,7 @@ class AbuseCHDomainManager:
         try:
             req_data = json.dumps({"query": "get_iocs", "days": 7 if api_key else 3}).encode("utf-8")
             headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.3.3 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.3.5 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if api_key:
@@ -330,7 +330,7 @@ class AbuseCHDomainManager:
         if api_key:
             try:
                 headers = {
-                    "User-Agent": "CrazyAlchemy-AV/3.3.3 (Windows 11 x64)",
+                    "User-Agent": "CrazyAlchemy-AV/3.3.5 (Windows 11 x64)",
                     "Auth-Key": api_key
                 }
                 req = urllib.request.Request(URLHAUS_RECENT_API, headers=headers)
@@ -358,7 +358,7 @@ class AbuseCHDomainManager:
                     req = urllib.request.Request(
                         mirror_url,
                         headers={
-                            "User-Agent": "CrazyAlchemy-AV/3.3.3 (Windows 11 x64)",
+                            "User-Agent": "CrazyAlchemy-AV/3.3.5 (Windows 11 x64)",
                             "Range": "bytes=0-1048576"
                         }
                     )
@@ -805,7 +805,7 @@ class ExtensionDeployer:
         manifest_data = {
             "manifest_version": 3,
             "name": "Crazy Alchemy Web Shield & Crazy AdBlock",
-            "version": "3.3.3",
+            "version": "3.3.5",
             "description": "Real-time malware, phishing, and crypto-drainer defense powered by Crazy Alchemy Desktop Antivirus, with Crazy-style ultra-fast Ad & Tracker blocking.",
             "permissions": [
                 "declarativeNetRequest",
@@ -1398,7 +1398,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         </label>
     </div>
     <div class="footer">
-        Crazy Alchemy v3.3.3 LadyZi Desktop Suite
+        Crazy Alchemy v3.3.5 LadyZi Desktop Suite
     </div>
     <script src="popup.js"></script>
 </body>
@@ -1630,8 +1630,8 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
             if self._is_authorized():
                 data = {
                     "status": "online",
-                    "version": "3.3.3 LadyZi",
-                    "app": "Crazy Alchemy v3.3.3 LadyZi",
+                    "version": "3.3.5 LadyZi",
+                    "app": "Crazy Alchemy v3.3.5 LadyZi",
                     "threats_blocked": server.threats_blocked if server else 0,
                     "ads_blocked": server.ads_blocked if server else 0,
                     "abuse_ch_domains": server.get_domain_count() if server else 0,
@@ -1639,7 +1639,7 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
                     "active_profile": server.get_active_profile() if server else "Home"
                 }
             else:
-                data = {"status": "online", "version": "3.3.3 LadyZi", "authenticated": False}
+                data = {"status": "online", "version": "3.3.5 LadyZi", "authenticated": False}
             self._send_json(200, data)
         elif not self._is_authorized():
             self._send_json(403, {"error": "Forbidden: missing or invalid companion token"})
@@ -1892,8 +1892,12 @@ class BrowserCompanionServer:
                     "action": "block"
                 }
 
-            # Check suspicious TLD and keywords
-            if any(bad_kw in domain for bad_kw in ["stealer", "drainer", "phish", "metamask-update", "paypa1", "steamcommuniity"]):
+            # Check suspicious brand-impersonation / infostealer label patterns (without substring-blocking
+            # benign security sites such as 'phishtank.org' or 'antiphishing.*')
+            if re.search(
+                r"(?:^|[.-])(stealer|drainer|metamask-update|paypa1|steamcommuniity|phishing-bank|login-verify|verify-wallet|fake-captcha)(?:[.-]|$)",
+                domain,
+            ):
                 return {
                     "blocked": True,
                     "category": "malware",

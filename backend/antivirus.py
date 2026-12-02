@@ -17,6 +17,7 @@ import shutil
 import threading
 import math
 import re
+import struct
 import subprocess
 import base64
 import json
@@ -30,7 +31,11 @@ from typing import Optional, List, Dict, Callable, Any, Tuple, Set
 
 from backend.chronovault import ChronoVaultEngine
 from backend.ghostgate import GhostGateEngine
-from backend.network_safeguards import is_gaming_or_anticheat_process, is_path_in_untrusted_staging_dir
+from backend.network_safeguards import (
+    is_gaming_or_anticheat_process,
+    is_jit_or_dynamic_runtime_process,
+    is_path_in_untrusted_staging_dir,
+)
 
 logger = logging.getLogger('vitorius.win.av')
 
@@ -76,6 +81,10 @@ if sys.platform == "win32":
         0x00aac56b, 0xcd44, 0x11d0,
         (ctypes.c_ubyte * 8)(0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee)
     )
+    _DRIVER_ACTION_VERIFY = _GUID(
+        0xf750e6c3, 0x38ee, 0x11d1,
+        (ctypes.c_ubyte * 8)(0x85, 0xe5, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee)
+    )
 
     try:
         _wintrust = ctypes.windll.wintrust
@@ -101,11 +110,36 @@ if sys.platform == "win32":
         _wintrust.CryptCATAdminReleaseCatalogContext.restype = wintypes.BOOL
         _wintrust.CryptCATAdminReleaseContext.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         _wintrust.CryptCATAdminReleaseContext.restype = wintypes.BOOL
+
+        _HAS_CAT_V2 = (
+            hasattr(_wintrust, "CryptCATAdminAcquireContext2")
+            and hasattr(_wintrust, "CryptCATAdminCalcHashFromFileHandle2")
+        )
+        if _HAS_CAT_V2:
+            _wintrust.CryptCATAdminAcquireContext2.argtypes = [
+                ctypes.POINTER(wintypes.HANDLE),
+                ctypes.c_void_p,
+                wintypes.LPCWSTR,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            _wintrust.CryptCATAdminAcquireContext2.restype = wintypes.BOOL
+            _wintrust.CryptCATAdminCalcHashFromFileHandle2.argtypes = [
+                wintypes.HANDLE,
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            _wintrust.CryptCATAdminCalcHashFromFileHandle2.restype = wintypes.BOOL
+
         _HAS_WINTRUST = True
     except Exception:
         _HAS_WINTRUST = False
+        _HAS_CAT_V2 = False
 else:
     _HAS_WINTRUST = False
+    _HAS_CAT_V2 = False
 
 
 SIGNABLE_FILE_EXTENSIONS = {
@@ -114,13 +148,109 @@ SIGNABLE_FILE_EXTENSIONS = {
     ".ps1", ".psm1", ".psd1", ".vbs", ".js", ".wsf"
 }
 
+# WinVerifyTrust return codes indicating offline/uncached revocation (NOT revoked or tampered)
+_WINTRUST_OFFLINE_REVOCATION_CODES = {
+    0x80092012,  # CRYPT_E_NO_REVOCATION_CHECK
+    0x80092013,  # CRYPT_E_REVOCATION_OFFLINE
+    0x800B010E,  # CERT_E_REVOCATION_FAILURE
+}
+
+
+def _verify_win_trust_authenticode(resolved_path: str) -> Tuple[bool, str]:
+    """Runs WinVerifyTrust with cached revocation first and safe offline fallback if CRL/OCSP is uncached."""
+    def _invoke_wvt(revoke_checks: int, prov_flags: int) -> int:
+        file_info = _WINTRUST_FILE_INFO()
+        file_info.cbStruct = ctypes.sizeof(_WINTRUST_FILE_INFO)
+        file_info.pcwszFilePath = resolved_path
+
+        trust_data = _WINTRUST_DATA()
+        trust_data.cbStruct = ctypes.sizeof(_WINTRUST_DATA)
+        trust_data.dwUIChoice = 2  # WTD_UI_NONE
+        trust_data.fdwRevocationChecks = revoke_checks
+        trust_data.dwUnionChoice = 1  # WTD_CHOICE_FILE
+        trust_data.pFile = ctypes.pointer(file_info)
+        trust_data.dwStateAction = 1  # WTD_STATEACTION_VERIFY
+        trust_data.dwProvFlags = prov_flags
+
+        ret_code = _wintrust.WinVerifyTrust(None, ctypes.byref(_WINTRUST_ACTION_GENERIC_VERIFY_V2), ctypes.byref(trust_data))
+        trust_data.dwStateAction = 2  # WTD_STATEACTION_CLOSE
+        _wintrust.WinVerifyTrust(None, ctypes.byref(_WINTRUST_ACTION_GENERIC_VERIFY_V2), ctypes.byref(trust_data))
+        return int(ret_code)
+
+    # WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT (0x80) | WTD_CACHE_ONLY_URL_RETRIEVAL (0x1000)
+    ret = _invoke_wvt(revoke_checks=1, prov_flags=0x00000080 | 0x00001000)
+    if ret == 0:
+        return True, "Valid Authenticode Signature"
+
+    # Only when revocation lookup itself could not be completed offline (explicitly NEVER when revoked/tampered),
+    # re-verify chain/digest/publisher trust using OS defaults without failing on missing cached CRLs.
+    if (ret & 0xFFFFFFFF) in _WINTRUST_OFFLINE_REVOCATION_CODES:
+        # WTD_REVOKE_NONE (0) + WTD_USE_DEFAULT_OSVERIF_SETTINGS (0x4000) | WTD_CACHE_ONLY_URL_RETRIEVAL (0x1000)
+        ret_offline = _invoke_wvt(revoke_checks=0, prov_flags=0x00004000 | 0x00001000)
+        if ret_offline == 0:
+            return True, "Valid Authenticode Signature (Offline Chain)"
+
+    return False, ""
+
+
+def _verify_windows_catalog(resolved_path: str) -> Tuple[bool, str]:
+    """Checks SHA-256 (Windows 8/10/11) and legacy SHA-1 Windows Security Catalogs."""
+    GENERIC_READ = 0x80000000
+    FILE_SHARE_ALL = 1 | 2 | 4  # Read, write, and delete sharing so scans never block quarantine deletion
+    OPEN_EXISTING = 3
+    INVALID_HANDLE_VALUE = (1 << (8 * ctypes.sizeof(ctypes.c_void_p))) - 1
+    hFile = _kernel32.CreateFileW(resolved_path, GENERIC_READ, FILE_SHARE_ALL, None, OPEN_EXISTING, 0, None)
+    if hFile in (None, 0, -1, INVALID_HANDLE_VALUE):
+        return False, ""
+
+    try:
+        # 1. Modern SHA-256 catalogs (Windows 10/11 OS files, inbox apps, WHQL drivers)
+        if _HAS_CAT_V2:
+            for subsystem_ptr in (ctypes.byref(_DRIVER_ACTION_VERIFY), None):
+                hCatAdmin = wintypes.HANDLE(0)
+                try:
+                    if _wintrust.CryptCATAdminAcquireContext2(ctypes.byref(hCatAdmin), subsystem_ptr, "SHA256", None, 0):
+                        cbHash = wintypes.DWORD(0)
+                        _wintrust.CryptCATAdminCalcHashFromFileHandle2(hCatAdmin, hFile, ctypes.byref(cbHash), None, 0)
+                        if cbHash.value > 0:
+                            bHash = (ctypes.c_ubyte * cbHash.value)()
+                            if _wintrust.CryptCATAdminCalcHashFromFileHandle2(hCatAdmin, hFile, ctypes.byref(cbHash), bHash, 0):
+                                hCatInfo = _wintrust.CryptCATAdminEnumCatalogFromHash(hCatAdmin, bHash, cbHash.value, 0, None)
+                                if hCatInfo:
+                                    _wintrust.CryptCATAdminReleaseCatalogContext(hCatAdmin, hCatInfo, 0)
+                                    return True, "Valid Windows Catalog Signature (SHA-256)"
+                finally:
+                    if hCatAdmin.value:
+                        _wintrust.CryptCATAdminReleaseContext(hCatAdmin, 0)
+
+        # 2. Legacy SHA-1 catalogs
+        hCatAdmin = wintypes.HANDLE(0)
+        try:
+            if _wintrust.CryptCATAdminAcquireContext(ctypes.byref(hCatAdmin), None, 0):
+                cbHash = wintypes.DWORD(0)
+                _wintrust.CryptCATAdminCalcHashFromFileHandle(hFile, ctypes.byref(cbHash), None, 0)
+                if cbHash.value > 0:
+                    bHash = (ctypes.c_ubyte * cbHash.value)()
+                    if _wintrust.CryptCATAdminCalcHashFromFileHandle(hFile, ctypes.byref(cbHash), bHash, 0):
+                        hCatInfo = _wintrust.CryptCATAdminEnumCatalogFromHash(hCatAdmin, bHash, cbHash.value, 0, None)
+                        if hCatInfo:
+                            _wintrust.CryptCATAdminReleaseCatalogContext(hCatAdmin, hCatInfo, 0)
+                            return True, "Valid Windows Catalog Signature"
+        finally:
+            if hCatAdmin.value:
+                _wintrust.CryptCATAdminReleaseContext(hCatAdmin, 0)
+    finally:
+        _kernel32.CloseHandle(hFile)
+
+    return False, ""
+
 
 def verify_file_signature(file_path: str) -> Tuple[bool, str]:
     """
     Validates whether a target file carries a valid, properly validated digital
     signature on Windows. Checks embedded Authenticode signatures and Windows
-    Security Catalogs via native Win32 CryptoAPI (ctypes) with zero subprocesses.
-    Returns (is_valid: bool, status_description: str).
+    Security Catalogs (SHA-256 and SHA-1) via native Win32 CryptoAPI (ctypes)
+    with zero subprocesses. Returns (is_valid: bool, status_description: str).
     """
     if sys.platform != "win32":
         return False, "Digital signature verification is supported on Windows only"
@@ -145,60 +275,22 @@ def verify_file_signature(file_path: str) -> Tuple[bool, str]:
         except Exception:
             return False, "Unsigned"
 
-    # 1. Embedded Authenticode Check via native WinVerifyTrust (wintrust.dll)
+    # 1. Embedded Authenticode & Catalog Check via native WinVerifyTrust (wintrust.dll)
     if _HAS_WINTRUST:
         try:
-            file_info = _WINTRUST_FILE_INFO()
-            file_info.cbStruct = ctypes.sizeof(_WINTRUST_FILE_INFO)
-            file_info.pcwszFilePath = resolved_path
-
-            trust_data = _WINTRUST_DATA()
-            trust_data.cbStruct = ctypes.sizeof(_WINTRUST_DATA)
-            trust_data.dwUIChoice = 2  # WTD_UI_NONE
-            trust_data.fdwRevocationChecks = 1  # WTD_REVOKE_WHOLECHAIN
-            trust_data.dwUnionChoice = 1  # WTD_CHOICE_FILE
-            trust_data.pFile = ctypes.pointer(file_info)
-            trust_data.dwStateAction = 1  # WTD_STATEACTION_VERIFY
-            trust_data.dwProvFlags = 0x00000080 | 0x00000040 | 0x00001000  # WTD_USE_DEFAULT_OSVERIF_SETTINGS | WTD_REVOCATION_CHECK_CHAIN | WTD_CACHE_ONLY_URL_RETRIEVAL
-
-            ret = _wintrust.WinVerifyTrust(None, ctypes.byref(_WINTRUST_ACTION_GENERIC_VERIFY_V2), ctypes.byref(trust_data))
-            trust_data.dwStateAction = 2  # WTD_STATEACTION_CLOSE
-            _wintrust.WinVerifyTrust(None, ctypes.byref(_WINTRUST_ACTION_GENERIC_VERIFY_V2), ctypes.byref(trust_data))
-
-            if ret == 0:
-                return True, "Valid Authenticode Signature"
+            ok, desc = _verify_win_trust_authenticode(resolved_path)
+            if ok:
+                return True, desc
         except Exception as e:
             logger.debug(f"WinVerifyTrust check error on {file_path}: {e}")
 
-        # 2. Windows Catalog Signed Check (OS binaries and system drivers)
         try:
-            GENERIC_READ = 0x80000000
-            FILE_SHARE_ALL = 1 | 2 | 4  # Read, write, and delete sharing so scans never block quarantine deletion
-            OPEN_EXISTING = 3
-            INVALID_HANDLE_VALUE = (1 << (8 * ctypes.sizeof(ctypes.c_void_p))) - 1
-            hFile = _kernel32.CreateFileW(resolved_path, GENERIC_READ, FILE_SHARE_ALL, None, OPEN_EXISTING, 0, None)
-            if hFile not in (None, 0, -1, INVALID_HANDLE_VALUE):
-                hCatAdmin = wintypes.HANDLE(0)
-                try:
-                    if _wintrust.CryptCATAdminAcquireContext(ctypes.byref(hCatAdmin), None, 0):
-                        cbHash = wintypes.DWORD(0)
-                        _wintrust.CryptCATAdminCalcHashFromFileHandle(hFile, ctypes.byref(cbHash), None, 0)
-                        if cbHash.value > 0:
-                            bHash = (ctypes.c_ubyte * cbHash.value)()
-                            if _wintrust.CryptCATAdminCalcHashFromFileHandle(hFile, ctypes.byref(cbHash), bHash, 0):
-                                hCatInfo = _wintrust.CryptCATAdminEnumCatalogFromHash(hCatAdmin, bHash, cbHash.value, 0, None)
-                                if hCatInfo:
-                                    _wintrust.CryptCATAdminReleaseCatalogContext(hCatAdmin, hCatInfo, 0)
-                                    return True, "Valid Windows Catalog Signature"
-                finally:
-                    if hCatAdmin.value:
-                        _wintrust.CryptCATAdminReleaseContext(hCatAdmin, 0)
-                    _kernel32.CloseHandle(hFile)
+            ok, desc = _verify_windows_catalog(resolved_path)
+            if ok:
+                return True, desc
         except Exception as e:
             logger.debug(f"Catalog signature check error on {file_path}: {e}")
 
-        # If native WinVerifyTrust and Catalog check both ran and didn't find a valid signature,
-        # the file is definitively unsigned. Native check is authoritative; do NOT call PowerShell!
         return False, "Unsigned or Invalid Signature"
 
     # 3. Headless Fallback ONLY if native WinTrust DLL failed to load
@@ -701,6 +793,8 @@ class QuarantineManager:
         self._active_paths: Set[str] = set()
         self.excluded_paths: Set[str] = set()
         self.excluded_hashes: Set[str] = set()
+        self._excl_db_sig: Optional[tuple] = None
+        self._last_excl_sync_ts: float = 0.0
         self._init_db()
         self._load_exclusions()
         self._cleanup_stale_tombs()
@@ -953,17 +1047,45 @@ class QuarantineManager:
         conn.commit()
         conn.close()
 
+    def _get_excl_db_sig(self) -> tuple:
+        """Returns (db_mtime_ns, db_size, wal_mtime_ns, wal_size) for cross-process exclusion sync."""
+        wal_path = self.db_path.with_name(self.db_path.name + "-wal")
+        vals = []
+        for p in (self.db_path, wal_path):
+            try:
+                st = p.stat()
+                vals.extend((st.st_mtime_ns, st.st_size))
+            except OSError:
+                vals.extend((0, 0))
+        return tuple(vals)
+
     def _load_exclusions(self):
         try:
-            conn = self._connect_db()
-            cur = conn.cursor()
-            rows = cur.execute("SELECT original_path, sha256 FROM restored_exclusions").fetchall()
-            for r in rows:
-                if r[1]:
-                    self.excluded_hashes.add(str(r[1]).lower())
-            conn.close()
+            with self._lock:
+                sig = self._get_excl_db_sig()
+                conn = self._connect_db()
+                try:
+                    cur = conn.cursor()
+                    rows = cur.execute("SELECT original_path, sha256 FROM restored_exclusions").fetchall()
+                    refreshed = {str(r[1]).strip().lower() for r in rows if r and r[1]}
+                    self.excluded_hashes = refreshed
+                    self._excl_db_sig = sig
+                    self._last_excl_sync_ts = time.monotonic()
+                finally:
+                    conn.close()
         except Exception as e:
             logger.debug(f"Failed to load exclusions: {e}")
+
+    def _sync_exclusions_if_needed(self):
+        """Reloads exclusions from SQLite when another process (e.g., GUI vs Service) modifies the DB."""
+        now = time.monotonic()
+        with self._lock:
+            if (now - self._last_excl_sync_ts) < 0.5:
+                return
+            self._last_excl_sync_ts = now
+            cur_sig = self._get_excl_db_sig()
+            if cur_sig != self._excl_db_sig:
+                self._load_exclusions()
 
     def add_exclusion(self, original_path: str, sha256: str = "", threat_name: str = ""):
         clean_sha = (sha256 or "").strip().lower()
@@ -980,6 +1102,8 @@ class QuarantineManager:
                 )
                 conn.commit()
                 conn.close()
+                self._excl_db_sig = self._get_excl_db_sig()
+                self._last_excl_sync_ts = time.monotonic()
             except Exception as e:
                 logger.error(f"Failed to persist exclusion for {original_path}: {e}")
 
@@ -998,6 +1122,7 @@ class QuarantineManager:
         clean_sha = (sha256 or "").strip().lower()
         if not clean_sha:
             return False
+        self._sync_exclusions_if_needed()
         with self._lock:
             return clean_sha in self.excluded_hashes
 
@@ -1320,14 +1445,16 @@ class QuarantineManager:
                     "Suppressed to prevent false-positive quarantine."
                 )
                 return False
-            if not force and self.is_excluded(file_path):
+            pre_sha = (getattr(threat, "hash_sha256", "") or "").strip().lower()
+            if not force and self.is_excluded(file_path, pre_sha or None):
                 self.last_error = "File is whitelisted in the restoration exclusion list."
                 logger.info(f"Quarantine skipped for '{file_path}': File is excluded/whitelisted.")
                 return False
 
-            # Verify digital signature before quarantining heuristic-only detections
+            # Verify digital signature before quarantining heuristic/YARA detections (or generic community mirror hits)
             engine_src = getattr(threat, "detection_engine", "")
-            if not force and engine_src not in ("hash_db", "yara_rule"):
+            is_curated_hash = (engine_src == "hash_db" and getattr(threat, "threat_name", "") != "Trojan.Generic")
+            if not force and not is_curated_hash:
                 is_signed, sig_info = verify_file_signature(file_path)
                 if is_signed:
                     self.last_error = f"File protected by valid digital signature ({sig_info})."
@@ -1344,7 +1471,6 @@ class QuarantineManager:
                 sig_status = threat.signature_status
 
             # Check if this exact locked file is already scheduled as pending_reboot to avoid duplicate entries
-            pre_sha = (getattr(threat, "hash_sha256", "") or "").strip().lower()
             if pre_sha:
                 with self._lock:
                     conn_chk = self._connect_db()
@@ -1692,18 +1818,20 @@ class AntivirusEngine:
                 pass
         self._db_pool_conns.clear()
 
-    def _query_hash_cursor(self, cur, sha_q: str, md5_q: str, schema_holder: Optional[list] = None) -> Optional[tuple]:
+    def _query_hash_cursor(self, cur, sha_q: str, md5_q: str, schema_holder: Optional[list] = None, include_source: bool = False) -> Optional[tuple]:
         mode = schema_holder[0] if schema_holder else None
         if mode == "legacy":
+            cols = "signature, category, severity, source" if include_source else "signature, category, severity"
             cur.execute(
-                "SELECT signature, category, severity FROM signatures "
+                f"SELECT {cols} FROM signatures "
                 "WHERE (? != '' AND sha256 = ?) OR (? != '' AND md5 = ?) LIMIT 1",
                 (sha_q, sha_q, md5_q, md5_q)
             )
             return cur.fetchone()
         try:
+            cols = "malware_family, threat_category, severity, source" if include_source else "malware_family, threat_category, severity"
             cur.execute(
-                "SELECT malware_family, threat_category, severity FROM signatures "
+                f"SELECT {cols} FROM signatures "
                 "WHERE (? != '' AND hash_sha256 = ?) OR (? != '' AND hash_md5 = ?) LIMIT 1",
                 (sha_q, sha_q, md5_q, md5_q)
             )
@@ -1711,8 +1839,9 @@ class AntivirusEngine:
                 schema_holder[0] = "modern"
             return cur.fetchone()
         except sqlite3.OperationalError:
+            cols = "signature, category, severity, source" if include_source else "signature, category, severity"
             cur.execute(
-                "SELECT signature, category, severity FROM signatures "
+                f"SELECT {cols} FROM signatures "
                 "WHERE (? != '' AND sha256 = ?) OR (? != '' AND md5 = ?) LIMIT 1",
                 (sha_q, sha_q, md5_q, md5_q)
             )
@@ -1720,8 +1849,8 @@ class AntivirusEngine:
                 schema_holder[0] = "legacy"
             return cur.fetchone()
 
-    def check_hash_database(self, sha256: str, md5: str) -> Optional[tuple]:
-        """Check if non-empty SHA-256 or MD5 file hash exists in the local SQLite database."""
+    def _lookup_hash_record(self, sha256: str, md5: str, include_source: bool = False) -> Optional[tuple]:
+        """Internal indexed hash lookup with optional source column."""
         if not self.db_path.exists():
             return None
         sha_q = (sha256 or "").strip().lower()
@@ -1734,7 +1863,7 @@ class AntivirusEngine:
             p_conn, _, schema_holder = pooled
             try:
                 cur = p_conn.cursor()
-                return self._query_hash_cursor(cur, sha_q, md5_q, schema_holder)
+                return self._query_hash_cursor(cur, sha_q, md5_q, schema_holder, include_source=include_source)
             except Exception as e:
                 logger.debug(f"Pooled DB lookup error (retrying unpooled): {e}")
                 with self._db_pool_lock:
@@ -1753,7 +1882,7 @@ class AntivirusEngine:
             except Exception:
                 pass
             cur = conn.cursor()
-            return self._query_hash_cursor(cur, sha_q, md5_q, None)
+            return self._query_hash_cursor(cur, sha_q, md5_q, None, include_source=include_source)
         except Exception as e:
             logger.debug(f"DB lookup error: {e}")
             return None
@@ -1763,6 +1892,57 @@ class AntivirusEngine:
                     conn.close()
                 except Exception:
                     pass
+
+    def check_hash_database(self, sha256: str, md5: str) -> Optional[tuple]:
+        """Check if non-empty SHA-256 or MD5 file hash exists in the local SQLite database."""
+        return self._lookup_hash_record(sha256, md5, include_source=False)
+
+    @staticmethod
+    def _inspect_pe_high_entropy(file_data: Optional[bytes], header: bytes, file_size: int) -> bool:
+        """
+        Inspects PE executable sections specifically (instead of hashing raw 1 MB prefix/overlays/resources)
+        to avoid false-positive packed alerts on Inno/NSIS/PyInstaller installers and rich assets.
+        """
+        buf = file_data if file_data is not None else header
+        if not buf or len(buf) < 256 or not buf.startswith(b"MZ"):
+            return False
+        try:
+            e_lfanew = struct.unpack_from("<I", buf, 60)[0]
+            if e_lfanew < 0x20 or e_lfanew + 24 > len(buf) or buf[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
+                return False
+            num_sections = struct.unpack_from("<H", buf, e_lfanew + 6)[0]
+            opt_hdr_size = struct.unpack_from("<H", buf, e_lfanew + 20)[0]
+            if num_sections == 0 or num_sections > 96:
+                return False
+            sec_off = e_lfanew + 24 + opt_hdr_size
+            if sec_off + num_sections * 40 > len(buf):
+                return False
+
+            IMAGE_SCN_MEM_EXECUTE = 0x20000000
+            IMAGE_SCN_MEM_WRITE = 0x80000000
+            for i in range(num_sections):
+                off = sec_off + i * 40
+                sec_name = buf[off:off + 8].split(b"\x00", 1)[0].lower()
+                raw_size, raw_ptr = struct.unpack_from("<II", buf, off + 16)
+                chars = struct.unpack_from("<I", buf, off + 36)[0]
+                if not (chars & IMAGE_SCN_MEM_EXECUTE) or raw_size < 4096:
+                    continue
+                if sec_name in (b".rsrc", b".reloc"):
+                    continue
+                if raw_ptr >= len(buf):
+                    continue
+                sample_end = min(len(buf), raw_ptr + min(raw_size, 1048576))
+                sec_slice = buf[raw_ptr:sample_end]
+                if len(sec_slice) < 4096:
+                    continue
+                ent = calculate_entropy(sec_slice)
+                if (chars & IMAGE_SCN_MEM_WRITE) and ent > 7.45:
+                    return True
+                if len(sec_slice) >= 32768 and ent > 7.72:
+                    return True
+        except Exception:
+            return False
+        return False
 
     def is_excluded(self, file_path: str, sha256: Optional[str] = None) -> bool:
         """Returns True if the file path or hash has been whitelisted/restored, or is an antivirus suite / signature asset."""
@@ -1831,26 +2011,39 @@ class AntivirusEngine:
             if self.is_excluded(file_path, sha256):
                 return None
 
-            # Engine 1: Hash database matching (never suppress explicit malware/BYOVD signatures)
-            match = self.check_hash_database(sha256, md5)
+            # Engine 1: Hash database matching
+            match = self._lookup_hash_record(sha256, md5, include_source=True)
             if match:
+                fam, cat, sev, src = match[0], match[1], match[2], (match[3] or "")
                 is_signed, sig_info = self.get_file_signature_info(file_path)
-                return ThreatDetection(
-                    file_path=file_path,
-                    file_name=p.name,
-                    threat_name=match[0],
-                    threat_category=match[1],
-                    severity=match[2],
-                    detection_engine="hash_db",
-                    hash_sha256=sha256,
-                    hash_md5=md5,
-                    detected_at=time.time(),
-                    has_valid_signature=is_signed,
-                    signature_status=sig_info
+                is_unvetted_bulk = (
+                    src.startswith("Community.")
+                    or "Mirror" in src
+                    or (fam == "Trojan.Generic" and not p.name.lower().endswith(".sys"))
                 )
+                if is_signed and is_unvetted_bulk and cat not in ("Rootkit", "Test.Signature"):
+                    logger.debug(f"Suppressed generic community hash hit on valid signed binary: {file_path} ({fam}, {sig_info})")
+                else:
+                    return ThreatDetection(
+                        file_path=file_path,
+                        file_name=p.name,
+                        threat_name=fam,
+                        threat_category=cat,
+                        severity=sev,
+                        detection_engine="hash_db",
+                        hash_sha256=sha256,
+                        hash_md5=md5,
+                        detected_at=time.time(),
+                        has_valid_signature=is_signed,
+                        signature_status=sig_info
+                    )
 
-            # Engine 2: YARA heuristic rules (run even on signed binaries to catch abused/revoked malware)
-            if self._yara_rules:
+            # Engine 2: YARA heuristic rules (skip pure config/code-text files except ransom notes,
+            # and exempt validly Authenticode/Catalog signed executables unless rule forces bypass)
+            ext_lower = p.suffix.lower()
+            ransom_note_exts = {".txt", ".html", ".htm", ".hta", ".rtf"}
+            run_yara = (ext_lower not in NON_EXECUTABLE_DATA_EXTS) or (ext_lower in ransom_note_exts)
+            if self._yara_rules and run_yara:
                 try:
                     if file_data is not None:
                         matches = self._yara_rules.match(data=file_data)
@@ -1859,24 +2052,31 @@ class AntivirusEngine:
                             matches = self._yara_rules.match(data=f_yar.read())
                     else:
                         matches = self._yara_rules.match(file_path)
+                    if matches and ext_lower in NON_EXECUTABLE_DATA_EXTS:
+                        # Plain text/HTML/RTF files should only match ransom-note extortion rules
+                        matches = [m for m in matches if m.rule == "Ransomware_Generic_Note_Patterns"]
                     if matches:
-                        is_signed, sig_info = self.get_file_signature_info(file_path)
                         top_rule = matches[0]
-                        threat_type = top_rule.meta.get('threat_type', 'Malware.Generic')
-                        severity = top_rule.meta.get('severity', 'high')
-                        return ThreatDetection(
-                            file_path=file_path,
-                            file_name=p.name,
-                            threat_name=top_rule.rule,
-                            threat_category=threat_type,
-                            severity=severity,
-                            detection_engine="yara_rule",
-                            hash_sha256=sha256,
-                            hash_md5=md5,
-                            detected_at=time.time(),
-                            has_valid_signature=is_signed,
-                            signature_status=sig_info
-                        )
+                        is_signed, sig_info = self.get_file_signature_info(file_path)
+                        bypass_sig = bool(top_rule.meta.get("bypass_signature", False))
+                        if is_signed and not bypass_sig:
+                            logger.debug(f"Suppressed YARA heuristic '{top_rule.rule}' on valid signed file: {file_path}")
+                        else:
+                            threat_type = top_rule.meta.get('threat_type', 'Malware.Generic')
+                            severity = top_rule.meta.get('severity', 'high')
+                            return ThreatDetection(
+                                file_path=file_path,
+                                file_name=p.name,
+                                threat_name=top_rule.rule,
+                                threat_category=threat_type,
+                                severity=severity,
+                                detection_engine="yara_rule",
+                                hash_sha256=sha256,
+                                hash_md5=md5,
+                                detected_at=time.time(),
+                                has_valid_signature=is_signed,
+                                signature_status=sig_info
+                            )
                 except Exception as e:
                     logger.debug(f"YARA scan error on {file_path}: {e}")
 
@@ -1926,26 +2126,24 @@ class AntivirusEngine:
                             signature_status="Unsigned"
                         )
 
-                # High Entropy Packed Executable Check
-                if header.startswith(b"MZ") and len(header) > 65536:
-                    entropy = calculate_entropy(header)
-                    if entropy > 7.45:
-                        is_signed, _ = self.get_file_signature_info(file_path)
-                        if is_signed:
-                            return None
-                        return ThreatDetection(
-                            file_path=file_path,
-                            file_name=p.name,
-                            threat_name="Heuristic.Packed.HighEntropy",
-                            threat_category="Packer.Suspicious",
-                            severity="medium",
-                            detection_engine="heuristic_entropy",
-                            hash_sha256=sha256,
-                            hash_md5=md5,
-                            detected_at=time.time(),
-                            has_valid_signature=False,
-                            signature_status="Unsigned"
-                        )
+                # High Entropy Packed PE Section Check (inspects code sections, ignoring installers/overlays/assets)
+                if self._inspect_pe_high_entropy(file_data, header, file_size):
+                    is_signed, _ = self.get_file_signature_info(file_path)
+                    if is_signed:
+                        return None
+                    return ThreatDetection(
+                        file_path=file_path,
+                        file_name=p.name,
+                        threat_name="Heuristic.Packed.HighEntropy",
+                        threat_category="Packer.Suspicious",
+                        severity="medium",
+                        detection_engine="heuristic_entropy",
+                        hash_sha256=sha256,
+                        hash_md5=md5,
+                        detected_at=time.time(),
+                        has_valid_signature=False,
+                        signature_status="Unsigned"
+                    )
             except Exception:
                 pass
 
@@ -2037,8 +2235,7 @@ class AntivirusEngine:
                     continue
                 if root_norm != folder_norm.rstrip("\\"):
                     if (
-                        d.lower() in SIGNATURE_RULE_DIR_NAMES
-                        or is_signature_or_rule_file(sub_path)
+                        is_signature_or_rule_file(sub_path)
                         or is_antivirus_program_file(sub_path)
                     ):
                         continue
@@ -2136,12 +2333,7 @@ class AntivirusEngine:
         except Exception:
             exe_path = ""
 
-        jit_exempt = {
-            "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
-            "code.exe", "electron.exe", "node.exe", "java.exe", "javaw.exe",
-            "python.exe", "pythonw.exe", "antigravity.exe"
-        }
-        if name.lower() in jit_exempt and exe_path and not is_path_in_untrusted_staging_dir(exe_path):
+        if is_jit_or_dynamic_runtime_process(name, exe_path):
             return None
         if is_gaming_or_anticheat_process(name, exe_path):
             return None
@@ -2150,17 +2342,31 @@ class AntivirusEngine:
             import ctypes
             from ctypes import wintypes
 
+            is_64bit = (ctypes.sizeof(ctypes.c_void_p) == 8)
+
             class MEMORY_BASIC_INFORMATION(ctypes.Structure):
-                _fields_ = [
-                    ("BaseAddress", ctypes.c_void_p),
-                    ("AllocationBase", ctypes.c_void_p),
-                    ("AllocationProtect", wintypes.DWORD),
-                    ("PartitionId", wintypes.WORD),
-                    ("RegionSize", ctypes.c_size_t),
-                    ("State", wintypes.DWORD),
-                    ("Protect", wintypes.DWORD),
-                    ("Type", wintypes.DWORD),
-                ]
+                _fields_ = (
+                    [
+                        ("BaseAddress", ctypes.c_void_p),
+                        ("AllocationBase", ctypes.c_void_p),
+                        ("AllocationProtect", wintypes.DWORD),
+                        ("PartitionId", wintypes.WORD),
+                        ("RegionSize", ctypes.c_size_t),
+                        ("State", wintypes.DWORD),
+                        ("Protect", wintypes.DWORD),
+                        ("Type", wintypes.DWORD),
+                    ]
+                    if is_64bit
+                    else [
+                        ("BaseAddress", ctypes.c_void_p),
+                        ("AllocationBase", ctypes.c_void_p),
+                        ("AllocationProtect", wintypes.DWORD),
+                        ("RegionSize", ctypes.c_size_t),
+                        ("State", wintypes.DWORD),
+                        ("Protect", wintypes.DWORD),
+                        ("Type", wintypes.DWORD),
+                    ]
+                )
 
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -2293,31 +2499,32 @@ class AntivirusEngine:
 
     def get_quick_scan_hotspots(self) -> List[str]:
         """Gathers critical system entry points for rapid threat assessment."""
-        hotspots = []
+        hotspots: List[str] = []
+        seen: Set[str] = set()
         user_home = Path.home()
-        for p in [user_home / "Downloads", user_home / "Desktop"]:
-            if p.exists():
-                hotspots.append(str(p))
-
-        temp_dir = Path(os.environ.get("TEMP", "C:\\Windows\\Temp"))
-        if temp_dir.exists():
-            hotspots.append(str(temp_dir))
-
-        local_temp = user_home / "AppData" / "Local" / "Temp"
-        if local_temp.exists() and str(local_temp) not in hotspots:
-            hotspots.append(str(local_temp))
-
+        candidates = [
+            user_home / "Downloads",
+            user_home / "Desktop",
+            Path(os.environ.get("TEMP", "C:\\Windows\\Temp")),
+            user_home / "AppData" / "Local" / "Temp",
+        ]
         appdata = os.environ.get("APPDATA")
         if appdata:
-            startup = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-            if startup.exists():
-                hotspots.append(str(startup))
-
+            candidates.append(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup")
         progdata = os.environ.get("ProgramData")
         if progdata:
-            all_startup = Path(progdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-            if all_startup.exists():
-                hotspots.append(str(all_startup))
+            candidates.append(Path(progdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup")
+
+        for cand in candidates:
+            try:
+                if cand.exists():
+                    s = str(cand)
+                    norm = s.lower().rstrip("\\")
+                    if norm not in seen:
+                        seen.add(norm)
+                        hotspots.append(s)
+            except OSError:
+                continue
 
         return hotspots
 
@@ -2386,7 +2593,7 @@ class AntivirusEngine:
         try:
             mb_data = f"query=get_info&hash={clean}".encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.3.3 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.3.5 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -2419,7 +2626,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.3.3 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.3.5 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -2453,7 +2660,7 @@ class AntivirusEngine:
         try:
             uh_payload = f"sha256_hash={clean}".encode('utf-8') if len(clean) == 64 else f"md5_hash={clean}".encode('utf-8')
             uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.3.3 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.3.5 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -2599,11 +2806,14 @@ class AntivirusEngine:
 
         target_driver_dirs = [Path(d) for d in driver_dirs] if driver_dirs else [Path(os.environ.get("SystemRoot", "C:\\Windows")) / "System32" / "drivers"]
         known_rootkit_drivers = {
-            "mhyprot2.sys", "gdrv.sys", "procexp.sys", "rtcore64.sys", "dbutil_2_3.sys",
-            "aswbdrvr.sys", "atsiv.sys", "cpuz141.sys", "blacklotus.sys", "turla.sys",
-            "tdss.sys", "necurs.sys", "zeroaccess.sys", "alureon.sys", "vanquish.sys"
+            "mhyprot2.sys", "gdrv.sys", "procexp.sys", "procexp152.sys", "rtcore64.sys",
+            "dbutil_2_3.sys", "aswbdrvr.sys", "atsiv.sys", "cpuz141.sys", "blacklotus.sys",
+            "turla.sys", "tdss.sys", "necurs.sys", "zeroaccess.sys", "alureon.sys", "vanquish.sys"
         }
-        dual_use_vendor_drivers = {"mhyprot2.sys", "gdrv.sys", "rtcore64.sys", "cpuz141.sys"}
+        dual_use_vendor_drivers = {
+            "mhyprot2.sys", "gdrv.sys", "rtcore64.sys", "cpuz141.sys",
+            "procexp.sys", "procexp152.sys", "dbutil_2_3.sys", "aswbdrvr.sys", "atsiv.sys",
+        }
         for driver_dir in target_driver_dirs:
             if driver_dir.exists():
                 try:
@@ -2660,6 +2870,9 @@ class AntivirusEngine:
                             if p_name == "explorer.exe":
                                 is_valid_sys_loc = is_valid_sys_loc or (exe_lower == f"{win_root}\\explorer.exe")
                             if not is_valid_sys_loc:
+                                is_signed, _ = verify_file_signature(p_exe)
+                                if is_signed:
+                                    continue
                                 t = ThreatDetection(
                                     file_path=p_exe,
                                     file_name=p_name,
@@ -2703,6 +2916,10 @@ class AntivirusEngine:
                                     first_tok = exe_candidate.split()[0]
                                     if os.path.exists(first_tok):
                                         exe_candidate = first_tok
+                                # Sysinternals Process Explorer legitimately replaces Task Manager via taskmgr.exe IFEO
+                                if target == "taskmgr.exe" and Path(exe_candidate).name.lower() in {"procexp.exe", "procexp64.exe", "procexp64a.exe"}:
+                                    if verify_file_signature(exe_candidate)[0]:
+                                        continue
                                 t = ThreatDetection(
                                     file_path=exe_candidate,
                                     file_name=target,
@@ -2850,15 +3067,13 @@ class AntivirusEngine:
             progress_cb(2, len(phases), phases[1])
 
         hotspots = [Path(d) for d in target_dirs] if target_dirs is not None else [Path(h) for h in self.get_quick_scan_hotspots()]
+        future_cutoff = time.time() + 86400
         for p_dir in hotspots:
             if cancel_event and cancel_event.is_set():
                 break
             try:
                 if not p_dir.exists():
                     continue
-                dir_stat = p_dir.stat()
-                dir_ctime = dir_stat.st_ctime
-
                 for f in p_dir.glob("*.exe"):
                     if cancel_event and cancel_event.is_set():
                         break
@@ -2866,12 +3081,9 @@ class AntivirusEngine:
                         continue
                     try:
                         f_stat = f.stat()
-                        # Timestomping check: creation date predates enclosing folder by 1+ years
-                        # or has significant chronological divergence from modification time
-                        is_timestomped = (
-                            (f_stat.st_ctime < (dir_ctime - 86400 * 365) and f_stat.st_mtime >= dir_ctime) or
-                            (f_stat.st_mtime - f_stat.st_ctime > 86400 * 365 * 2)
-                        )
+                        # Only flag genuine temporal paradoxes (future-dated timestamps beyond 24h skew);
+                        # standard Windows same-volume moves/copies/upgrades naturally cause ctime/mtime deltas.
+                        is_timestomped = (f_stat.st_ctime > future_cutoff or f_stat.st_mtime > future_cutoff)
                         if is_timestomped and not self.is_file_signed_and_valid(str(f)):
                             t = ThreatDetection(
                                 file_path=str(f),
@@ -2946,13 +3158,13 @@ class AntivirusEngine:
                                 mz_pos = overlay.find(b"MZ")
                                 while mz_pos != -1 and mz_pos + 64 <= len(overlay):
                                     lfanew = int.from_bytes(overlay[mz_pos + 60:mz_pos + 64], "little")
-                                    if 0x20 <= lfanew <= 0x1000 and mz_pos + lfanew + 4 <= len(overlay):
+                                    if 0x20 <= lfanew <= 0x1000 and mz_pos + lfanew + 8 <= len(overlay):
                                         if overlay[mz_pos + lfanew:mz_pos + lfanew + 4] == b"PE\x00\x00":
-                                            has_stego_pe = True
-                                            break
+                                            machine, num_sec = struct.unpack_from("<HH", overlay, mz_pos + lfanew + 4)
+                                            if machine in (0x014C, 0x8664, 0xAA64) and 1 <= num_sec <= 96:
+                                                has_stego_pe = True
+                                                break
                                     mz_pos = overlay.find(b"MZ", mz_pos + 2)
-                                if not has_stego_pe and len(overlay) >= 4096 and calculate_entropy(overlay) > 7.65:
-                                    has_stego_pe = True
 
                             if has_stego_pe:
                                 t = ThreatDetection(
@@ -3007,8 +3219,22 @@ class AntivirusEngine:
                         # or NT kernel object paths instead of real filesystem paths.
                         if not os.path.isabs(p_exe) or p_exe_lower.startswith(("\\device\\", "\\systemroot\\")):
                             continue
+                        if "\\windowsapps\\" in p_exe_lower:
+                            continue
 
-                        if not os.path.exists(p_exe):
+                        exe_missing = False
+                        try:
+                            os.stat(p_exe)
+                        except FileNotFoundError:
+                            # Wait briefly and confirm process is still alive (filters auto-updater swaps & exits)
+                            time.sleep(0.05)
+                            if proc.is_running() and not os.path.exists(p_exe):
+                                exe_missing = True
+                        except PermissionError:
+                            # Protected Store/OS binary readable only by SYSTEM/TrustedInstaller is not ghosted
+                            exe_missing = False
+
+                        if exe_missing:
                             t = ThreatDetection(
                                 file_path=p_exe,
                                 file_name=p_name,

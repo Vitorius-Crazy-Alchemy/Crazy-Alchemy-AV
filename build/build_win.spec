@@ -10,6 +10,7 @@ a = Analysis(
     datas=[
         ('../crazy_alchemy.jpg', '.'),
         ('../data/icons/*.png', 'data/icons'),
+        ('../data/icons/browsers/*.png', 'data/icons/browsers'),
         ('../data/icons/vitorius-firewall.ico', 'data/icons'),
         ('../data/icons/vitorius-panic.ico', 'data/icons'),
         ('../data/signatures/*.db', 'data/signatures'),
@@ -69,6 +70,7 @@ a = Analysis(
         'backend.exploit_shield',
         'backend.defender_manager',
         'backend.cyber_map_engine',
+        'backend.net_intel',
         'backend.network_safeguards',
         'backend.admin_auth',
         'backend.gui_ipc',
@@ -96,7 +98,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,  # Windowed GUI application
     disable_windowed_traceback=False,
     target_arch=None,
@@ -112,7 +114,7 @@ coll = COLLECT(
     a.zipfiles,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name='CrazyAlchemy'
 )

@@ -54,7 +54,7 @@ except (ImportError, AttributeError):
     wintypes = None
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.3.3"
+APP_VERSION = "3.3.5"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
@@ -66,7 +66,6 @@ REQUIRED_PREREQUISITES = {
     "watchdog": {"min_version": "3.0.0", "module": "watchdog", "pip_name": "watchdog>=3.0.0"},
     "yara-python": {"min_version": "4.3.0", "module": "yara", "pip_name": "yara-python>=4.3.0"},
     "pywin32": {"min_version": "306", "module": "win32api", "pip_name": "pywin32>=306", "win_only": True},
-    "pyinstaller": {"min_version": "6.0.0", "module": "PyInstaller", "pip_name": "pyinstaller>=6.0.0"},
 }
 
 
@@ -124,27 +123,55 @@ def check_prerequisite(pkg_name: str) -> Tuple[bool, str, str]:
         return True, "skipped (non-windows)", min_ver
 
     installed_ver = None
-    try:
-        import importlib.metadata
-        for d in [pkg_name, meta["module"]]:
+    if getattr(sys, "frozen", False):
+        # Probe the target system Python rather than setup.exe's own frozen bundle
+        py_exe = find_system_python()
+        if py_exe and os.path.exists(py_exe) and not py_exe.lower().endswith("setup.exe"):
+            probe_code = (
+                "import importlib, importlib.metadata, sys\n"
+                f"pkg, mod = {pkg_name!r}, {meta['module']!r}\n"
+                "v = None\n"
+                "for d in (pkg, mod):\n"
+                "    try:\n"
+                "        v = importlib.metadata.version(d)\n"
+                "        if v: break\n"
+                "    except Exception: pass\n"
+                "if not v:\n"
+                "    try:\n"
+                "        m = importlib.import_module(mod)\n"
+                "        v = getattr(m, '__version__', None) or getattr(m, 'version', None)\n"
+                "        if callable(v): v = v()\n"
+                "    except Exception: pass\n"
+                "if v: print(v)\n"
+            )
             try:
-                installed_ver = importlib.metadata.version(d)
-                if installed_ver:
-                    break
+                out = subprocess.check_output([py_exe, "-c", probe_code], stderr=subprocess.DEVNULL, text=True, timeout=10).strip()
+                if out:
+                    installed_ver = out.splitlines()[-1].strip()
             except Exception:
-                continue
-    except Exception:
-        pass
-
-    if not installed_ver:
+                installed_ver = None
+    else:
         try:
-            import importlib
-            mod = importlib.import_module(meta["module"])
-            installed_ver = getattr(mod, "__version__", None) or getattr(mod, "version", None)
-            if callable(installed_ver):
-                installed_ver = installed_ver()
+            import importlib.metadata
+            for d in [pkg_name, meta["module"]]:
+                try:
+                    installed_ver = importlib.metadata.version(d)
+                    if installed_ver:
+                        break
+                except Exception:
+                    continue
         except Exception:
             pass
+
+        if not installed_ver:
+            try:
+                import importlib
+                mod = importlib.import_module(meta["module"])
+                installed_ver = getattr(mod, "__version__", None) or getattr(mod, "version", None)
+                if callable(installed_ver):
+                    installed_ver = installed_ver()
+            except Exception:
+                pass
 
     if not installed_ver:
         return False, "not installed", min_ver
@@ -655,8 +682,12 @@ def revert_windows_default_configuration(target_dir: Optional[Path] = None):
         ]:
             subprocess.run(['netsh.exe', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_name}'], capture_output=True, creationflags=c_flags)
 
-        # Reset Windows Firewall to factory default configuration
-        subprocess.run(['netsh.exe', 'advfirewall', 'reset'], capture_output=True, creationflags=c_flags)
+        # Remove Crazy Alchemy managed firewall rules only (preserve user & system firewall rules)
+        ps_fw_clean = (
+            "Remove-NetFirewallRule -DisplayName 'VitoriusFW_*','VFW_*','CrazyAlchemy*' "
+            "-ErrorAction SilentlyContinue"
+        )
+        subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', ps_fw_clean], capture_output=True, creationflags=c_flags)
         subprocess.run(['netsh.exe', 'advfirewall', 'set', 'allprofiles', 'state', 'on'], capture_output=True, creationflags=c_flags)
         subprocess.run(['netsh.exe', 'advfirewall', 'set', 'allprofiles', 'firewallpolicy', 'blockinbound,allowoutbound'], capture_output=True, creationflags=c_flags)
         logger.info("Windows Firewall restored to default factory state.")
@@ -709,13 +740,11 @@ def revert_windows_default_configuration(target_dir: Optional[Path] = None):
             except Exception:
                 pass
 
-        # Remove PowerShell Defender exclusions, re-enable Defender Real-Time Monitoring, and reset Exploit Guard
+        # Remove PowerShell Defender exclusions and re-enable Defender Real-Time Monitoring
         ps_commands = [
             "$p = (Get-MpPreference).ExclusionPath | Where-Object { $_ -match 'CrazyAlchemy|Vitorius|HoneyToken' }; if ($p) { Remove-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }",
             "$pr = (Get-MpPreference).ExclusionProcess | Where-Object { $_ -match 'CrazyAlchemy|Vitorius' }; if ($pr) { Remove-MpPreference -ExclusionProcess $pr -ErrorAction SilentlyContinue }",
             "Set-MpPreference -DisableRealtimeMonitoring $false -MAPSReporting Advanced -SubmitSamplesConsent SendAllSamples -ErrorAction SilentlyContinue",
-            "Set-ProcessMitigation -System -Reset -ErrorAction SilentlyContinue",
-            "Set-MpPreference -AttackSurfaceReductionRules_Ids @() -AttackSurfaceReductionRules_Actions @() -ErrorAction SilentlyContinue",
         ]
         full_ps = "; ".join(ps_commands)
         subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', full_ps], capture_output=True, creationflags=c_flags)

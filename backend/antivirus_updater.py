@@ -47,7 +47,7 @@ COMMUNITY_SHA256_FEED_PART2_URL = "https://raw.githubusercontent.com/romainmarco
 GITHUB_MALICIOUS_HASH_TREE_API = "https://api.github.com/repos/romainmarcoux/malicious-hash/git/trees/main?recursive=1"
 GITHUB_MALICIOUS_HASH_RAW_BASE = "https://raw.githubusercontent.com/romainmarcoux/malicious-hash/main/"
 
-_USER_AGENT = "CrazyAlchemy-AV/3.3.3 (Windows 11 x64)"
+_USER_AGENT = "CrazyAlchemy-AV/3.3.5 (Windows 11 x64)"
 _HEX_CHARS = frozenset("0123456789abcdef")
 _GENERIC_FAMILIES = frozenset({"", "Trojan.Generic", "Malware", "Malware.Payload"})
 
@@ -283,7 +283,7 @@ class SignatureUpdater:
         stats: Dict[str, Any] = {
             "total_signatures": 0,
             "last_sync": "Never",
-            "version": "3.3.3",
+            "version": "3.3.5",
             "auto_update_enabled": self._running,
             "interval_hours": self.interval_hours,
             "allowed_intervals": list(ALLOWED_UPDATE_INTERVALS),

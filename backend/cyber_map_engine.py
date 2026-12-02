@@ -15,6 +15,7 @@ import ipaddress
 import logging
 import math
 import os
+import threading
 import time
 from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -60,24 +61,63 @@ def _safe_callable_bool(obj: Any, attr_name: str, default: bool = False) -> bool
         return default
 
 
+def _normalize_ip(ip: str) -> str:
+    """Strips brackets/zone-ids and unwraps IPv4-mapped IPv6 addresses (::ffff:x.x.x.x)."""
+    clean = (ip or "").strip().strip("[]")
+    if "%" in clean:
+        clean = clean.split("%", 1)[0].strip()
+    if not clean:
+        return ""
+    try:
+        addr = ipaddress.ip_address(clean)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        return str(addr)
+    except ValueError:
+        return clean
+
+
+def _parse_beacon_endpoint(endpoint: str) -> Tuple[str, str]:
+    """Extracts (proc_lower, normalized_ip) from 'proc|ip:port', '[ipv6]:port', or 'ip:port'."""
+    ep = str(endpoint or "").strip()
+    if "|" in ep:
+        proc_part, addr_part = ep.split("|", 1)
+    else:
+        proc_part, addr_part = "", ep
+    addr_part = addr_part.strip()
+    proc_clean = proc_part.strip().lower()
+    if not addr_part:
+        return proc_clean, ""
+    if addr_part.startswith("["):
+        ip_raw = addr_part[1:].split("]", 1)[0]
+    else:
+        # Handle bare IPv6 (multiple colons) vs IPv4:port (single colon)
+        try:
+            ipaddress.ip_address(addr_part.split("%", 1)[0])
+            ip_raw = addr_part
+        except ValueError:
+            ip_raw = addr_part.rsplit(":", 1)[0] if ":" in addr_part else addr_part
+    return proc_clean, _normalize_ip(ip_raw)
+
+
 def _is_loopback_or_unspecified(ip: str) -> bool:
-    clean = (ip or "").split("%")[0].strip().lower()
+    clean = _normalize_ip(ip).lower()
     return clean in ("", "*", "0.0.0.0", "::", "127.0.0.1", "::1") or clean.startswith("127.")
 
 
 def _is_private_or_lan(ip: str) -> bool:
-    clean = (ip or "").split("%")[0].strip()
+    clean = _normalize_ip(ip)
     if not clean:
         return False
     try:
         obj = ipaddress.ip_address(clean)
         return obj.is_private or obj.is_link_local or obj.is_loopback or obj.is_multicast
     except ValueError:
-        return clean.startswith(("10.", "192.168.", "172.16.", "127.", "fe80:"))
+        return clean.lower().startswith(("10.", "192.168.", "172.16.", "127.", "fe80:"))
 
 
 def _subnet_prefix(ip: str) -> str:
-    clean = (ip or "").split("%")[0].strip()
+    clean = _normalize_ip(ip)
     if ":" in clean:
         parts = [p for p in clean.split(":") if p]
         return ":".join(parts[:2]) if len(parts) >= 2 else clean
@@ -96,21 +136,39 @@ def _parse_blocked_ip_rule_name(rule_name: str) -> str:
         # IPv4 (possibly with _prefix CIDR): e.g. 1.2.3.0_24 -> 1.2.3.0/24
         if "_" in raw:
             base, prefix = raw.rsplit("_", 1)
-            if prefix.isdigit():
+            if prefix.isdigit() and 0 <= int(prefix) <= 32:
                 return f"{base}/{prefix}"
         return raw
     if raw.count("_") == 3 and all(p.isdigit() for p in raw.split("_")):
         return raw.replace("_", ".")
-    return raw.replace("_", ":")
+
+    # IPv6 or IPv6 CIDR (where ':' and '/' were both replaced with '_')
+    cand_v6 = raw.replace("_", ":")
+    try:
+        ipaddress.ip_address(cand_v6)
+        return cand_v6
+    except ValueError:
+        pass
+    if "_" in raw:
+        base_v6, prefix = raw.rsplit("_", 1)
+        if prefix.isdigit() and 0 <= int(prefix) <= 128:
+            cand_cidr = f"{base_v6.replace('_', ':')}/{prefix}"
+            try:
+                ipaddress.ip_network(cand_cidr, strict=False)
+                return cand_cidr
+            except ValueError:
+                pass
+    return cand_v6
 
 
 def _ip_in_blocked_map(ip: str, blocked_ips_map: Dict[str, Any], blocked_networks: List[Any]) -> bool:
-    if ip in blocked_ips_map:
+    norm = _normalize_ip(ip)
+    if norm in blocked_ips_map or ip in blocked_ips_map:
         return True
     if not blocked_networks:
         return False
     try:
-        addr = ipaddress.ip_address(ip)
+        addr = ipaddress.ip_address(norm)
         return any(addr in net for net in blocked_networks)
     except ValueError:
         return False
@@ -204,6 +262,7 @@ class CyberMapTelemetryEngine:
     def __init__(self, main_win: Any = None, **subsystems: Any):
         self.main_win = main_win
         self.subsystems = subsystems
+        self._lock = threading.RLock()
         self._node_angle_cache: Dict[str, float] = {}
         self._pid_meta_cache: Dict[int, Tuple[float, str, str, int, str]] = {}
         self._browser_detect_cache: Tuple[float, Dict[str, Any]] = (0.0, {})
@@ -219,7 +278,8 @@ class CyberMapTelemetryEngine:
         if not HAS_PSUTIL or not pid or pid <= 4:
             return ("System", "", 0, "")
         now = time.time()
-        cached = self._pid_meta_cache.get(pid)
+        with self._lock:
+            cached = self._pid_meta_cache.get(pid)
         if cached and (now - cached[0]) < 8.0:
             return cached[1], cached[2], cached[3], cached[4]
 
@@ -243,24 +303,28 @@ class CyberMapTelemetryEngine:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
 
-        if len(self._pid_meta_cache) > 1024:
-            self._pid_meta_cache = {
-                k: v for k, v in self._pid_meta_cache.items() if (now - v[0]) < 8.0
-            }
-        self._pid_meta_cache[pid] = (now, name, exe_path, ppid, parent_name)
+        with self._lock:
+            if len(self._pid_meta_cache) > 1024:
+                self._pid_meta_cache = {
+                    k: v for k, v in self._pid_meta_cache.items() if (now - v[0]) < 8.0
+                }
+            self._pid_meta_cache[pid] = (now, name, exe_path, ppid, parent_name)
         return name, exe_path, ppid, parent_name
 
     def _get_cached_browsers(self) -> Dict[str, Any]:
         now = time.time()
-        if now - self._browser_detect_cache[0] < 30.0 and self._browser_detect_cache[1]:
-            return self._browser_detect_cache[1]
+        with self._lock:
+            if now - self._browser_detect_cache[0] < 30.0 and self._browser_detect_cache[1]:
+                return self._browser_detect_cache[1]
         try:
             from backend.browser_shield import BrowserDetector
             res = BrowserDetector.detect_all()
-            self._browser_detect_cache = (now, res)
+            with self._lock:
+                self._browser_detect_cache = (now, res)
             return res
         except Exception:
-            return self._browser_detect_cache[1] or {}
+            with self._lock:
+                return self._browser_detect_cache[1] or {}
 
     def _assign_ring_position(
         self,
@@ -273,11 +337,11 @@ class CyberMapTelemetryEngine:
         min_sep: float = 28.0,
     ) -> Tuple[float, float]:
         """Deterministically places a node on a cyber-city ring while avoiding overlaps."""
-        if node_key not in self._node_angle_cache:
-            u = _stable_unit_hash(node_key)
-            self._node_angle_cache[node_key] = sector_start + u * sector_span
-
-        base_angle = self._node_angle_cache[node_key]
+        with self._lock:
+            if node_key not in self._node_angle_cache:
+                u = _stable_unit_hash(node_key)
+                self._node_angle_cache[node_key] = sector_start + u * sector_span
+            base_angle = self._node_angle_cache[node_key]
         r_frac = _stable_unit_hash(node_key + ":rad")
         base_r = radius_min + r_frac * max(1.0, radius_max - radius_min)
 
@@ -422,10 +486,13 @@ class CyberMapTelemetryEngine:
         bs_stats = beacon_shaper.get_stats() if beacon_shaper and hasattr(beacon_shaper, "get_stats") else {}
         active_beacons = beacon_shaper.get_active_beacons() if beacon_shaper and hasattr(beacon_shaper, "get_active_beacons") else []
         beacon_by_ip: Dict[str, Dict[str, Any]] = {}
+        beacon_by_proc: Dict[str, List[Dict[str, Any]]] = {}
         for b in active_beacons:
-            ep = str(b.get("endpoint", ""))
-            ip_part = ep.split("]:")[0].lstrip("[") if ep.startswith("[") else ep.rsplit(":", 1)[0]
-            beacon_by_ip[ip_part] = b
+            proc_part, ip_part = _parse_beacon_endpoint(str(b.get("endpoint", "")))
+            if ip_part:
+                beacon_by_ip[ip_part] = b
+            if proc_part and proc_part != "unknown":
+                beacon_by_proc.setdefault(proc_part, []).append(b)
 
         # AppPrint Network DNA
         ap_stats = appprint.get_stats() if appprint and hasattr(appprint, "get_stats") else {}
@@ -435,7 +502,7 @@ class CyberMapTelemetryEngine:
         ap_anom_by_ip: Dict[str, List[Dict[str, Any]]] = {}
         for a in ap_anoms:
             ap_anom_by_app.setdefault(str(a.get("app_name", "")).lower(), []).append(a)
-            rip = str(a.get("remote_ip", "")).strip()
+            rip = _normalize_ip(str(a.get("remote_ip", "") or ""))
             if rip:
                 ap_anom_by_ip.setdefault(rip, []).append(a)
 
@@ -622,6 +689,7 @@ class CyberMapTelemetryEngine:
 
         # First pass: index local LISTEN ports -> owner node_id (and exclude TrapNet sockets owned by self_pid)
         listen_port_owner: Dict[int, str] = {}
+        listen_tcp_by_proc: Set[Tuple[str, int]] = set()
         listening_ports: Set[int] = set()
         trap_owned_sockets: List[Any] = []
         proc_buckets: Dict[str, Dict[str, Any]] = {}
@@ -636,14 +704,15 @@ class CyberMapTelemetryEngine:
             proto = str(getattr(c, "protocol", "TCP") or "TCP")
             prog = str(getattr(c, "program", "System") or "System")
 
-            if active_trap_ports and pid == self_pid and state == "LISTEN" and lport in active_trap_ports:
+            if active_trap_ports and pid == self_pid and lport in active_trap_ports:
                 trap_owned_sockets.append(c)
                 continue
 
             p_key = f"proc:pid:{pid}" if pid > 0 else f"proc:sys:{prog.lower()}"
             if state == "LISTEN" and lport > 0:
                 listening_ports.add(lport)
-                listen_port_owner.setdefault(lport, p_key)
+                listen_port_owner[lport] = p_key
+                listen_tcp_by_proc.add((p_key, lport))
             elif proto == "UDP" and not rip and lport > 0:
                 listening_ports.add(lport)
                 listen_port_owner.setdefault(lport, p_key)
@@ -661,13 +730,37 @@ class CyberMapTelemetryEngine:
             if state == "LISTEN" and lport > 0:
                 bucket["listen_ports"].add((lport, proto))
 
-        # Ensure suspicious ChainGuard / GhostGate / Blocked scanner apps appear even without current sockets
+        # Ensure suspicious ChainGuard / LineageGuard / ExploitShield / GhostGate / Blocked scanner apps appear even without current sockets
         for pid, cg_chain in cg_by_pid.items():
             p_key = f"proc:pid:{pid}"
             if p_key not in proc_buckets:
                 proc_buckets[p_key] = {
                     "pid": pid,
                     "program": cg_chain.process_name,
+                    "conns": [],
+                    "listen_ports": set(),
+                    "inbound": 0,
+                    "outbound": 0,
+                    "internal": 0,
+                }
+        for pid, lg_evt in lg_by_pid.items():
+            p_key = f"proc:pid:{pid}"
+            if p_key not in proc_buckets:
+                proc_buckets[p_key] = {
+                    "pid": pid,
+                    "program": lg_evt.get("process_name") or lg_evt.get("child_name") or "unknown",
+                    "conns": [],
+                    "listen_ports": set(),
+                    "inbound": 0,
+                    "outbound": 0,
+                    "internal": 0,
+                }
+        for pid, ex_f in ex_by_pid.items():
+            p_key = f"proc:pid:{pid}"
+            if p_key not in proc_buckets:
+                proc_buckets[p_key] = {
+                    "pid": pid,
+                    "program": ex_f.get("process_name") or ex_f.get("program") or "unknown",
                     "conns": [],
                     "listen_ports": set(),
                     "inbound": 0,
@@ -731,9 +824,10 @@ class CyberMapTelemetryEngine:
             lg_evt = lg_by_pid.get(pid)
             gg_f = gg_by_pid.get(pid)
             ex_f = ex_by_pid.get(pid)
+            proc_beacons = beacon_by_proc.get(p_low, [])
 
             # Determine City Sector angle so related apps cluster aesthetically
-            if cg_chain or lg_evt or gg_f or ex_f or is_blocked_app:
+            if cg_chain or lg_evt or gg_f or ex_f or proc_beacons or is_blocked_app:
                 sec_start, sec_span = 0.0, 0.9
             elif p_low in BROWSER_EXES:
                 sec_start, sec_span = 0.9, 1.2
@@ -746,7 +840,7 @@ class CyberMapTelemetryEngine:
 
             conn_count = len(bucket["conns"])
             height = min(145.0, 32.0 + math.sqrt(max(1, conn_count)) * 18.0 + len(bucket["listen_ports"]) * 6.0)
-            if cg_chain or gg_f or ex_f:
+            if cg_chain or gg_f or ex_f or proc_beacons:
                 height = max(height, 84.0)
 
             color_role = "trusted"
@@ -785,6 +879,12 @@ class CyberMapTelemetryEngine:
             else:
                 flags.append("ACTIVE" if conn_count > 0 else "IDLE")
 
+            if proc_beacons:
+                color_role = "alert"
+                risk = max(risk, 0.9)
+                iv = proc_beacons[0].get("interval_sec", 0)
+                flags.append(f"C2 BEACON ~{iv}s" if iv else "C2 BEACON")
+
             if bucket["listen_ports"]:
                 flags.append(f"LISTEN:{len(bucket['listen_ports'])}")
 
@@ -818,6 +918,7 @@ class CyberMapTelemetryEngine:
                     "conn_count": conn_count,
                     "appprint": fp,
                     "appprint_anomalies": anoms[:5],
+                    "beacon": proc_beacons[0] if proc_beacons else None,
                     "chainguard": cg_chain.to_dict() if cg_chain else None,
                     "lineage_guard": lg_evt,
                     "ghostgate": gg_f,
@@ -1000,7 +1101,7 @@ class CyberMapTelemetryEngine:
         remote_ip_info: Dict[str, Dict[str, Any]] = {}
 
         def _ensure_remote_info(ip: str) -> Dict[str, Any]:
-            clean = ip.split("%")[0].strip()
+            clean = _normalize_ip(ip)
             info = remote_ip_info.get(clean)
             if info is None:
                 is_lan = _is_private_or_lan(clean)
@@ -1027,13 +1128,22 @@ class CyberMapTelemetryEngine:
             pid = int(getattr(c, "pid", 0) or 0)
             lport = int(getattr(c, "local_port", 0) or 0)
             rport = int(getattr(c, "remote_port", 0) or 0)
-            lip = str(getattr(c, "local_ip", "") or "").split("%")[0]
-            rip = str(getattr(c, "remote_ip", "") or "").split("%")[0]
+            rip = _normalize_ip(str(getattr(c, "remote_ip", "") or ""))
             state = str(getattr(c, "state", "") or "")
             proto = str(getattr(c, "protocol", "TCP") or "TCP")
             prog = str(getattr(c, "program", "System") or "System")
 
-            if active_trap_ports and pid == self_pid and state == "LISTEN" and lport in active_trap_ports:
+            if active_trap_ports and pid == self_pid and lport in active_trap_ports:
+                if state != "LISTEN" and rip and not _is_loopback_or_unspecified(rip):
+                    r_info = _ensure_remote_info(rip)
+                    r_info["hit_count"] += 1
+                    r_info["inbound_count"] += 1
+                    r_info["ports"].add(lport)
+                    r_info["trap_active"] = True
+                    target_decoy = f"decoy:{lport}" if f"decoy:{lport}" in nodes else "core:citadel"
+                    agg_k = (f"ext:{rip}", target_decoy, "INBOUND", proto, lport, rport)
+                    rec = edge_agg.setdefault(agg_k, {"count": 0, "state": state or "TRAPPED", "category": "trapnet", "rip": rip})
+                    rec["count"] += 1
                 continue
 
             p_key = f"proc:pid:{pid}" if pid > 0 else f"proc:sys:{prog.lower()}"
@@ -1062,10 +1172,10 @@ class CyberMapTelemetryEngine:
                 proc_buckets[p_key]["internal"] += 1
                 continue
 
-            # Case B: External / LAN Remote IP -> Classify INBOUND vs OUTBOUND
+            # Case B: External / LAN Remote IP -> Classify INBOUND vs OUTBOUND per-process
             is_inbound = (
                 state == "SYN_RECV"
-                or (lport in listening_ports and lport not in (0,) and (rport not in (80, 443, 53, 8443)))
+                or ((p_key, lport) in listen_tcp_by_proc)
             )
             r_info = _ensure_remote_info(rip)
             r_info["hit_count"] += 1
@@ -1090,7 +1200,7 @@ class CyberMapTelemetryEngine:
 
         # Add TrapNet Intrusion Events (OUTSIDE -> INSIDE decoy!)
         for tev in trap_events:
-            sip = str(tev.get("source_ip", "") or "").split("%")[0]
+            sip = _normalize_ip(str(tev.get("source_ip", "") or ""))
             tport = int(tev.get("trap_port", 0) or 0)
             if not sip or sip == "LOCAL_PROCESS_TRIPWIRE":
                 continue
@@ -1107,7 +1217,7 @@ class CyberMapTelemetryEngine:
 
         # Add MirageNet CanaryPoison De-Anonymized Attackers
         for ma in mirage_attackers:
-            aip = str(ma.get("attacker_ip", "") or "").split("%")[0]
+            aip = _normalize_ip(str(ma.get("attacker_ip", "") or ""))
             if not aip:
                 continue
             r_info = _ensure_remote_info(aip)
@@ -1116,12 +1226,28 @@ class CyberMapTelemetryEngine:
             agg_k = (f"ext:{aip}", "core:citadel", "INBOUND", "CANARY", 0, 0)
             rec = edge_agg.setdefault(agg_k, {"count": 1, "state": "DE-ANONYMIZED", "category": "canary", "rip": aip, "mirage": ma})
 
+        # Ensure active C2 Beacon destinations appear even between polling bursts
+        for b_ip in list(beacon_by_ip.keys())[:20]:
+            if b_ip and not _is_loopback_or_unspecified(b_ip):
+                _ensure_remote_info(b_ip)
+
         # Add blocked firewall IPs (even if currently disconnected, up to 20 so wall stays rich & fast)
         for b_ip in list(blocked_ips_map.keys())[:20]:
-            _ensure_remote_info(b_ip)
+            if b_ip and not _is_loopback_or_unspecified(b_ip):
+                _ensure_remote_info(b_ip)
 
-        # Spawn External Horizon Monoliths (LAN vs WAN)
-        for rip, r_info in sorted(remote_ip_info.items(), key=lambda kv: (not kv[1]["is_blocked"], not bool(kv[1]["beacon"]), -kv[1]["hit_count"], kv[0])):
+        # Spawn External Horizon Monoliths (LAN vs WAN), prioritized and capped at 120 to keep FPS smooth
+        sorted_remotes = sorted(
+            remote_ip_info.items(),
+            key=lambda kv: (
+                not (kv[1]["trap_events"] or kv[1]["canary_poison"] or kv[1].get("trap_active")),
+                not bool(kv[1]["beacon"]),
+                not kv[1]["is_blocked"],
+                -kv[1]["hit_count"],
+                kv[0],
+            ),
+        )
+        for rip, r_info in sorted_remotes[:120]:
             r_id = f"ext:{rip}"
             is_lan = r_info["is_lan"]
             is_blocked = r_info["is_blocked"] or panic_mode
@@ -1215,7 +1341,7 @@ class CyberMapTelemetryEngine:
                 continue
             src_node = nodes[src_id]
             dst_node = nodes[dst_id]
-            rip = rec.get("rip", "")
+            rip = _normalize_ip(rec.get("rip", ""))
             beacon = beacon_by_ip.get(rip)
             is_blk = bool(
                 panic_mode
@@ -1333,6 +1459,7 @@ class CyberMapTelemetryEngine:
             "total_edges": len(edges),
             "process_towers": sum(1 for n in nodes.values() if n.kind == "process"),
             "remote_hosts": sum(1 for n in nodes.values() if n.kind == "remote_host"),
+            "total_remote_hosts": len(remote_ip_info),
             "active_decoys": len(active_trap_ports),
             "outbound_flows": outbound_total,
             "inbound_flows": inbound_total,
@@ -1369,7 +1496,8 @@ class CyberMapTelemetryEngine:
             interfaces=interfaces,
             recent_events=recent_fw_events,
         )
-        self._last_snapshot = snap
+        with self._lock:
+            self._last_snapshot = snap
         return snap
 
     def compute_blast_radius(self, snapshot: CyberCitySnapshot, root_node_id: str) -> Tuple[Set[str], Set[str]]:

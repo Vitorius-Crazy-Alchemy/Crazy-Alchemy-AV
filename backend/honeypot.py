@@ -1788,13 +1788,12 @@ class HoneypotManager:
         if client_ip in SAFE_WHITELIST_IPS:
             return
 
-        # Auto-whitelist local subnet / gateway if requested
-        if self.auto_whitelist_lan and self._is_lan_gateway(client_ip):
-            logger.info(f"Skipping ban for LAN gateway: {client_ip}")
-            return
-
+        # Auto-whitelist local subnet / gateway if requested: skip firewall ban, but still log lateral-movement telemetry
+        is_lan_peer = bool(self.auto_whitelist_lan and self._is_lan_gateway(client_ip))
         auto_blocked = False
-        if self.block_callback and self.ban_mode != "alert_only":
+        if is_lan_peer:
+            logger.info(f"Skipping firewall auto-ban for LAN peer/gateway: {client_ip} (telemetry logged)")
+        elif self.block_callback and self.ban_mode != "alert_only":
             try:
                 auto_blocked = self.block_callback(client_ip)
             except Exception as e:
