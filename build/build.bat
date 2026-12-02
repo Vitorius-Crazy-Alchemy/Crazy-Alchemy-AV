@@ -44,6 +44,14 @@ echo [1/4] Installing Required Dependencies...
 echo [2/4] Initializing Baseline Signature Database...
 "!PYTHON_EXE!" ..\data\signatures\seed_hashes.py
 
+echo [2.5/4] Compiling Native Windows Launcher (CrazyAlchemy.exe)...
+set "CSC_EXE="
+if exist "%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" set "CSC_EXE=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+if not defined CSC_EXE if exist "%SystemRoot%\Microsoft.NET\Framework\v4.0.30319\csc.exe" set "CSC_EXE=%SystemRoot%\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+if defined CSC_EXE (
+    "!CSC_EXE!" /nologo /target:winexe /platform:anycpu /optimize+ /win32icon:..\data\icons\crazyalchemy.ico /win32manifest:launcher.manifest /out:..\CrazyAlchemy.exe launcher_win.cs
+)
+
 echo [3/4] Compiling Crazy Alchemy with PyInstaller...
 "!PYTHON_EXE!" -m PyInstaller --clean -y build_win.spec
 

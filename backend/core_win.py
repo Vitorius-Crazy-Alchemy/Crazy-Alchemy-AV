@@ -4,6 +4,9 @@ Manages Windows Advanced Firewall rules, profiles, per-app permissions,
 IP blocking, and the Panic Lockdown protocol via netsh advfirewall and COM.
 """
 
+import bisect
+import functools
+import socket
 import subprocess
 import os
 import re
@@ -253,9 +256,56 @@ def _safe_netsh_rule_token(val: str) -> bool:
     return bool(val and re.fullmatch(r"[A-Za-z0-9_.:/\- ]+", val))
 
 
-def _format_com_remote_addresses(raw: Any) -> str:
-    """Formats COM HNetCfg.FwPolicy2 RemoteAddresses into readable IP/CIDR or 'any'."""
-    s = str(raw or "").strip()
+_IPV4_MASK_TO_PREFIX: Dict[str, int] = {
+    (
+        "0.0.0.0"
+        if _p == 0
+        else ".".join(str(((0xFFFFFFFF << (32 - _p)) >> _sh) & 0xFF) for _sh in (24, 16, 8, 0))
+    ): _p
+    for _p in range(33)
+}
+
+
+def _fast_parse_ipv4_int(ip_str: str) -> Optional[int]:
+    """Parses a dotted IPv4 address string to a 32-bit unsigned int in C."""
+    try:
+        return int.from_bytes(socket.inet_aton(ip_str), "big")
+    except OSError:
+        return None
+
+
+def _ipv4_int_to_str(val: int) -> str:
+    return socket.inet_ntoa(int(val).to_bytes(4, "big"))
+
+
+def _fast_normalize_com_token(tok: str) -> str:
+    """Fast-path normalizer for common COM RemoteAddresses tokens (IPv4 and IPv4/netmask)."""
+    if "." in tok and ":" not in tok and "-" not in tok and not any(ch.isspace() for ch in tok):
+        slash_idx = tok.find("/")
+        if slash_idx == -1:
+            v = _fast_parse_ipv4_int(tok)
+            if v is not None:
+                return _ipv4_int_to_str(v)
+        else:
+            ip_part = tok[:slash_idx]
+            mask_part = tok[slash_idx + 1 :]
+            v = _fast_parse_ipv4_int(ip_part)
+            if v is not None:
+                pref = _IPV4_MASK_TO_PREFIX.get(mask_part)
+                if pref is None and mask_part.isdigit():
+                    p_cand = int(mask_part)
+                    if 0 <= p_cand <= 32:
+                        pref = p_cand
+                if pref is not None:
+                    if pref == 32:
+                        return _ipv4_int_to_str(v)
+                    mask = (0xFFFFFFFF << (32 - pref)) & 0xFFFFFFFF if pref > 0 else 0
+                    return f"{_ipv4_int_to_str(v & mask)}/{pref}"
+    return _normalize_ip_or_cidr(tok)
+
+
+@functools.lru_cache(maxsize=4096)
+def _format_com_remote_addresses_cached(s: str) -> str:
     if not s or s == "*":
         return "any"
     out: List[str] = []
@@ -263,9 +313,103 @@ def _format_com_remote_addresses(raw: Any) -> str:
         tok = part.strip()
         if not tok or tok == "*":
             continue
-        norm = _normalize_ip_or_cidr(tok)
+        norm = _fast_normalize_com_token(tok)
         out.append(norm or tok)
     return ",".join(out) if out else "any"
+
+
+def _format_com_remote_addresses(raw: Any) -> str:
+    """Formats COM HNetCfg.FwPolicy2 RemoteAddresses into readable IP/CIDR or 'any'."""
+    s = str(raw or "").strip()
+    if not s or s == "*":
+        return "any"
+    return _format_com_remote_addresses_cached(s)
+
+
+def _parse_ip_range_spec(spec: str) -> Optional[Tuple[int, int, int]]:
+    """
+    Parses an IP, CIDR, or 'start-end' token into (version, start_int, end_int).
+    Normalizes IPv4-mapped IPv6 addresses down to version 4.
+    """
+    tok = (spec or "").strip().strip("[]")
+    if not tok or tok.lower() in ("any", "*"):
+        return None
+    if "%" in tok and "/" not in tok:
+        tok = tok.split("%", 1)[0].strip()
+
+    # Ultra-fast IPv4 / IPv4-CIDR path (handles 99% of firewall & geo rules without ipaddress overhead)
+    if "." in tok and ":" not in tok and "-" not in tok:
+        slash_idx = tok.find("/")
+        if slash_idx == -1:
+            v = _fast_parse_ipv4_int(tok)
+            if v is not None:
+                return (4, v, v)
+        else:
+            ip_part = tok[:slash_idx]
+            mask_part = tok[slash_idx + 1 :]
+            v = _fast_parse_ipv4_int(ip_part)
+            if v is not None:
+                pref = _IPV4_MASK_TO_PREFIX.get(mask_part)
+                if pref is None and mask_part.isdigit():
+                    p_cand = int(mask_part)
+                    if 0 <= p_cand <= 32:
+                        pref = p_cand
+                if pref is not None:
+                    mask = (0xFFFFFFFF << (32 - pref)) & 0xFFFFFFFF if pref > 0 else 0
+                    start = v & mask
+                    end = start | (~mask & 0xFFFFFFFF)
+                    return (4, start, end)
+
+    if "-" in tok and "/" not in tok:
+        a_s, b_s = [p.strip() for p in tok.split("-", 1)]
+        norm_a = _normalize_ip_or_cidr(a_s)
+        norm_b = _normalize_ip_or_cidr(b_s)
+        if norm_a and norm_b and "/" not in norm_a and "/" not in norm_b:
+            try:
+                aa = ipaddress.ip_address(norm_a)
+                bb = ipaddress.ip_address(norm_b)
+                if aa.version == bb.version and int(aa) <= int(bb):
+                    return (aa.version, int(aa), int(bb))
+            except ValueError:
+                pass
+
+    norm = _normalize_ip_or_cidr(tok)
+    if not norm:
+        return None
+    try:
+        net = ipaddress.ip_network(norm, strict=False)
+        return (net.version, int(net.network_address), int(net.broadcast_address))
+    except ValueError:
+        return None
+
+
+def _merge_intervals(intervals: List[Tuple[int, int]]) -> Tuple[List[int], List[int]]:
+    """Merges overlapping or adjacent [start, end] integer intervals into parallel sorted lists."""
+    if not intervals:
+        return [], []
+    sorted_ivs = sorted(intervals)
+    starts: List[int] = []
+    ends: List[int] = []
+    cur_s, cur_e = sorted_ivs[0]
+    for s, e in sorted_ivs[1:]:
+        if s <= cur_e + 1:
+            if e > cur_e:
+                cur_e = e
+        else:
+            starts.append(cur_s)
+            ends.append(cur_e)
+            cur_s, cur_e = s, e
+    starts.append(cur_s)
+    ends.append(cur_e)
+    return starts, ends
+
+
+def _range_covered_by_intervals(start: int, end: int, starts: List[int], ends: List[int]) -> bool:
+    """Returns True when [start, end] lies completely within one merged interval in O(log N)."""
+    if not starts:
+        return False
+    idx = bisect.bisect_right(starts, start) - 1
+    return idx >= 0 and end <= ends[idx]
 
 
 def _enable_se_debug_privilege() -> bool:
@@ -1209,45 +1353,181 @@ class WindowsFirewallCore:
             logger.error(f"Failed to toggle rule {rule_name}: {e}")
             return False
 
-    def is_ip_blocked(self, ip_or_cidr: str) -> bool:
-        """Returns True if an active Vitorius IP/CIDR block rule currently covers ip_or_cidr."""
+    def _get_rule_index(self) -> Dict[str, Any]:
+        """
+        Builds and caches an epoch-versioned lookup index over active Vitorius rules:
+        O(1)/O(log N) IP/CIDR block matching, blocked geo summary, blocked apps, and port rules.
+        """
+        with self._lock:
+            cached = self._cache.get("rule_index")
+            if cached is not None:
+                return cached
+            epoch = self._cache_epoch
+
+        rules = self.list_vitorius_rules()
+        geo_prefix = f"{RULE_PREFIX}Block_Geo_"
+        ip_prefix = f"{RULE_PREFIX}Block_IP_"
+        app_prefix = f"{RULE_PREFIX}App_"
+        icmp_prefix = f"{RULE_PREFIX}Block_ICMP"
+        port_prefixes = (
+            f"{RULE_PREFIX}Port_",
+            f"{RULE_PREFIX}Prof_Port_",
+            f"{RULE_PREFIX}Prof_BlockPort_",
+            f"{RULE_PREFIX}Svc_",
+        )
+
+        block_ip_names: Set[str] = set()
+        explicit_blocked_ips: List[str] = []
+        explicit_blocked_seen: Set[str] = set()
+        seen_remote_specs: Set[str] = set()
+        v4_exact: Set[int] = set()
+        v4_raw_ivs: List[Tuple[int, int]] = []
+        v6_exact: Set[int] = set()
+        v6_raw_ivs: List[Tuple[int, int]] = []
+        blocked_geos: Dict[str, Dict[str, Any]] = {}
+        blocked_app_paths: Set[str] = set()
+        blocked_app_names: Set[str] = set()
+        icmp_blocked = False
+        port_rules: List[Dict[str, Any]] = []
+
+        for r in rules:
+            if not r.get("enabled", True):
+                continue
+            rname = str(r.get("name", "") or "")
+            action = r.get("action")
+
+            if rname.startswith(icmp_prefix):
+                if action == "block":
+                    icmp_blocked = True
+                continue
+
+            if action == "block" and rname.startswith(geo_prefix):
+                rest = rname[len(geo_prefix):]
+                cc = rest.split("_", 1)[0].strip().upper()
+                rip_spec = str(r.get("remote_ip", "") or "").strip()
+                has_remote = bool(rip_spec and rip_spec.lower() not in ("any", "*"))
+                toks = [p.strip() for p in rip_spec.split(",") if p.strip()] if has_remote else []
+                if len(cc) == 2 and cc.isalpha():
+                    entry = blocked_geos.setdefault(cc, {"blocked": True, "rule_count": 0, "cidr_count": 0})
+                    entry["rule_count"] += 1
+                    entry["cidr_count"] += len(toks)
+                if not has_remote or rip_spec in seen_remote_specs:
+                    continue
+                seen_remote_specs.add(rip_spec)
+                for tok in toks:
+                    parsed = _parse_ip_range_spec(tok)
+                    if parsed is not None:
+                        ver, start, end = parsed
+                        if ver == 4:
+                            if start == end:
+                                v4_exact.add(start)
+                            else:
+                                v4_raw_ivs.append((start, end))
+                        else:
+                            if start == end:
+                                v6_exact.add(start)
+                            else:
+                                v6_raw_ivs.append((start, end))
+                continue
+
+            if action == "block" and (rname.startswith(ip_prefix) or (
+                str(r.get("remote_ip", "any") or "any").strip().lower() not in ("any", "*", "")
+                and str(r.get("program", "any") or "any").strip().lower() in ("any", "*", "")
+                and str(r.get("port", "any") or "any").strip().lower() in ("any", "*", "")
+            )):
+                if rname.startswith(ip_prefix):
+                    block_ip_names.add(rname)
+                rip_spec = str(r.get("remote_ip", "") or "").strip()
+                if rip_spec and rip_spec.lower() not in ("any", "*", "localsubnet", "dns", "dhcp", "wins", "defaultgateway"):
+                    toks = [t.strip() for t in rip_spec.split(",") if t.strip() and t.strip() != "*"]
+                    for tok in toks:
+                        norm_tok = _fast_normalize_com_token(tok) or tok
+                        if norm_tok and norm_tok not in explicit_blocked_seen and len(explicit_blocked_ips) < 128:
+                            explicit_blocked_seen.add(norm_tok)
+                            explicit_blocked_ips.append(norm_tok)
+                    if rip_spec in seen_remote_specs:
+                        continue
+                    seen_remote_specs.add(rip_spec)
+                    for tok in toks:
+                        parsed = _parse_ip_range_spec(tok)
+                        if parsed is not None:
+                            ver, start, end = parsed
+                            if ver == 4:
+                                if start == end:
+                                    v4_exact.add(start)
+                                else:
+                                    v4_raw_ivs.append((start, end))
+                            else:
+                                if start == end:
+                                    v6_exact.add(start)
+                                else:
+                                    v6_raw_ivs.append((start, end))
+                continue
+
+            if action == "block" and (rname.startswith(app_prefix) or str(r.get("program", "any") or "any").strip().lower() not in ("any", "*", "")):
+                prog_p = str(r.get("program", "") or "").strip()
+                if prog_p and prog_p.lower() not in ("any", "*"):
+                    blocked_app_paths.add(os.path.normcase(os.path.normpath(prog_p)))
+                    blocked_app_names.add(os.path.basename(prog_p).lower())
+                else:
+                    blocked_app_names.add(rname.lower())
+                continue
+
+            if rname.startswith(port_prefixes):
+                port_rules.append(r)
+
+        v4_starts, v4_ends = _merge_intervals(v4_raw_ivs)
+        v6_starts, v6_ends = _merge_intervals(v6_raw_ivs)
+
+        index: Dict[str, Any] = {
+            "block_ip_names": block_ip_names,
+            "explicit_blocked_ips": explicit_blocked_ips,
+            "v4_exact": v4_exact,
+            "v4_starts": v4_starts,
+            "v4_ends": v4_ends,
+            "v6_exact": v6_exact,
+            "v6_starts": v6_starts,
+            "v6_ends": v6_ends,
+            "blocked_geos": blocked_geos,
+            "blocked_app_paths": blocked_app_paths,
+            "blocked_app_names": blocked_app_names,
+            "icmp_blocked": icmp_blocked,
+            "port_rules": port_rules,
+        }
+        with self._lock:
+            if self._cache_epoch == epoch:
+                self._cache["rule_index"] = index
+                self._cache_time["rule_index"] = time.time()
+        return index
+
+    @staticmethod
+    def is_ip_in_rule_index(ip_or_cidr: str, index: Dict[str, Any]) -> bool:
+        """Checks whether ip_or_cidr is covered by the pre-built Vitorius rule index in O(1)/O(log N)."""
         clean_ip = _normalize_ip_or_cidr(ip_or_cidr)
         if not clean_ip:
             return False
-        try:
-            target_net = ipaddress.ip_network(clean_ip, strict=False)
-        except ValueError:
-            return False
-
         safe_name = clean_ip.replace('/', '_').replace(':', '_')
-        in_rule = f"{RULE_PREFIX}Block_IP_{safe_name}_IN"
-        out_rule = f"{RULE_PREFIX}Block_IP_{safe_name}_OUT"
-
-        for r in self.list_vitorius_rules():
-            if not r.get("enabled", True) or r.get("action") != "block":
-                continue
-            rname = r.get("name", "")
-            if rname in (in_rule, out_rule):
+        block_ip_names = index.get("block_ip_names", ())
+        if (
+            f"{RULE_PREFIX}Block_IP_{safe_name}_IN" in block_ip_names
+            or f"{RULE_PREFIX}Block_IP_{safe_name}_OUT" in block_ip_names
+        ):
+            return True
+        parsed = _parse_ip_range_spec(clean_ip)
+        if parsed is None:
+            return False
+        ver, start, end = parsed
+        if ver == 4:
+            if start == end and start in index["v4_exact"]:
                 return True
-            prog_val = str(r.get("program", "any") or "any").strip().lower()
-            port_val = str(r.get("port", "any") or "any").strip().lower()
-            if not rname.startswith(f"{RULE_PREFIX}Block_IP_") and (
-                prog_val not in ("", "any", "*") or port_val not in ("", "any", "*")
-            ):
-                continue
-            rip_spec = str(r.get("remote_ip", "") or "").strip()
-            if rip_spec and rip_spec.lower() not in ("any", "*"):
-                for part in rip_spec.split(","):
-                    norm_part = _normalize_ip_or_cidr(part)
-                    if not norm_part:
-                        continue
-                    try:
-                        r_net = ipaddress.ip_network(norm_part, strict=False)
-                        if r_net.version == target_net.version and target_net.subnet_of(r_net):
-                            return True
-                    except ValueError:
-                        continue
-        return False
+            return _range_covered_by_intervals(start, end, index["v4_starts"], index["v4_ends"])
+        if start == end and start in index["v6_exact"]:
+            return True
+        return _range_covered_by_intervals(start, end, index["v6_starts"], index["v6_ends"])
+
+    def is_ip_blocked(self, ip_or_cidr: str) -> bool:
+        """Returns True if an active Vitorius IP/CIDR block rule currently covers ip_or_cidr."""
+        return self.is_ip_in_rule_index(ip_or_cidr, self._get_rule_index())
 
     def _find_block_ip_rules(self, clean_ip: str) -> List[str]:
         """Finds canonical and normalized-alias VitoriusFW_Block_IP_* rule names for clean_ip."""
@@ -1376,6 +1656,293 @@ class WindowsFirewallCore:
         except Exception as e:
             logger.error(f"Failed to unblock IP {clean_ip}: {e}")
             return False
+
+    # ── Geolocation IP/CIDR Blocking (VitoriusFW_Block_Geo_<CC>_*) ────
+
+    def get_blocked_geos(self) -> Dict[str, Dict[str, Any]]:
+        """Returns active geolocation block status keyed by 2-letter ISO country code."""
+        raw_geos = self._get_rule_index().get("blocked_geos", {})
+        return {cc: dict(info) for cc, info in raw_geos.items()}
+
+    def get_cyber_map_rule_index(self) -> Dict[str, Any]:
+        """Returns the cached epoch-indexed Vitorius rule structure for telemetry correlation."""
+        return self._get_rule_index()
+
+    def _find_block_geo_rules(self, country_code: str) -> List[str]:
+        cc = str(country_code or "").strip().upper()
+        if len(cc) != 2 or not cc.isalpha():
+            return []
+        prefix = f"{RULE_PREFIX}Block_Geo_{cc}_"
+        return [
+            str(r.get("name", ""))
+            for r in self.list_vitorius_rules()
+            if str(r.get("name", "")).startswith(prefix)
+        ]
+
+    @staticmethod
+    def _chunk_cidrs_for_rules(cidrs: List[str], max_per_chunk: int = 80, max_chars: int = 1650) -> List[List[str]]:
+        chunks: List[List[str]] = []
+        cur: List[str] = []
+        cur_len = 0
+        for item in cidrs:
+            item_len = len(item) + (1 if cur else 0)
+            if cur and (len(cur) >= max_per_chunk or cur_len + item_len > max_chars):
+                chunks.append(cur)
+                cur = []
+                cur_len = 0
+            cur.append(item)
+            cur_len += len(item) + (1 if len(cur) > 1 else 0)
+        if cur:
+            chunks.append(cur)
+        return chunks
+
+    def _apply_geo_rules_com(self, cc: str, chunks: List[List[str]], start_idx: int = 0) -> bool:
+        """Creates chunked Geo-block IN/OUT firewall rules quickly via HNetCfg.FwPolicy2 COM."""
+        if sys.platform != "win32":
+            return False
+        coinit = False
+        policy = None
+        rules_col = None
+        rule_obj = None
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            coinit = True
+            policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
+            rules_col = policy.Rules
+
+            for offset, chunk in enumerate(chunks):
+                idx = start_idx + offset
+                addr_spec = ",".join(chunk)
+                for direction_code, suffix in ((1, "IN"), (2, "OUT")):
+                    rname = f"{RULE_PREFIX}Block_Geo_{cc}_{idx:03d}_{suffix}"
+                    try:
+                        rules_col.Remove(rname)
+                    except Exception:
+                        pass
+                    rule_obj = win32com.client.Dispatch("HNetCfg.FWRule")
+                    rule_obj.Name = rname
+                    rule_obj.Description = f"Crazy Alchemy Geo-IP Block ({cc})"
+                    rule_obj.Direction = direction_code
+                    rule_obj.Action = 0  # NET_FW_ACTION_BLOCK
+                    rule_obj.Protocol = 256  # NET_FW_IP_PROTOCOL_ANY
+                    rule_obj.RemoteAddresses = addr_spec
+                    rule_obj.Profiles = 0x7FFFFFFF  # NET_FW_PROFILE2_ALL
+                    rule_obj.Enabled = True
+                    rules_col.Add(rule_obj)
+                    rule_obj = None
+            return True
+        except Exception as exc:
+            logger.debug(f"COM geo-block creation notice for {cc}: {exc}")
+            return False
+        finally:
+            rule_obj = None
+            rules_col = None
+            policy = None
+            if coinit:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+    def _remove_geo_rules_com(self, cc: str) -> Optional[int]:
+        """Removes all VitoriusFW_Block_Geo_<CC>_* rules via HNetCfg.FwPolicy2 COM."""
+        if sys.platform != "win32":
+            return None
+        coinit = False
+        policy = None
+        rules_col = None
+        r = None
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            coinit = True
+            policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
+            rules_col = policy.Rules
+            prefix = f"{RULE_PREFIX}Block_Geo_{cc}_"
+            to_remove = []
+            for r in rules_col:
+                rn = str(getattr(r, "Name", "") or "")
+                if rn.startswith(prefix):
+                    to_remove.append(rn)
+            r = None
+            for rn in to_remove:
+                rules_col.Remove(rn)
+            return len(to_remove)
+        except Exception as exc:
+            logger.debug(f"COM geo-block removal fallback for {cc}: {exc}")
+            return None
+        finally:
+            r = None
+            rules_col = None
+            policy = None
+            if coinit:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+    def block_geo_cidrs(
+        self,
+        country_code: str,
+        cidrs: List[str],
+        replace_existing: bool = True,
+    ) -> Tuple[bool, int]:
+        """
+        Blocks a list of IPv4/IPv6 addresses or CIDRs under a geolocation rule group
+        (`VitoriusFW_Block_Geo_<CC>_*`). Returns (success, rule_pairs_created).
+        """
+        cc = str(country_code or "").strip().upper()
+        if cc == "UK":
+            cc = "GB"
+        if len(cc) != 2 or not cc.isalpha():
+            logger.warning(f"Rejected invalid country code for block_geo_cidrs: {country_code!r}")
+            return False, 0
+
+        cleaned: List[str] = []
+        seen: Set[str] = set()
+        for raw in cidrs or []:
+            norm = _normalize_ip_or_cidr(str(raw))
+            if not norm or norm in seen or is_protected_ip(norm):
+                continue
+            seen.add(norm)
+            cleaned.append(norm)
+
+        if not cleaned:
+            return False, 0
+
+        if replace_existing:
+            self.unblock_geo(cc)
+
+        existing = self._find_block_geo_rules(cc)
+        start_idx = 0
+        if not replace_existing and existing:
+            max_idx = -1
+            for rn in existing:
+                m_idx = re.search(rf"^{re.escape(RULE_PREFIX)}Block_Geo_{cc}_(\d+)_", rn)
+                if m_idx:
+                    max_idx = max(max_idx, int(m_idx.group(1)))
+            start_idx = max_idx + 1
+
+        chunks = self._chunk_cidrs_for_rules(cleaned)
+        if not chunks:
+            return False, 0
+
+        if self._apply_geo_rules_com(cc, chunks, start_idx=start_idx):
+            self.invalidate_cache()
+            logger.info(f"Geo-blocked {cc}: {len(cleaned)} CIDR/IP targets across {len(chunks)} rule pairs via COM.")
+            return True, len(chunks)
+
+        # Direct netsh fallback (e.g. when COM unavailable)
+        ok_netsh = True
+        created = 0
+        for offset, chunk in enumerate(chunks):
+            idx = start_idx + offset
+            addr_spec = ",".join(chunk)
+            in_rule = f"{RULE_PREFIX}Block_Geo_{cc}_{idx:03d}_IN"
+            out_rule = f"{RULE_PREFIX}Block_Geo_{cc}_{idx:03d}_OUT"
+            r_in = _safe_run_cmd([
+                'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+                f'name={in_rule}', 'dir=in', 'action=block', f'remoteip={addr_spec}', 'profile=any'
+            ])
+            r_out = _safe_run_cmd([
+                'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+                f'name={out_rule}', 'dir=out', 'action=block', f'remoteip={addr_spec}', 'profile=any'
+            ])
+            if r_in.returncode == 0 and r_out.returncode == 0:
+                created += 1
+            else:
+                ok_netsh = False
+                break
+        if ok_netsh and created == len(chunks):
+            self.invalidate_cache()
+            return True, created
+
+        # Non-elevated Service IPC fallback (send bounded batches under 32 KB pipe limit)
+        if not self._is_elevated_or_service():
+            ipc_ok = True
+            cur_idx = start_idx
+            for batch_pos in range(0, len(chunks), 4):
+                batch_cidrs = [c for ch in chunks[batch_pos : batch_pos + 4] for c in ch]
+                if not self._exec_fw_ipc({
+                    "action": "BLOCK_GEO",
+                    "country_code": cc,
+                    "cidrs": batch_cidrs,
+                    "replace": (replace_existing and batch_pos == 0),
+                    "start_idx": cur_idx,
+                }):
+                    ipc_ok = False
+                    break
+                cur_idx += len(chunks[batch_pos : batch_pos + 4])
+            if ipc_ok:
+                self.invalidate_cache()
+                return True, len(chunks)
+
+            # UAC fallback for reasonably sized rule sets
+            if len(chunks) <= 8:
+                cmds: List[str] = []
+                for offset, chunk in enumerate(chunks):
+                    idx = start_idx + offset
+                    addr_spec = ",".join(chunk)
+                    if not _safe_netsh_rule_token(addr_spec.replace(",", "")):
+                        continue
+                    in_rule = f"{RULE_PREFIX}Block_Geo_{cc}_{idx:03d}_IN"
+                    out_rule = f"{RULE_PREFIX}Block_Geo_{cc}_{idx:03d}_OUT"
+                    cmds.append(f'netsh advfirewall firewall add rule name="{in_rule}" dir=in action=block remoteip={addr_spec} profile=any')
+                    cmds.append(f'netsh advfirewall firewall add rule name="{out_rule}" dir=out action=block remoteip={addr_spec} profile=any')
+                if cmds and _run_cmd_elevated(" & ".join(cmds), timeout=45):
+                    self.invalidate_cache()
+                    return True, len(chunks)
+
+        return False, 0
+
+    def unblock_geo(self, country_code: str) -> Tuple[bool, int]:
+        """Removes all VitoriusFW_Block_Geo_<CC>_* firewall rules for `country_code`."""
+        cc = str(country_code or "").strip().upper()
+        if cc == "UK":
+            cc = "GB"
+        if len(cc) != 2 or not cc.isalpha():
+            return False, 0
+
+        existing = self._find_block_geo_rules(cc)
+        if not existing:
+            return True, 0
+
+        com_removed = self._remove_geo_rules_com(cc)
+        if com_removed is not None:
+            self.invalidate_cache()
+            if not self._find_block_geo_rules(cc):
+                logger.info(f"Geo-unblocked {cc}: removed {com_removed} firewall rules via COM.")
+                return True, com_removed
+
+        removed = 0
+        for rn in existing:
+            res = _safe_run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rn}'])
+            if res.returncode == 0:
+                removed += 1
+        self.invalidate_cache()
+        remaining = self._find_block_geo_rules(cc)
+        if not remaining:
+            return True, removed or len(existing)
+
+        if not self._is_elevated_or_service():
+            if self._exec_fw_ipc({"action": "UNBLOCK_GEO", "country_code": cc}):
+                self.invalidate_cache()
+                if not self._find_block_geo_rules(cc):
+                    return True, len(existing)
+            safe_rns = [rn for rn in remaining if _safe_netsh_rule_token(rn)]
+            if safe_rns:
+                elev_cmd = " & ".join(f'netsh advfirewall firewall delete rule name="{rn}"' for rn in safe_rns[:32])
+                if _run_cmd_elevated(elev_cmd, timeout=45):
+                    self.invalidate_cache()
+                    if not self._find_block_geo_rules(cc):
+                        return True, len(existing)
+
+        return False, 0
 
     def _find_matching_app_rules(
         self,
@@ -1647,15 +2214,19 @@ class WindowsFirewallCore:
         if sys.platform != "win32":
             return None
         coinit = False
+        policy = None
+        rules_col = None
+        r = None
         try:
             import pythoncom
             import win32com.client
             pythoncom.CoInitialize()
             coinit = True
             policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
+            rules_col = policy.Rules
             proto_map = {6: "TCP", 17: "UDP", 1: "ICMPv4", 58: "ICMPv6", 256: "ANY"}
             rules: List[Dict[str, Any]] = []
-            for r in policy.Rules:
+            for r in rules_col:
                 try:
                     name = str(r.Name or "")
                     is_vit = name.startswith(RULE_PREFIX)
@@ -1677,6 +2248,7 @@ class WindowsFirewallCore:
                     })
                 except Exception:
                     continue
+            r = None
             if not rules and not vitorius_only:
                 return None
             return rules
@@ -1684,12 +2256,26 @@ class WindowsFirewallCore:
             logger.debug(f"COM rule enumeration fallback to netsh: {e}")
             return None
         finally:
+            r = None
+            rules_col = None
+            policy = None
             if coinit:
                 try:
                     import pythoncom
                     pythoncom.CoUninitialize()
                 except Exception:
                     pass
+
+    def _store_rules_cache(self, vitorius_only: bool, epoch: int, rules: List[Dict[str, Any]]) -> None:
+        ts = time.time()
+        with self._lock:
+            if self._cache_epoch != epoch:
+                return
+            self._cache[f"rules_{vitorius_only}"] = rules
+            self._cache_time[f"rules_{vitorius_only}"] = ts
+            if not vitorius_only:
+                self._cache["rules_True"] = [r for r in rules if r.get("is_vitorius")]
+                self._cache_time["rules_True"] = ts
 
     def list_all_rules(self, vitorius_only: bool = False) -> List[Dict[str, Any]]:
         """
@@ -1699,17 +2285,20 @@ class WindowsFirewallCore:
         """
         now = time.time()
         cache_key = f"rules_{vitorius_only}"
+        cache_ttl = 15.0
         with self._lock:
-            if cache_key in self._cache and (now - self._cache_time.get(cache_key, 0)) < 8.0:
+            if cache_key in self._cache and (now - self._cache_time.get(cache_key, 0)) < cache_ttl:
                 return self._cache[cache_key]
+            if vitorius_only and "rules_False" in self._cache and (now - self._cache_time.get("rules_False", 0)) < cache_ttl:
+                derived = [r for r in self._cache["rules_False"] if r.get("is_vitorius")]
+                self._cache["rules_True"] = derived
+                self._cache_time["rules_True"] = self._cache_time["rules_False"]
+                return derived
             epoch = self._cache_epoch
 
         com_rules = self._list_rules_com(vitorius_only=vitorius_only)
         if com_rules is not None:
-            with self._lock:
-                if self._cache_epoch == epoch:
-                    self._cache[cache_key] = com_rules
-                    self._cache_time[cache_key] = time.time()
+            self._store_rules_cache(vitorius_only, epoch, com_rules)
             return com_rules
 
         rules: List[Dict[str, Any]] = []
@@ -1781,10 +2370,7 @@ class WindowsFirewallCore:
                 if not vitorius_only or is_vit:
                     rules.append(current_rule)
 
-            with self._lock:
-                if self._cache_epoch == epoch:
-                    self._cache[cache_key] = rules
-                    self._cache_time[cache_key] = time.time()
+            self._store_rules_cache(vitorius_only, epoch, rules)
             return rules
         except Exception as e:
             logger.error(f"Failed to enumerate Windows firewall rules: {e}")

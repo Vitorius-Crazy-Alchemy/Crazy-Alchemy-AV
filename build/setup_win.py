@@ -62,11 +62,11 @@ except (ImportError, AttributeError):
     wintypes = None
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.3.8"
+APP_VERSION = "3.4.0"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.3.8"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.4.0"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 
 REQUIRED_PREREQUISITES = {
@@ -972,11 +972,21 @@ def revert_windows_default_configuration(target_dir: Optional[Path] = None):
             except Exception:
                 pass
 
-        # Remove PowerShell Defender exclusions and re-enable Defender Real-Time Monitoring
+        # Restore pre-existing Windows Defender ASR baseline if captured
+        try:
+            from backend.exploit_shield import restore_asr_baseline_on_uninstall
+            restore_asr_baseline_on_uninstall()
+        except Exception:
+            pass
+
+        # Remove PowerShell Defender exclusions (including ASR exclusions) and restore RTP if unprotected
+        norm_dir_ps = str(target_dir).rstrip("\\/").replace("'", "''") if target_dir else ""
+        dir_filter_ps = f" -or $_.StartsWith('{norm_dir_ps}', [System.StringComparison]::OrdinalIgnoreCase)" if norm_dir_ps else ""
         ps_commands = [
-            "$p = (Get-MpPreference).ExclusionPath | Where-Object { $_ -match 'CrazyAlchemy|Vitorius|HoneyToken' }; if ($p) { Remove-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }",
-            "$pr = (Get-MpPreference).ExclusionProcess | Where-Object { $_ -match 'CrazyAlchemy|Vitorius' }; if ($pr) { Remove-MpPreference -ExclusionProcess $pr -ErrorAction SilentlyContinue }",
-            "Set-MpPreference -DisableRealtimeMonitoring $false -MAPSReporting Advanced -SubmitSamplesConsent SendAllSamples -ErrorAction SilentlyContinue",
+            f"$p = (Get-MpPreference).ExclusionPath | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius|HoneyToken'{dir_filter_ps} }}; if ($p) {{ Remove-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }}",
+            f"$pr = (Get-MpPreference).ExclusionProcess | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }}; if ($pr) {{ Remove-MpPreference -ExclusionProcess $pr -ErrorAction SilentlyContinue }}",
+            f"$asrEx = (Get-MpPreference).AttackSurfaceReductionOnlyExclusions | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius'{dir_filter_ps} }}; if ($asrEx) {{ Remove-MpPreference -AttackSurfaceReductionOnlyExclusions $asrEx -ErrorAction SilentlyContinue }}",
+            "$st = Get-MpComputerStatus -ErrorAction SilentlyContinue; if ($st -and -not $st.IsTamperProtected -and -not $st.RealTimeProtectionEnabled) { Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue }",
         ]
         full_ps = "; ".join(ps_commands)
         subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', full_ps], capture_output=True, creationflags=c_flags)
@@ -1589,6 +1599,38 @@ def run_installation(
         unblock_directory_files(target_dir)
     except Exception as e:
         logger.debug(f"Zone.Identifier unblock notice: {e}")
+
+    # Snapshot pre-existing ASR baseline and configure Defender AV + ASR exclusions
+    # so Exploit Guard ASR rules never block launching the newly installed CrazyAlchemy.exe.
+    if sys.platform == "win32":
+        try:
+            from backend.exploit_shield import (
+                PREVALENCE_ASR_GUID,
+                _LOCAL_ASR_RULES_REG,
+                _read_asr_registry_map,
+                capture_asr_baseline_if_missing,
+                is_legacy_crazyalchemy_asr_set,
+            )
+            from backend.defender_manager import ensure_defender_app_exclusions
+
+            capture_asr_baseline_if_missing()
+            extra_exclusions = [str(target_dir), target_exe]
+            if (source_dir / EXE_NAME).is_file():
+                extra_exclusions.append(str(source_dir / EXE_NAME))
+            ensure_defender_app_exclusions(extra_paths=extra_exclusions)
+
+            local_asr = _read_asr_registry_map(_LOCAL_ASR_RULES_REG)
+            if is_legacy_crazyalchemy_asr_set(local_asr):
+                subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                        f"Add-MpPreference -AttackSurfaceReductionRules_Ids '{PREVALENCE_ASR_GUID}' "
+                        "-AttackSurfaceReductionRules_Actions 2 -ErrorAction SilentlyContinue",
+                    ],
+                    capture_output=True, creationflags=_CREATE_NO_WINDOW, timeout=10,
+                )
+        except Exception as e:
+            logger.debug(f"Defender exclusion / ASR setup notice: {e}")
 
     print("[✓] Program files deployed successfully.")
 

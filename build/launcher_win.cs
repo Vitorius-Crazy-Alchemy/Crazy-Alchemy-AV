@@ -1,4 +1,4 @@
-// Crazy Alchemy v3.3.8 LadyZi - Native Windows Launcher
+// Crazy Alchemy v3.4.0 LadyZi - Native Windows Launcher
 // Enables direct taskbar drag-and-drop, right-click "Pin to taskbar",
 // embedded crazyalchemy.ico application icon, and zero-console Python launch.
 
@@ -10,20 +10,21 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
+using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Crazy Alchemy")]
-[assembly: AssemblyDescription("Crazy Alchemy v3.3.8 LadyZi - Enterprise Firewall & Antivirus")]
+[assembly: AssemblyDescription("Crazy Alchemy v3.4.0 LadyZi - Enterprise Firewall & Antivirus")]
 [assembly: AssemblyProduct("Crazy Alchemy")]
 [assembly: AssemblyCompany("Vitorius")]
 [assembly: AssemblyCopyright("MIT License - Vitorius")]
-[assembly: AssemblyVersion("3.3.8.0")]
-[assembly: AssemblyFileVersion("3.3.8.0")]
+[assembly: AssemblyVersion("3.4.0.0")]
+[assembly: AssemblyFileVersion("3.4.0.0")]
 
 namespace CrazyAlchemyLauncher
 {
     internal static class Program
     {
-        private const string AppUserModelId = "CrazyAlchemy.SecuritySuite.3.3.8";
+        private const string AppUserModelId = "CrazyAlchemy.SecuritySuite.3.4.0";
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
@@ -68,7 +69,21 @@ namespace CrazyAlchemyLauncher
             }
         }
 
-        private static bool TryRunScheduledTask(string taskName, string appDir)
+        private static void ComRelease(object obj)
+        {
+            if (obj != null && Marshal.IsComObject(obj))
+            {
+                try
+                {
+                    Marshal.FinalReleaseComObject(obj);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static bool TryRunScheduledTaskSchtasks(string taskName, string appDir)
         {
             try
             {
@@ -85,7 +100,6 @@ namespace CrazyAlchemyLauncher
                 qPsi.CreateNoWindow = true;
                 qPsi.RedirectStandardOutput = true;
                 qPsi.RedirectStandardError = true;
-                qPsi.WindowStyle = ProcessWindowStyle.Hidden;
                 string taskXml = "";
                 using (Process qProc = Process.Start(qPsi))
                 {
@@ -95,7 +109,6 @@ namespace CrazyAlchemyLauncher
                     if (qProc.ExitCode != 0) return false;
                 }
 
-                // Ensure the scheduled task belongs to THIS installation directory, not an older copy
                 string normDir = appDir.TrimEnd('\\', '/');
                 if (taskXml.IndexOf(normDir, StringComparison.OrdinalIgnoreCase) < 0)
                 {
@@ -107,7 +120,6 @@ namespace CrazyAlchemyLauncher
                 rPsi.Arguments = string.Format("/run /tn \"{0}\"", taskName);
                 rPsi.UseShellExecute = false;
                 rPsi.CreateNoWindow = true;
-                rPsi.WindowStyle = ProcessWindowStyle.Hidden;
                 using (Process rProc = Process.Start(rPsi))
                 {
                     if (rProc == null) return false;
@@ -121,9 +133,169 @@ namespace CrazyAlchemyLauncher
             }
         }
 
+        private static bool TryRunScheduledTask(string taskName, string appDir)
+        {
+            // Fast in-process Task Scheduler 2.0 COM dispatch (~2ms vs ~300ms for two schtasks.exe spawns)
+            object svc = null;
+            object folder = null;
+            object task = null;
+            object def = null;
+            object settings = null;
+            object actions = null;
+            bool comConnected = false;
+            try
+            {
+                Type schedType = Type.GetTypeFromProgID("Schedule.Service");
+                if (schedType == null)
+                {
+                    return TryRunScheduledTaskSchtasks(taskName, appDir);
+                }
+
+                svc = Activator.CreateInstance(schedType);
+                if (svc == null)
+                {
+                    return TryRunScheduledTaskSchtasks(taskName, appDir);
+                }
+
+                svc.GetType().InvokeMember("Connect", BindingFlags.InvokeMethod, null, svc, null);
+                comConnected = true;
+                folder = svc.GetType().InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
+                if (folder == null) return false;
+
+                task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { taskName });
+                if (task == null) return false;
+
+                def = task.GetType().InvokeMember("Definition", BindingFlags.GetProperty, null, task, null);
+                if (def == null) return false;
+
+                settings = def.GetType().InvokeMember("Settings", BindingFlags.GetProperty, null, def, null);
+                if (settings != null)
+                {
+                    bool enabled = Convert.ToBoolean(settings.GetType().InvokeMember("Enabled", BindingFlags.GetProperty, null, settings, null));
+                    if (!enabled) return false;
+                }
+
+                actions = def.GetType().InvokeMember("Actions", BindingFlags.GetProperty, null, def, null);
+                if (actions == null) return false;
+
+                int count = Convert.ToInt32(actions.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, actions, null));
+                string normDir = appDir.TrimEnd('\\', '/');
+                bool matchesDir = false;
+                for (int i = 1; i <= count; i++)
+                {
+                    object act = null;
+                    try
+                    {
+                        act = actions.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, actions, new object[] { i });
+                        if (act == null) continue;
+                        string p = Convert.ToString(act.GetType().InvokeMember("Path", BindingFlags.GetProperty, null, act, null)) ?? "";
+                        string a = Convert.ToString(act.GetType().InvokeMember("Arguments", BindingFlags.GetProperty, null, act, null)) ?? "";
+                        string w = Convert.ToString(act.GetType().InvokeMember("WorkingDirectory", BindingFlags.GetProperty, null, act, null)) ?? "";
+                        if (p.IndexOf(normDir, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            a.IndexOf(normDir, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            w.IndexOf(normDir, StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            matchesDir = true;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    finally
+                    {
+                        ComRelease(act);
+                    }
+                    if (matchesDir) break;
+                }
+
+                if (!matchesDir) return false;
+
+                object runningTask = null;
+                try
+                {
+                    runningTask = task.GetType().InvokeMember("Run", BindingFlags.InvokeMethod, null, task, new object[] { null });
+                }
+                finally
+                {
+                    ComRelease(runningTask);
+                }
+                return true;
+            }
+            catch (TargetInvocationException tie)
+            {
+                Exception inner = tie.InnerException;
+                COMException comEx = inner as COMException;
+                if (inner is FileNotFoundException || (comEx != null && (uint)comEx.ErrorCode == 0x80070002u))
+                {
+                    return false;
+                }
+                if (comConnected) return false;
+                return TryRunScheduledTaskSchtasks(taskName, appDir);
+            }
+            catch
+            {
+                if (comConnected) return false;
+                return TryRunScheduledTaskSchtasks(taskName, appDir);
+            }
+            finally
+            {
+                ComRelease(actions);
+                ComRelease(settings);
+                ComRelease(def);
+                ComRelease(task);
+                ComRelease(folder);
+                ComRelease(svc);
+            }
+        }
+
         private static bool IsWindowsAppsAlias(string path)
         {
             return path.IndexOf("\\WindowsApps\\", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static string FindPythonFromRegistry(string exePrimary, string exeFallback)
+        {
+            RegistryHive[] hives = new[] { RegistryHive.CurrentUser, RegistryHive.LocalMachine };
+            RegistryView[] views = Environment.Is64BitOperatingSystem
+                ? new[] { RegistryView.Registry64, RegistryView.Registry32 }
+                : new[] { RegistryView.Registry32 };
+
+            foreach (RegistryHive hive in hives)
+            {
+                foreach (RegistryView view in views)
+                {
+                    try
+                    {
+                        using (RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, view))
+                        using (RegistryKey core = baseKey.OpenSubKey(@"SOFTWARE\Python\PythonCore"))
+                        {
+                            if (core == null) continue;
+                            string[] versions = core.GetSubKeyNames();
+                            Array.Sort(versions, StringComparer.OrdinalIgnoreCase);
+                            Array.Reverse(versions);
+                            foreach (string ver in versions)
+                            {
+                                using (RegistryKey inst = core.OpenSubKey(ver + @"\InstallPath"))
+                                {
+                                    if (inst == null) continue;
+                                    string dir = Convert.ToString(inst.GetValue("")) ?? "";
+                                    if (!string.IsNullOrEmpty(dir))
+                                    {
+                                        string p1 = Path.Combine(dir, exePrimary);
+                                        if (File.Exists(p1) && !IsWindowsAppsAlias(p1)) return p1;
+                                        string p2 = Path.Combine(dir, exeFallback);
+                                        if (File.Exists(p2) && !IsWindowsAppsAlias(p2)) return p2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            return null;
         }
 
         private static string FindPythonExecutable(string appDir, bool preferConsole)
@@ -137,6 +309,10 @@ namespace CrazyAlchemyLauncher
             if (File.Exists(localCand)) return localCand;
             localCand = Path.Combine(localPyDir, exeFallback);
             if (File.Exists(localCand)) return localCand;
+
+            // 2. Fast Windows Registry PythonCore lookup (PEP 514, <1ms)
+            string regCand = FindPythonFromRegistry(exePrimary, exeFallback);
+            if (!string.IsNullOrEmpty(regCand)) return regCand;
 
             // 2. Check standard Windows user/system Python installations (newest version first)
             List<string> searchRoots = new List<string>();
@@ -299,6 +475,7 @@ namespace CrazyAlchemyLauncher
                 }
             }
 
+            bool checkedTaskMiss = false;
             if (!forceDirect && !isConsoleCli && !IsElevated() && (forwarded.Count == 0 || isMinimizedOnly))
             {
                 string taskName = isMinimizedOnly ? "CrazyAlchemyAutostart" : "CrazyAlchemy";
@@ -306,6 +483,7 @@ namespace CrazyAlchemyLauncher
                 {
                     return 0;
                 }
+                checkedTaskMiss = true;
             }
 
             string pythonExe = FindPythonExecutable(appDir, isConsoleCli);
@@ -342,13 +520,13 @@ namespace CrazyAlchemyLauncher
             psi.Arguments = string.Join(" ", allArgs.ToArray());
             psi.WorkingDirectory = appDir;
             psi.UseShellExecute = false;
+            if (checkedTaskMiss)
+            {
+                psi.EnvironmentVariables["CRAZY_ALCHEMY_TASK_MISS"] = "1";
+            }
             bool redirected = IsStdOutRedirected();
             bool createNoWindow = !isConsoleCli || quietCliFlag || redirected;
             psi.CreateNoWindow = createNoWindow;
-            if (createNoWindow)
-            {
-                psi.WindowStyle = ProcessWindowStyle.Hidden;
-            }
             if (isConsoleCli && redirected)
             {
                 psi.RedirectStandardOutput = true;

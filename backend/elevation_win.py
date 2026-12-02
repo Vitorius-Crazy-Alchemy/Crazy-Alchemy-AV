@@ -368,23 +368,75 @@ def register_elevation_bypass_task(
         return False
 
 
-def dispatch_elevated_bypass_task(task_name: str = "CrazyAlchemy") -> bool:
+def dispatch_elevated_bypass_task(
+    task_name: str = "CrazyAlchemy",
+    expected_dir: Optional[str] = None,
+) -> bool:
     """
-    Launches the application via the pre-authorized elevated Task Scheduler task.
+    Launches the application via the pre-authorized elevated Task Scheduler task
+    when it exists and matches expected_dir (if provided).
     Executes cleanly without displaying ANY User Account Control (UAC) prompt.
-    Returns True if successfully dispatched, False if the task is not registered.
+    Returns True if successfully dispatched, False if the task is missing or belongs to another directory.
     """
     if sys.platform != "win32":
         return False
 
+    norm_expected = str(expected_dir).rstrip("\\/") if expected_dir else ""
     try:
-        # Check if the task is registered in Task Scheduler
-        query_cmd = ["schtasks", "/query", "/tn", task_name]
+        # Fast in-process Task Scheduler COM check & dispatch (avoids spawning two schtasks.exe processes)
+        coinit = False
+        svc = folder = task = definition = actions = act = None
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            coinit = True
+            svc = win32com.client.Dispatch("Schedule.Service")
+            svc.Connect()
+            folder = svc.GetFolder("\\")
+            task = folder.GetTask(task_name)
+            definition = task.Definition
+            if not getattr(definition.Settings, "Enabled", True):
+                return False
+            if norm_expected:
+                actions = definition.Actions
+                matches_dir = False
+                for idx in range(1, int(actions.Count) + 1):
+                    act = actions.Item(idx)
+                    p = str(getattr(act, "Path", "") or "")
+                    a = str(getattr(act, "Arguments", "") or "")
+                    w = str(getattr(act, "WorkingDirectory", "") or "")
+                    if (
+                        norm_expected.lower() in p.lower()
+                        or norm_expected.lower() in a.lower()
+                        or norm_expected.lower() in w.lower()
+                    ):
+                        matches_dir = True
+                        break
+                if not matches_dir:
+                    return False
+            task.Run(None)
+            logger.info(f"Successfully launched elevated instance via Task Scheduler task '{task_name}'.")
+            return True
+        except Exception:
+            pass
+        finally:
+            act = actions = definition = task = folder = svc = None
+            if coinit:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+        # Fallback: verify task via schtasks /xml when COM Dispatch unavailable
+        query_cmd = ["schtasks", "/query", "/tn", task_name, "/xml"] if norm_expected else ["schtasks", "/query", "/tn", task_name]
         q_res = subprocess.run(query_cmd, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
         if q_res.returncode != 0:
             return False
+        if norm_expected and norm_expected.lower() not in (q_res.stdout or "").lower():
+            return False
 
-        # Run task
         run_cmd = ["schtasks", "/run", "/tn", task_name]
         r_res = subprocess.run(run_cmd, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
         if r_res.returncode == 0:

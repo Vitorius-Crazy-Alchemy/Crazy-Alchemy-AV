@@ -37,6 +37,8 @@ a = Analysis(
         'backend.paths',
         'backend.profiles_win',
         'backend.defender_manager',
+        'backend.exploit_shield',
+        'backend.network_safeguards',
         'backend.core_win',
         'backend.time_utils',
         'backend.gui_ipc',

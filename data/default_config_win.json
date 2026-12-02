@@ -1,6 +1,6 @@
 {
-  "version": "3.3.8 LadyZi",
-  "app_name": "Crazy Alchemy v3.3.8 LadyZi",
+  "version": "3.4.0 LadyZi",
+  "app_name": "Crazy Alchemy v3.4.0 LadyZi",
   "developer": "Crazy Alchemy",
   "license": "MIT",
   "profiles": {
@@ -144,6 +144,8 @@
     "gibson_manual_ip_scan_only": true,
     "gibson_trace_resolve_ptr": false,
     "gibson_whois_include_ptr": false,
-    "gibson_auto_enrich_wan": false
+    "gibson_auto_enrich_wan": false,
+    "gibson_world_map_manual_only": true,
+    "gibson_world_map_visible": true
   }
 }

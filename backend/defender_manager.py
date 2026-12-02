@@ -33,7 +33,7 @@ import time
 import logging
 import threading
 import subprocess
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Dict, Any, Optional, List, Tuple, Sequence
 from pathlib import Path
 
 logger = logging.getLogger('crazyalchemy.defender_manager')
@@ -149,8 +149,8 @@ def _delete_policy_registry_values(hive, key_path: str, names: List[str]) -> boo
 def clean_stale_tampering_keys():
     """
     Actively removes deprecated / tampering-flagged registry values
-    (such as DisableAntiSpyware and DisableAntiVirus) that trigger
-    Windows Defender's VirTool:Win32/DefenderTamperingRestore detection.
+    (such as DisableAntiSpyware, DisableAntiVirus, and DisableBehaviorMonitoring)
+    that trigger Windows Defender's VirTool:Win32/DefenderTamperingRestore detection.
     """
     if sys.platform != "win32":
         return
@@ -160,6 +160,17 @@ def clean_stale_tampering_keys():
             winreg.HKEY_LOCAL_MACHINE,
             _POLICY_BASE,
             ["DisableAntiSpyware", "DisableAntiVirus"]
+        )
+        _delete_policy_registry_values(
+            winreg.HKEY_LOCAL_MACHINE,
+            _POLICY_RTP,
+            [
+                "DisableBehaviorMonitoring",
+                "DisableOnAccessProtection",
+                "DisableScanOnRealtimeEnable",
+                "DisableIOAVProtection",
+                "DisableScriptScanning",
+            ]
         )
     except Exception as e:
         logger.debug(f"Stale key cleanup notice: {e}")
@@ -318,7 +329,27 @@ def get_live_defender_status() -> Dict[str, Any]:
     return status
 
 
-def get_crazy_alchemy_exclusion_targets() -> Tuple[List[str], List[str]]:
+def _is_protected_system_install_dir(path_str: str) -> bool:
+    """Returns True if path resides inside an admin-protected Program Files / ProgramData directory."""
+    norm = os.path.normcase(os.path.normpath(path_str))
+    for env_var in ("ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+        base = os.environ.get(env_var, "").strip()
+        if not base:
+            continue
+        norm_base = os.path.normcase(os.path.normpath(base)).rstrip("\\")
+        if norm == norm_base or norm.startswith(norm_base + "\\"):
+            return True
+    return False
+
+
+def _ps_quote(s: str) -> str:
+    """Single-quotes a string safely for inline PowerShell commands."""
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def get_crazy_alchemy_exclusion_targets(
+    extra_paths: Optional[Sequence[str]] = None,
+) -> Tuple[List[str], List[str]]:
     """
     Resolves Crazy Alchemy directories, databases, and processes
     to configure as exclusions in Windows Defender.
@@ -335,6 +366,11 @@ def get_crazy_alchemy_exclusion_targets() -> Tuple[List[str], List[str]]:
 
     root_dir = Path(__file__).resolve().parent.parent
     paths.add(str(root_dir))
+
+    if extra_paths:
+        for ep in extra_paths:
+            if ep:
+                paths.add(str(ep))
 
     for env_var in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"]:
         val = os.environ.get(env_var)
@@ -366,6 +402,149 @@ def get_crazy_alchemy_exclusion_targets() -> Tuple[List[str], List[str]]:
 
     valid_paths = [p for p in paths if os.path.exists(p)]
     return sorted(valid_paths), sorted(list(procs))
+
+
+def get_crazy_alchemy_asr_exclusion_targets(
+    extra_paths: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """
+    Resolves executable and protected-directory targets for Windows Defender
+    AttackSurfaceReductionOnlyExclusions so Exploit Guard ASR rules (such as
+    01443614-cd74-433a-b99e-2ecdc07bfc25) do not block CrazyAlchemy.exe.
+    Uses broad folder wildcards only under admin-protected roots and exact
+    binary paths elsewhere to minimize attack surface.
+    """
+    asr_paths = set()
+    dir_candidates = set()
+    root_dir = Path(__file__).resolve().parent.parent
+    dir_candidates.add(str(root_dir))
+
+    try:
+        dir_candidates.add(str(Path(os.getcwd()).resolve()))
+    except Exception:
+        pass
+
+    for env_var in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+        val = os.environ.get(env_var)
+        if not val:
+            continue
+        p = Path(val)
+        if env_var == "LOCALAPPDATA":
+            dir_candidates.add(str(p / "Programs" / "Crazy Alchemy"))
+            dir_candidates.add(str(p / "Programs" / "Vitorius Firewall Win"))
+        dir_candidates.add(str(p / "Crazy Alchemy"))
+        dir_candidates.add(str(p / "CrazyAlchemy"))
+        dir_candidates.add(str(p / "Vitorius Firewall Win"))
+        dir_candidates.add(str(p / "VitoriusFirewallWin"))
+
+    if sys.platform == "win32":
+        try:
+            import winreg
+            for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                for key_name in ("CrazyAlchemy", "VitoriusFirewallWin"):
+                    try:
+                        with winreg.OpenKey(
+                            hive,
+                            rf"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{key_name}",
+                            0,
+                            winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0x0100),
+                        ) as k:
+                            loc, _ = winreg.QueryValueEx(k, "InstallLocation")
+                            if loc:
+                                dir_candidates.add(str(loc))
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+
+    if extra_paths:
+        for ep in extra_paths:
+            if not ep:
+                continue
+            ep_path = Path(ep)
+            if ep_path.suffix.lower() == ".exe":
+                if ep_path.exists():
+                    asr_paths.add(str(ep_path))
+                if ep_path.parent.exists():
+                    dir_candidates.add(str(ep_path.parent))
+            elif ep_path.exists():
+                dir_candidates.add(str(ep_path))
+
+    exe_rel_paths = (
+        "CrazyAlchemy.exe",
+        "VitoriusFirewallWin.exe",
+        "setup.exe",
+        os.path.join("service", "vitorius_service.exe"),
+        os.path.join("service", "CrazyAlchemyService.exe"),
+        os.path.join("dist", "CrazyAlchemy", "CrazyAlchemy.exe"),
+        os.path.join("dist_installer", "setup.exe"),
+    )
+
+    for d_str in dir_candidates:
+        d_path = Path(d_str)
+        if not d_path.is_dir():
+            continue
+        for rel in exe_rel_paths:
+            cand = d_path / rel
+            if cand.is_file():
+                asr_paths.add(str(cand))
+        if _is_protected_system_install_dir(str(d_path)):
+            asr_paths.add(str(d_path / "*"))
+            svc_sub = d_path / "service"
+            if svc_sub.is_dir():
+                asr_paths.add(str(svc_sub / "*"))
+            py_sub = d_path / "python"
+            if py_sub.is_dir():
+                asr_paths.add(str(py_sub / "*"))
+
+    return sorted(asr_paths)
+
+
+def ensure_defender_app_exclusions(
+    extra_paths: Optional[Sequence[str]] = None,
+) -> bool:
+    """
+    Registers Crazy Alchemy directories, processes, and Attack Surface Reduction
+    exclusions in Windows Defender. Safe to call during installation or startup,
+    including when Tamper Protection is enabled.
+    """
+    if sys.platform != "win32":
+        return True
+
+    paths, procs = get_crazy_alchemy_exclusion_targets(extra_paths=extra_paths)
+    asr_paths = get_crazy_alchemy_asr_exclusion_targets(extra_paths=extra_paths)
+
+    reg_ok = True
+    try:
+        import winreg
+        # Defender Group Policy Exclusions require REG_SZ string "0" per Windows Defender ADMX schema
+        path_vals = {p: "0" for p in paths}
+        proc_vals = {pr: "0" for pr in procs}
+        ok1 = _write_policy_registry(winreg.HKEY_LOCAL_MACHINE, _POLICY_EXCLUSIONS + r"\Paths", path_vals)
+        ok2 = _write_policy_registry(winreg.HKEY_LOCAL_MACHINE, _POLICY_EXCLUSIONS + r"\Processes", proc_vals)
+        reg_ok = ok1 and ok2
+    except Exception:
+        reg_ok = False
+
+    path_list_ps = ", ".join(_ps_quote(p) for p in paths)
+    proc_list_ps = ", ".join(_ps_quote(pr) for pr in procs)
+    asr_list_ps = ", ".join(_ps_quote(ap) for ap in asr_paths)
+
+    batch_parts = []
+    if path_list_ps:
+        batch_parts.append(f"-ExclusionPath @({path_list_ps})")
+    if proc_list_ps:
+        batch_parts.append(f"-ExclusionProcess @({proc_list_ps})")
+    if asr_list_ps:
+        batch_parts.append(f"-AttackSurfaceReductionOnlyExclusions @({asr_list_ps})")
+
+    ps_ok = False
+    if batch_parts:
+        batch_cmd = f"Add-MpPreference {' '.join(batch_parts)} -ErrorAction SilentlyContinue"
+        res = _run_ps_command(batch_cmd, timeout=10)
+        ps_ok = (res.returncode == 0)
+
+    return reg_ok or ps_ok
 
 
 class WindowsDefenderManager:
@@ -585,45 +764,18 @@ class WindowsDefenderManager:
         )
         return success
 
-    def configure_mutual_exclusions(self) -> bool:
+    def configure_mutual_exclusions(self, extra_paths: Optional[Sequence[str]] = None) -> bool:
         """
-        Configures Crazy Alchemy paths and binaries into Windows Defender exclusions
-        via native winreg Group Policy and in-memory Add-MpPreference.
+        Configures Crazy Alchemy paths, binaries, and Attack Surface Reduction (ASR)
+        exclusions in Windows Defender via native winreg and in-memory Add-MpPreference.
         Zero script files are written to disk.
         """
         if sys.platform != "win32":
             return True
 
-        paths, procs = get_crazy_alchemy_exclusion_targets()
-        reg_ok = True
-        try:
-            import winreg
-            # Defender Group Policy Exclusions require REG_SZ string "0" per Windows Defender ADMX schema
-            path_vals = {p: "0" for p in paths}
-            proc_vals = {pr: "0" for pr in procs}
-            ok1 = _write_policy_registry(winreg.HKEY_LOCAL_MACHINE, _POLICY_EXCLUSIONS + r"\Paths", path_vals)
-            ok2 = _write_policy_registry(winreg.HKEY_LOCAL_MACHINE, _POLICY_EXCLUSIONS + r"\Processes", proc_vals)
-            reg_ok = ok1 and ok2
-        except Exception:
-            reg_ok = False
-
-        # In-memory Add-MpPreference in a single batch call (all paths, no truncation)
-        def _ps_quote(s: str) -> str:
-            return "'" + str(s).replace("'", "''") + "'"
-
-        path_list_ps = ", ".join(_ps_quote(p) for p in paths)
-        proc_list_ps = ", ".join(_ps_quote(pr) for pr in procs)
-        batch_parts = []
-        if path_list_ps:
-            batch_parts.append(f"-ExclusionPath @({path_list_ps})")
-        if proc_list_ps:
-            batch_parts.append(f"-ExclusionProcess @({proc_list_ps})")
-        if batch_parts:
-            batch_cmd = f"Add-MpPreference {' '.join(batch_parts)} -ErrorAction SilentlyContinue"
-            _run_ps_command(batch_cmd, timeout=8)
-
-        self._simulated_state["mutual_exclusions_configured"] = reg_ok
-        return reg_ok
+        ok = ensure_defender_app_exclusions(extra_paths=extra_paths)
+        self._simulated_state["mutual_exclusions_configured"] = ok
+        return ok
 
     def _gpupdate_async(self):
         """Triggers gpupdate /force in a background process."""
@@ -641,13 +793,21 @@ class WindowsDefenderManager:
 
     def _apply_disabled_mode_os(self) -> bool:
         r"""
-        Prepares Windows Defender disablement safely without writing .ps1 scripts to %TEMP%
-        or setting DisableAntiSpyware (which Microsoft Defender detects as tampering).
+        Prepares Windows Defender disablement safely without writing .ps1 scripts to %TEMP%,
+        setting DisableAntiSpyware / DisableBehaviorMonitoring policy keys (flagged as
+        VirTool:Win32/DefenderTamperingRestore), or triggering Tamper Protection alerts.
         """
         if sys.platform != "win32":
             return True
 
         clean_stale_tampering_keys()
+
+        tp = is_tamper_protection_enabled()
+        self._simulated_state["tamper_protection_active"] = tp
+        self.configure_mutual_exclusions()
+        if tp:
+            logger.info("Windows Defender Tamper Protection is active; skipping Real-Time disablement policies (exclusions applied).")
+            return False
 
         reg_ok = False
         try:
@@ -656,11 +816,6 @@ class WindowsDefenderManager:
             _delete_policy_registry_values(winreg.HKEY_LOCAL_MACHINE, _DEFENDER_BASE, ["PassiveMode"])
             ok_rtp = _write_policy_registry(winreg.HKEY_LOCAL_MACHINE, _POLICY_RTP, {
                 "DisableRealtimeMonitoring": 1,
-                "DisableBehaviorMonitoring": 1,
-                "DisableOnAccessProtection": 1,
-                "DisableScanOnRealtimeEnable": 1,
-                "DisableIOAVProtection": 1,
-                "DisableScriptScanning": 1,
             })
             ok_rep = _write_policy_registry(winreg.HKEY_LOCAL_MACHINE, _POLICY_REPORTING, {
                 "DisableEnhancedNotifications": 1,
@@ -670,35 +825,36 @@ class WindowsDefenderManager:
             logger.debug(f"Disabled mode registry error: {e}")
             reg_ok = False
 
-        tp = is_tamper_protection_enabled()
-        self._simulated_state["tamper_protection_active"] = tp
-        ps_ok = False
-        if not tp:
-            res = _run_ps_command(
-                "Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $true "
-                "-DisableIOAVProtection $true -DisableScriptScanning $true -DisableBlockAtFirstSeen $true "
-                "-ErrorAction SilentlyContinue",
-                timeout=8
-            )
-            ps_ok = (res.returncode == 0)
+        res = _run_ps_command(
+            "Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $true "
+            "-DisableIOAVProtection $true -DisableScriptScanning $true -DisableBlockAtFirstSeen $true "
+            "-ErrorAction SilentlyContinue",
+            timeout=8
+        )
+        ps_ok = (res.returncode == 0)
 
-        self.configure_mutual_exclusions()
         self._gpupdate_async()
         return reg_ok or ps_ok
 
     def _apply_passive_mode_os(self) -> bool:
         """
         Configures Windows Defender as a Passive Secondary Antivirus scanner.
-        1. Purges any stale DisableAntiSpyware keys.
-        2. Writes ForceDefenderPassiveMode = 1 under ATP policy and PassiveMode = 1 where permitted.
-        3. Writes DisableRealtimeMonitoring = 1 under RTP policy and clears full-disablement flags.
-        4. Applies live Set-MpPreference when Tamper Protection is off.
-        5. Configures mutual exclusions and triggers gpupdate.
+        1. Purges any stale tampering-flagged keys.
+        2. Configures mutual AV and ASR exclusions (always safe under Tamper Protection).
+        3. When Tamper Protection is off, writes ForceDefenderPassiveMode = 1 / PassiveMode = 1
+           and DisableRealtimeMonitoring = 1, and updates live Set-MpPreference.
         """
         if sys.platform != "win32":
             return True
 
         clean_stale_tampering_keys()
+
+        tp = is_tamper_protection_enabled()
+        self._simulated_state["tamper_protection_active"] = tp
+        self.configure_mutual_exclusions()
+        if tp:
+            logger.info("Windows Defender Tamper Protection is active; skipping Passive Mode policy overrides (exclusions applied).")
+            return False
 
         reg_ok = False
         try:
@@ -712,13 +868,6 @@ class WindowsDefenderManager:
             ok_rtp = _write_policy_registry(winreg.HKEY_LOCAL_MACHINE, _POLICY_RTP, {
                 "DisableRealtimeMonitoring": 1,
             })
-            _delete_policy_registry_values(winreg.HKEY_LOCAL_MACHINE, _POLICY_RTP, [
-                "DisableBehaviorMonitoring",
-                "DisableOnAccessProtection",
-                "DisableScanOnRealtimeEnable",
-                "DisableIOAVProtection",
-                "DisableScriptScanning"
-            ])
             _delete_policy_registry_values(winreg.HKEY_LOCAL_MACHINE, _POLICY_REPORTING, [
                 "DisableEnhancedNotifications"
             ])
@@ -727,18 +876,13 @@ class WindowsDefenderManager:
             logger.debug(f"Passive mode registry error: {e}")
             reg_ok = False
 
-        tp = is_tamper_protection_enabled()
-        self._simulated_state["tamper_protection_active"] = tp
-        ps_ok = False
-        if not tp:
-            res = _run_ps_command(
-                "Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $false "
-                "-DisableIOAVProtection $false -DisableScriptScanning $false -ErrorAction SilentlyContinue",
-                timeout=8
-            )
-            ps_ok = (res.returncode == 0)
+        res = _run_ps_command(
+            "Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $false "
+            "-DisableIOAVProtection $false -DisableScriptScanning $false -ErrorAction SilentlyContinue",
+            timeout=8
+        )
+        ps_ok = (res.returncode == 0)
 
-        self.configure_mutual_exclusions()
         self._gpupdate_async()
         return reg_ok or ps_ok
 

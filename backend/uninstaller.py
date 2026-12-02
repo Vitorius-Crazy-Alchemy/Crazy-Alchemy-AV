@@ -1,5 +1,5 @@
 """
-Crazy Alchemy v3.3.8 LadyZi - Standalone Windows Uninstaller Engine
+Crazy Alchemy v3.4.0 LadyZi - Standalone Windows Uninstaller Engine
 Enterprise-Grade Windows 11 Endpoint Security Suite Uninstaller
 
 Handles comprehensive, clean, and complete uninstallation:
@@ -40,11 +40,11 @@ if not logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.3.8"
+APP_VERSION = "3.4.0"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.3.8"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.4.0"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -57,6 +57,8 @@ _APP_NAME_TOKENS = (
 
 _LNK_TARGET_MARKERS = (
     "crazyalchemy.securitysuite.",
+    "crazyalchemy.securitysuite.3.4.0",
+    "crazyalchemy.securitysuite.3.3.9",
     "crazyalchemy.securitysuite.3.3.8",
     "crazyalchemy.securitysuite.3.3.7",
     "crazyalchemy.exe",
@@ -972,10 +974,19 @@ def revert_windows_default_configuration(target_dir: Optional[Path] = None):
         except Exception:
             pass
 
+    try:
+        from backend.exploit_shield import restore_asr_baseline_on_uninstall
+        restore_asr_baseline_on_uninstall()
+    except Exception:
+        pass
+
+    norm_dir_ps = str(target_dir).rstrip("\\/").replace("'", "''") if target_dir else ""
+    dir_filter_ps = f" -or $_.StartsWith('{norm_dir_ps}', [System.StringComparison]::OrdinalIgnoreCase)" if norm_dir_ps else ""
     ps_commands = [
-        "$p = (Get-MpPreference).ExclusionPath | Where-Object { $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius|HoneyToken' }; if ($p) { Remove-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }",
-        "$pr = (Get-MpPreference).ExclusionProcess | Where-Object { $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }; if ($pr) { Remove-MpPreference -ExclusionProcess $pr -ErrorAction SilentlyContinue }",
-        "Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue",
+        f"$p = (Get-MpPreference).ExclusionPath | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius|HoneyToken'{dir_filter_ps} }}; if ($p) {{ Remove-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }}",
+        f"$pr = (Get-MpPreference).ExclusionProcess | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }}; if ($pr) {{ Remove-MpPreference -ExclusionProcess $pr -ErrorAction SilentlyContinue }}",
+        f"$asrEx = (Get-MpPreference).AttackSurfaceReductionOnlyExclusions | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius'{dir_filter_ps} }}; if ($asrEx) {{ Remove-MpPreference -AttackSurfaceReductionOnlyExclusions $asrEx -ErrorAction SilentlyContinue }}",
+        "$st = Get-MpComputerStatus -ErrorAction SilentlyContinue; if ($st -and -not $st.IsTamperProtected -and -not $st.RealTimeProtectionEnabled) { Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue }",
     ]
     try:
         subprocess.run(

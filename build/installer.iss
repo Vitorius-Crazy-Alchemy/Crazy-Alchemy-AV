@@ -3,11 +3,11 @@
 ; Generates standalone setup.exe with Desktop Icon and System Tray Startup
 
 #define MyAppName "Crazy Alchemy"
-#define MyAppVersion "3.3.8"
+#define MyAppVersion "3.4.0"
 #define MyAppCodename "LadyZi"
 #define MyAppPublisher "Crazy Alchemy"
 #define MyAppExeName "CrazyAlchemy.exe"
-#define MyAppUserModelID "CrazyAlchemy.SecuritySuite.3.3.8"
+#define MyAppUserModelID "CrazyAlchemy.SecuritySuite.3.4.0"
 
 [Setup]
 AppId={{E72F9A3B-4D1C-4B33-90AE-8B7C2A1E5092}
@@ -71,6 +71,9 @@ Root: HKCR; Subkey: "Directory\Background\shell\CrazyAlchemyScan"; ValueType: st
 Root: HKCR; Subkey: "Directory\Background\shell\CrazyAlchemyScan"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\data\icons\crazyalchemy.ico"""; Flags: dontcreatekey
 
 [Run]
+; Register Windows Defender & Exploit Guard ASR exclusions before invoking CrazyAlchemy.exe
+Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""Add-MpPreference -ExclusionPath '{app}' -ExclusionProcess '{app}\{#MyAppExeName}' -AttackSurfaceReductionOnlyExclusions @('{app}\{#MyAppExeName}','{app}\*') -ErrorAction SilentlyContinue"""; Flags: runhidden
+
 ; Seed signatures database
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--offline-scan --init-only"; Flags: runhidden
 
@@ -119,7 +122,7 @@ Filename: "netsh"; Parameters: "advfirewall set allprofiles firewallpolicy block
 Filename: "reg"; Parameters: "delete ""HKLM\SOFTWARE\Policies\Microsoft\Windows Advanced Threat Protection"" /v ""ForceDefenderPassiveMode"" /f"; Flags: runhidden
 Filename: "reg"; Parameters: "delete ""HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions"" /f"; Flags: runhidden
 Filename: "reg"; Parameters: "delete ""HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection"" /f"; Flags: runhidden
-Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue"""; Flags: runhidden
+Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""$p = (Get-MpPreference).ExclusionPath | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }}; if ($p) {{ Remove-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }}; $pr = (Get-MpPreference).ExclusionProcess | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }}; if ($pr) {{ Remove-MpPreference -ExclusionProcess $pr -ErrorAction SilentlyContinue }}; $asr = (Get-MpPreference).AttackSurfaceReductionOnlyExclusions | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }}; if ($asr) {{ Remove-MpPreference -AttackSurfaceReductionOnlyExclusions $asr -ErrorAction SilentlyContinue }}; $st = Get-MpComputerStatus -ErrorAction SilentlyContinue; if ($st -and -not $st.IsTamperProtected -and -not $st.RealTimeProtectionEnabled) {{ Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue }}"""; Flags: runhidden
 Filename: "ipconfig"; Parameters: "/flushdns"; Flags: runhidden
 Filename: "netsh"; Parameters: "interface ip delete arpcache"; Flags: runhidden
 

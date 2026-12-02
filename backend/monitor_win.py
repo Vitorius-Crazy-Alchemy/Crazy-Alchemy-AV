@@ -152,6 +152,9 @@ class WindowsNetworkMonitor:
             self._pid_exe_cache[pid] = exe_path
             return name, exe_path
         except (psutil.NoSuchProcess, psutil.AccessDenied):
+            # Cache failures briefly (10s) so inaccessible PIDs are not re-probed on every connection
+            self._pid_name_cache[pid] = ("Unknown", now - 5.0)
+            self._pid_exe_cache[pid] = ""
             return "Unknown", ""
 
     def _resolve_process_name(self, pid: Optional[int]) -> str:

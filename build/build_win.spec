@@ -71,6 +71,7 @@ a = Analysis(
         'backend.exploit_shield',
         'backend.defender_manager',
         'backend.cyber_map_engine',
+        'backend.geo_intel',
         'backend.net_intel',
         'backend.network_safeguards',
         'backend.admin_auth',

@@ -343,7 +343,7 @@ class CyberMapTelemetryEngine:
         now = time.time()
         with self._lock:
             cached = self._pid_meta_cache.get(pid)
-        if cached and (now - cached[0]) < 8.0:
+        if cached and (now - cached[0]) < 15.0:
             return cached[1], cached[2], cached[3], cached[4]
 
         name = "Unknown"
@@ -369,7 +369,7 @@ class CyberMapTelemetryEngine:
         with self._lock:
             if len(self._pid_meta_cache) > 1024:
                 self._pid_meta_cache = {
-                    k: v for k, v in self._pid_meta_cache.items() if (now - v[0]) < 8.0
+                    k: v for k, v in self._pid_meta_cache.items() if (now - v[0]) < 15.0
                 }
             self._pid_meta_cache[pid] = (now, name, exe_path, ppid, parent_name)
         return name, exe_path, ppid, parent_name
@@ -464,7 +464,7 @@ class CyberMapTelemetryEngine:
         tx_kbps = sum(v.get("tx_bytes_sec", 0.0) for v in bw.values()) / 1024.0
         interfaces = monitor.get_interfaces() if monitor and hasattr(monitor, "get_interfaces") else []
 
-        # Firewall rules analysis
+        # Firewall rules analysis (reuse fast pre-built interval index when available)
         all_rules = fw_core.list_all_rules(vitorius_only=False) if fw_core and hasattr(fw_core, "list_all_rules") else []
         vitorius_rules = [r for r in all_rules if r.get("is_vitorius")]
         blocked_ips_map: Dict[str, List[Dict[str, Any]]] = {}
@@ -473,36 +473,56 @@ class CyberMapTelemetryEngine:
         blocked_app_names: Set[str] = set()
         icmp_blocked = bool(prof_data.get("icmp_block", False))
         vitorius_port_rules: List[Dict[str, Any]] = []
+        rule_idx = (
+            fw_core.get_cyber_map_rule_index()
+            if fw_core and hasattr(fw_core, "get_cyber_map_rule_index") and hasattr(fw_core, "is_ip_in_rule_index")
+            else None
+        )
 
-        for r in vitorius_rules:
-            rname = r.get("name", "")
-            enabled = bool(r.get("enabled", True))
-            if not enabled:
-                continue
-            if rname.startswith("VitoriusFW_Block_ICMP"):
-                icmp_blocked = True
-            elif rname.startswith("VitoriusFW_Block_IP_") or (
-                r.get("action") == "block"
-                and str(r.get("remote_ip", "any") or "any").strip().lower() not in ("any", "*", "")
-                and str(r.get("program", "any") or "any").strip().lower() in ("any", "*", "")
-                and str(r.get("port", "any") or "any").strip().lower() in ("any", "*", "")
-            ):
-                for ip_guess in _extract_rule_blocked_ips(r):
-                    blocked_ips_map.setdefault(ip_guess, []).append(r)
-                    if "/" in ip_guess:
+        if isinstance(rule_idx, dict) and "v4_starts" in rule_idx:
+            icmp_blocked = icmp_blocked or bool(rule_idx.get("icmp_blocked", False))
+            blocked_app_paths = set(rule_idx.get("blocked_app_paths", ()))
+            blocked_app_names = set(rule_idx.get("blocked_app_names", ()))
+            vitorius_port_rules = list(rule_idx.get("port_rules", ()))
+            for ip_item in rule_idx.get("explicit_blocked_ips", ()):
+                blocked_ips_map.setdefault(ip_item, [])
+        else:
+            rule_idx = None
+            for r in vitorius_rules:
+                rname = r.get("name", "")
+                enabled = bool(r.get("enabled", True))
+                if not enabled:
+                    continue
+                if rname.startswith("VitoriusFW_Block_ICMP"):
+                    icmp_blocked = True
+                elif rname.startswith("VitoriusFW_Block_Geo_"):
+                    for ip_guess in _extract_rule_blocked_ips(r):
                         try:
                             blocked_networks.append(ipaddress.ip_network(ip_guess, strict=False))
                         except ValueError:
                             pass
-            elif r.get("action") == "block" and (rname.startswith("VitoriusFW_App_") or r.get("program", "any") not in ("any", "*", "")):
-                prog_p = str(r.get("program", "") or "").strip()
-                if prog_p and prog_p.lower() not in ("any", "*"):
-                    blocked_app_paths.add(os.path.normcase(os.path.normpath(prog_p)))
-                    blocked_app_names.add(os.path.basename(prog_p).lower())
-                else:
-                    blocked_app_names.add(rname.lower())
-            elif rname.startswith(("VitoriusFW_Port_", "VitoriusFW_Prof_Port_", "VitoriusFW_Prof_BlockPort_", "VitoriusFW_Svc_")):
-                vitorius_port_rules.append(r)
+                elif rname.startswith("VitoriusFW_Block_IP_") or (
+                    r.get("action") == "block"
+                    and str(r.get("remote_ip", "any") or "any").strip().lower() not in ("any", "*", "")
+                    and str(r.get("program", "any") or "any").strip().lower() in ("any", "*", "")
+                    and str(r.get("port", "any") or "any").strip().lower() in ("any", "*", "")
+                ):
+                    for ip_guess in _extract_rule_blocked_ips(r):
+                        blocked_ips_map.setdefault(ip_guess, []).append(r)
+                        if "/" in ip_guess:
+                            try:
+                                blocked_networks.append(ipaddress.ip_network(ip_guess, strict=False))
+                            except ValueError:
+                                pass
+                elif r.get("action") == "block" and (rname.startswith("VitoriusFW_App_") or r.get("program", "any") not in ("any", "*", "")):
+                    prog_p = str(r.get("program", "") or "").strip()
+                    if prog_p and prog_p.lower() not in ("any", "*"):
+                        blocked_app_paths.add(os.path.normcase(os.path.normpath(prog_p)))
+                        blocked_app_names.add(os.path.basename(prog_p).lower())
+                    else:
+                        blocked_app_names.add(rname.lower())
+                elif rname.startswith(("VitoriusFW_Port_", "VitoriusFW_Prof_Port_", "VitoriusFW_Prof_BlockPort_", "VitoriusFW_Svc_")):
+                    vitorius_port_rules.append(r)
 
         # Scanner items lookup (exec_path -> ScannedItem)
         scanned_items = scanner.get_cached_items() if scanner and hasattr(scanner, "get_cached_items") else []
@@ -1184,10 +1204,15 @@ class CyberMapTelemetryEngine:
             info = remote_ip_info.get(clean)
             if info is None:
                 is_lan = _is_private_or_lan(clean)
+                is_blocked = (
+                    fw_core.is_ip_in_rule_index(clean, rule_idx)
+                    if rule_idx is not None
+                    else _ip_in_blocked_map(clean, blocked_ips_map, blocked_networks)
+                )
                 info = {
                     "ip": clean,
                     "is_lan": is_lan,
-                    "is_blocked": _ip_in_blocked_map(clean, blocked_ips_map, blocked_networks),
+                    "is_blocked": is_blocked,
                     "ports": set(),
                     "hit_count": 0,
                     "inbound_count": 0,
@@ -1340,6 +1365,11 @@ class CyberMapTelemetryEngine:
             get_cached_ptr = None
             get_cached_whois = None
 
+        try:
+            from backend.geo_intel import get_cached_geo
+        except Exception:
+            get_cached_geo = None
+
         # Spawn External Horizon Monoliths (LAN vs WAN), prioritized and capped at 120 to keep FPS smooth
         sorted_remotes = sorted(
             remote_ip_info.items(),
@@ -1410,12 +1440,20 @@ class CyberMapTelemetryEngine:
                 flags.append("APPPRINT DRIFT")
 
             cached_whois = get_cached_whois(rip) if get_cached_whois else None
+            cached_geo = get_cached_geo(rip) if get_cached_geo else None
             cached_ptr = (cached_whois.ptr_hostname if cached_whois and cached_whois.ptr_hostname else "") or (
                 get_cached_ptr(rip) if get_cached_ptr else ""
             )
-            org_name = cached_whois.org_name if cached_whois else ""
-            asn = cached_whois.asn if cached_whois else ""
-            country = cached_whois.country if cached_whois else ""
+            org_name = (cached_whois.org_name if cached_whois else "") or (cached_geo.org_name if cached_geo else "")
+            asn = (cached_whois.asn if cached_whois else "") or (cached_geo.asn if cached_geo else "")
+            country = (
+                (cached_geo.country_code if cached_geo and cached_geo.country_code != "LOCAL" else "")
+                or (cached_whois.country if cached_whois else "")
+            )
+            geo_city = cached_geo.city if cached_geo else ""
+            geo_country_name = cached_geo.country_name if cached_geo else ""
+            geo_lat = cached_geo.latitude if cached_geo else None
+            geo_lon = cached_geo.longitude if cached_geo else None
 
             ports_sorted = sorted(p for p in r_info["ports"] if p)
             port_summary = ", ".join(str(p) for p in ports_sorted[:3]) or "—"
@@ -1455,6 +1493,10 @@ class CyberMapTelemetryEngine:
                     "org_name": org_name,
                     "asn": asn,
                     "country": country,
+                    "geo_city": geo_city,
+                    "geo_country_name": geo_country_name,
+                    "geo_lat": geo_lat,
+                    "geo_lon": geo_lon,
                 },
             )
             if risk >= 0.85:
