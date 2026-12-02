@@ -36,6 +36,14 @@ import logging
 from pathlib import Path
 from typing import Dict, Tuple, Optional, List
 
+# Ensure project root (containing 'backend/') is importable when run as python build\setup_win.py
+_THIS_DIR = Path(__file__).resolve().parent
+_PROJECT_ROOT = _THIS_DIR.parent
+if not getattr(sys, "frozen", False):
+    for _cand in (_THIS_DIR, _PROJECT_ROOT):
+        if (_cand / "backend").is_dir() and str(_cand) not in sys.path:
+            sys.path.insert(0, str(_cand))
+
 # Setup logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("vitorius.installer")
@@ -54,10 +62,11 @@ except (ImportError, AttributeError):
     wintypes = None
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.3.6"
+APP_VERSION = "3.3.8"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.3.8"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 
 REQUIRED_PREREQUISITES = {
@@ -71,32 +80,106 @@ REQUIRED_PREREQUISITES = {
 
 # ── Python Interpreter & Prerequisites Management ─────────────────────
 
+_CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+
+def _is_valid_python_exe(cand: Optional[str]) -> bool:
+    """Verifies candidate is a real Python executable (never setup.exe or WindowsApps stub)."""
+    if not cand:
+        return False
+    low = str(cand).strip().lower()
+    if "\\windowsapps\\" in low or low.endswith("setup.exe") or not os.path.isfile(cand):
+        return False
+    try:
+        res = subprocess.run(
+            [cand, "--version"],
+            capture_output=True, text=True, timeout=5, creationflags=_CREATE_NO_WINDOW
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 def find_system_python() -> str:
-    """Finds the real Python interpreter executable even when running inside frozen setup.exe."""
-    if getattr(sys, "frozen", False):
-        # We are running inside a PyInstaller frozen binary (skip WindowsApps Store aliases)
-        for cmd in (["py.exe", "-3", "-c", "import sys; print(sys.executable)"],
-                    ["python.exe", "-c", "import sys; print(sys.executable)"],
-                    ["python3.exe", "-c", "import sys; print(sys.executable)"]):
+    """Finds a real Python 3 interpreter executable even when running inside frozen setup.exe."""
+    if not getattr(sys, "frozen", False) and _is_valid_python_exe(sys.executable):
+        return sys.executable
+
+    for cmd in (
+        ["py.exe", "-3", "-c", "import sys; print(sys.executable)"],
+        ["python.exe", "-c", "import sys; print(sys.executable)"],
+        ["python3.exe", "-c", "import sys; print(sys.executable)"],
+    ):
+        try:
+            out = subprocess.check_output(
+                cmd, stderr=subprocess.DEVNULL, text=True, timeout=5, creationflags=_CREATE_NO_WINDOW
+            ).strip()
+            if _is_valid_python_exe(out):
+                return out
+        except Exception:
+            continue
+
+    if sys.platform == "win32":
+        if winreg:
+            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                for access_flag in (getattr(winreg, "KEY_WOW64_64KEY", 0x0100), getattr(winreg, "KEY_WOW64_32KEY", 0x0200), 0):
+                    try:
+                        core_key = r"SOFTWARE\Python\PythonCore"
+                        with winreg.OpenKey(hive, core_key, 0, winreg.KEY_READ | access_flag) as ck:
+                            idx = 0
+                            while True:
+                                try:
+                                    ver_sub = winreg.EnumKey(ck, idx)
+                                    idx += 1
+                                    with winreg.OpenKey(ck, f"{ver_sub}\\InstallPath", 0, winreg.KEY_READ | access_flag) as ik:
+                                        for val_name in ("ExecutablePath", ""):
+                                            try:
+                                                raw_val, _ = winreg.QueryValueEx(ik, val_name)
+                                                cand = str(raw_val).strip('" ')
+                                                if os.path.isdir(cand):
+                                                    cand = str(Path(cand) / "python.exe")
+                                                if _is_valid_python_exe(cand):
+                                                    return cand
+                                            except OSError:
+                                                continue
+                                except OSError:
+                                    break
+                    except OSError:
+                        continue
+
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog_files = os.environ.get("ProgramFiles", "C:\\Program Files")
+        prog_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        search_bases = [
+            Path(local_app) / "Programs" / "Python" if local_app else Path(),
+            Path(prog_files),
+            Path(prog_files_x86),
+            Path("C:\\"),
+        ]
+        try:
+            users_dir = Path(os.environ.get("SystemDrive", "C:") + "\\") / "Users"
+            if users_dir.is_dir():
+                for u_dir in users_dir.iterdir():
+                    if u_dir.is_dir():
+                        search_bases.append(u_dir / "AppData" / "Local" / "Programs" / "Python")
+        except Exception:
+            pass
+
+        for base in search_bases:
+            if not str(base) or not base.exists():
+                continue
             try:
-                out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True).strip()
-                if out and os.path.exists(out) and "\\windowsapps\\" not in out.lower():
-                    return out
+                exes = sorted(
+                    (p for p in base.glob("Python3*/python.exe") if "\\windowsapps\\" not in str(p).lower()),
+                    reverse=True,
+                )
+                for exe_cand in exes:
+                    if _is_valid_python_exe(str(exe_cand)):
+                        return str(exe_cand)
             except Exception:
                 continue
 
-        if sys.platform == "win32":
-            local_app = os.environ.get("LOCALAPPDATA", "")
-            prog_files = os.environ.get("ProgramFiles", "C:\\Program Files")
-            for base in [Path(local_app) / "Programs" / "Python", Path(prog_files), Path("C:\\Python312"), Path("C:\\Python311")]:
-                if base.exists():
-                    exes = [p for p in base.glob("Python3*/python.exe") if "\\windowsapps\\" not in str(p).lower()]
-                    if not exes:
-                        exes = [p for p in base.glob("**/python.exe") if "\\windowsapps\\" not in str(p).lower()]
-                    if exes:
-                        return str(exes[0])
-
-    return sys.executable
+    return ""
 
 
 def parse_version_tuple(ver_str: str) -> Tuple[int, ...]:
@@ -112,7 +195,7 @@ def parse_version_tuple(ver_str: str) -> Tuple[int, ...]:
     return tuple(parts) if parts else (0,)
 
 
-def check_prerequisite(pkg_name: str) -> Tuple[bool, str, str]:
+def check_prerequisite(pkg_name: str, py_exe: Optional[str] = None) -> Tuple[bool, str, str]:
     """Verifies whether a required prerequisite package is installed."""
     meta = REQUIRED_PREREQUISITES.get(pkg_name)
     if not meta:
@@ -123,34 +206,40 @@ def check_prerequisite(pkg_name: str) -> Tuple[bool, str, str]:
         return True, "skipped (non-windows)", min_ver
 
     installed_ver = None
-    if getattr(sys, "frozen", False):
-        # Probe the target system Python rather than setup.exe's own frozen bundle
-        py_exe = find_system_python()
-        if py_exe and os.path.exists(py_exe) and not py_exe.lower().endswith("setup.exe"):
-            probe_code = (
-                "import importlib, importlib.metadata, sys\n"
-                f"pkg, mod = {pkg_name!r}, {meta['module']!r}\n"
-                "v = None\n"
-                "for d in (pkg, mod):\n"
-                "    try:\n"
-                "        v = importlib.metadata.version(d)\n"
-                "        if v: break\n"
-                "    except Exception: pass\n"
-                "if not v:\n"
-                "    try:\n"
-                "        m = importlib.import_module(mod)\n"
-                "        v = getattr(m, '__version__', None) or getattr(m, 'version', None)\n"
-                "        if callable(v): v = v()\n"
-                "    except Exception: pass\n"
-                "if v: print(v)\n"
-            )
-            try:
-                out = subprocess.check_output([py_exe, "-c", probe_code], stderr=subprocess.DEVNULL, text=True, timeout=10).strip()
-                if out:
-                    installed_ver = out.splitlines()[-1].strip()
-            except Exception:
-                installed_ver = None
-    else:
+    target_py = py_exe if py_exe is not None else find_system_python()
+
+    # Probe target Python interpreter in a fresh subprocess so freshly pip-installed packages
+    # (including newly created --user site-packages directories) are always detected accurately.
+    if target_py and os.path.exists(target_py) and not target_py.lower().endswith("setup.exe"):
+        probe_code = (
+            "import importlib, importlib.metadata\n"
+            f"pkg, mod = {pkg_name!r}, {meta['module']!r}\n"
+            "v = None\n"
+            "for d in (pkg, mod):\n"
+            "    try:\n"
+            "        v = importlib.metadata.version(d)\n"
+            "        if v: break\n"
+            "    except Exception: pass\n"
+            "if not v:\n"
+            "    try:\n"
+            "        m = importlib.import_module(mod)\n"
+            "        v = getattr(m, '__version__', None) or getattr(m, 'version', None)\n"
+            "        if callable(v): v = v()\n"
+            "    except Exception: pass\n"
+            "if v: print(v)\n"
+        )
+        try:
+            out = subprocess.check_output(
+                [target_py, "-B", "-c", probe_code],
+                stderr=subprocess.DEVNULL, text=True, timeout=15, creationflags=_CREATE_NO_WINDOW
+            ).strip()
+            if out:
+                installed_ver = out.splitlines()[-1].strip()
+        except Exception:
+            installed_ver = None
+    elif not getattr(sys, "frozen", False):
+        import importlib
+        importlib.invalidate_caches()
         try:
             import importlib.metadata
             for d in [pkg_name, meta["module"]]:
@@ -165,7 +254,6 @@ def check_prerequisite(pkg_name: str) -> Tuple[bool, str, str]:
 
         if not installed_ver:
             try:
-                import importlib
                 mod = importlib.import_module(meta["module"])
                 installed_ver = getattr(mod, "__version__", None) or getattr(mod, "version", None)
                 if callable(installed_ver):
@@ -190,7 +278,27 @@ def install_all_prerequisites_flow(wheels_dir: Optional[Path] = None) -> bool:
     print("=" * 65)
 
     py_exe = find_system_python()
+    if not py_exe:
+        print("[!] No real Python 3 interpreter detected on PATH or standard directories.")
+        print("[!] Skipping pip package checks (bundled/frozen binaries will still be deployed if present).\n")
+        return False
+
     print(f"[*] Detected Python Engine: {py_exe}")
+
+    # Bootstrap pip if Python was installed without pip active
+    try:
+        pip_chk = subprocess.run(
+            [py_exe, "-m", "pip", "--version"],
+            capture_output=True, text=True, timeout=10, creationflags=_CREATE_NO_WINDOW
+        )
+        if pip_chk.returncode != 0:
+            print("[*] Bootstrapping pip via ensurepip...")
+            subprocess.run(
+                [py_exe, "-m", "ensurepip", "--upgrade"],
+                capture_output=True, text=True, timeout=60, creationflags=_CREATE_NO_WINDOW
+            )
+    except Exception:
+        pass
 
     has_wheels = wheels_dir and wheels_dir.exists() and any(wheels_dir.glob("*.whl"))
     if has_wheels:
@@ -199,37 +307,47 @@ def install_all_prerequisites_flow(wheels_dir: Optional[Path] = None) -> bool:
     all_satisfied = True
 
     for pkg, meta in REQUIRED_PREREQUISITES.items():
-        is_ok, inst_ver, min_ver = check_prerequisite(pkg)
+        is_ok, inst_ver, min_ver = check_prerequisite(pkg, py_exe=py_exe)
         if is_ok:
             print(f"  [✓] {pkg:<14} (v{inst_ver} >= {min_ver})")
         else:
             print(f"  [→] {pkg:<14} (current: {inst_ver}, required: >={min_ver}) -> Installing...")
-            cmd = [py_exe, "-m", "pip", "install"]
+            cmd = [py_exe, "-m", "pip", "install", "--disable-pip-version-check"]
             if has_wheels:
                 cmd.extend(["--no-index", "--find-links", str(wheels_dir)])
             cmd.append(meta["pip_name"])
 
+            last_err = ""
             try:
-                res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                res = subprocess.run(cmd, capture_output=True, text=True, check=False, creationflags=_CREATE_NO_WINDOW)
                 if res.returncode != 0:
-                    # Retry with --user if permission issue
-                    user_cmd = [py_exe, "-m", "pip", "install", "--user"]
+                    last_err = (res.stderr or res.stdout or "").strip()
+                    user_cmd = [py_exe, "-m", "pip", "install", "--disable-pip-version-check", "--user"]
                     if has_wheels:
                         user_cmd.extend(["--no-index", "--find-links", str(wheels_dir)])
                     user_cmd.append(meta["pip_name"])
-                    res = subprocess.run(user_cmd, capture_output=True, check=False)
+                    res = subprocess.run(user_cmd, capture_output=True, text=True, check=False, creationflags=_CREATE_NO_WINDOW)
+                    if res.returncode != 0:
+                        last_err = (res.stderr or res.stdout or last_err).strip()
 
-                    # If still failed and has_wheels was used, try online as fallback
+                    # If offline cache lacked a package, try online fallback
                     if res.returncode != 0 and has_wheels:
-                        subprocess.run([py_exe, "-m", "pip", "install", meta["pip_name"]],
-                                       capture_output=True, check=False)
+                        res_online = subprocess.run(
+                            [py_exe, "-m", "pip", "install", "--disable-pip-version-check", meta["pip_name"]],
+                            capture_output=True, text=True, check=False, creationflags=_CREATE_NO_WINDOW
+                        )
+                        if res_online.returncode != 0:
+                            last_err = (res_online.stderr or res_online.stdout or last_err).strip()
 
                 # Re-verify
-                re_ok, new_ver, _ = check_prerequisite(pkg)
+                re_ok, new_ver, _ = check_prerequisite(pkg, py_exe=py_exe)
                 if re_ok:
                     print(f"      [✓] Successfully installed {pkg} (v{new_ver})")
                 else:
                     print(f"      [!] Installed {pkg}, but status check returned: {new_ver}")
+                    if last_err:
+                        err_line = last_err.splitlines()[-1][:160]
+                        print(f"      [!] pip detail: {err_line}")
                     all_satisfied = False
             except Exception as e:
                 print(f"      [✗] Failed to install {pkg}: {e}")
@@ -250,22 +368,30 @@ def create_native_shortcut(
     shortcut_path: str,
     icon_path: str = "",
     description: str = "",
-    arguments: str = ""
+    arguments: str = "",
+    app_id: str = "",
+    relaunch_cmd: str = "",
+    relaunch_name: str = "",
+    relaunch_icon: str = "",
 ) -> bool:
     """
-    Creates a Windows .lnk shortcut using pure native COM (IShellLinkW and IPersistFile)
-    via ctypes. Bypasses WScript.Shell and VBScript entirely.
+    Creates a Windows .lnk shortcut using pure native COM (IShellLinkW, IPropertyStore,
+    and IPersistFile) via ctypes so Explorer allows taskbar drag-and-drop and pinning.
     """
     if sys.platform != "win32" or not ctypes:
         logger.debug(f"Mock shortcut creation: {shortcut_path} -> {target_exe} {arguments}")
         return True
 
     try:
-        ctypes.windll.ole32.CoInitialize(None)
+        ole32 = ctypes.windll.ole32
+        ole32.CoInitialize(None)
+        ole32.CoTaskMemAlloc.argtypes = [ctypes.c_size_t]
+        ole32.CoTaskMemAlloc.restype = ctypes.c_void_p
 
         CLSID_ShellLink = "{00021401-0000-0000-C000-000000000046}"
         IID_IShellLinkW = "{000214F9-0000-0000-C000-000000000046}"
         IID_IPersistFile = "{0000010b-0000-0000-C000-000000000046}"
+        IID_IPropertyStore = "{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}"
 
         class GUID(ctypes.Structure):
             _fields_ = [
@@ -275,20 +401,41 @@ def create_native_shortcut(
                 ("Data4", wintypes.BYTE * 8)
             ]
 
+        class PROPERTYKEY(ctypes.Structure):
+            _fields_ = [
+                ("fmtid", GUID),
+                ("pid", wintypes.DWORD),
+            ]
+
+        class PROPVARIANT(ctypes.Structure):
+            _fields_ = [
+                ("vt", wintypes.WORD),
+                ("wReserved1", wintypes.WORD),
+                ("wReserved2", wintypes.WORD),
+                ("wReserved3", wintypes.WORD),
+                ("pwszVal", ctypes.c_void_p),
+                ("pad", ctypes.c_void_p),
+            ]
+
+        ole32.PropVariantClear.argtypes = [ctypes.POINTER(PROPVARIANT)]
+        ole32.PropVariantClear.restype = ctypes.HRESULT
+
         def str_to_guid(guid_str: str) -> GUID:
             guid = GUID()
-            ctypes.windll.ole32.CLSIDFromString(ctypes.c_wchar_p(guid_str), ctypes.byref(guid))
+            ole32.CLSIDFromString(ctypes.c_wchar_p(guid_str), ctypes.byref(guid))
             return guid
 
         clsid_sl = str_to_guid(CLSID_ShellLink)
         iid_sl = str_to_guid(IID_IShellLinkW)
         iid_pf = str_to_guid(IID_IPersistFile)
+        iid_ps = str_to_guid(IID_IPropertyStore)
+        fmtid_aumid = str_to_guid("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}")
 
         class IShellLinkWVtbl(ctypes.Structure):
             _fields_ = [
                 ("QueryInterface", ctypes.c_void_p),
                 ("AddRef", ctypes.c_void_p),
-                ("Release", ctypes.c_void_p),
+                ("Release", ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)),
                 ("GetPath", ctypes.c_void_p),
                 ("GetIDList", ctypes.c_void_p),
                 ("SetIDList", ctypes.c_void_p),
@@ -312,6 +459,21 @@ def create_native_shortcut(
         class IShellLinkW(ctypes.Structure):
             _fields_ = [("lpVtbl", ctypes.POINTER(IShellLinkWVtbl))]
 
+        class IPropertyStoreVtbl(ctypes.Structure):
+            _fields_ = [
+                ("QueryInterface", ctypes.c_void_p),
+                ("AddRef", ctypes.c_void_p),
+                ("Release", ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)),
+                ("GetCount", ctypes.c_void_p),
+                ("GetAt", ctypes.c_void_p),
+                ("GetValue", ctypes.c_void_p),
+                ("SetValue", ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, ctypes.POINTER(PROPERTYKEY), ctypes.POINTER(PROPVARIANT))),
+                ("Commit", ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p)),
+            ]
+
+        class IPropertyStore(ctypes.Structure):
+            _fields_ = [("lpVtbl", ctypes.POINTER(IPropertyStoreVtbl))]
+
         class IPersistFileVtbl(ctypes.Structure):
             _fields_ = [
                 ("QueryInterface", ctypes.c_void_p),
@@ -329,7 +491,7 @@ def create_native_shortcut(
             _fields_ = [("lpVtbl", ctypes.POINTER(IPersistFileVtbl))]
 
         p_sl = ctypes.POINTER(IShellLinkW)()
-        hr = ctypes.windll.ole32.CoCreateInstance(
+        hr = ole32.CoCreateInstance(
             ctypes.byref(clsid_sl),
             None,
             1,  # CLSCTX_INPROC_SERVER
@@ -339,30 +501,64 @@ def create_native_shortcut(
         if hr != 0:
             return False
 
-        # Set Target Path
-        p_sl.contents.lpVtbl.contents.SetPath(p_sl, str(target_exe))
-        # Set Working Directory
-        p_sl.contents.lpVtbl.contents.SetWorkingDirectory(p_sl, str(Path(target_exe).parent))
-        if description:
-            p_sl.contents.lpVtbl.contents.SetDescription(p_sl, description)
-        if arguments:
-            p_sl.contents.lpVtbl.contents.SetArguments(p_sl, arguments)
-        if icon_path:
-            p_sl.contents.lpVtbl.contents.SetIconLocation(p_sl, str(icon_path), 0)
+        try:
+            # Set Target Path & Working Directory
+            p_sl.contents.lpVtbl.contents.SetPath(p_sl, str(target_exe))
+            p_sl.contents.lpVtbl.contents.SetWorkingDirectory(p_sl, str(Path(target_exe).parent))
+            if description:
+                p_sl.contents.lpVtbl.contents.SetDescription(p_sl, description)
+            if arguments:
+                p_sl.contents.lpVtbl.contents.SetArguments(p_sl, arguments)
+            if icon_path:
+                p_sl.contents.lpVtbl.contents.SetIconLocation(p_sl, str(icon_path), 0)
 
-        # Query IPersistFile interface
-        p_pf = ctypes.POINTER(IPersistFile)()
-        query_interface_fn = ctypes.WINFUNCTYPE(
-            ctypes.HRESULT, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
-        )(p_sl.contents.lpVtbl.contents.QueryInterface)
+            query_interface_fn = ctypes.WINFUNCTYPE(
+                ctypes.HRESULT, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+            )(p_sl.contents.lpVtbl.contents.QueryInterface)
 
-        hr = query_interface_fn(p_sl, ctypes.byref(iid_pf), ctypes.byref(p_pf))
-        if hr == 0:
-            Path(shortcut_path).parent.mkdir(parents=True, exist_ok=True)
-            p_pf.contents.lpVtbl.contents.Save(p_pf, str(shortcut_path), True)
-            p_pf.contents.lpVtbl.contents.Release(p_pf)
+            # Stamp System.AppUserModel properties so taskbar drag/pin & grouping bind cleanly
+            if app_id or relaunch_cmd or relaunch_name or relaunch_icon:
+                p_ps = ctypes.POINTER(IPropertyStore)()
+                if query_interface_fn(p_sl, ctypes.byref(iid_ps), ctypes.byref(p_ps)) == 0 and p_ps:
+                    try:
+                        def _set_str_prop(pid: int, val: str):
+                            if not val:
+                                return
+                            pkey = PROPERTYKEY(fmtid_aumid, pid)
+                            encoded = (val + "\0").encode("utf-16-le")
+                            mem = ole32.CoTaskMemAlloc(len(encoded))
+                            if not mem:
+                                return
+                            ctypes.memmove(mem, encoded, len(encoded))
+                            pv = PROPVARIANT()
+                            pv.vt = 31  # VT_LPWSTR
+                            pv.pwszVal = mem
+                            try:
+                                p_ps.contents.lpVtbl.contents.SetValue(p_ps, ctypes.byref(pkey), ctypes.byref(pv))
+                            finally:
+                                ole32.PropVariantClear(ctypes.byref(pv))
 
-        ctypes.windll.ole32.CoUninitialize()
+                        _set_str_prop(5, app_id)
+                        _set_str_prop(2, relaunch_cmd)
+                        _set_str_prop(4, relaunch_name)
+                        _set_str_prop(3, relaunch_icon)
+                        p_ps.contents.lpVtbl.contents.Commit(p_ps)
+                    finally:
+                        p_ps.contents.lpVtbl.contents.Release(p_ps)
+
+            # Query IPersistFile interface & save .lnk
+            p_pf = ctypes.POINTER(IPersistFile)()
+            hr = query_interface_fn(p_sl, ctypes.byref(iid_pf), ctypes.byref(p_pf))
+            if hr == 0 and p_pf:
+                try:
+                    Path(shortcut_path).parent.mkdir(parents=True, exist_ok=True)
+                    p_pf.contents.lpVtbl.contents.Save(p_pf, str(shortcut_path), True)
+                finally:
+                    p_pf.contents.lpVtbl.contents.Release(p_pf)
+        finally:
+            p_sl.contents.lpVtbl.contents.Release(p_sl)
+
+        ole32.CoUninitialize()
         return True
     except Exception as e:
         logger.warning(f"Error creating native shortcut: {e}")
@@ -388,7 +584,7 @@ def register_windows_uninstall(install_dir: Path, target_exe: str):
     from datetime import datetime
 
     key_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\CrazyAlchemy"
-    icon_path = str(install_dir / "data" / "icons" / "vitorius-firewall.ico")
+    icon_path = str(install_dir / "data" / "icons" / "crazyalchemy.ico")
     if not Path(icon_path).exists() and (install_dir / EXE_NAME).exists():
         icon_path = str(install_dir / EXE_NAME)
 
@@ -491,18 +687,23 @@ def unregister_windows_uninstall():
 
 def unregister_explorer_context_menu():
     """Removes right-click 'Scan with Crazy Alchemy Antivirus' from Windows Explorer context menu."""
+    try:
+        from backend.uninstaller import unregister_explorer_context_menu as _backend_unreg_ctx
+        _backend_unreg_ctx()
+        return
+    except Exception:
+        pass
+
     if not winreg:
         return
 
-    for root_key_name in ("*", "Directory"):
+    for root_key_name in ("*", "Directory", "Directory\\Background"):
         for menu_key in ("CrazyAlchemyScan", "VitoriusScan"):
             sub_key = f"{root_key_name}\\shell\\{menu_key}"
-            # Delete subkey 'command' first
             try:
                 winreg.DeleteKey(winreg.HKEY_CLASSES_ROOT, f"{sub_key}\\command")
             except Exception:
                 pass
-            # Delete main key
             try:
                 winreg.DeleteKey(winreg.HKEY_CLASSES_ROOT, sub_key)
                 logger.info(f"Removed Windows Explorer context menu for {root_key_name}.")
@@ -512,6 +713,13 @@ def unregister_explorer_context_menu():
 
 def unregister_autostart_registry():
     """Removes autostart registry entries from HKLM and HKCU Run keys."""
+    try:
+        from backend.uninstaller import unregister_autostart_registry as _backend_unreg_auto
+        _backend_unreg_auto()
+        return
+    except Exception:
+        pass
+
     if not winreg:
         return
 
@@ -532,7 +740,14 @@ def unregister_autostart_registry():
 
 
 def remove_shortcuts():
-    """Removes all Desktop, Start Menu, and Startup shortcuts created by installer."""
+    """Removes all Desktop, Start Menu, Startup, and pinned Taskbar shortcuts."""
+    try:
+        from backend.uninstaller import remove_shortcuts as _backend_rm_sc
+        _backend_rm_sc()
+        return
+    except Exception:
+        pass
+
     # 1. Desktop shortcuts
     desktops = [
         Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Desktop",
@@ -540,15 +755,32 @@ def remove_shortcuts():
         Path(os.environ.get("USERPROFILE", str(Path.home()))) / "OneDrive" / "Desktop",
     ]
     for d in desktops:
-        try:
-            lnk = d / f"{APP_NAME}.lnk"
-            if lnk.exists():
-                lnk.unlink(missing_ok=True)
-                logger.info(f"Removed Desktop shortcut: {lnk}")
-        except Exception as e:
-            logger.debug(f"Desktop shortcut removal notice: {e}")
+        for name in (APP_NAME, "CrazyAlchemy", "Vitorius Firewall Win"):
+            try:
+                lnk = d / f"{name}.lnk"
+                if lnk.exists():
+                    lnk.unlink(missing_ok=True)
+                    logger.info(f"Removed Desktop shortcut: {lnk}")
+            except Exception as e:
+                logger.debug(f"Desktop shortcut removal notice: {e}")
 
-    # 2. Start Menu shortcuts
+    # 2. Taskbar / Start Menu pinned shortcuts (fallback)
+    app_data = Path(os.environ.get("APPDATA", ""))
+    if str(app_data):
+        for rel in (
+            Path("Microsoft") / "Internet Explorer" / "Quick Launch" / "User Pinned" / "TaskBar",
+            Path("Microsoft") / "Internet Explorer" / "Quick Launch" / "User Pinned" / "StartMenu",
+        ):
+            p_dir = app_data / rel
+            if p_dir.exists():
+                for lnk in p_dir.glob("*.lnk"):
+                    if any(w in lnk.name.lower() for w in ("crazy", "alchemy", "vitorius")):
+                        try:
+                            lnk.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+
+    # 3. Start Menu shortcuts
     start_menus = [
         Path(os.environ.get("ProgramData", "C:\\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / APP_NAME,
         Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / APP_NAME,
@@ -572,7 +804,7 @@ def remove_shortcuts():
         except Exception:
             pass
 
-    # 3. Startup folder shortcuts
+    # 4. Startup folder shortcuts
     startup_paths = [
         Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup",
         Path(os.environ.get("ProgramData", "C:\\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
@@ -767,6 +999,13 @@ def cleanup_app_data_and_settings():
     Completely removes all application settings, caches, databases, logs, honeytokens,
     quarantine files, temporary files, and user configuration options.
     """
+    try:
+        from backend.uninstaller import cleanup_app_data_and_settings as _backend_clean_data
+        _backend_clean_data()
+        return
+    except Exception:
+        pass
+
     print("[*] Removing application settings, caches, databases, and temporary files...")
     import tempfile
 
@@ -775,6 +1014,7 @@ def cleanup_app_data_and_settings():
         Path(os.environ.get("APPDATA", "")) / "VitoriusFirewallWin",
         Path(os.environ.get("APPDATA", "")) / "CrazyAlchemy",
         Path.home() / ".vitorius_firewall_win",
+        Path.home() / ".crazyalchemy",
         Path.home() / ".crazy_alchemy",
 
         # Caches, databases, honeytokens, logs, backups
@@ -789,6 +1029,7 @@ def cleanup_app_data_and_settings():
         Path(tempfile.gettempdir()) / "VitoriusFirewallWin",
         Path(tempfile.gettempdir()) / "vitorius_firewall_win",
         Path(tempfile.gettempdir()) / "CrazyAlchemy",
+        Path(tempfile.gettempdir()) / "crazyalchemy",
         Path(tempfile.gettempdir()) / "crazy_alchemy",
         Path(tempfile.gettempdir()) / "vitorius_quarantine",
     ]
@@ -826,11 +1067,11 @@ def cleanup_app_data_and_settings():
                     pass
 
 
-def cleanup_installation_directory(target_dir: Optional[Path] = None):
+def cleanup_installation_directory(target_dir: Optional[Path] = None, defer_dir_delete: bool = False):
     """Removes the program files installation folder."""
     try:
         from backend.uninstaller import cleanup_installation_directory as _backend_cleanup
-        _backend_cleanup(target_dir)
+        _backend_cleanup(target_dir, defer_dir_delete=defer_dir_delete)
         return
     except Exception:
         pass
@@ -839,7 +1080,12 @@ def cleanup_installation_directory(target_dir: Optional[Path] = None):
         return
 
     # Safety: Never delete the source repository or workspace
-    if (target_dir / ".git").exists() or (target_dir / ".gemini").exists():
+    if any((
+        (target_dir / ".git").exists(),
+        (target_dir / ".gemini").exists(),
+        (target_dir / "build" / "installer.iss").exists(),
+        (target_dir / "build_setup_exe.bat").exists(),
+    )):
         logger.info(f"Preserving development repository at {target_dir}; skipped removal.")
         return
 
@@ -851,6 +1097,8 @@ def cleanup_installation_directory(target_dir: Optional[Path] = None):
 
     # Self-deletion: remove everything we can, then schedule delayed rmdir after exit
     for item in list(target_dir.iterdir()):
+        if defer_dir_delete and item.name.lower() == "uninstall.bat":
+            continue
         try:
             if item.is_dir():
                 shutil.rmtree(item, ignore_errors=True)
@@ -858,6 +1106,9 @@ def cleanup_installation_directory(target_dir: Optional[Path] = None):
                 item.unlink(missing_ok=True)
         except Exception:
             continue
+
+    if defer_dir_delete:
+        return
 
     # Spawn detached background process to delete directory once current process exits (no shell=True)
     env = dict(os.environ)
@@ -873,14 +1124,18 @@ def cleanup_installation_directory(target_dir: Optional[Path] = None):
         pass
 
 
-def run_uninstallation(target_dir: Optional[Path] = None) -> bool:
+def run_uninstallation(
+    target_dir: Optional[Path] = None,
+    defer_dir_delete: bool = False,
+    traces_only: bool = False,
+) -> bool:
     """
     Complete Native Windows Uninstaller for Crazy Alchemy.
     Executes cleanly even when running as Administrator or Standard User.
     """
     try:
         from backend.uninstaller import run_uninstallation as _backend_run
-        return _backend_run(target_dir=target_dir)
+        return _backend_run(target_dir=target_dir, defer_dir_delete=defer_dir_delete, traces_only=traces_only)
     except Exception as e:
         logger.debug(f"Notice on backend uninstaller delegation: {e}")
 
@@ -972,7 +1227,7 @@ def register_explorer_context_menu(install_dir: Path, target_exe: str):
     if not winreg:
         return
 
-    icon_path = str(install_dir / "data" / "icons" / "vitorius-firewall.ico")
+    icon_path = str(install_dir / "data" / "icons" / "crazyalchemy.ico")
     cmd_str = f'"{target_exe}" --scan "%1"'
 
     for root_key_name in ("*", "Directory"):
@@ -1024,20 +1279,26 @@ def configure_tray_and_startup(
         logger.debug(f"Mock tray and startup setup: {target_exe} --minimized (all_users={all_users_guest_lock})")
         return
 
+    task_ok = False
     try:
         from backend.elevation_win import (
             register_elevation_bypass_task,
             register_all_users_tray_autostart,
             clean_non_elevated_autostart_entries
         )
-        register_elevation_bypass_task(target_exe=target_exe, install_dir=install_dir)
+        script_main = str(install_dir / "main_win.py") if (install_dir / "main_win.py").exists() else None
+        task_ok = register_elevation_bypass_task(target_exe=target_exe, script_path=script_main, install_dir=install_dir)
         if all_users_guest_lock:
-            register_all_users_tray_autostart(target_exe=target_exe, install_dir=install_dir)
+            register_all_users_tray_autostart(target_exe=target_exe, script_path=script_main, install_dir=install_dir)
             logger.info("[✓] Configured All-Users & Guest System Tray autostart via HKLM Run.")
         clean_non_elevated_autostart_entries()
-        logger.info("[✓] Configured zero-UAC elevated Task Scheduler autostart for reboot.")
+        if task_ok:
+            logger.info("[✓] Configured zero-UAC elevated Task Scheduler autostart for reboot.")
     except Exception as e:
         logger.warning(f"Notice configuring elevation bypass tasks: {e}")
+
+    if not task_ok and not all_users_guest_lock:
+        register_autostart_registry(target_exe)
 
 
 # ── Native Service Installation via sc.exe (Zero VBScript) ───────────
@@ -1049,13 +1310,17 @@ def install_windows_service(install_dir: Path, target_exe: str):
 
     c_flags = 0x08000000
     compiled_exe = install_dir / EXE_NAME
-    if compiled_exe.exists():
+    is_frozen_bundle = compiled_exe.exists() and (install_dir / "_internal").exists()
+    if is_frozen_bundle:
         binpath = f'"{compiled_exe}" --service run'
-    elif str(target_exe).lower().endswith(".exe"):
+    elif str(target_exe).lower().endswith(".exe") and (install_dir / "_internal").exists():
         binpath = f'"{target_exe}" --service run'
     else:
         # Never register a .bat wrapper directly in SCM binPath=; register native pywin32 host or python + script
         py_exe = find_system_python()
+        if not py_exe:
+            logger.warning("Cannot register Python Windows service: system Python interpreter not found.")
+            return
         main_script = install_dir / "main_win.py"
         if main_script.exists():
             subprocess.run(
@@ -1096,8 +1361,11 @@ def create_application_launcher(install_dir: Path) -> str:
         return str(compiled_exe)
 
     py_exe = find_system_python()
-    pythonw_exe = Path(py_exe).parent / "pythonw.exe"
-    runner_py = str(pythonw_exe if pythonw_exe.exists() else py_exe)
+    if py_exe:
+        pythonw_exe = Path(py_exe).parent / "pythonw.exe"
+        runner_py = str(pythonw_exe if pythonw_exe.exists() else py_exe)
+    else:
+        runner_py = ""
 
     launcher_bat = install_dir / "CrazyAlchemy.bat"
     bat_content = f"""@echo off
@@ -1140,8 +1408,6 @@ exit /b 0
 """
     try:
         launcher_bat.write_text(bat_content, encoding="utf-8")
-        # Also maintain legacy name for full compatibility
-        (install_dir / "VitoriusFirewallWin.bat").write_text(bat_content, encoding="utf-8")
     except Exception as e:
         logger.debug(f"Launcher script write notice: {e}")
 
@@ -1149,6 +1415,23 @@ exit /b 0
 
 
 # ── Main Installation Workflow ───────────────────────────────────────
+
+def _get_known_folder_path(csidl: int) -> Optional[Path]:
+    """Resolves a real Windows shell folder (handling OneDrive Desktop redirection)."""
+    if sys.platform != "win32" or not ctypes or not wintypes:
+        return None
+    try:
+        shell32 = ctypes.windll.shell32
+        shell32.SHGetFolderPathW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.HANDLE, wintypes.DWORD, ctypes.c_wchar_p]
+        shell32.SHGetFolderPathW.restype = ctypes.HRESULT
+        buf = ctypes.create_unicode_buffer(260)
+        hr = shell32.SHGetFolderPathW(None, csidl, None, 0, buf)
+        if hr == 0 and buf.value:
+            return Path(buf.value)
+    except Exception:
+        pass
+    return None
+
 
 def _grant_all_users_read_execute(target_dir: Path):
     """Ensures Builtin Users and Guests can read and execute installed binaries."""
@@ -1221,18 +1504,25 @@ def run_installation(
     items_to_copy = [
         "backend", "ui", "data", "service", "prerequisites",
         "main_win.py", "requirements.txt", "crazy_alchemy.jpg",
-        "trough-pain-comes-salvation.mp3", "uninstall.bat", "setup.bat",
+        "CrazyAlchemy.exe", "uninstall.bat", "setup.bat",
         "CrazyAlchemy.bat"
     ]
 
-    for item_name in items_to_copy:
-        src_item = source_dir / item_name
-        dest_item = target_dir / item_name
-        if src_item.exists():
-            if src_item.is_dir():
-                shutil.copytree(src_item, dest_item, dirs_exist_ok=True, ignore=ignore_patterns)
-            else:
-                shutil.copy2(src_item, dest_item)
+    same_dir = False
+    try:
+        same_dir = (source_dir.resolve() == target_dir.resolve())
+    except Exception:
+        same_dir = False
+
+    if not same_dir:
+        for item_name in items_to_copy:
+            src_item = source_dir / item_name
+            dest_item = target_dir / item_name
+            if src_item.exists():
+                if src_item.is_dir():
+                    shutil.copytree(src_item, dest_item, dirs_exist_ok=True, ignore=ignore_patterns)
+                else:
+                    shutil.copy2(src_item, dest_item)
 
     # Ensure uninstall.bat exists in target_dir even if source_dir lacked it
     uninst_target = target_dir / "uninstall.bat"
@@ -1243,8 +1533,9 @@ def run_installation(
 
     # Ensure setup_win.py exists in target_dir for local administration and uninstallation
     src_setup_win = source_dir / "build" / "setup_win.py"
-    if src_setup_win.exists():
-        shutil.copy2(src_setup_win, target_dir / "setup_win.py")
+    dest_setup_win = target_dir / "setup_win.py"
+    if src_setup_win.exists() and (not same_dir or not dest_setup_win.exists()):
+        shutil.copy2(src_setup_win, dest_setup_win)
 
     # If pre-built dist binary exists, copy it (preferring unified CrazyAlchemy dist folder)
     for cand_dir in (source_dir / "dist" / "CrazyAlchemy", source_dir / "dist" / "VitoriusFirewallWin"):
@@ -1257,24 +1548,47 @@ def run_installation(
 
     # Initialize Signature Hash Database
     seed_script = target_dir / "data" / "signatures" / "seed_hashes.py"
+    db_file = target_dir / "data" / "signatures" / "malware_hashes.db"
     if seed_script.exists():
         py_exe = find_system_python()
-        try:
-            subprocess.run([py_exe, str(seed_script)], capture_output=True, check=False)
+        seeded = False
+        if py_exe:
+            try:
+                res = subprocess.run(
+                    [py_exe, str(seed_script)],
+                    capture_output=True, text=True, check=False, creationflags=_CREATE_NO_WINDOW
+                )
+                seeded = (res.returncode == 0)
+            except Exception as e:
+                logger.debug(f"Signature seed subprocess notice: {e}")
+        if not seeded and not getattr(sys, "frozen", False):
+            try:
+                import runpy
+                mod_ns = runpy.run_path(str(seed_script))
+                if callable(mod_ns.get("init_database")):
+                    mod_ns["init_database"](db_file)
+                    seeded = True
+            except Exception as e:
+                logger.debug(f"Signature seed fallback notice: {e}")
+        if seeded or db_file.exists():
             print("[✓] Baseline malware signatures initialized.")
-        except Exception as e:
-            logger.debug(f"Signature seed notice: {e}")
+        else:
+            print("[!] Warning: Could not initialize baseline signature database.")
 
-    # Determine Launcher Executable
+    # Determine Launcher Executable (always prefer CrazyAlchemy.exe so taskbar pinning works natively)
     target_exe = create_application_launcher(target_dir)
-    icon_file = str(target_dir / "data" / "icons" / "vitorius-firewall.ico")
+    icon_file = str(target_dir / "data" / "icons" / "crazyalchemy.ico")
+    if not Path(icon_file).exists():
+        icon_file = target_exe
+    relaunch_cmd = f'"{target_exe}"'
+    relaunch_icon = f"{icon_file},0"
     
     # Strip Zone.Identifier from all deployed files to prevent 'Open File - Security Warning'
     try:
         from backend.elevation_win import unblock_directory_files
         unblock_directory_files(target_dir)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"Zone.Identifier unblock notice: {e}")
 
     print("[✓] Program files deployed successfully.")
 
@@ -1282,42 +1596,64 @@ def run_installation(
     print("[*] [4/5] Creating Desktop & Start Menu Shortcuts (Pure Win32 COM)...")
     
     if sys.platform == "win32":
-        # Desktop Shortcut: use Public Desktop first when All-Users/Guest mode is enabled
-        if all_users_guest_lock:
-            desktops = [
-                Path(os.environ.get("PUBLIC", "C:\\Users\\Public")) / "Desktop",
-                Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Desktop",
-            ]
-        else:
-            desktops = [
-                Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Desktop",
-                Path(os.environ.get("PUBLIC", "C:\\Users\\Public")) / "Desktop",
-            ]
+        public_desktop = _get_known_folder_path(0x0019) or (Path(os.environ.get("PUBLIC", "C:\\Users\\Public")) / "Desktop")
+        user_desktop = _get_known_folder_path(0x0010)
+        one_drive_desktop = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "OneDrive" / "Desktop"
+        profile_desktop = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Desktop"
+
+        # Desktop Shortcut: deduplicated ordered candidates honoring OneDrive Known Folder redirection
+        raw_desktops = (
+            [public_desktop, user_desktop, one_drive_desktop, profile_desktop]
+            if all_users_guest_lock
+            else [user_desktop, one_drive_desktop, profile_desktop, public_desktop]
+        )
+        desktops = []
+        for cand_d in raw_desktops:
+            if cand_d and cand_d not in desktops:
+                desktops.append(cand_d)
+
         for d in desktops:
             if d.exists():
                 lnk = d / f"{APP_NAME}.lnk"
-                if create_native_shortcut(target_exe, str(lnk), icon_file, "Corporate Firewall & Antivirus"):
+                if create_native_shortcut(
+                    target_exe, str(lnk), icon_file,
+                    "Crazy Alchemy — Enterprise Firewall & Antivirus",
+                    app_id=APP_USER_MODEL_ID,
+                    relaunch_cmd=relaunch_cmd,
+                    relaunch_name=APP_NAME,
+                    relaunch_icon=relaunch_icon,
+                ):
                     print(f" [✓] Desktop shortcut created: {lnk}")
                     break
 
         # Start Menu Shortcut
-        start_menus = [
-            Path(os.environ.get("ProgramData", "C:\\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / APP_NAME,
-            Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / APP_NAME
-        ]
+        common_programs = _get_known_folder_path(0x0017) or (Path(os.environ.get("ProgramData", "C:\\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+        user_programs = _get_known_folder_path(0x0002) or (Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+        start_menus = (
+            [common_programs / APP_NAME, user_programs / APP_NAME]
+            if all_users_guest_lock
+            else [user_programs / APP_NAME, common_programs / APP_NAME]
+        )
         for sm in start_menus:
             try:
                 sm.mkdir(parents=True, exist_ok=True)
                 sm_lnk = sm / f"{APP_NAME}.lnk"
-                create_native_shortcut(target_exe, str(sm_lnk), icon_file, "Corporate Firewall & Antivirus")
-                print(f" [✓] Start Menu shortcut created: {sm_lnk}")
+                if create_native_shortcut(
+                    target_exe, str(sm_lnk), icon_file,
+                    "Crazy Alchemy — Enterprise Firewall & Antivirus",
+                    app_id=APP_USER_MODEL_ID,
+                    relaunch_cmd=relaunch_cmd,
+                    relaunch_name=APP_NAME,
+                    relaunch_icon=relaunch_icon,
+                ):
+                    print(f" [✓] Start Menu shortcut created: {sm_lnk}")
 
                 # Also create dedicated Start Menu shortcut for local uninstaller
                 uninst_bat = target_dir / "uninstall.bat"
                 if uninst_bat.exists():
                     sm_uninst_lnk = sm / f"Uninstall {APP_NAME}.lnk"
-                    create_native_shortcut(str(uninst_bat), str(sm_uninst_lnk), icon_file, f"Uninstall {APP_NAME}")
-                    print(f" [✓] Start Menu uninstaller shortcut created: {sm_uninst_lnk}")
+                    if create_native_shortcut(str(uninst_bat), str(sm_uninst_lnk), icon_file, f"Uninstall {APP_NAME}"):
+                        print(f" [✓] Start Menu uninstaller shortcut created: {sm_uninst_lnk}")
                 break
             except Exception:
                 continue
@@ -1334,15 +1670,19 @@ def run_installation(
             install_dir=str(target_dir),
         )
     except Exception as e:
-        logger.debug(f"Guest lock policy setup notice: {e}")
+        logger.warning(f"Guest lock policy setup notice: {e}")
 
     if all_users_guest_lock:
         _grant_all_users_read_execute(target_dir)
-        # If running from source Python, also grant Users/Guests RX to the Python dir if under an admin user profile
-        if not (target_dir / EXE_NAME).exists():
-            py_dir = Path(find_system_python()).parent
-            if py_dir.exists() and "\\users\\" in str(py_dir).lower():
-                _grant_all_users_read_execute(py_dir)
+        # If running from source Python (C# launcher or script wrapper without PyInstaller _internal bundle),
+        # grant Users/Guests RX to the Python dir when Python is installed inside an admin profile.
+        is_frozen_bundle = (target_dir / EXE_NAME).exists() and (target_dir / "_internal").exists()
+        if not is_frozen_bundle:
+            sys_py = find_system_python()
+            if sys_py:
+                py_dir = Path(sys_py).parent
+                if py_dir.exists() and "\\users\\" in str(py_dir).lower():
+                    _grant_all_users_read_execute(py_dir)
 
     configure_tray_and_startup(target_dir, target_exe, icon_file, all_users_guest_lock=bool(all_users_guest_lock))
     register_windows_uninstall(target_dir, target_exe)
@@ -1391,13 +1731,17 @@ def find_source_dir() -> Path:
 
 
 if __name__ == "__main__":
-    if "--uninstall" in sys.argv or "-u" in sys.argv:
+    if "--uninstall" in sys.argv or "-u" in sys.argv or "--traces-only" in sys.argv or "--unpin-taskbar" in sys.argv:
         target = None
         for arg in sys.argv[1:]:
-            if arg not in ["--uninstall", "-u"] and not arg.startswith("-"):
+            if not arg.startswith("-") and arg.lower() not in ("/quiet",):
                 target = Path(arg)
                 break
-        run_uninstallation(target_dir=target)
+        run_uninstallation(
+            target_dir=target,
+            defer_dir_delete=("--defer-dir-delete" in sys.argv),
+            traces_only=("--traces-only" in sys.argv or "--unpin-taskbar" in sys.argv),
+        )
         sys.exit(0)
 
     src = find_source_dir()

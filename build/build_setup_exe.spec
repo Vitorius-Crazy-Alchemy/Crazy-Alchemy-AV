@@ -1,20 +1,29 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller Build Specification for Standalone setup.exe (Zero VBScript / Windows 11 Native Installer)
 
+from pathlib import Path
+
 block_cipher = None
+
+_root_dir = Path('..').resolve()
+_datas = [
+    ('../data/icons/*.ico', 'data/icons'),
+    ('../data/icons/*.png', 'data/icons'),
+    ('../requirements.txt', '.'),
+]
+if (_root_dir / 'CrazyAlchemy.exe').exists():
+    _datas.append(('../CrazyAlchemy.exe', '.'))
+_prereq_dir = _root_dir / 'prerequisites'
+if _prereq_dir.exists():
+    for _ext in ('*.py', '*.txt', '*.bat'):
+        if any(_prereq_dir.glob(_ext)):
+            _datas.append((f'../prerequisites/{_ext}', 'prerequisites'))
 
 a = Analysis(
     ['setup_win.py'],
     pathex=['.', '..'],
     binaries=[],
-    datas=[
-        ('../data/icons/*.ico', 'data/icons'),
-        ('../data/icons/*.png', 'data/icons'),
-        ('../requirements.txt', '.'),
-        ('../prerequisites/*.py', 'prerequisites'),
-        ('../prerequisites/*.txt', 'prerequisites'),
-        ('../prerequisites/*.bat', 'prerequisites'),
-    ],
+    datas=_datas,
     hiddenimports=[
         'winreg',
         'ctypes',
@@ -25,6 +34,12 @@ a = Analysis(
         'backend.uninstaller',
         'backend.elevation_win',
         'backend.admin_auth',
+        'backend.paths',
+        'backend.profiles_win',
+        'backend.defender_manager',
+        'backend.core_win',
+        'backend.time_utils',
+        'backend.gui_ipc',
     ],
     hookspath=[],
     runtime_hooks=[],
@@ -56,6 +71,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon='../data/icons/vitorius-firewall.ico',
+    icon='../data/icons/crazyalchemy.ico',
     uac_admin=True  # Requests native Administrator UAC elevation prompt on launch
 )

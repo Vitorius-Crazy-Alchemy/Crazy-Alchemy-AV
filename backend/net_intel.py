@@ -567,7 +567,7 @@ def _query_rdap(ip_str: str, timeout: float = 5.0) -> Tuple[Dict[str, Any], str]
         url,
         headers={
             "Accept": "application/rdap+json, application/json",
-            "User-Agent": "VitoriusCrazyAlchemy/3.3.6",
+            "User-Agent": "VitoriusCrazyAlchemy/3.3.8",
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -598,9 +598,14 @@ def _format_rdap_summary_text(parsed: Dict[str, Any], ip_str: str) -> str:
     return "\n".join(lines)
 
 
-def whois_lookup_ip(raw_ip: str, timeout: float = 5.5, use_cache: bool = True) -> WhoisResult:
+def whois_lookup_ip(
+    raw_ip: str,
+    timeout: float = 5.5,
+    use_cache: bool = True,
+    include_ptr: bool = True,
+) -> WhoisResult:
     """
-    Performs an IP WHOIS + RDAP + PTR lookup without requiring external packages.
+    Performs an IP WHOIS + RDAP (and optional PTR) lookup without requiring external packages.
     Non-routable IPs (LAN, Loopback, Link-Local, CGNAT) are resolved immediately offline.
     """
     try:
@@ -616,14 +621,24 @@ def whois_lookup_ip(raw_ip: str, timeout: float = 5.5, use_cache: bool = True) -
 
     now_mono = time.monotonic()
     if use_cache:
+        cached_res = None
         with _whois_cache_lock:
             cached_entry = _whois_cache.get(ip_str)
             if cached_entry and (now_mono - cached_entry[0]) < _WHOIS_CACHE_TTL_SEC:
-                return replace(cached_entry[1], cached=True)
+                cached_res = replace(cached_entry[1], cached=True)
+        if cached_res is not None:
+            if include_ptr and not cached_res.ptr_hostname:
+                with _ptr_cache_lock:
+                    already_resolved = ip_str in _ptr_cache
+                if not already_resolved:
+                    cached_res.ptr_hostname = reverse_dns_lookup(ip_str, timeout=0.9)
+                    cached_res.cached = False
+                    _store_whois_cache(ip_str, cached_res)
+            return cached_res
 
     scope = classify_ip_scope(ip_str)
     if scope != "WAN":
-        ptr = reverse_dns_lookup(ip_str, timeout=0.9)
+        ptr = reverse_dns_lookup(ip_str, timeout=0.9) if include_ptr else ""
         _, net_name, cidr, rfc_desc = _describe_non_public_ip(addr)
         raw_local = "\n".join([
             f"% Local / Special-Purpose IP Allocation ({scope})",
@@ -654,7 +669,7 @@ def whois_lookup_ip(raw_ip: str, timeout: float = 5.5, use_cache: bool = True) -
             _store_whois_cache(ip_str, res)
         return res
 
-    # Query PTR, TCP:43 WHOIS referral chain, and HTTPS RDAP concurrently
+    # Query TCP:43 WHOIS referral chain, HTTPS RDAP, and optional PTR concurrently
     ptr_box: Dict[str, str] = {"ptr": ""}
     whois_box: Dict[str, Any] = {"ok": False, "server": "", "raw": "", "parsed": {}, "err": ""}
     rdap_box: Dict[str, Any] = {"ok": False, "parsed": {}, "raw": "", "err": ""}
@@ -682,10 +697,11 @@ def whois_lookup_ip(raw_ip: str, timeout: float = 5.5, use_cache: bool = True) -
             rdap_box["err"] = f"RDAP HTTPS: {exc}"
 
     threads = [
-        threading.Thread(target=_run_ptr, daemon=True, name="netintel_ptr"),
         threading.Thread(target=_run_whois, daemon=True, name="netintel_whois43"),
         threading.Thread(target=_run_rdap, daemon=True, name="netintel_rdap"),
     ]
+    if include_ptr:
+        threads.insert(0, threading.Thread(target=_run_ptr, daemon=True, name="netintel_ptr"))
     for t in threads:
         t.start()
     deadline = time.monotonic() + timeout + 0.8

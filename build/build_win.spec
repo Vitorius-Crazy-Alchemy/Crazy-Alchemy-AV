@@ -11,8 +11,8 @@ a = Analysis(
         ('../crazy_alchemy.jpg', '.'),
         ('../data/icons/*.png', 'data/icons'),
         ('../data/icons/browsers/*.png', 'data/icons/browsers'),
-        ('../data/icons/vitorius-firewall.ico', 'data/icons'),
-        ('../data/icons/vitorius-panic.ico', 'data/icons'),
+        ('../data/icons/crazyalchemy.ico', 'data/icons'),
+        ('../data/icons/crazyalchemy-panic.ico', 'data/icons'),
         ('../data/signatures/*.db', 'data/signatures'),
         ('../data/signatures/rules/*.yar', 'data/signatures/rules'),
         ('../data/default_config_win.json', 'data'),
@@ -45,6 +45,7 @@ a = Analysis(
         'pythoncom',
         'sqlite3',
         'backend.paths',
+        'backend.time_utils',
         'backend.core_win',
         'backend.antivirus',
         'backend.antivirus_updater',
@@ -104,7 +105,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon='../data/icons/vitorius-firewall.ico',
+    icon='../data/icons/crazyalchemy.ico',
     uac_admin=True  # Requests Windows Administrator elevation on launch
 )
 

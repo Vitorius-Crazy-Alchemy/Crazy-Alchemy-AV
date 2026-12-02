@@ -16,8 +16,8 @@ import urllib.request
 import urllib.error
 import urllib.parse
 from pathlib import Path
-from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
+from backend.time_utils import local_now_iso
 
 logger = logging.getLogger('vitorius.win.darkweb')
 
@@ -140,7 +140,7 @@ class DarkWebMonitor:
             try:
                 conn = sqlite3.connect(str(self.db_path))
                 cur = conn.cursor()
-                now_iso = datetime.now(timezone.utc).isoformat()
+                now_iso = local_now_iso()
                 cur.execute(
                     "INSERT INTO monitored_emails (email, added_at, last_checked, breach_count, is_compromised) VALUES (?, ?, ?, 0, 0)",
                     (clean_email, now_iso, "Never")
@@ -282,14 +282,14 @@ class DarkWebMonitor:
         try:
             req = urllib.request.Request(
                 XPOSEDORNOT_BREACHES_API,
-                headers={"User-Agent": "Crazy-Alchemy-Enterprise/3.3.6"}
+                headers={"User-Agent": "Crazy-Alchemy-Enterprise/3.3.8"}
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
                     raw = resp.read().decode('utf-8')
                     data = json.loads(raw)
                     breach_list = data.get("exposedBreaches", [])
-                    now_iso = datetime.now(timezone.utc).isoformat()
+                    now_iso = local_now_iso()
 
                     conn = sqlite3.connect(str(self.db_path))
                     cur = conn.cursor()
@@ -341,7 +341,7 @@ class DarkWebMonitor:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Crazy-Alchemy-Enterprise/3.3.6",
+                "User-Agent": "Crazy-Alchemy-Enterprise/3.3.8",
                 "Accept": "application/json"
             }
         )
@@ -402,7 +402,7 @@ class DarkWebMonitor:
             return []
 
         # Update database with confirmed findings
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_iso = local_now_iso()
         try:
             conn = sqlite3.connect(str(self.db_path), timeout=15.0)
             cur = conn.cursor()
@@ -487,7 +487,7 @@ class DarkWebMonitor:
                     "emails_checked": total_checked,
                     "total_breaches": total_breaches,
                     "failed_lookups": failed_lookups,
-                    "synced_at": datetime.now(timezone.utc).isoformat()
+                    "synced_at": local_now_iso()
                 }
             finally:
                 with self._lock:

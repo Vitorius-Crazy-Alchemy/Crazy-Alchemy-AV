@@ -9,7 +9,11 @@ import hashlib
 import os
 import sys
 from pathlib import Path
-from datetime import datetime, timezone
+
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+from backend.time_utils import local_now_iso
 
 SIGNATURE_DIR = Path(__file__).resolve().parent
 DB_PATH = SIGNATURE_DIR / "malware_hashes.db"
@@ -97,7 +101,7 @@ def init_database(db_file: Path = DB_PATH):
     cur = conn.cursor()
     cur.executescript(SCHEMA)
 
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = local_now_iso()
     # Insert core threats
     for sha, md5, fam, cat, sev, src in CORE_BASELINE_THREATS:
         cur.execute(
@@ -106,7 +110,7 @@ def init_database(db_file: Path = DB_PATH):
         )
 
     cur.execute(
-        "INSERT OR REPLACE INTO sync_meta VALUES ('version', '3.3.6', ?)",
+        "INSERT OR REPLACE INTO sync_meta VALUES ('version', '3.3.8', ?)",
         (now_iso,)
     )
     cur.execute(

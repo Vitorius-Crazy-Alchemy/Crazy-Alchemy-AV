@@ -3,10 +3,11 @@
 ; Generates standalone setup.exe with Desktop Icon and System Tray Startup
 
 #define MyAppName "Crazy Alchemy"
-#define MyAppVersion "3.3.6"
+#define MyAppVersion "3.3.8"
 #define MyAppCodename "LadyZi"
 #define MyAppPublisher "Crazy Alchemy"
 #define MyAppExeName "CrazyAlchemy.exe"
+#define MyAppUserModelID "CrazyAlchemy.SecuritySuite.3.3.8"
 
 [Setup]
 AppId={{E72F9A3B-4D1C-4B33-90AE-8B7C2A1E5092}
@@ -18,8 +19,8 @@ DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=..\dist_installer
 OutputBaseFilename=setup
-SetupIconFile=..\data\icons\vitorius-firewall.ico
-UninstallDisplayIcon={app}\data\icons\vitorius-firewall.ico
+SetupIconFile=..\data\icons\crazyalchemy.ico
+UninstallDisplayIcon={app}\data\icons\crazyalchemy.ico
 UninstallDisplayName={#MyAppName} v{#MyAppVersion}
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -41,13 +42,13 @@ Name: "installservice"; Description: "Register Crazy Alchemy Background Service 
 [Files]
 ; Dist payload or source files
 Source: "..\dist\CrazyAlchemy\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: DirExists(ExpandConstant('{src}\..\dist\CrazyAlchemy'))
-Source: "..\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".git*,dist*,build\dist*,*.spec,*.pyc,__pycache__,*\_metadata\*,*_metadata"
+Source: "..\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".git*,.gemini*,dist*,build*,build_setup_exe.bat,download_prerequisites.bat,*.spec,*.pyc,__pycache__,*\_metadata\*,*_metadata"
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\data\icons\vitorius-firewall.ico"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\data\icons\crazyalchemy.ico"; AppUserModelID: "{#MyAppUserModelID}"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon and allusers_guest_lock; IconFilename: "{app}\data\icons\vitorius-firewall.ico"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon and not allusers_guest_lock; IconFilename: "{app}\data\icons\vitorius-firewall.ico"
+Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon and allusers_guest_lock; IconFilename: "{app}\data\icons\crazyalchemy.ico"; AppUserModelID: "{#MyAppUserModelID}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon and not allusers_guest_lock; IconFilename: "{app}\data\icons\crazyalchemy.ico"; AppUserModelID: "{#MyAppUserModelID}"
 
 [Registry]
 ; Machine-wide Multi-User & Guest Protection Policy
@@ -59,13 +60,15 @@ Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 ; Windows Explorer Context Menu on Files: "Scan with Crazy Alchemy"
 Root: HKCR; Subkey: "*\shell\CrazyAlchemyScan"; ValueType: string; ValueName: ""; ValueData: "Scan with Crazy Alchemy"; Flags: uninsdeletekey
-Root: HKCR; Subkey: "*\shell\CrazyAlchemyScan"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\data\icons\vitorius-firewall.ico"""
+Root: HKCR; Subkey: "*\shell\CrazyAlchemyScan"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\data\icons\crazyalchemy.ico"""
 Root: HKCR; Subkey: "*\shell\CrazyAlchemyScan\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --scan ""%1"""
 
 ; Windows Explorer Context Menu on Directories: "Scan with Crazy Alchemy"
 Root: HKCR; Subkey: "Directory\shell\CrazyAlchemyScan"; ValueType: string; ValueName: ""; ValueData: "Scan with Crazy Alchemy"; Flags: uninsdeletekey
-Root: HKCR; Subkey: "Directory\shell\CrazyAlchemyScan"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\data\icons\vitorius-firewall.ico"""
+Root: HKCR; Subkey: "Directory\shell\CrazyAlchemyScan"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\data\icons\crazyalchemy.ico"""
 Root: HKCR; Subkey: "Directory\shell\CrazyAlchemyScan\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --scan ""%1"""
+Root: HKCR; Subkey: "Directory\Background\shell\CrazyAlchemyScan"; ValueType: string; ValueName: ""; ValueData: "Scan with Crazy Alchemy"; Flags: uninsdeletekey dontcreatekey
+Root: HKCR; Subkey: "Directory\Background\shell\CrazyAlchemyScan"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\data\icons\crazyalchemy.ico"""; Flags: dontcreatekey
 
 [Run]
 ; Seed signatures database
@@ -85,6 +88,11 @@ Filename: "schtasks"; Parameters: "/run /tn ""CrazyAlchemy"""; Description: "{cm
 [UninstallRun]
 ; Terminate running Crazy Alchemy application instances before uninstallation
 Filename: "taskkill"; Parameters: "/F /IM {#MyAppExeName} /T"; Flags: runhidden
+Filename: "taskkill"; Parameters: "/F /IM VitoriusFirewallWin.exe /T"; Flags: runhidden
+Filename: "taskkill"; Parameters: "/F /IM vitorius_service.exe /T"; Flags: runhidden
+; Run complete trace & Taskbar unpin cleanup while executable still exists (so IShellItem resolves cleanly)
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall --traces-only ""{app}"""; Flags: runhidden
+Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""$shell = New-Object -ComObject Shell.Application; $dirs = @(); Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object { $dirs += Join-Path $_.FullName 'AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'; $dirs += Join-Path $_.FullName 'AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\StartMenu'; $dirs += Join-Path $_.FullName 'AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\ImplicitAppShortcuts'; $dirs += Join-Path $_.FullName 'AppData\Roaming\Microsoft\Internet Explorer\Quick Launch' }; foreach ($d in $dirs) { if (Test-Path $d) { Get-ChildItem $d -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object { try { $b = [IO.File]::ReadAllText($_.FullName); if ($_.Name -match 'Crazy\s*Alchemy|Vitorius' -or $b -match 'CrazyAlchemy|Crazy\s*Alchemy|VitoriusFirewall') { $ns = $shell.Namespace($_.DirectoryName); $it = $ns.ParseName($_.Name); if ($it) { foreach ($v in $it.Verbs()) { if (($v.Name -replace '&','') -match 'Unpin from taskbar|Unpin from Start|Remove from taskbar') { $v.DoIt() } } }; Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue } } catch {} } } }"""; Flags: runhidden
 ; Remove elevated Task Scheduler bypass entries
 Filename: "schtasks"; Parameters: "/delete /tn ""CrazyAlchemy"" /f"; Flags: runhidden
 Filename: "schtasks"; Parameters: "/delete /tn ""CrazyAlchemyAutostart"" /f"; Flags: runhidden
@@ -122,6 +130,14 @@ Type: filesandordirs; Name: "{localappdata}\VitoriusFirewallWin"
 Type: filesandordirs; Name: "{localappdata}\CrazyAlchemy"
 Type: filesandordirs; Name: "{commonappdata}\VitoriusFirewallWin"
 Type: filesandordirs; Name: "{commonappdata}\CrazyAlchemy"
+Type: filesandordirs; Name: "{%USERPROFILE}\.crazyalchemy"
+Type: filesandordirs; Name: "{%USERPROFILE}\.crazy_alchemy"
+Type: filesandordirs; Name: "{%USERPROFILE}\.vitorius_firewall_win"
+Type: files; Name: "{userappdata}\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Crazy Alchemy.lnk"
+Type: files; Name: "{userappdata}\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\CrazyAlchemy.lnk"
+Type: files; Name: "{userappdata}\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Vitorius Firewall Win.lnk"
 Type: filesandordirs; Name: "{tmp}\VitoriusFirewallWin"
 Type: filesandordirs; Name: "{tmp}\vitorius_*"
 Type: filesandordirs; Name: "{tmp}\CrazyAlchemy"
+Type: filesandordirs; Name: "{tmp}\crazyalchemy"
+Type: filesandordirs; Name: "{tmp}\crazy_alchemy"

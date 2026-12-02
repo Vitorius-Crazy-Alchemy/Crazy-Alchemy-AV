@@ -113,27 +113,42 @@ def build_task_scheduler_xml(
 def _find_system_python_exe() -> str:
     """Resolves a real Python interpreter even when called from frozen setup.exe."""
     if not getattr(sys, "frozen", False):
-        return sys.executable
+        if sys.executable and "\\windowsapps\\" not in sys.executable.lower():
+            return sys.executable
     for cmd in (
         ["py.exe", "-3", "-c", "import sys; print(sys.executable)"],
         ["python.exe", "-c", "import sys; print(sys.executable)"],
         ["python3.exe", "-c", "import sys; print(sys.executable)"],
     ):
         try:
-            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, creationflags=CREATE_NO_WINDOW).strip()
-            if out and os.path.exists(out) and "\\windowsapps\\" not in out.lower():
-                return out
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=5, creationflags=CREATE_NO_WINDOW).strip()
+            if out and os.path.exists(out) and "\\windowsapps\\" not in out.lower() and not out.lower().endswith("setup.exe"):
+                chk = subprocess.run([out, "--version"], capture_output=True, timeout=5, creationflags=CREATE_NO_WINDOW)
+                if chk.returncode == 0:
+                    return out
         except Exception:
             continue
     if sys.platform == "win32":
+        search_bases = []
         local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            search_bases.append(Path(local_app) / "Programs" / "Python")
         prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
-        for base in [Path(local_app) / "Programs" / "Python", Path(prog_files), Path(r"C:\Python312"), Path(r"C:\Python311")]:
+        search_bases.extend([Path(prog_files), Path(r"C:\Program Files (x86)"), Path("C:\\")])
+        try:
+            users_dir = Path(os.environ.get("SystemDrive", "C:") + "\\") / "Users"
+            if users_dir.is_dir():
+                for u_dir in users_dir.iterdir():
+                    if u_dir.is_dir():
+                        search_bases.append(u_dir / "AppData" / "Local" / "Programs" / "Python")
+        except Exception:
+            pass
+        for base in search_bases:
             if base.exists():
-                for cand in base.glob("Python3*/python.exe"):
-                    if "\\windowsapps\\" not in str(cand).lower():
+                for cand in sorted(base.glob("Python3*/python.exe"), reverse=True):
+                    if "\\windowsapps\\" not in str(cand).lower() and cand.is_file():
                         return str(cand)
-    return sys.executable
+    return "" if getattr(sys, "frozen", False) else sys.executable
 
 
 def _resolve_launcher_command(
@@ -162,11 +177,17 @@ def _resolve_launcher_command(
     else:
         p_target = Path(target_exe)
         if p_target.suffix.lower() == ".exe":
-            cmd_path = str(p_target)
-            cmd_args = ""
+            if (install_dir / "main_win.py").exists() and not (install_dir / "_internal").exists():
+                py_exe = _find_system_python_exe()
+                pythonw = Path(py_exe).parent / "pythonw.exe"
+                cmd_path = str(pythonw if pythonw.exists() else py_exe)
+                cmd_args = f'"{install_dir / "main_win.py"}"'
+            else:
+                cmd_path = str(p_target)
+                cmd_args = ""
         elif p_target.suffix.lower() == ".bat":
             compiled_exe = install_dir / "CrazyAlchemy.exe"
-            if compiled_exe.exists():
+            if compiled_exe.exists() and (install_dir / "_internal").exists():
                 cmd_path = str(compiled_exe)
                 cmd_args = ""
             else:

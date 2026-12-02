@@ -15,13 +15,13 @@ import time
 import logging
 import subprocess
 from pathlib import Path
-from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
 
 logger = logging.getLogger('vitorius.win.offline')
 
 from backend.profiles_win import DATA_DIR, CONFIG_DIR, FirewallLogger
 from backend.paths import ensure_seeded_data
+from backend.time_utils import local_now_iso
 from backend.core_win import WindowsFirewallCore
 from backend.antivirus import (
     AntivirusEngine, ThreatDetection, QuarantineManager,
@@ -233,9 +233,22 @@ class OfflineScanManager:
 
             repo_rules = repo / "rules"
             if repo_rules.exists() and repo_rules.resolve() != target_rules_dir.resolve():
+                import hashlib as _hashlib
                 for yar in repo_rules.glob("*.yar"):
                     dest_yar = target_rules_dir / yar.name
-                    if not dest_yar.exists() or dest_yar.stat().st_size != yar.stat().st_size:
+                    needs_copy = not dest_yar.exists()
+                    if not needs_copy:
+                        try:
+                            if dest_yar.stat().st_size != yar.stat().st_size:
+                                needs_copy = True
+                            else:
+                                needs_copy = (
+                                    _hashlib.sha256(yar.read_bytes()).digest()
+                                    != _hashlib.sha256(dest_yar.read_bytes()).digest()
+                                )
+                        except OSError:
+                            needs_copy = True
+                    if needs_copy:
                         try:
                             shutil.copy2(str(yar), str(dest_yar))
                             copied_rules += 1
@@ -266,7 +279,7 @@ class OfflineScanManager:
             # Ingest CORE_BASELINE_THREATS
             try:
                 from data.signatures.seed_hashes import CORE_BASELINE_THREATS
-                now_iso = datetime.now(timezone.utc).isoformat()
+                now_iso = local_now_iso()
                 for sha, md5, fam, cat, sev, src in CORE_BASELINE_THREATS:
                     cur.execute(
                         "INSERT OR IGNORE INTO signatures (hash_sha256, hash_md5, malware_family, threat_category, severity, source, date_added) "
@@ -343,7 +356,7 @@ class OfflineScanManager:
                 logger.debug(f"Pre-sync notice during scheduling: {e}")
 
         payload = {
-            "scheduled_at": datetime.now(timezone.utc).isoformat(),
+            "scheduled_at": local_now_iso(),
             "reboot_requested": reboot_now,
             "custom_dirs": scan_targets or [],
             "check_builtin_db": check_builtin_db,
@@ -629,7 +642,7 @@ set "PYTHONPATH={project_dir}"
                 "signature_status": "AntivirusSuiteFile",
                 "process_killed": False,
                 "is_false_positive": True,
-                "cleaned_at": datetime.now(timezone.utc).isoformat()
+                "cleaned_at": local_now_iso()
             }
 
         # 0. Digital signature validation to eliminate false positives on legitimate software
@@ -649,7 +662,7 @@ set "PYTHONPATH={project_dir}"
                     "signature_status": sig_info,
                     "process_killed": False,
                     "is_false_positive": True,
-                    "cleaned_at": datetime.now(timezone.utc).isoformat()
+                    "cleaned_at": local_now_iso()
                 }
                 self.fw_logger.log_event(
                     "offline_false_positive_suppressed", "info",
@@ -689,7 +702,7 @@ set "PYTHONPATH={project_dir}"
                 "action": "quarantine_aborted",
                 "process_killed": process_killed,
                 "is_false_positive": False,
-                "cleaned_at": datetime.now(timezone.utc).isoformat()
+                "cleaned_at": local_now_iso()
             }
 
         # 3. Handle locked files ONLY if quarantine succeeded and file remained on disk
@@ -716,7 +729,7 @@ set "PYTHONPATH={project_dir}"
             "action": action_taken,
             "process_killed": process_killed,
             "is_false_positive": False,
-            "cleaned_at": datetime.now(timezone.utc).isoformat()
+            "cleaned_at": local_now_iso()
         }
 
         self.fw_logger.log_event(
@@ -825,7 +838,7 @@ set "PYTHONPATH={project_dir}"
 
         duration = round(time.time() - start_time, 2)
         results = {
-            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "completed_at": local_now_iso(),
             "duration_seconds": duration,
             "hotspots_scanned": hotspots,
             "files_scanned": total_files_scanned,

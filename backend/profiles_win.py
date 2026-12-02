@@ -10,10 +10,11 @@ import shutil
 import logging
 import time
 import threading
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
 from backend.adaptive_profiles import AegisChameleonEngine
+from backend.time_utils import local_now_iso, format_timestamp_local
 
 logger = logging.getLogger('vitorius.win.profiles')
 
@@ -37,6 +38,22 @@ def _is_machine_wide_policy_active() -> bool:
 
 
 def get_base_dirs() -> tuple[Path, Path]:
+    try:
+        from backend.paths import is_portable_mode, get_app_root_dir
+        app_root = get_app_root_dir()
+        if is_portable_mode(app_root):
+            p_cfg = app_root / "config.json"
+            if p_cfg.exists():
+                cfg = app_root
+            else:
+                cfg = app_root / "data" / "config"
+            data = app_root / "data"
+            cfg.mkdir(parents=True, exist_ok=True)
+            data.mkdir(parents=True, exist_ok=True)
+            return cfg, data
+    except Exception:
+        pass
+
     prog_data = os.environ.get("PROGRAMDATA")
     appdata = os.environ.get("APPDATA")
     localappdata = os.environ.get("LOCALAPPDATA")
@@ -196,7 +213,7 @@ class FirewallLogger:
 
     def log_event(self, event_type: str, severity: str, message: str, details: Optional[dict] = None):
         entry = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": local_now_iso(),
             "event_type": event_type,
             "severity": severity,  # "info", "warning", "critical"
             "message": message,
@@ -262,10 +279,10 @@ class FirewallLogger:
         try:
             with open(export_path, 'w', newline='', encoding='utf-8') as f:
                 writer = csv.writer(f)
-                writer.writerow(["Timestamp (UTC)", "Severity", "Event Type", "Message", "Details"])
+                writer.writerow(["Timestamp", "Severity", "Event Type", "Message", "Details"])
                 for e in events:
                     writer.writerow([
-                        e.get("timestamp", ""),
+                        format_timestamp_local(e.get("timestamp", ""), assume_utc_for_naive=True),
                         e.get("severity", ""),
                         e.get("event_type", ""),
                         e.get("message", ""),
@@ -326,8 +343,8 @@ class WindowsProfileManager:
 
         if not loaded_from_default:
             self._config = {
-                "version": "3.3.6 LadyZi",
-                "app_name": "Crazy Alchemy v3.3.6 LadyZi",
+                "version": "3.3.8 LadyZi",
+                "app_name": "Crazy Alchemy v3.3.8 LadyZi",
                 "active_profile": "Home",
                 "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
                 "settings": {
@@ -560,8 +577,8 @@ class WindowsProfileManager:
             return False
         payload = {
             "format": "crazy_alchemy_profile",
-            "version": "3.3.6",
-            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "version": "3.3.8",
+            "exported_at": local_now_iso(),
             "profile_name": name,
             "profile_data": prof
         }
@@ -611,7 +628,181 @@ class WindowsProfileManager:
             logger.error(f"Failed to import profile from {file_path}: {e}")
             return False, f"Import failed: {e}", None
 
-    # ── User Settings ───────────────────────────────────────────────
+    # ── User Settings & Shared Threat-Feed API Key Resolution ──────
+
+    @staticmethod
+    def normalize_api_key(raw_key: Optional[str]) -> str:
+        """Cleans accidental whitespace or surrounding quotes from a pasted Abuse.ch Auth-Key."""
+        if not raw_key:
+            return ""
+        return "".join(str(raw_key).split()).strip('"\' ')
+
+    @classmethod
+    def _iter_known_config_paths(cls) -> List[Path]:
+        """Collects candidate config.json locations across portable, ProgramData, Roaming, Local, and dot-dirs."""
+        candidates: List[Path] = []
+        try:
+            from backend.paths import get_app_root_dir, get_resource_dir
+            app_root = get_app_root_dir()
+            res_root = get_resource_dir()
+            for base in (app_root, res_root):
+                candidates.extend([
+                    base / "config.json",
+                    base / "data" / "config" / "config.json",
+                    base / "data" / "default_config_win.json",
+                ])
+        except Exception:
+            pass
+
+        prog_data = os.environ.get("PROGRAMDATA")
+        app_data = os.environ.get("APPDATA")
+        local_app = os.environ.get("LOCALAPPDATA")
+        if prog_data:
+            candidates.append(Path(prog_data) / "CrazyAlchemy" / "config" / "config.json")
+        if app_data:
+            candidates.append(Path(app_data) / "VitoriusFirewallWin" / "config.json")
+            candidates.append(Path(app_data) / "CrazyAlchemy" / "config.json")
+        if local_app:
+            candidates.append(Path(local_app) / "CrazyAlchemy" / "config.json")
+            candidates.append(Path(local_app) / "VitoriusFirewallWin" / "config.json")
+        candidates.extend([
+            Path.home() / ".crazyalchemy" / "config.json",
+            Path.home() / ".vitorius_firewall_win" / "config.json",
+        ])
+
+        seen: set[str] = set()
+        unique: List[Path] = []
+        for p in candidates:
+            norm = os.path.normcase(os.path.normpath(str(p)))
+            if norm not in seen:
+                seen.add(norm)
+                unique.append(p)
+        return unique
+
+    def get_threat_feed_api_key(self) -> str:
+        """
+        Resolves the user's Abuse.ch / MalwareBazaar Auth-Key consistently across
+        active profile settings, alternate portable/user/ProgramData configs, and environment variables.
+        """
+        key_fields = (
+            "malwarebazaar_api_key",
+            "abuse_ch_api_key",
+            "threatfox_api_key",
+            "urlhaus_api_key",
+            "threat_feed_api_key",
+        )
+        # 1. Active profile settings
+        settings = self._config.get("settings", {})
+        for kf in key_fields:
+            val = self.normalize_api_key(settings.get(kf))
+            if val:
+                return val
+
+        # 2. Environment variables
+        for env_name in ("MALWAREBAZAAR_API_KEY", "ABUSE_CH_API_KEY", "ABUSECH_API_KEY", "THREATFOX_API_KEY", "URLHAUS_API_KEY"):
+            val = self.normalize_api_key(os.environ.get(env_name))
+            if val:
+                return val
+
+        is_default_cfg = False
+        try:
+            is_default_cfg = (Path(self.config_file).resolve() == Path(CONFIG_FILE).resolve())
+        except Exception:
+            is_default_cfg = (str(self.config_file) == str(CONFIG_FILE))
+
+        # 3. Sibling config files (bridges portable <-> elevated <-> non-elevated runs)
+        if is_default_cfg:
+            for cfg_p in self._iter_known_config_paths():
+                try:
+                    if cfg_p.resolve() == Path(self.config_file).resolve():
+                        continue
+                except Exception:
+                    pass
+                if not cfg_p.exists():
+                    continue
+                try:
+                    data = json.loads(cfg_p.read_text(encoding="utf-8"))
+                    s_dict = data.get("settings", {}) if isinstance(data, dict) else {}
+                    for kf in key_fields:
+                        val = self.normalize_api_key(s_dict.get(kf))
+                        if val:
+                            self.update_settings({"malwarebazaar_api_key": val, "abuse_ch_api_key": val})
+                            return val
+                except Exception:
+                    continue
+
+        # 4. Windows Registry fallback (HKCU / HKLM SOFTWARE\CrazyAlchemy)
+        if is_default_cfg and sys.platform == "win32":
+            try:
+                import winreg
+                for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                    for access in (winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0x0100), winreg.KEY_READ):
+                        try:
+                            with winreg.OpenKey(hive, r"SOFTWARE\CrazyAlchemy", 0, access) as k:
+                                for reg_val in ("ThreatFeedApiKey", "AbuseChApiKey", "MalwareBazaarApiKey"):
+                                    try:
+                                        raw_v, _ = winreg.QueryValueEx(k, reg_val)
+                                        val = self.normalize_api_key(raw_v)
+                                        if val:
+                                            self.update_settings({"malwarebazaar_api_key": val, "abuse_ch_api_key": val})
+                                            return val
+                                    except OSError:
+                                        continue
+                        except OSError:
+                            continue
+            except Exception:
+                pass
+
+        return ""
+
+    def set_threat_feed_api_key(self, raw_key: Optional[str]) -> str:
+        """
+        Persists (or clears) the Abuse.ch Auth-Key across active settings, portable/user/ProgramData
+        configs when writable, and environment variables so portable & installed runs always share it.
+        """
+        clean_key = self.normalize_api_key(raw_key)
+        self.update_settings({
+            "malwarebazaar_api_key": clean_key,
+            "abuse_ch_api_key": clean_key,
+        })
+
+        try:
+            is_default_cfg = (Path(self.config_file).resolve() == Path(CONFIG_FILE).resolve())
+        except Exception:
+            is_default_cfg = (str(self.config_file) == str(CONFIG_FILE))
+        if not is_default_cfg:
+            return clean_key
+
+        # Keep alternate user/ProgramData config files aligned if they already exist and are writable
+        for cfg_p in self._iter_known_config_paths():
+            if cfg_p.name == "default_config_win.json":
+                continue
+            try:
+                if cfg_p.resolve() == Path(self.config_file).resolve():
+                    continue
+            except Exception:
+                pass
+            if cfg_p.exists():
+                try:
+                    data = json.loads(cfg_p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        s_dict = data.setdefault("settings", {})
+                        s_dict["malwarebazaar_api_key"] = clean_key
+                        s_dict["abuse_ch_api_key"] = clean_key
+                        cfg_p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+
+        # Update HKCU fallback when user clears or sets key so stale registry entries don't resurrect
+        if sys.platform == "win32":
+            try:
+                import winreg
+                with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, r"SOFTWARE\CrazyAlchemy", 0, winreg.KEY_SET_VALUE) as k:
+                    winreg.SetValueEx(k, "AbuseChApiKey", 0, winreg.REG_SZ, clean_key)
+            except Exception:
+                pass
+
+        return clean_key
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         settings = self._config.get("settings", {})
@@ -619,6 +810,12 @@ class WindowsProfileManager:
             return settings.get("autostart", default)
         if key == "autostart" and "autostart" not in settings:
             return settings.get("start_with_system", default)
+        if key in ("malwarebazaar_api_key", "abuse_ch_api_key"):
+            val = self.normalize_api_key(settings.get(key))
+            if val:
+                return val
+            resolved = self.get_threat_feed_api_key()
+            return resolved if resolved else default
         return settings.get(key, default)
 
     def update_settings(self, updates: Dict[str, Any]):

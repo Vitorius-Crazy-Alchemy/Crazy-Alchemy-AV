@@ -14,6 +14,7 @@ import gzip
 import zlib
 import codecs
 import ssl
+import http.client
 import subprocess
 import sqlite3
 import tempfile
@@ -26,8 +27,8 @@ import urllib.parse
 import urllib.request
 import urllib.error
 from pathlib import Path
-from datetime import datetime, timezone
 from typing import Dict, Any, Tuple, Optional, List, Set, Iterator, Callable
+from backend.time_utils import local_now_iso
 
 logger = logging.getLogger('vitorius.win.updater')
 
@@ -47,26 +48,67 @@ COMMUNITY_SHA256_FEED_PART2_URL = "https://raw.githubusercontent.com/romainmarco
 GITHUB_MALICIOUS_HASH_TREE_API = "https://api.github.com/repos/romainmarcoux/malicious-hash/git/trees/main?recursive=1"
 GITHUB_MALICIOUS_HASH_RAW_BASE = "https://raw.githubusercontent.com/romainmarcoux/malicious-hash/main/"
 
-_USER_AGENT = "CrazyAlchemy-AV/3.3.6 (Windows 11 x64)"
+_USER_AGENT = "CrazyAlchemy-AV/3.3.8 (Windows 11 x64)"
 _HEX_CHARS = frozenset("0123456789abcdef")
 _GENERIC_FAMILIES = frozenset({"", "Trojan.Generic", "Malware", "Malware.Payload"})
+_RETRYABLE_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
+_SSL_CTX_LOCK = threading.Lock()
+_CACHED_SSL_CTX: Optional[ssl.SSLContext] = None
+
+# Raise CSV field limit safely on 32-bit/64-bit Windows builds so oversized metadata lines never abort bulk CSV imports
+for _csv_limit in (16 * 1024 * 1024, 4 * 1024 * 1024, 1024 * 1024):
+    try:
+        csv.field_size_limit(_csv_limit)
+        break
+    except (OverflowError, ValueError):
+        continue
 
 
-def build_windows_ssl_context() -> ssl.SSLContext:
-    """Creates a strict TLS verification context enriched with Windows ROOT and CA intermediate stores."""
-    ctx = ssl.create_default_context()
-    if sys.platform == "win32" and hasattr(ssl, "enum_certificates"):
-        for store_name in ("ROOT", "CA"):
-            try:
-                for cert_bytes, enc, _ in ssl.enum_certificates(store_name):
-                    if enc == "x509_asn":
-                        try:
-                            ctx.load_verify_locations(cadata=cert_bytes)
-                        except Exception:
-                            pass
-            except Exception:
-                pass
-    return ctx
+def _normalize_auth_key(api_key: Optional[str]) -> Optional[str]:
+    if not api_key:
+        return None
+    clean = "".join(str(api_key).split()).strip('"\' ')
+    return clean or None
+
+
+def _invalidate_windows_ssl_cache() -> None:
+    global _CACHED_SSL_CTX
+    with _SSL_CTX_LOCK:
+        _CACHED_SSL_CTX = None
+_TRIVIAL_BENIGN_HASHES = frozenset({
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",  # empty SHA-256
+    "d41d8cd98f00b204e9800998ecf8427e",                                  # empty MD5
+    "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",  # "\n" SHA-256
+    "68b329da9893e34099c7d8ad5cb9c940",                                  # "\n" MD5
+    "7eb70257593da06f682a3ddda54a9d260d4fc514f645237f5ca74b08f8da61a6",  # "\r\n" SHA-256
+    "009520053b00386d1173f3988c55d192",                                  # "\r\n" MD5
+    "36a9e7f1c95b82ffb99743e0c5c4ce95d83c9a430aac59f84ef3cbfab6145068",  # " " SHA-256
+    "7215ee9c7d9dc229d2921a40e899ec5f",                                  # " " MD5
+    "0" * 64,
+    "0" * 32,
+})
+
+
+def build_windows_ssl_context(force_refresh: bool = False) -> ssl.SSLContext:
+    """Creates (and caches) a strict TLS context enriched with Windows ROOT and CA stores."""
+    global _CACHED_SSL_CTX
+    with _SSL_CTX_LOCK:
+        if _CACHED_SSL_CTX is not None and not force_refresh:
+            return _CACHED_SSL_CTX
+        ctx = ssl.create_default_context()
+        if sys.platform == "win32" and hasattr(ssl, "enum_certificates"):
+            for store_name in ("ROOT", "CA"):
+                try:
+                    for cert_bytes, enc, _ in ssl.enum_certificates(store_name):
+                        if enc == "x509_asn":
+                            try:
+                                ctx.load_verify_locations(cadata=cert_bytes)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+        _CACHED_SSL_CTX = ctx
+        return ctx
 
 
 def _warm_windows_aia_origin(url: str) -> None:
@@ -108,7 +150,7 @@ def urlopen_with_windows_ca(req: urllib.request.Request, timeout: int = 20):
         if sys.platform == "win32" and "CERTIFICATE_VERIFY_FAILED" in str(err):
             full_url = req.full_url if hasattr(req, "full_url") else str(req)
             _warm_windows_aia_origin(full_url)
-            ctx2 = build_windows_ssl_context()
+            ctx2 = build_windows_ssl_context(force_refresh=True)
             return urllib.request.urlopen(req, timeout=timeout, context=ctx2)
         raise
 
@@ -131,31 +173,79 @@ class SignatureUpdater:
         interval_hours: int = DEFAULT_UPDATE_INTERVAL_HOURS,
         fw_logger=None,
         on_update_callback=None,
-        api_key: Optional[str] = None
+        api_key: Optional[str] = None,
+        api_key_provider: Optional[Callable[[], Optional[str]]] = None,
     ):
         self.db_path = Path(db_path)
         self.fw_logger = fw_logger
         self.on_update_callback = on_update_callback
-        self.api_key = (api_key or os.environ.get("MALWAREBAZAAR_API_KEY") or os.environ.get("ABUSE_CH_API_KEY") or "").strip() or None
+        self._api_key_provider = api_key_provider
+        self.api_key = _normalize_auth_key(api_key) or _normalize_auth_key(
+            os.environ.get("MALWAREBAZAAR_API_KEY")
+            or os.environ.get("ABUSE_CH_API_KEY")
+            or os.environ.get("ABUSECH_API_KEY")
+        )
 
         self.interval_hours = interval_hours if interval_hours in ALLOWED_UPDATE_INTERVALS else DEFAULT_UPDATE_INTERVAL_HOURS
 
         self._lock = threading.Lock()
+        self._sync_lock = threading.Lock()
+        self._wake_event = threading.Event()
+        self._force_next_full = False
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._last_attempt: Optional[str] = None
         self._last_status: Optional[str] = None
+        self._last_source_errors: Dict[str, str] = {}
+        self._stats_cache: Optional[Tuple[tuple, Dict[str, Any]]] = None
+
+    def set_api_key_provider(self, provider: Optional[Callable[[], Optional[str]]]):
+        """Sets a dynamic callable used to recover the stored Auth-Key across configs."""
+        with self._lock:
+            self._api_key_provider = provider
 
     def set_api_key(self, api_key: Optional[str]):
-        """Sets or clears the Abuse.ch / MalwareBazaar Auth-Key."""
+        """Sets or clears the Abuse.ch / MalwareBazaar Auth-Key and wakes auto-sync if active."""
+        clean = _normalize_auth_key(api_key)
+        changed = False
         with self._lock:
-            self.api_key = (api_key or "").strip() or None
+            if clean != self.api_key:
+                changed = True
+            self.api_key = clean
+            if clean and changed:
+                self._force_next_full = True
+        if changed and clean and self._running:
+            self._wake_event.set()
         logger.info("Threat intelligence Auth-Key configured.")
 
     def get_api_key(self) -> Optional[str]:
-        """Returns the configured Abuse.ch / MalwareBazaar Auth-Key, if any."""
+        """Returns the configured Abuse.ch / MalwareBazaar Auth-Key, checking provider and env."""
         with self._lock:
-            return self.api_key
+            if self.api_key:
+                return self.api_key
+            provider = self._api_key_provider
+        if provider:
+            try:
+                provided = _normalize_auth_key(provider())
+                if provided:
+                    with self._lock:
+                        if not self.api_key:
+                            self.api_key = provided
+                    return provided
+            except Exception:
+                pass
+        for env_name in ("MALWAREBAZAAR_API_KEY", "ABUSE_CH_API_KEY", "ABUSECH_API_KEY", "THREATFOX_API_KEY", "URLHAUS_API_KEY"):
+            cand = _normalize_auth_key(os.environ.get(env_name))
+            if cand:
+                return cand
+        return None
+
+    def request_immediate_sync(self, force_full: bool = False):
+        """Wakes the background auto-updater immediately (or marks next pass full)."""
+        if force_full:
+            with self._lock:
+                self._force_next_full = True
+        self._wake_event.set()
 
     def set_interval(self, hours: int) -> bool:
         """
@@ -169,6 +259,7 @@ class SignatureUpdater:
         with self._lock:
             self.interval_hours = hours
 
+        self._wake_event.set()
         logger.info(f"Virus scanner auto-update interval set to every {hours} hours.")
         if self.fw_logger:
             self.fw_logger.log_event(
@@ -198,6 +289,7 @@ class SignatureUpdater:
                 return
 
             self._running = True
+            self._wake_event.clear()
             self._thread = threading.Thread(target=self._auto_update_loop, daemon=True, name="signature-auto-updater")
             self._thread.start()
 
@@ -209,6 +301,7 @@ class SignatureUpdater:
             if not self._running:
                 return
             self._running = False
+        self._wake_event.set()
 
         if self._thread:
             self._thread.join(timeout=3)
@@ -219,51 +312,108 @@ class SignatureUpdater:
         with self._lock:
             return self._running
 
+    def _needs_initial_full_sync(self) -> bool:
+        """
+        Determines whether the signature DB has never completed a full sync (or still needs
+        an authenticated MalwareBazaar Full export pull since an Auth-Key became active).
+        """
+        api_key = self.get_api_key()
+        if not self.db_path.exists():
+            return True
+        conn = None
+        try:
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+            cur = conn.cursor()
+            cur.execute("SELECT key, value FROM sync_meta WHERE key IN ('full_sync', 'mb_full_sync')")
+            meta = {row[0]: row[1] for row in cur.fetchall()}
+            if not meta.get("full_sync"):
+                return True
+            if api_key and not meta.get("mb_full_sync"):
+                return True
+            # Guard against legacy seeded-only DBs (~35 rows) whose sync_meta lacked full ingestion
+            cur.execute("SELECT COUNT(*) FROM (SELECT 1 FROM signatures LIMIT 501)")
+            cnt_probe = cur.fetchone()[0]
+            if cnt_probe <= 500 and not meta.get("mb_full_sync") and not meta.get("full_sync"):
+                return True
+            return False
+        except sqlite3.OperationalError:
+            return True
+        except Exception:
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     def _auto_update_loop(self):
-        """Continuous background loop executing periodic signature updates."""
+        """Continuous background loop executing initial full bootstrap & periodic signature updates."""
         logger.info(f"Signature auto-update loop active (interval: every {self.interval_hours} hours).")
+        # Brief settle wait on startup so GUI finishes painting first (still wakes instantly on event)
+        self._wake_event.wait(timeout=2.0)
+        consecutive_failures = 0
+        retry_delays = (20, 90, 300, 900)
+
         while True:
             with self._lock:
                 if not self._running:
                     break
                 current_interval = self.interval_hours
+                force_full = self._force_next_full
+                self._force_next_full = False
+                cb = self.on_update_callback
 
-            # Execute online signature update
+            ok = False
+            msg = ""
+            count = 0
             try:
-                now_str = datetime.now(timezone.utc).isoformat()
-                self._last_attempt = now_str
-                ok, msg, count = self.update_signatures()
+                self._last_attempt = local_now_iso()
+                need_full = force_full or self._needs_initial_full_sync()
+                if need_full:
+                    ok, msg, count = self.full_update_signatures()
+                else:
+                    ok, msg, count = self.update_signatures()
                 self._last_status = msg
 
                 if self.fw_logger:
                     self.fw_logger.log_event(
                         "signature_auto_update",
                         "info" if ok else "warning",
-                        f"Signature auto-update ({current_interval}h schedule): {msg} (+{count} signatures)"
+                        f"Signature {'initial/full' if need_full else 'scheduled'} update ({current_interval}h): {msg} (+{count} signatures)"
                     )
 
-                if self.on_update_callback:
+                if cb:
                     try:
-                        self.on_update_callback(ok, msg, count)
+                        cb(ok, msg, count)
                     except Exception as cb_err:
                         logger.debug(f"Error in auto-update callback: {cb_err}")
 
             except Exception as e:
                 logger.error(f"Error during scheduled signature update: {e}")
-                self._last_status = str(e)
+                msg = str(e)
+                self._last_status = msg
+                ok = False
 
-            # Sleep in 5-second slices up to current_interval * 3600 seconds,
-            # allowing immediate termination or prompt response to interval changes
-            total_seconds = max(60, current_interval * 3600)
-            elapsed = 0
-            while elapsed < total_seconds:
+            # Check if an authenticated full sync is still pending despite partial mirror success
+            still_needs_auth_full = bool(self.get_api_key()) and self._needs_initial_full_sync()
+
+            if ok and not still_needs_auth_full:
+                consecutive_failures = 0
+                wait_seconds = max(60, current_interval * 3600)
+            else:
+                delay_idx = min(consecutive_failures, len(retry_delays) - 1)
+                wait_seconds = retry_delays[delay_idx]
+                consecutive_failures += 1
+
+            self._wake_event.clear()
+            woke = self._wake_event.wait(timeout=wait_seconds)
+            if woke:
                 with self._lock:
                     if not self._running:
                         return
-                    if self.interval_hours != current_interval:
-                        break
-                time.sleep(5)
-                elapsed += 5
+                # Small debounce so rapid setting updates settle before syncing
+                time.sleep(0.2)
 
     def _open_db(self, timeout: float = 30.0) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -278,50 +428,95 @@ class SignatureUpdater:
             pass
         return conn
 
+    def _invalidate_stats_cache(self):
+        self._stats_cache = None
+
     def get_stats(self) -> Dict[str, Any]:
-        """Returns database statistics (total signatures, last sync date, auto-update status)."""
+        """Returns database statistics using file-stat validation to avoid blocking UI ticks on full table scans."""
         stats: Dict[str, Any] = {
             "total_signatures": 0,
             "last_sync": "Never",
-            "version": "3.3.6",
+            "full_sync": None,
+            "mb_full_sync": None,
+            "version": "3.3.8",
             "auto_update_enabled": self._running,
             "interval_hours": self.interval_hours,
             "allowed_intervals": list(ALLOWED_UPDATE_INTERVALS),
             "last_attempt": self._last_attempt,
-            "last_status": self._last_status
+            "last_status": self._last_status,
+            "sync_in_progress": self._sync_lock.locked(),
         }
 
         if not self.db_path.exists():
             return stats
 
+        wal_path = Path(str(self.db_path) + "-wal")
+        try:
+            st = self.db_path.stat()
+            wal_st = wal_path.stat() if wal_path.exists() else None
+            stat_key = (
+                st.st_mtime_ns,
+                st.st_size,
+                wal_st.st_mtime_ns if wal_st else 0,
+                wal_st.st_size if wal_st else 0,
+            )
+        except OSError:
+            stat_key = None
+
+        cached = self._stats_cache
+        if stat_key and cached and cached[0] == stat_key:
+            out = dict(cached[1])
+            out["auto_update_enabled"] = self._running
+            out["interval_hours"] = self.interval_hours
+            out["last_attempt"] = self._last_attempt
+            out["last_status"] = self._last_status
+            out["sync_in_progress"] = self._sync_lock.locked()
+            return out
+
         conn = None
         try:
-            conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+            conn = sqlite3.connect(str(self.db_path), timeout=4.0)
             try:
-                conn.execute("PRAGMA busy_timeout=8000")
+                conn.execute("PRAGMA busy_timeout=3000")
             except Exception:
                 pass
             cur = conn.cursor()
+
+            meta: Dict[str, str] = {}
             try:
-                cur.execute("SELECT COUNT(*) FROM signatures")
-                row = cur.fetchone()
-                if row:
-                    stats["total_signatures"] = row[0]
+                cur.execute("SELECT key, value FROM sync_meta WHERE key IN ('last_sync', 'full_sync', 'mb_full_sync', 'total_signatures_cached')")
+                meta = {row[0]: row[1] for row in cur.fetchall()}
             except sqlite3.OperationalError:
                 pass
 
-            try:
-                cur.execute("SELECT value FROM sync_meta WHERE key = 'last_sync'")
-                meta_row = cur.fetchone()
-                if meta_row:
-                    stats["last_sync"] = meta_row[0]
-            except sqlite3.OperationalError:
-                pass
+            if meta.get("last_sync"):
+                stats["last_sync"] = meta["last_sync"]
+            stats["full_sync"] = meta.get("full_sync")
+            stats["mb_full_sync"] = meta.get("mb_full_sync")
 
+            cached_cnt = meta.get("total_signatures_cached")
+            if cached_cnt and str(cached_cnt).isdigit() and not self._sync_lock.locked():
+                stats["total_signatures"] = int(cached_cnt)
+            else:
+                try:
+                    cur.execute("SELECT COUNT(*) FROM signatures")
+                    row = cur.fetchone()
+                    if row:
+                        stats["total_signatures"] = int(row[0])
+                except sqlite3.OperationalError:
+                    if cached:
+                        stats["total_signatures"] = cached[1].get("total_signatures", 0)
+
+            if stat_key:
+                self._stats_cache = (stat_key, dict(stats))
             return stats
         except Exception as e:
-            logger.error(f"Error querying signature stats: {e}")
-            stats["last_sync"] = "Error"
+            if cached:
+                out = dict(cached[1])
+                out["sync_in_progress"] = self._sync_lock.locked()
+                return out
+            logger.debug(f"Notice querying signature stats: {e}")
+            stats["last_sync"] = "Never"
             return stats
         finally:
             if conn is not None:
@@ -412,7 +607,11 @@ class SignatureUpdater:
             sha_clean = (sha or "").strip().lower()
             md5_clean = (md5 or "").strip().lower()
 
-            if len(sha_clean) != 64 and len(md5_clean) != 32:
+            if sha_clean in _TRIVIAL_BENIGN_HASHES:
+                sha_clean = ""
+            if md5_clean in _TRIVIAL_BENIGN_HASHES:
+                md5_clean = ""
+            if not self._is_hex_hash(sha_clean, 64) and not self._is_hex_hash(md5_clean, 32):
                 continue
 
             dedup_key = sha_clean if len(sha_clean) == 64 else f"md5:{md5_clean}"
@@ -506,6 +705,52 @@ class SignatureUpdater:
     def _is_hex_hash(val: str, expected_len: int) -> bool:
         return len(val) == expected_len and all(c in _HEX_CHARS for c in val)
 
+    def _record_source_error(self, label: str, detail: str) -> None:
+        with self._lock:
+            self._last_source_errors[label] = detail
+
+    @staticmethod
+    def _iter_resilient_csv_stream(text_stream) -> Iterator[List[str]]:
+        """
+        Parses a CSV text stream line-by-line while stripping NUL/BOM bytes.
+        Per-line parsing prevents a single malformed quote or oversized comment line in
+        multi-million-row exports from aborting the remainder of the database stream.
+        """
+        first_line = True
+        for raw_line in text_stream:
+            if not raw_line:
+                continue
+            clean_line = raw_line.replace("\x00", "")
+            if first_line:
+                clean_line = clean_line.lstrip("\ufeff")
+                first_line = False
+            if not clean_line.strip():
+                continue
+            try:
+                for row in csv.reader([clean_line], skipinitialspace=True):
+                    if row:
+                        yield row
+            except csv.Error:
+                parts = [c.strip().strip('"\' ') for c in clean_line.rstrip("\r\n").split(",")]
+                if parts:
+                    yield parts
+
+    @staticmethod
+    def _extract_error_snippet(raw_bytes: bytes) -> str:
+        """Extracts a concise diagnostic message from unexpected JSON or HTML error payloads."""
+        txt = raw_bytes.decode("utf-8", errors="ignore").strip()
+        if not txt:
+            return "Empty response"
+        if txt.startswith("{"):
+            try:
+                obj = json.loads(txt)
+                for k in ("error", "query_status", "message", "detail"):
+                    if obj.get(k):
+                        return str(obj[k])[:140]
+            except Exception:
+                pass
+        return " ".join(txt.split())[:140]
+
     def _iter_remote_csv_rows(
         self,
         url: str,
@@ -514,61 +759,156 @@ class SignatureUpdater:
         label: str = "Abuse.ch Export"
     ) -> Iterator[List[str]]:
         """
-        Streams a remote Abuse.ch CSV, .gz, or .zip export and yields decoded CSV rows.
-        Uses skipinitialspace=True because Abuse.ch formats exports with ', ' before quotes.
+        Streams a remote Abuse.ch CSV, .gz, or .zip export with retries, optional HTTP Range resume,
+        Content-Length / archive completeness checks, and resilient CSV line decoding.
         """
-        req_headers = {"User-Agent": _USER_AGENT, "Accept-Encoding": "gzip, deflate"}
-        if headers:
-            req_headers.update(headers)
-        req = urllib.request.Request(url, headers=req_headers)
-
+        max_attempts = 3
+        req_timeout = max(timeout, 60 if url.lower().endswith(".zip") else timeout)
         tmp_file = None
+
         try:
-            with urlopen_with_windows_ca(req, timeout=timeout) as resp:
-                if resp.status != 200:
-                    return
-                content_enc = (resp.headers.get("Content-Encoding") or "").lower()
-                first_chunk = resp.read(65536)
-                if not first_chunk:
-                    return
+            tmp_file = tempfile.TemporaryFile()
+            downloaded = 0
+            expected_total: Optional[int] = None
+            is_zip = url.lower().endswith(".zip")
+            is_gzip = url.lower().endswith(".gz")
+            archive_ready = False
 
-                is_zip = url.lower().endswith(".zip") or first_chunk.startswith(b"PK")
-                is_gzip = content_enc == "gzip" or first_chunk.startswith(b"\x1f\x8b")
+            for attempt in range(1, max_attempts + 1):
+                req_headers = {"User-Agent": _USER_AGENT, "Accept-Encoding": "gzip, deflate"}
+                if headers:
+                    req_headers.update(headers)
+                if downloaded > 0:
+                    req_headers["Range"] = f"bytes={downloaded}-"
 
-                tmp_file = tempfile.TemporaryFile()
-                tmp_file.write(first_chunk)
-                while True:
-                    chunk = resp.read(262144)
-                    if not chunk:
-                        break
-                    tmp_file.write(chunk)
-                tmp_file.seek(0)
-
-                if is_zip:
-                    with zipfile.ZipFile(tmp_file) as zf:
-                        csv_members = [n for n in zf.namelist() if n.lower().endswith(".csv")] or zf.namelist()
-                        if not csv_members:
+                req = urllib.request.Request(url, headers=req_headers)
+                try:
+                    with urlopen_with_windows_ca(req, timeout=req_timeout) as resp:
+                        status = getattr(resp, "status", 200) or 200
+                        if status == 200 and downloaded > 0:
+                            # Server ignored Range and restarted from byte 0
+                            tmp_file.seek(0)
+                            tmp_file.truncate(0)
+                            downloaded = 0
+                        elif status not in (200, 206):
+                            self._record_source_error(label, f"HTTP {status}")
                             return
-                        with zf.open(csv_members[0]) as member:
+
+                        content_enc = (resp.headers.get("Content-Encoding") or "").lower()
+                        cl_hdr = resp.headers.get("Content-Length")
+                        if status == 200 and cl_hdr and cl_hdr.isdigit():
+                            expected_total = int(cl_hdr)
+
+                        first_chunk = resp.read(65536)
+                        if not first_chunk and downloaded == 0:
+                            self._record_source_error(label, "Empty response body")
+                            if attempt < max_attempts:
+                                time.sleep(2 * attempt)
+                                continue
+                            return
+
+                        if downloaded == 0 and first_chunk:
+                            peek = first_chunk.lstrip()
+                            if peek.startswith(b"{") or peek.lower().startswith((b"<!doctype", b"<html")):
+                                err_txt = self._extract_error_snippet(peek[:1024])
+                                self._record_source_error(label, f"Server returned non-CSV response: {err_txt}")
+                                logger.warning(f"{label} returned error payload: {err_txt}")
+                                return
+                            if first_chunk.startswith(b"PK"):
+                                is_zip = True
+                            if content_enc == "gzip" or first_chunk.startswith(b"\x1f\x8b"):
+                                is_gzip = True
+
+                        if first_chunk:
+                            tmp_file.write(first_chunk)
+                            downloaded += len(first_chunk)
+
+                        while True:
+                            chunk = resp.read(262144)
+                            if not chunk:
+                                break
+                            tmp_file.write(chunk)
+                            downloaded += len(chunk)
+
+                    if expected_total is not None and downloaded < expected_total:
+                        raise IOError(f"Truncated transfer ({downloaded}/{expected_total} bytes)")
+
+                    tmp_file.seek(0)
+                    if is_zip:
+                        if not zipfile.is_zipfile(tmp_file):
+                            raise zipfile.BadZipFile("Downloaded archive incomplete or invalid ZIP")
+                        tmp_file.seek(0)
+                        with zipfile.ZipFile(tmp_file) as zf_chk:
+                            if not zf_chk.namelist():
+                                raise zipfile.BadZipFile("ZIP archive is empty")
+                    archive_ready = True
+                    break
+
+                except urllib.error.HTTPError as e:
+                    err_detail = f"HTTP {e.code}: {e.reason}"
+                    try:
+                        body = e.read(512)
+                        if body:
+                            err_detail = f"HTTP {e.code}: {self._extract_error_snippet(body)}"
+                    except Exception:
+                        pass
+                    self._record_source_error(label, err_detail)
+                    if e.code in (401, 403):
+                        logger.warning(f"{label} HTTP {e.code}: Invalid or unauthorized Auth-Key.")
+                        return
+                    if e.code in _RETRYABLE_HTTP_CODES and attempt < max_attempts:
+                        retry_after = e.headers.get("Retry-After") if e.headers else None
+                        delay = min(25, int(retry_after)) if (retry_after and str(retry_after).isdigit()) else (3 * attempt)
+                        logger.info(f"{label} temporary HTTP {e.code}; retrying in {delay}s ({attempt}/{max_attempts})...")
+                        time.sleep(delay)
+                        continue
+                    logger.warning(f"{label} {err_detail}")
+                    return
+                except (http.client.HTTPException, zipfile.BadZipFile, zlib.error, EOFError, IOError, OSError, urllib.error.URLError) as e:
+                    self._record_source_error(label, str(e))
+                    if isinstance(e, (zipfile.BadZipFile, zlib.error)):
+                        # Corrupt archive cannot be safely Range-resumed; restart cleanly
+                        tmp_file.seek(0)
+                        tmp_file.truncate(0)
+                        downloaded = 0
+                        expected_total = None
+                    if attempt < max_attempts:
+                        delay = 3 * attempt
+                        logger.info(f"{label} interrupted ({e}); retrying in {delay}s ({attempt}/{max_attempts})...")
+                        time.sleep(delay)
+                        continue
+                    logger.warning(f"{label} fetch error after {max_attempts} attempts: {e}")
+                    return
+                except Exception as e:
+                    self._record_source_error(label, str(e))
+                    logger.warning(f"{label} fetch notice: {e}")
+                    return
+
+            if not archive_ready or downloaded == 0:
+                return
+
+            tmp_file.seek(0)
+            if is_zip:
+                with zipfile.ZipFile(tmp_file) as zf:
+                    csv_members = [
+                        info.filename for info in zf.infolist()
+                        if not info.is_dir() and info.filename.lower().endswith(".csv")
+                    ]
+                    if not csv_members:
+                        csv_members = [info.filename for info in zf.infolist() if not info.is_dir()]
+                    if not csv_members:
+                        return
+                    for member_name in csv_members:
+                        with zf.open(member_name) as member:
                             text_stream = io.TextIOWrapper(member, encoding="utf-8", errors="ignore", newline="")
-                            for row in csv.reader(text_stream, skipinitialspace=True):
-                                yield row
-                elif is_gzip:
-                    with gzip.GzipFile(fileobj=tmp_file) as gz:
-                        text_stream = io.TextIOWrapper(gz, encoding="utf-8", errors="ignore", newline="")
-                        for row in csv.reader(text_stream, skipinitialspace=True):
-                            yield row
-                else:
-                    text_stream = io.TextIOWrapper(tmp_file, encoding="utf-8", errors="ignore", newline="")
-                    for row in csv.reader(text_stream, skipinitialspace=True):
-                        yield row
-        except urllib.error.HTTPError as e:
-            if e.code in (401, 403):
-                logger.warning(f"{label} HTTP {e.code}: Invalid or unauthorized Auth-Key.")
+                            yield from self._iter_resilient_csv_stream(text_stream)
+            elif is_gzip:
+                with gzip.GzipFile(fileobj=tmp_file) as gz:
+                    text_stream = io.TextIOWrapper(gz, encoding="utf-8", errors="ignore", newline="")
+                    yield from self._iter_resilient_csv_stream(text_stream)
             else:
-                logger.warning(f"{label} HTTP {e.code}: {e.reason}")
-        except Exception as e:
-            logger.warning(f"{label} fetch notice: {e}")
+                text_stream = io.TextIOWrapper(tmp_file, encoding="utf-8", errors="ignore", newline="")
+                yield from self._iter_resilient_csv_stream(text_stream)
         finally:
             if tmp_file is not None:
                 try:
@@ -584,10 +924,11 @@ class SignatureUpdater:
         for row in rows:
             if not row:
                 continue
-            if row[0].lstrip().startswith("#"):
-                header_line = ",".join(row).lower()
+            first_cell = row[0].lstrip("\ufeff ")
+            header_line = ",".join(row).lower()
+            if first_cell.startswith("#") or "sha256_hash" in header_line:
                 if "sha256_hash" in header_line:
-                    cols = [c.strip().strip('#"\' ').lower() for c in row]
+                    cols = [c.strip().strip('#"\'\ufeff ').lower() for c in row]
                     if "sha256_hash" in cols:
                         sha_idx = cols.index("sha256_hash")
                     if "md5_hash" in cols:
@@ -621,8 +962,10 @@ class SignatureUpdater:
         for row in rows:
             if not row:
                 continue
-            if row[0].lstrip().startswith("#"):
-                cols = [c.strip().strip('#"\' ').lower() for c in row]
+            first_cell = row[0].lstrip("\ufeff ")
+            header_line = ",".join(row).lower()
+            if first_cell.startswith("#") or "ioc_type" in header_line:
+                cols = [c.strip().strip('#"\'\ufeff ').lower() for c in row]
                 if "ioc_value" in cols:
                     ioc_idx = cols.index("ioc_value")
                 elif "ioc" in cols:
@@ -686,10 +1029,13 @@ class SignatureUpdater:
         self, api_key: str, timeout: int = 45, full: bool = False
     ) -> Iterator[Tuple[str, str, str, str, str, str]]:
         """Streams Abuse.ch MalwareBazaar CSV/ZIP export tuples without materializing the full dataset in RAM."""
-        if not api_key:
+        clean_key = _normalize_auth_key(api_key)
+        if not clean_key:
             return
-        url = (MALWAREBAZAAR_EXPORT_FULL_URL if full else MALWAREBAZAAR_EXPORT_RECENT_URL).format(api_key=api_key)
-        rows = self._iter_remote_csv_rows(url, timeout=timeout, label="MalwareBazaar Export")
+        safe_key = urllib.parse.quote(clean_key, safe="")
+        url = (MALWAREBAZAAR_EXPORT_FULL_URL if full else MALWAREBAZAAR_EXPORT_RECENT_URL).format(api_key=safe_key)
+        label = "MalwareBazaar Full Export" if full else "MalwareBazaar Recent Export"
+        rows = self._iter_remote_csv_rows(url, timeout=max(timeout, 120 if full else 45), headers={"Auth-Key": clean_key}, label=label)
         src_label = "MalwareBazaar.Full" if full else "MalwareBazaar.Export"
         yield from self._parse_malwarebazaar_rows(rows, source_label=src_label)
 
@@ -711,8 +1057,9 @@ class SignatureUpdater:
             "User-Agent": _USER_AGENT,
             "Content-Type": "application/x-www-form-urlencoded"
         }
-        if api_key:
-            headers["Auth-Key"] = api_key
+        clean_key = _normalize_auth_key(api_key)
+        if clean_key:
+            headers["Auth-Key"] = clean_key
 
         req = urllib.request.Request(MALWAREBAZAAR_RECENT_API, data=data_payload, headers=headers)
         entries: List[Tuple[str, str, str, str, str, str]] = []
@@ -724,12 +1071,21 @@ class SignatureUpdater:
                         for item in res_json.get('data', []):
                             sha = (item.get('sha256_hash') or '').strip().lower()
                             md5 = (item.get('md5_hash') or '').strip().lower()
-                            family = item.get('signature') or item.get('file_type') or 'Trojan.Generic'
-                            category = item.get('delivery_method') or 'Malware'
+                            sig = (item.get('signature') or '').strip()
+                            if sig in ("n/a", "None", "null"):
+                                sig = ""
+                            family = sig or (item.get('file_type') or '').strip() or 'Trojan.Generic'
+                            category = (item.get('delivery_method') or '').strip() or 'Malware'
                             if self._is_hex_hash(sha, 64) or self._is_hex_hash(md5, 32):
                                 entries.append((sha if self._is_hex_hash(sha, 64) else "", md5 if self._is_hex_hash(md5, 32) else "", family, category, 'critical', 'MalwareBazaar.API'))
+                    elif res_json.get("query_status") not in ("no_results", "illegal_selector"):
+                        self._record_source_error("MalwareBazaar API", str(res_json.get("query_status")))
             logger.info(f"Retrieved {len(entries):,} hashes from MalwareBazaar API (selector={selector}).")
+        except urllib.error.HTTPError as he:
+            self._record_source_error("MalwareBazaar API", f"HTTP {he.code}: {he.reason}")
+            logger.debug(f"MalwareBazaar API (selector={selector}) HTTP {he.code}")
         except Exception as e:
+            self._record_source_error("MalwareBazaar API", str(e))
             logger.debug(f"MalwareBazaar API (selector={selector}) notice: {e}")
         return entries
 
@@ -738,15 +1094,22 @@ class SignatureUpdater:
     ) -> Iterator[Tuple[str, str, str, str, str, str]]:
         """Streams malware file hashes from Abuse.ch ThreatFox (full export -> recent export -> live IOCs API)."""
         yielded_any = False
-        if api_key:
+        clean_key = _normalize_auth_key(api_key)
+        if clean_key:
+            safe_key = urllib.parse.quote(clean_key, safe="")
             export_candidates = (
                 [(THREATFOX_EXPORT_FULL_URL, "full"), (THREATFOX_EXPORT_RECENT_URL, "recent")]
                 if prefer_full else
                 [(THREATFOX_EXPORT_RECENT_URL, "recent")]
             )
             for tpl, kind in export_candidates:
-                url = tpl.format(api_key=api_key)
-                rows = self._iter_remote_csv_rows(url, timeout=timeout, label=f"ThreatFox {kind} Export")
+                url = tpl.format(api_key=safe_key)
+                rows = self._iter_remote_csv_rows(
+                    url,
+                    timeout=max(timeout, 90 if kind == "full" else 45),
+                    headers={"Auth-Key": clean_key},
+                    label=f"ThreatFox {kind} Export",
+                )
                 for item in self._parse_threatfox_rows(rows):
                     yielded_any = True
                     yield item
@@ -760,8 +1123,8 @@ class SignatureUpdater:
                 "User-Agent": _USER_AGENT,
                 "Content-Type": "application/json"
             }
-            if api_key:
-                headers["Auth-Key"] = api_key
+            if clean_key:
+                headers["Auth-Key"] = clean_key
             req = urllib.request.Request(THREATFOX_IOCS_API, data=req_data, headers=headers)
             with urlopen_with_windows_ca(req, timeout=timeout) as resp:
                 if resp.status == 200:
@@ -791,10 +1154,11 @@ class SignatureUpdater:
         Fetches malware payload hashes from Abuse.ch URLhaus API (and full URLhaus community hash mirror fallback).
         """
         entries: List[Tuple[str, str, str, str, str, str]] = []
+        clean_key = _normalize_auth_key(api_key)
 
-        if api_key:
+        if clean_key:
             try:
-                headers = {"User-Agent": _USER_AGENT, "Auth-Key": api_key}
+                headers = {"User-Agent": _USER_AGENT, "Auth-Key": clean_key}
                 req = urllib.request.Request(URLHAUS_PAYLOADS_API, headers=headers)
                 with urlopen_with_windows_ca(req, timeout=timeout) as resp:
                     if resp.status == 200:
@@ -814,7 +1178,11 @@ class SignatureUpdater:
                 if entries:
                     logger.info(f"Retrieved {len(entries):,} payload hashes from URLhaus API.")
                     return entries
+            except urllib.error.HTTPError as he:
+                self._record_source_error("URLhaus API", f"HTTP {he.code}: {he.reason}")
+                logger.debug(f"URLhaus payloads API HTTP {he.code}")
             except Exception as e:
+                self._record_source_error("URLhaus API", str(e))
                 logger.debug(f"URLhaus payloads API query notice: {e}")
 
         # Fallback to full public URLhaus SHA-256 hash mirror (streaming, never 2MB-truncated)
@@ -1156,51 +1524,69 @@ class SignatureUpdater:
             if progress_cb:
                 progress_cb(idx, total_feeds, f"Streaming {src_name}...", total_added)
 
-            status, new_etag, lines_iter = self._open_remote_hash_stream(
-                url,
-                timeout=max(timeout, 30),
-                if_none_match=etag_hdr,
-                max_bytes=None
-            )
-
-            if status == 304:
-                synced_or_verified += 1
-                any_network_ok = True
-                cur.execute(
-                    "INSERT OR REPLACE INTO feed_state (feed_url, etag, blob_sha, entries_seen, completed, updated_at) "
-                    "VALUES (?, ?, ?, ?, 1, ?)",
-                    (url, etag_hdr, blob_sha, prev.get("entries_seen", 0) if prev else 0, now_iso)
-                )
-                conn.commit()
-                continue
-
-            if status == 404 and feed.get("is_probe") and p_group:
-                stopped_probe_groups.add(str(p_group))
-                continue
-
-            if status not in (200, 206) or lines_iter is None:
-                continue
-
             stream_completed = False
             fetched_this = 0
             added_this = 0
-            try:
-                def _on_batch(f_cnt: int, a_cnt: int):
-                    if progress_cb:
-                        progress_cb(idx, total_feeds, f"Indexing {src_name} ({f_cnt:,} hashes)...", total_added + a_cnt)
+            new_etag = None
+            last_status = 0
 
-                fetched_this, added_this = self._ingest_entry_stream_to_db(
-                    cur,
-                    cols,
-                    self._iter_feed_tuples(lines_iter, src_name, h_type),
-                    now_iso,
-                    batch_size=25000,
-                    commit_per_batch=True,
-                    on_batch_cb=_on_batch
+            for shard_try in range(1, 3):
+                status, new_etag, lines_iter = self._open_remote_hash_stream(
+                    url,
+                    timeout=max(timeout, 35),
+                    if_none_match=etag_hdr,
+                    max_bytes=None
                 )
-                stream_completed = True
-            except Exception as stream_err:
-                logger.warning(f"Stream interrupted for {src_name}: {stream_err}")
+                last_status = status
+
+                if status == 304:
+                    synced_or_verified += 1
+                    any_network_ok = True
+                    cur.execute(
+                        "INSERT OR REPLACE INTO feed_state (feed_url, etag, blob_sha, entries_seen, completed, updated_at) "
+                        "VALUES (?, ?, ?, ?, 1, ?)",
+                        (url, etag_hdr, blob_sha, prev.get("entries_seen", 0) if prev else 0, now_iso)
+                    )
+                    conn.commit()
+                    stream_completed = True
+                    break
+
+                if status == 404 and feed.get("is_probe") and p_group:
+                    stopped_probe_groups.add(str(p_group))
+                    break
+
+                if status not in (200, 206) or lines_iter is None:
+                    if status in (0, 429, 500, 502, 503, 504) and shard_try < 2:
+                        time.sleep(2)
+                        continue
+                    if not feed.get("is_probe"):
+                        self._record_source_error(src_name, f"HTTP {status or 'network error'}")
+                    break
+
+                try:
+                    def _on_batch(f_cnt: int, a_cnt: int):
+                        if progress_cb:
+                            progress_cb(idx, total_feeds, f"Indexing {src_name} ({f_cnt:,} hashes)...", total_added + a_cnt)
+
+                    fetched_this, added_this = self._ingest_entry_stream_to_db(
+                        cur,
+                        cols,
+                        self._iter_feed_tuples(lines_iter, src_name, h_type),
+                        now_iso,
+                        batch_size=25000,
+                        commit_per_batch=True,
+                        on_batch_cb=_on_batch
+                    )
+                    stream_completed = True
+                    break
+                except Exception as stream_err:
+                    logger.warning(f"Stream interrupted for {src_name} (attempt {shard_try}/2): {stream_err}")
+                    self._record_source_error(src_name, str(stream_err))
+                    if shard_try < 2:
+                        time.sleep(2)
+
+            if last_status == 304:
+                continue
 
             total_fetched += fetched_this
             total_added += added_this
@@ -1230,130 +1616,141 @@ class SignatureUpdater:
                 except TypeError:
                     progress_callback(text)
 
-        api_key = self.get_api_key()
-        now_iso = datetime.now(timezone.utc).isoformat()
-        sources_used: List[str] = []
-        added_count = 0
-        total_count = 0
-        any_network_ok = False
+        with self._sync_lock:
+            api_key = self.get_api_key()
+            now_iso = local_now_iso()
+            sources_used: List[str] = []
+            added_count = 0
+            total_count = 0
+            any_network_ok = False
+            with self._lock:
+                self._last_source_errors.clear()
 
-        try:
-            conn = self._open_db(timeout=30.0)
             try:
-                cur = conn.cursor()
-                cols = self._ensure_tables_and_get_cols(cur)
-                conn.commit()
+                conn = self._open_db(timeout=30.0)
+                try:
+                    cur = conn.cursor()
+                    cols = self._ensure_tables_and_get_cols(cur)
+                    conn.commit()
+
+                    if api_key:
+                        # 1. MalwareBazaar Recent Authenticated Export + Live API (streamed)
+                        _notify(10, "Streaming MalwareBazaar recent export & live API...")
+                        mb_fetched, mb_added = self._ingest_entry_stream_to_db(
+                            cur, cols, self._iter_malwarebazaar_export(api_key, timeout=max(timeout, 45), full=False),
+                            now_iso, batch_size=25000, commit_per_batch=True
+                        )
+                        if mb_fetched > 0:
+                            added_count += mb_added
+                            any_network_ok = True
+                            sources_used.append("MalwareBazaar Export")
+
+                        mb_api_seen: Set[str] = set()
+                        mb_api_entries: List[Tuple[str, str, str, str, str, str]] = []
+                        for sel in ("time", "100"):
+                            for item in self._fetch_malwarebazaar_api(api_key, selector=sel, timeout=timeout):
+                                k = item[0] or item[1]
+                                if k and k not in mb_api_seen:
+                                    mb_api_seen.add(k)
+                                    mb_api_entries.append(item)
+                        if mb_api_entries:
+                            added_count += self._batch_insert_signatures(cur, cols, mb_api_entries, now_iso)
+                            conn.commit()
+                            any_network_ok = True
+                            sources_used.append("MalwareBazaar API")
+
+                        # 2. ThreatFox IOC Hashes (streamed)
+                        _notify(25, "Streaming ThreatFox threat IOCs...")
+                        tf_fetched, tf_added = self._ingest_entry_stream_to_db(
+                            cur, cols, self._iter_threatfox_hashes(api_key, timeout=max(timeout, 45), prefer_full=False),
+                            now_iso, batch_size=25000, commit_per_batch=True
+                        )
+                        if tf_fetched > 0:
+                            added_count += tf_added
+                            any_network_ok = True
+                            sources_used.append("ThreatFox")
+
+                        # 3. URLhaus Payload Hashes
+                        _notify(35, "Fetching URLhaus live payload hashes...")
+                        uh_hashes = self._fetch_urlhaus_payloads(api_key, timeout=timeout)
+                        if uh_hashes:
+                            added_count += self._batch_insert_signatures(cur, cols, uh_hashes, now_iso)
+                            conn.commit()
+                            any_network_ok = True
+                            sources_used.append("URLhaus")
+
+                    # 4. Community Threat Mirrors (ALL complete shards + ETag/SHA incremental sync)
+                    _notify(45, "Checking community threat hash feeds...")
+                    def _on_comm_prog(idx: int, tot: int, status_txt: str, live_added: int):
+                        pct = 45 + int((idx / max(1, tot)) * 50)
+                        _notify(min(95, pct), status_txt)
+
+                    c_fetched, c_added, c_feeds, c_ok = self._sync_community_feeds_to_db(
+                        cur, cols, now_iso, timeout=max(timeout, 35),
+                        force_full=False, include_md5=True, progress_cb=_on_comm_prog
+                    )
+                    if c_ok:
+                        any_network_ok = True
+                        added_count += c_added
+                        sources_used.append(f"Community Mirrors ({c_feeds} feeds)")
+
+                    if not any_network_ok:
+                        conn.commit()
+                        self._invalidate_stats_cache()
+                        with self._lock:
+                            err_items = [f"{k}: {v}" for k, v in list(self._last_source_errors.items())[:3]]
+                        detail = "; ".join(err_items)
+                        if detail:
+                            return False, f"Update server unavailable ({detail}). Existing threat definitions remain active.", 0
+                        network_error = "Threat repositories unreachable" if not api_key else "Threat repositories unreachable or key unauthorized"
+                        return False, f"Update server unavailable: {network_error}. Existing threat definitions remain active.", 0
+
+                    cur.execute("INSERT OR REPLACE INTO sync_meta VALUES ('last_sync', ?, ?)", (now_iso, now_iso))
+                    cur.execute("SELECT COUNT(*) FROM signatures")
+                    row = cur.fetchone()
+                    total_count = int(row[0]) if row else 0
+                    cur.execute("INSERT OR REPLACE INTO sync_meta VALUES ('total_signatures_cached', ?, ?)", (str(total_count), now_iso))
+                    conn.commit()
+                    self._invalidate_stats_cache()
+                finally:
+                    conn.close()
+
+                src_str = " + ".join(sources_used) if sources_used else "Threat Intelligence Feeds"
+                if added_count > 0:
+                    msg = f"Successfully synchronized ({src_str}). Added {added_count:,} new signatures ({total_count:,} total active)."
+                else:
+                    msg = f"Signatures are up to date ({total_count:,} active threat signatures verified across {src_str})."
 
                 if api_key:
-                    # 1. MalwareBazaar Recent Authenticated Export + Live API (streamed)
-                    _notify(10, "Streaming MalwareBazaar recent export & live API...")
-                    mb_fetched, mb_added = self._ingest_entry_stream_to_db(
-                        cur, cols, self._iter_malwarebazaar_export(api_key, timeout=max(timeout, 30), full=False),
-                        now_iso, batch_size=25000, commit_per_batch=True
-                    )
-                    if mb_fetched > 0:
-                        added_count += mb_added
-                        any_network_ok = True
-                        sources_used.append("MalwareBazaar Export")
+                    with self._lock:
+                        auth_err = next((f"{k}: {v}" for k, v in self._last_source_errors.items() if "401" in v or "403" in v), None)
+                    if auth_err:
+                        msg += f" Note: {auth_err}."
+                    try:
+                        from backend.browser_shield import AbuseCHDomainManager
+                        d_mgr = AbuseCHDomainManager(fw_logger=self.fw_logger)
+                        d_mgr.set_api_key(api_key)
+                        d_mgr.sync_feeds(force=False)
+                    except Exception as d_err:
+                        logger.debug(f"Antivirus updater domain sync notice: {d_err}")
 
-                    mb_api_seen: Set[str] = set()
-                    mb_api_entries: List[Tuple[str, str, str, str, str, str]] = []
-                    for sel in ("time", "100"):
-                        for item in self._fetch_malwarebazaar_api(api_key, selector=sel, timeout=timeout):
-                            k = item[0] or item[1]
-                            if k and k not in mb_api_seen:
-                                mb_api_seen.add(k)
-                                mb_api_entries.append(item)
-                    if mb_api_entries:
-                        added_count += self._batch_insert_signatures(cur, cols, mb_api_entries, now_iso)
-                        conn.commit()
-                        any_network_ok = True
-                        sources_used.append("MalwareBazaar API")
-
-                    # 2. ThreatFox IOC Hashes (streamed)
-                    _notify(25, "Streaming ThreatFox threat IOCs...")
-                    tf_fetched, tf_added = self._ingest_entry_stream_to_db(
-                        cur, cols, self._iter_threatfox_hashes(api_key, timeout=max(timeout, 35), prefer_full=True),
-                        now_iso, batch_size=25000, commit_per_batch=True
-                    )
-                    if tf_fetched > 0:
-                        added_count += tf_added
-                        any_network_ok = True
-                        sources_used.append("ThreatFox")
-
-                    # 3. URLhaus Payload Hashes
-                    _notify(35, "Fetching URLhaus live payload hashes...")
-                    uh_hashes = self._fetch_urlhaus_payloads(api_key, timeout=timeout)
-                    if uh_hashes:
-                        added_count += self._batch_insert_signatures(cur, cols, uh_hashes, now_iso)
-                        conn.commit()
-                        any_network_ok = True
-                        sources_used.append("URLhaus")
-
-                # 4. Community Threat Mirrors (ALL complete shards + ETag/SHA incremental sync)
-                _notify(45, "Checking community threat hash feeds...")
-                def _on_comm_prog(idx: int, tot: int, status_txt: str, live_added: int):
-                    pct = 45 + int((idx / max(1, tot)) * 50)
-                    _notify(min(95, pct), status_txt)
-
-                c_fetched, c_added, c_feeds, c_ok = self._sync_community_feeds_to_db(
-                    cur, cols, now_iso, timeout=max(timeout, 30),
-                    force_full=False, include_md5=True, progress_cb=_on_comm_prog
-                )
-                if c_ok:
-                    any_network_ok = True
-                    added_count += c_added
-                    sources_used.append(f"Community Mirrors ({c_feeds} feeds)")
-
-                if not any_network_ok:
-                    conn.commit()
-                    network_error = "Threat repositories unreachable" if not api_key else "Threat repositories unreachable or key unauthorized"
-                    return False, f"Update server unavailable: {network_error}. Existing threat definitions remain active.", 0
-
-                cur.execute(
-                    "INSERT OR REPLACE INTO sync_meta VALUES ('last_sync', ?, ?)",
-                    (now_iso, now_iso)
-                )
-                cur.execute("SELECT COUNT(*) FROM signatures")
-                row = cur.fetchone()
-                total_count = row[0] if row else 0
-                conn.commit()
-            finally:
-                conn.close()
-
-            src_str = " + ".join(sources_used) if sources_used else "Threat Intelligence Feeds"
-            if added_count > 0:
-                msg = f"Successfully synchronized ({src_str}). Added {added_count:,} new signatures ({total_count:,} total active)."
-            else:
-                msg = f"Signatures are up to date ({total_count:,} active threat signatures verified across {src_str})."
-
-            # Synchronize Abuse.ch live malware domains with the same Auth-Key if present
-            if api_key:
-                try:
-                    from backend.browser_shield import AbuseCHDomainManager
-                    d_mgr = AbuseCHDomainManager(fw_logger=self.fw_logger)
-                    d_mgr.set_api_key(api_key)
-                    d_mgr.sync_feeds(force=False)
-                except Exception as d_err:
-                    logger.debug(f"Antivirus updater domain sync notice: {d_err}")
-
-            _notify(100, "Signature update complete.")
-            logger.info(msg)
-            return True, msg, added_count
-        except Exception as e:
-            logger.error(f"Database write error during update: {e}")
-            return False, f"Database write error: {e}", 0
+                _notify(100, "Signature update complete.")
+                logger.info(msg)
+                return True, msg, added_count
+            except Exception as e:
+                logger.error(f"Database write error during update: {e}")
+                return False, f"Database write error: {e}", 0
 
     def full_update_signatures(self, timeout: int = 45, progress_callback=None) -> Tuple[bool, str, int]:
         """
         Executes a comprehensive Full Database Update across all threat repositories:
-        1. Ingests all curated enterprise malware definitions (CORE_BASELINE_THREATS).
+        1. Ingests curated enterprise malware definitions (CORE_BASELINE_THREATS).
         2. When Auth-Key is configured:
-           - Streams MalwareBazaar complete dataset export (full.csv.zip) + recent.csv + live API.
+           - Streams MalwareBazaar complete dataset archive (full.csv.zip) FIRST (falling back to recent.csv if needed) + live API.
            - Streams ThreatFox complete IOC dataset (full.csv.zip).
            - Ingests URLhaus payload hashes.
-        3. Discovers and streams ALL complete community hash feeds (SHA-256 shards, MD5 shards, source mirrors).
-        4. Synchronizes Abuse.ch live malware domains and updates metadata.
+        3. Discovers and streams ALL complete/updated community hash feeds (SHA-256 shards, MD5 shards, source mirrors).
+        4. Tracks per-source completion truthfully so failed full downloads retry automatically rather than marking full sync done.
         """
         def _notify(pct: int, text: str):
             if progress_callback:
@@ -1362,129 +1759,165 @@ class SignatureUpdater:
                 except TypeError:
                     progress_callback(text)
 
-        now_iso = datetime.now(timezone.utc).isoformat()
-        sources_used: List[str] = []
-        added_count = 0
-        total_count = 0
-        any_network_ok = False
+        with self._sync_lock:
+            now_iso = local_now_iso()
+            sources_used: List[str] = []
+            added_count = 0
+            total_count = 0
+            any_network_ok = False
+            mb_full_ok = False
+            with self._lock:
+                self._last_source_errors.clear()
 
-        try:
-            conn = self._open_db(timeout=60.0)
             try:
-                cur = conn.cursor()
-                cols = self._ensure_tables_and_get_cols(cur)
-                conn.commit()
-
-                # 1. Ingest Core Baseline Threats Catalog
-                _notify(5, "Loading Core Baseline Threat definitions...")
+                conn = self._open_db(timeout=60.0)
                 try:
-                    from data.signatures.seed_hashes import CORE_BASELINE_THREATS
-                    baseline_entries = [
-                        (sha, md5, fam, cat, sev, src)
-                        for (sha, md5, fam, cat, sev, src) in CORE_BASELINE_THREATS
-                    ]
-                    if baseline_entries:
-                        added_count += self._batch_insert_signatures(cur, cols, baseline_entries, now_iso)
-                        conn.commit()
-                        sources_used.append("Baseline Seeds")
-                except Exception as e:
-                    logger.debug(f"Baseline catalog load notice: {e}")
+                    cur = conn.cursor()
+                    cols = self._ensure_tables_and_get_cols(cur)
+                    cur.execute("SELECT COUNT(*) FROM (SELECT 1 FROM signatures LIMIT 50000)")
+                    approx_existing = int(cur.fetchone()[0])
+                    conn.commit()
 
-                # 2. Ingest ThreatFox, URLhaus, and MalwareBazaar Recent/Full/API if Auth-Key present
-                api_key = self.get_api_key()
+                    # 1. Ingest Core Baseline Threats Catalog
+                    _notify(5, "Loading Core Baseline Threat definitions...")
+                    try:
+                        from data.signatures.seed_hashes import CORE_BASELINE_THREATS
+                        baseline_entries = [
+                            (sha, md5, fam, cat, sev, src)
+                            for (sha, md5, fam, cat, sev, src) in CORE_BASELINE_THREATS
+                        ]
+                        if baseline_entries:
+                            added_count += self._batch_insert_signatures(cur, cols, baseline_entries, now_iso)
+                            conn.commit()
+                            sources_used.append("Baseline Seeds")
+                    except Exception as e:
+                        logger.debug(f"Baseline catalog load notice: {e}")
+
+                    # 2. Stream Abuse.ch Full Archives FIRST when Auth-Key is configured
+                    api_key = self.get_api_key()
+                    if api_key:
+                        _notify(12, "Streaming MalwareBazaar full database archive (full.csv.zip)...")
+                        mb_fetched, mb_added = self._ingest_entry_stream_to_db(
+                            cur, cols, self._iter_malwarebazaar_export(api_key, timeout=max(timeout, 120), full=True),
+                            now_iso, batch_size=25000, commit_per_batch=True,
+                            on_batch_cb=lambda f, a: _notify(12 + min(28, int(f / 40000)), f"Indexing MalwareBazaar Full ({f:,} hashes)...")
+                        )
+                        if mb_fetched > 0:
+                            mb_full_ok = True
+                            added_count += mb_added
+                            any_network_ok = True
+                            sources_used.append(f"MalwareBazaar Full ({mb_fetched:,})")
+                        else:
+                            # Fallback to recent.csv only if full.csv.zip failed and was NOT 401/403 unauthorized
+                            with self._lock:
+                                mb_err = self._last_source_errors.get("MalwareBazaar Full Export", "")
+                            if "401" not in mb_err and "403" not in mb_err:
+                                _notify(25, "Full archive unavailable; fetching MalwareBazaar recent export...")
+                                mb_rec_fetched, mb_rec_added = self._ingest_entry_stream_to_db(
+                                    cur, cols, self._iter_malwarebazaar_export(api_key, timeout=max(timeout, 45), full=False),
+                                    now_iso, batch_size=25000, commit_per_batch=True
+                                )
+                                if mb_rec_fetched > 0:
+                                    added_count += mb_rec_added
+                                    any_network_ok = True
+                                    sources_used.append(f"MalwareBazaar Recent ({mb_rec_fetched:,})")
+
+                        _notify(42, "Checking MalwareBazaar live API deltas...")
+                        mb_api = self._fetch_malwarebazaar_api(api_key, selector="100", timeout=timeout)
+                        if mb_api:
+                            added_count += self._batch_insert_signatures(cur, cols, mb_api, now_iso)
+                            conn.commit()
+                            any_network_ok = True
+                            sources_used.append("MalwareBazaar API")
+
+                        _notify(50, "Streaming ThreatFox full IOC dataset & URLhaus payloads...")
+                        tf_fetched, tf_added = self._ingest_entry_stream_to_db(
+                            cur, cols, self._iter_threatfox_hashes(api_key, timeout=max(timeout, 90), prefer_full=True),
+                            now_iso, batch_size=25000, commit_per_batch=True
+                        )
+                        if tf_fetched > 0:
+                            added_count += tf_added
+                            any_network_ok = True
+                            sources_used.append(f"ThreatFox Full ({tf_fetched:,})")
+
+                        uh_hashes = self._fetch_urlhaus_payloads(api_key, timeout=timeout)
+                        if uh_hashes:
+                            added_count += self._batch_insert_signatures(cur, cols, uh_hashes, now_iso)
+                            conn.commit()
+                            any_network_ok = True
+                            sources_used.append("URLhaus")
+
+                    # 3. Discover and stream all missing or updated community threat hash shards
+                    _notify(60, "Streaming community threat hash shards & mirrors...")
+                    def _on_full_comm(idx: int, tot: int, status_txt: str, live_added: int):
+                        pct = 60 + int((idx / max(1, tot)) * 34)
+                        _notify(min(94, pct), status_txt)
+
+                    # Force full re-pull when DB is still small (<50k), otherwise use exact GitHub blob SHA to skip unchanged completed shards
+                    force_comm_full = (approx_existing < 50000)
+                    c_fetched, c_added, c_feeds, c_ok = self._sync_community_feeds_to_db(
+                        cur, cols, now_iso, timeout=max(timeout, 45),
+                        force_full=force_comm_full, include_md5=True, progress_cb=_on_full_comm
+                    )
+                    if c_ok:
+                        any_network_ok = True
+                        added_count += c_added
+                        sources_used.append(f"Community Feeds ({c_feeds} feeds)")
+
+                    cur.execute("SELECT COUNT(*) FROM signatures")
+                    row = cur.fetchone()
+                    total_count = int(row[0]) if row else 0
+                    cur.execute("INSERT OR REPLACE INTO sync_meta VALUES ('total_signatures_cached', ?, ?)", (str(total_count), now_iso))
+
+                    if any_network_ok:
+                        cur.execute("INSERT OR REPLACE INTO sync_meta VALUES ('last_sync', ?, ?)", (now_iso, now_iso))
+                    if mb_full_ok:
+                        cur.execute("INSERT OR REPLACE INTO sync_meta VALUES ('mb_full_sync', ?, ?)", (now_iso, now_iso))
+                    if any_network_ok and (not api_key or mb_full_ok):
+                        cur.execute("INSERT OR REPLACE INTO sync_meta VALUES ('full_sync', ?, ?)", (now_iso, now_iso))
+                    conn.commit()
+                    self._invalidate_stats_cache()
+                finally:
+                    conn.close()
+
+                with self._lock:
+                    source_errs = dict(self._last_source_errors)
+
+                mb_full_err = source_errs.get("MalwareBazaar Full Export", "")
+                auth_rejected = any(("401" in v or "403" in v or "Unauthorized" in v) for v in source_errs.values())
+
+                if not any_network_ok:
+                    err_summary = "; ".join(f"{k}: {v}" for k, v in list(source_errs.items())[:3])
+                    detail_str = f" ({err_summary})" if err_summary else ""
+                    return False, f"Full update could not reach remote threat feeds{detail_str}. {total_count:,} local signatures remain active.", added_count
+
                 if api_key:
-                    _notify(15, "Streaming MalwareBazaar recent & live IOCs...")
-                    mb_rec_fetched, mb_rec_added = self._ingest_entry_stream_to_db(
-                        cur, cols, self._iter_malwarebazaar_export(api_key, timeout=timeout, full=False),
-                        now_iso, batch_size=25000, commit_per_batch=True
+                    _notify(96, "Synchronizing live malicious web domains...")
+                    try:
+                        from backend.browser_shield import AbuseCHDomainManager
+                        d_mgr = AbuseCHDomainManager(fw_logger=self.fw_logger)
+                        d_mgr.set_api_key(api_key)
+                        d_mgr.sync_feeds(force=True)
+                    except Exception as d_err:
+                        logger.debug(f"Antivirus updater domain sync notice: {d_err}")
+
+                _notify(100, "Full signature synchronization complete.")
+                src_str = " + ".join(sources_used)
+
+                if api_key and not mb_full_ok:
+                    reason = mb_full_err or "MalwareBazaar full dump did not complete (rate limit or network interruption)"
+                    if auth_rejected and c_added == 0 and total_count < 1000:
+                        return False, f"Abuse.ch Auth-Key rejected ({reason}). Verify your key at auth.abuse.ch.", added_count
+                    msg = (
+                        f"Partial Full Update: Loaded {added_count:,} new signatures ({total_count:,} total via {src_str}), "
+                        f"but Abuse.ch Full Export was incomplete ({reason}). Will retry automatically."
                     )
-                    if mb_rec_fetched > 0:
-                        added_count += mb_rec_added
-                        any_network_ok = True
-                        sources_used.append("MalwareBazaar Recent")
+                    logger.warning(msg)
+                    return True, msg, added_count
 
-                    mb_api = self._fetch_malwarebazaar_api(api_key, selector="100", timeout=timeout)
-                    if mb_api:
-                        added_count += self._batch_insert_signatures(cur, cols, mb_api, now_iso)
-                        conn.commit()
-                        any_network_ok = True
-                        sources_used.append("MalwareBazaar API")
-
-                    _notify(28, "Streaming ThreatFox full IOC dataset & URLhaus payloads...")
-                    tf_fetched, tf_added = self._ingest_entry_stream_to_db(
-                        cur, cols, self._iter_threatfox_hashes(api_key, timeout=max(timeout, 60), prefer_full=True),
-                        now_iso, batch_size=25000, commit_per_batch=True
-                    )
-                    if tf_fetched > 0:
-                        added_count += tf_added
-                        any_network_ok = True
-                        sources_used.append(f"ThreatFox Full ({tf_fetched:,})")
-
-                    uh_hashes = self._fetch_urlhaus_payloads(api_key, timeout=timeout)
-                    if uh_hashes:
-                        added_count += self._batch_insert_signatures(cur, cols, uh_hashes, now_iso)
-                        conn.commit()
-                        any_network_ok = True
-                        sources_used.append("URLhaus")
-
-                # 3. Discover and stream ALL complete community threat hash feeds (no byte truncation)
-                _notify(40, "Discovering & streaming all community threat hash shards...")
-                def _on_full_comm(idx: int, tot: int, status_txt: str, live_added: int):
-                    max_pct = 75 if api_key else 95
-                    pct = 40 + int((idx / max(1, tot)) * (max_pct - 40))
-                    _notify(min(max_pct, pct), status_txt)
-
-                c_fetched, c_added, c_feeds, c_ok = self._sync_community_feeds_to_db(
-                    cur, cols, now_iso, timeout=max(timeout, 45),
-                    force_full=True, include_md5=True, progress_cb=_on_full_comm
-                )
-                if c_ok:
-                    any_network_ok = True
-                    added_count += c_added
-                    sources_used.append(f"Community Feeds ({c_feeds} shards, {c_fetched:,} hashes)")
-
-                # 4. Stream MalwareBazaar Full Archive (full.csv.zip) when Auth-Key is configured
-                if api_key:
-                    _notify(80, "Streaming MalwareBazaar full dataset archive...")
-                    mb_fetched, mb_added = self._ingest_entry_stream_to_db(
-                        cur, cols, self._iter_malwarebazaar_export(api_key, timeout=max(timeout, 90), full=True),
-                        now_iso, batch_size=25000, commit_per_batch=True
-                    )
-                    if mb_fetched > 0:
-                        added_count += mb_added
-                        any_network_ok = True
-                        sources_used.append(f"MalwareBazaar Full ({mb_fetched:,})")
-
-                cur.execute("SELECT COUNT(*) FROM signatures")
-                row = cur.fetchone()
-                total_count = row[0] if row else 0
-
-                if any_network_ok:
-                    cur.execute("INSERT OR REPLACE INTO sync_meta VALUES ('last_sync', ?, ?)", (now_iso, now_iso))
-                    cur.execute("INSERT OR REPLACE INTO sync_meta VALUES ('full_sync', ?, ?)", (now_iso, now_iso))
-                conn.commit()
-            finally:
-                conn.close()
-
-            if not any_network_ok:
-                return False, f"Full update could not reach remote threat feeds ({total_count:,} local baseline signatures remain active).", added_count
-
-            # Synchronize Abuse.ch live malware domains with the same Auth-Key if present
-            if api_key:
-                _notify(95, "Synchronizing live malicious web domains...")
-                try:
-                    from backend.browser_shield import AbuseCHDomainManager
-                    d_mgr = AbuseCHDomainManager(fw_logger=self.fw_logger)
-                    d_mgr.set_api_key(api_key)
-                    d_mgr.sync_feeds(force=True)
-                except Exception as d_err:
-                    logger.debug(f"Antivirus updater domain sync notice: {d_err}")
-
-            _notify(100, "Full signature synchronization complete.")
-            src_str = " + ".join(sources_used)
-            msg = f"Full Database Update Complete: Ingested {added_count:,} new definitions ({total_count:,} total active threat signatures from {src_str})."
-            logger.info(msg)
-            return True, msg, added_count
-        except Exception as e:
-            logger.error(f"Full update signatures failure: {e}")
-            return False, f"Full database update error: {e}", 0
+                msg = f"Full Database Update Complete: Ingested {added_count:,} new definitions ({total_count:,} total active threat signatures from {src_str})."
+                logger.info(msg)
+                return True, msg, added_count
+            except Exception as e:
+                logger.error(f"Full update signatures failure: {e}")
+                return False, f"Full database update error: {e}", 0

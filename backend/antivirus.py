@@ -31,10 +31,12 @@ from typing import Optional, List, Dict, Callable, Any, Tuple, Set
 
 from backend.chronovault import ChronoVaultEngine
 from backend.ghostgate import GhostGateEngine
+from backend.time_utils import local_now_iso
 from backend.network_safeguards import (
     is_gaming_or_anticheat_process,
     is_jit_or_dynamic_runtime_process,
     is_path_in_untrusted_staging_dir,
+    is_trusted_signed_binary_cached,
 )
 
 logger = logging.getLogger('vitorius.win.av')
@@ -183,10 +185,10 @@ def _verify_win_trust_authenticode(resolved_path: str) -> Tuple[bool, str]:
         return True, "Valid Authenticode Signature"
 
     # Only when revocation lookup itself could not be completed offline (explicitly NEVER when revoked/tampered),
-    # re-verify chain/digest/publisher trust using OS defaults without failing on missing cached CRLs.
+    # re-verify chain/digest/publisher trust without failing on missing cached CRLs.
     if (ret & 0xFFFFFFFF) in _WINTRUST_OFFLINE_REVOCATION_CODES:
-        # WTD_REVOKE_NONE (0) + WTD_USE_DEFAULT_OSVERIF_SETTINGS (0x4000) | WTD_CACHE_ONLY_URL_RETRIEVAL (0x1000)
-        ret_offline = _invoke_wvt(revoke_checks=0, prov_flags=0x00004000 | 0x00001000)
+        # WTD_REVOKE_NONE (0) + WTD_REVOCATION_CHECK_NONE (0x10) | WTD_CACHE_ONLY_URL_RETRIEVAL (0x1000)
+        ret_offline = _invoke_wvt(revoke_checks=0, prov_flags=0x00000010 | 0x00001000)
         if ret_offline == 0:
             return True, "Valid Authenticode Signature (Offline Chain)"
 
@@ -245,6 +247,10 @@ def _verify_windows_catalog(resolved_path: str) -> Tuple[bool, str]:
     return False, ""
 
 
+_SIG_VERIFY_CACHE_LOCK = threading.Lock()
+_SIG_VERIFY_CACHE: Dict[Tuple[str, int, int], Tuple[bool, str]] = {}
+
+
 def verify_file_signature(file_path: str) -> Tuple[bool, str]:
     """
     Validates whether a target file carries a valid, properly validated digital
@@ -257,11 +263,25 @@ def verify_file_signature(file_path: str) -> Tuple[bool, str]:
 
     try:
         p = Path(file_path)
-        if not p.is_file():
+        st = p.stat()
+        if not stat.S_ISREG(st.st_mode):
             return False, "File does not exist"
         resolved_path = str(p.resolve())
     except Exception as e:
         return False, f"Path error: {e}"
+
+    cache_key = (os.path.normcase(resolved_path), int(st.st_mtime_ns), int(st.st_size))
+    with _SIG_VERIFY_CACHE_LOCK:
+        cached = _SIG_VERIFY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    def _cache_return(res: Tuple[bool, str]) -> Tuple[bool, str]:
+        with _SIG_VERIFY_CACHE_LOCK:
+            if len(_SIG_VERIFY_CACHE) > 4096:
+                _SIG_VERIFY_CACHE.clear()
+            _SIG_VERIFY_CACHE[cache_key] = res
+        return res
 
     # Quickly check if the file format can carry Authenticode signatures
     ext = p.suffix.lower()
@@ -271,27 +291,27 @@ def verify_file_signature(file_path: str) -> Tuple[bool, str]:
             with open(resolved_path, "rb") as f_peek:
                 header_peek = f_peek.read(2)
             if header_peek != b"MZ":
-                return False, "Unsigned (Non-executable format)"
+                return _cache_return((False, "Unsigned (Non-executable format)"))
         except Exception:
-            return False, "Unsigned"
+            return _cache_return((False, "Unsigned"))
 
     # 1. Embedded Authenticode & Catalog Check via native WinVerifyTrust (wintrust.dll)
     if _HAS_WINTRUST:
         try:
             ok, desc = _verify_win_trust_authenticode(resolved_path)
             if ok:
-                return True, desc
+                return _cache_return((True, desc))
         except Exception as e:
             logger.debug(f"WinVerifyTrust check error on {file_path}: {e}")
 
         try:
             ok, desc = _verify_windows_catalog(resolved_path)
             if ok:
-                return True, desc
+                return _cache_return((True, desc))
         except Exception as e:
             logger.debug(f"Catalog signature check error on {file_path}: {e}")
 
-        return False, "Unsigned or Invalid Signature"
+        return _cache_return((False, "Unsigned or Invalid Signature"))
 
     # 3. Headless Fallback ONLY if native WinTrust DLL failed to load
     try:
@@ -313,11 +333,11 @@ def verify_file_signature(file_path: str) -> Tuple[bool, str]:
             **flags
         )
         if res.returncode == 0 and res.stdout.strip() == "Valid":
-            return True, "Valid Signature (PowerShell Verified)"
+            return _cache_return((True, "Valid Signature (PowerShell Verified)"))
     except Exception:
         pass
 
-    return False, "Unsigned or Invalid Signature"
+    return _cache_return((False, "Unsigned or Invalid Signature"))
 
 try:
     import psutil
@@ -326,23 +346,196 @@ except ImportError:
     HAS_PSUTIL = False
 
 def _b64(s: str) -> bytes:
-    """Decodes obfuscated threat signature patterns at runtime to avoid false-positive bytecode matches."""
+    """Decodes base64-encoded threat signature patterns at runtime."""
     return base64.b64decode(s.encode('ascii'))
 
 
+def _sig(rev: str) -> bytes:
+    """Reconstructs reversed ASCII signature markers at import time to avoid self/AV bytecode matches."""
+    return rev[::-1].encode('ascii')
+
+
+_VSS_SHADOW_PREFIX = _sig("swodahs eteled nimdassv")
+_VSS_OLDEST_FLAG = _sig("tsedlo/")
+_VSS_ALL_FLAG = _sig("lla/")
+_VSS_QUIET_FLAG = _sig("teiuq/")
+
 HEURISTIC_PATTERNS = [
-    (_b64("dnNzYWRtaW4gZGVsZXRlIHNoYWRvd3M="), "Ransomware.ShadowCopyDelete", "critical"),
-    (_b64("dnNzYWRtaW4uZXhlIGRlbGV0ZSBzaGFkb3dz"), "Ransomware.ShadowCopyDelete", "critical"),
-    (_b64("d21pYyBzaGFkb3djb3B5IGRlbGV0ZQ=="), "Ransomware.ShadowCopyDelete", "critical"),
-    (_b64("d2JhZG1pbiBkZWxldGUgY2F0YWxvZyAtcXVpZXQ="), "Ransomware.BackupWipe", "critical"),
-    (_b64("QWxsIHlvdXIgZmlsZXMgaGF2ZSBiZWVuIGVuY3J5cHRlZA=="), "Ransomware.GenericNote", "critical"),
-    (_b64("QWxsIHlvdXIgaW1wb3J0YW50IGZpbGVzIGFyZSBlbmNyeXB0ZWQ="), "Ransomware.GenericNote", "critical"),
-    (_b64("c3RyYXR1bSt0Y3A6Ly8="), "Miner.StratumPool", "high"),
-    (_b64("c3RyYXR1bStzc2w6Ly8="), "Miner.StratumPool", "high"),
-    (_b64("YXBpLnRlbGVncmFtLm9yZy9ib3Q="), "Infostealer.TelegramExfil", "high"),
-    (_b64("ZGlzY29yZC5jb20vYXBpL3dlYmhvb2tzLw=="), "Infostealer.DiscordWebhook", "high"),
-    (_b64("c2VrdXJsc2E6OmxvZ29ucGFzc3dvcmRz"), "HackTool.Mimikatz", "critical"),
+    (_sig("swodahs eteled nimdassv"), "Ransomware.ShadowCopyDelete", "critical"),
+    (_sig("swodahs eteled exe.nimdassv"), "Ransomware.ShadowCopyDelete", "critical"),
+    (_sig("eteled ypocwodahs cimw"), "Ransomware.ShadowCopyDelete", "critical"),
+    (_sig("teiuq- golatac eteled nimdabw"), "Ransomware.BackupWipe", "critical"),
+    (_sig("sdrowssapnogol::aslrukes"), "HackTool.Mimikatz", "critical"),
 ]
+
+_RANSOM_NOTE_EXTORTION_MARKERS = (
+    _sig("detpyrcne neeb evah selif ruoy llA").lower(),
+    _sig("detpyrcne era selif tnatropmi ruoy llA").lower(),
+    _sig("dnes ,selif ruoy tpyrced oT").lower(),
+    _sig("yek noitpyrced lanosrep ruoY").lower(),
+)
+_RANSOM_NOTE_PAYMENT_MARKERS = (
+    _sig("resworb ROT").lower(),
+    _sig("noino.").lower(),
+    _sig("tellaw nioctib").lower(),
+    _sig("txt.selif-erotser").lower(),
+)
+
+_STRATUM_SCHEME_BYTES = (
+    _sig("//:pct+mutarts"),
+    _sig("//:lss+mutarts"),
+    _sig("//:pct+2mutarts"),
+)
+_MINER_POOL_MARKERS = (
+    _sig("moc.rmxenim.loop"), _sig("moc.srenim2.rmx"), _sig("moc.rmxtroppus"),
+    _sig("gro.looponan"), _sig("moc.hsahcein"), _sig("orp.tluavhsah"), _sig("moc.srenimoreh"),
+)
+_MINER_GENERIC_RPC_MARKERS = (
+    _sig('"nigol":"dohtem"'), _sig('"timbus":"dohtem"'),
+    _sig('"nigol" :"dohtem"'), _sig('"timbus" :"dohtem"'),
+)
+_MINER_EXPLICIT_RPC_MARKERS = (
+    _sig("ebircsbus.gninim"), _sig("timbus.gninim"), _sig("ezirohtua.gninim"),
+)
+_MINER_EXPLICIT_ALGO_MARKERS = (
+    _sig("xmodnar"), _sig("thginotpyrc"), _sig("girmx"), _sig("level-etanod--"),
+)
+_MINER_GENERIC_ALGO_MARKERS = (
+    _sig(':"ogla"'), _sig("0/xr"),
+)
+_TELEGRAM_EXFIL_URL = _sig("tob/gro.margelet.ipa")
+_DISCORD_EXFIL_URLS = (
+    _sig("/skoohbew/ipa/moc.drocsid"),
+    _sig("/skoohbew/ipa/moc.ppadrocsid"),
+)
+_STEALER_LOOT_MARKERS = (
+    _sig(":dnuof sdrowssap"), _sig(":dnuof seikooc"), _sig(":dnuof stellaw"),
+    _sig(":dnuof snekot"), _sig(":dnuof sllifotua"),
+)
+_DISCORD_TOKEN_MARKER = _sig("QcXgW9w4wQd")
+_DPAPI_API_MARKER = _sig("ataDtcetorpnUtpyrC")
+_V_TAG_LD = _sig("ataD nigoL")
+_V_TAG_LS = _sig("etatS lacoL")
+_V_TAG_OS = _sig("tpyrc_so")
+_V_TAG_EK = _sig("yek_detpyrcne")
+_V_TAG_PV = _sig("eulav_drowssap")
+_V_TAG_LJ = _sig("nosj.snigol")
+_V_TAG_K4 = _sig("bd.4yek")
+_VAULT_EXFIL_TARGETS = (
+    _V_TAG_LD, _V_TAG_LS, _V_TAG_OS, _V_TAG_K4, _V_TAG_LJ,
+)
+_VAULT_CRED_TARGETS = (
+    _V_TAG_LD, _V_TAG_PV, _V_TAG_LJ, _V_TAG_K4,
+)
+_BROWSER_PROFILE_PATHS = (
+    _sig("ataD resU\\emorhC\\elgooG\\"),
+    _sig("ataD resU\\egdE\\tfosorciM\\"),
+    _sig("\\erawtfoSevarB\\"),
+)
+
+
+def _match_ransom_note_heuristics(low_buf: bytes) -> bool:
+    """Requires multi-signal extortion + payment corroboration matching Ransomware_Generic_Note_Patterns."""
+    if not low_buf:
+        return False
+    ext_hits = sum(1 for m in _RANSOM_NOTE_EXTORTION_MARKERS if m in low_buf)
+    if ext_hits == 0:
+        return False
+    pay_hits = sum(1 for m in _RANSOM_NOTE_PAYMENT_MARKERS if m in low_buf)
+    return ext_hits >= 3 or (ext_hits >= 2 and pay_hits >= 1) or (ext_hits >= 1 and pay_hits >= 2)
+
+
+def _match_corroborated_heuristics(buf: bytes, is_pe: bool, ext_lower: str) -> Optional[Tuple[str, str, str]]:
+    """
+    Multi-signal heuristic detector for Cryptominers and Infostealers.
+    Never fires on bare Stratum, Discord Webhook, Telegram Bot URLs, or generic JSON keys alone.
+    Returns (threat_name, threat_category, severity) or None.
+    """
+    if not buf or (not is_pe and ext_lower not in EXECUTABLE_SCRIPT_EXTS and not buf.startswith(b"#!")):
+        return None
+    low = buf.lower()
+
+    # 1. Corroborated Cryptominer detection (Stratum/pool + JSON-RPC or explicit miner engine markers)
+    has_stratum = any(s in low for s in _STRATUM_SCHEME_BYTES)
+    has_pool = any(m in low for m in _MINER_POOL_MARKERS)
+    explicit_rpc_hits = sum(1 for x in _MINER_EXPLICIT_RPC_MARKERS if x in low)
+    rpc_hits = explicit_rpc_hits + sum(1 for x in _MINER_GENERIC_RPC_MARKERS if x in low)
+    explicit_algo_hits = sum(1 for a in _MINER_EXPLICIT_ALGO_MARKERS if a in low)
+    algo_hits = explicit_algo_hits + sum(1 for a in _MINER_GENERIC_ALGO_MARKERS if a in low)
+    if is_pe:
+        if (
+            ((has_stratum or has_pool) and (rpc_hits >= 1 or algo_hits >= 2))
+            or (explicit_rpc_hits >= 1 and rpc_hits >= 2 and algo_hits >= 1)
+            or (rpc_hits >= 2 and explicit_algo_hits >= 1)
+        ):
+            return ("Miner.StratumPool", "Cryptominer", "high")
+    else:
+        if has_stratum and (rpc_hits >= 1 or (has_pool and algo_hits >= 1) or algo_hits >= 2):
+            return ("Miner.StratumPool", "Cryptominer", "high")
+
+    # 2. Corroborated Infostealer Exfiltration detection (Discord/Telegram + stealer loot or DPAPI+vault)
+    has_discord = any(u in low for u in _DISCORD_EXFIL_URLS)
+    has_telegram = _TELEGRAM_EXFIL_URL in low
+    if has_discord or has_telegram:
+        has_loot = any(m in low for m in _STEALER_LOOT_MARKERS) or (_DISCORD_TOKEN_MARKER in buf)
+        has_dpapi_vault = (
+            _DPAPI_API_MARKER in buf
+            and any(t in buf for t in _VAULT_EXFIL_TARGETS)
+        )
+        has_triple_vault = (_V_TAG_LD in buf and _V_TAG_LS in buf and _V_TAG_OS in buf)
+        if has_loot or has_dpapi_vault or has_triple_vault:
+            label = "Infostealer.DiscordWebhook" if has_discord else "Infostealer.TelegramExfil"
+            return (label, "Infostealer", "high")
+
+    # 3. Corroborated Browser Password Vault Stealer fallback (when YARA unavailable)
+    has_cred_target = any(t in buf for t in _VAULT_CRED_TARGETS)
+    if has_cred_target and _V_TAG_OS in buf and _V_TAG_EK in buf and _DPAPI_API_MARKER in buf:
+        if is_pe or any(vp in buf for vp in _BROWSER_PROFILE_PATHS):
+            return ("Infostealer.BrowserVault", "Infostealer", "high")
+
+    return None
+
+
+def _has_valid_pe_header(header: bytes) -> bool:
+    """Verifies MZ + e_lfanew -> PE\\x00\\x00 signature within header buffer."""
+    if not header or len(header) < 64 or not header.startswith(b"MZ"):
+        return False
+    try:
+        e_lfanew = struct.unpack_from("<I", header, 60)[0]
+        return 0x20 <= e_lfanew <= len(header) - 4 and header[e_lfanew:e_lfanew + 4] == b"PE\x00\x00"
+    except Exception:
+        return False
+
+
+def _classify_scan_target(file_path: str, ext_lower: str, header: bytes) -> Tuple[bool, bool, bool]:
+    """
+    Classifies whether a file should undergo YARA/heuristic code scanning.
+    Returns (is_pe, is_scannable_exec_or_script, allow_ransom_note_only).
+    Non-PE assets, archives, media, debug symbols, compiled caches, and browser/GPU caches
+    are skipped by YARA/heuristics (while still checked by Engine 1 exact hash_db).
+    """
+    has_mz = len(header) >= 64 and header.startswith(b"MZ")
+    is_pe = _has_valid_pe_header(header) or (has_mz and ext_lower in PE_EXECUTABLE_EXTS)
+    if is_pe:
+        return True, True, False
+
+    if ext_lower in RAMPAGE_RANSOM_NOTE_EXTS:
+        return False, False, True
+    if ext_lower in NON_EXECUTABLE_DATA_EXTS or ext_lower in NON_HEURISTIC_ASSET_AND_CACHE_EXTS:
+        return False, False, False
+
+    norm = _normalize_av_path(file_path)
+    if any(marker in norm for marker in _BENIGN_CACHE_DIR_MARKERS):
+        return False, False, False
+
+    if ext_lower in EXECUTABLE_SCRIPT_EXTS or ext_lower in PE_EXECUTABLE_EXTS:
+        return False, True, False
+
+    # Extensionless or unknown-extension non-PE files are only heuristic-scanned if they start with a script shebang
+    if header.startswith(b"#!"):
+        return False, True, False
+
+    return False, False, False
 
 CORE_WINDOWS_BINARIES = {
     "svchost.exe", "lsass.exe", "csrss.exe", "smss.exe",
@@ -372,6 +565,44 @@ NON_EXECUTABLE_DATA_EXTS: Set[str] = {
     ".txt", ".md", ".json", ".csv", ".log", ".xml", ".yaml", ".yml",
     ".ini", ".conf", ".cfg", ".sql", ".rst", ".html", ".css"
 }
+
+RAMPAGE_RANSOM_NOTE_EXTS: Set[str] = {".txt", ".html", ".htm", ".rtf"}
+
+PE_EXECUTABLE_EXTS: Set[str] = {
+    ".exe", ".dll", ".sys", ".scr", ".cpl", ".ocx", ".drv", ".efi", ".ax",
+    ".pyd", ".node", ".com", ".msi", ".msp"
+}
+
+EXECUTABLE_SCRIPT_EXTS: Set[str] = {
+    ".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".vbs", ".vbe", ".wsf", ".wsh",
+    ".hta", ".jar", ".py", ".pyw", ".js", ".jse", ".mjs", ".cjs"
+}
+
+NON_HEURISTIC_ASSET_AND_CACHE_EXTS: Set[str] = {
+    # Electron / Chromium / V8 / WebAssembly / Debug / Compiler assets
+    ".pak", ".asar", ".wasm", ".map", ".pdb", ".lib", ".obj", ".o", ".a",
+    ".exp", ".ilk", ".pch", ".res", ".rc", ".def", ".idl", ".mui", ".winmd",
+    ".pri", ".tlb", ".nls", ".ldb", ".sst", ".wal", ".shm", ".vdf", ".acf",
+    ".manifest", ".cat", ".idx", ".pack", ".rev", ".pyc", ".pyo", ".pyi",
+    ".ts", ".tsx", ".jsx", ".d.ts", ".scss", ".sass", ".less", ".vue", ".svelte",
+    ".dat", ".bin", ".db", ".sqlite", ".sqlite3",
+    # Media, fonts, documents
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg", ".tiff", ".psd",
+    ".mp3", ".mp4", ".wav", ".ogg", ".flac", ".webm", ".avi", ".mkv", ".mov",
+    ".ttf", ".otf", ".woff", ".woff2", ".eot",
+    ".pdf", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp",
+    # Compressed archives & packages (scanned by hash_db, not raw string heuristics)
+    ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst",
+    ".whl", ".egg", ".nupkg", ".vsix", ".crx", ".xpi", ".apk", ".cab", ".iso", ".img",
+}
+
+_BENIGN_CACHE_DIR_MARKERS: Tuple[str, ...] = (
+    "\\cache\\", "\\cache_data\\", "\\code cache\\", "\\gpucache\\",
+    "\\dawngpucache\\", "\\dawnwebgpucache\\", "\\grshadercache\\", "\\shadercache\\",
+    "\\d3dscache\\", "\\dxcache\\", "\\glcache\\", "\\service worker\\",
+    "\\indexeddb\\", "\\local storage\\", "\\session storage\\", "\\webcache\\",
+    "\\inetcache\\", "\\.git\\objects\\", "\\ebwebview\\", "\\webview2\\",
+)
 
 ANTIVIRUS_KNOWN_FILENAMES: Set[str] = {
     "crazy alchemy.exe", "crazyalchemy.exe", "vitorius firewall win.exe",
@@ -502,6 +733,50 @@ def get_antivirus_roots() -> Set[Path]:
     return roots
 
 
+_TRIVIAL_BENIGN_HASHES: Set[str] = {
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",  # empty SHA-256
+    "d41d8cd98f00b204e9800998ecf8427e",                                  # empty MD5
+    "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",  # "\n" SHA-256
+    "68b329da9893e34099c7d8ad5cb9c940",                                  # "\n" MD5
+    "7eb70257593da06f682a3ddda54a9d260d4fc514f645237f5ca74b08f8da61a6",  # "\r\n" SHA-256
+    "009520053b00386d1173f3988c55d192",                                  # "\r\n" MD5
+    "36a9e7f1c95b82ffb99743e0c5c4ce95d83c9a430aac59f84ef3cbfab6145068",  # " " SHA-256
+    "7215ee9c7d9dc229d2921a40e899ec5f",                                  # " " MD5
+    "0" * 64,
+    "0" * 32,
+}
+
+_GENERIC_BULK_FAMILY_NAMES: Set[str] = {
+    "", "trojan.generic", "malware", "malware.payload",
+    "exe", "dll", "msi", "cab", "zip", "pdf", "elf", "unknown", "n/a", "none",
+}
+
+_STATIC_NON_EXEC_MEDIA_AND_CACHE_EXTS: Set[str] = {
+    ".pak", ".asar", ".wasm", ".map", ".pdb", ".lib", ".obj", ".o", ".a",
+    ".exp", ".ilk", ".pch", ".res", ".rc", ".def", ".idl", ".mui", ".winmd",
+    ".pri", ".tlb", ".nls", ".ldb", ".sst", ".wal", ".shm", ".vdf", ".acf",
+    ".manifest", ".cat", ".idx", ".pack", ".rev", ".pyc", ".pyo", ".pyi",
+    ".css", ".scss", ".sass", ".less", ".log", ".md", ".rst", ".yaml", ".yml",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg", ".tiff", ".psd",
+    ".mp3", ".mp4", ".wav", ".ogg", ".flac", ".webm", ".avi", ".mkv", ".mov",
+    ".ttf", ".otf", ".woff", ".woff2", ".eot",
+}
+
+
+def _normalize_av_path(file_path: Any) -> str:
+    """Resolves relative filesystem paths to canonical lowercase Windows backslash paths."""
+    raw = str(file_path or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith(("Memory://", "\\\\.\\")):
+        return raw.lower().replace("/", "\\").rstrip("\\")
+    try:
+        raw = os.path.abspath(raw)
+    except Exception:
+        pass
+    return raw.lower().replace("/", "\\").rstrip("\\")
+
+
 def _is_inside_av_roots(norm_path: str) -> bool:
     """Returns True if normalized lowercase path resides inside an antivirus or runtime root."""
     if _CACHED_AV_ROOTS_STR is None:
@@ -524,7 +799,9 @@ def is_signature_or_rule_file(file_path: Any) -> bool:
     if not file_path:
         return False
     try:
-        norm = str(file_path).lower().replace("/", "\\")
+        norm = _normalize_av_path(file_path)
+        if not norm:
+            return False
 
         # 1. Pure YARA / signature definition text extensions
         dot_idx = norm.rfind(".")
@@ -577,7 +854,9 @@ def is_antivirus_program_file(file_path: Any) -> bool:
     if not file_path:
         return False
     try:
-        orig_norm = str(file_path).lower().replace("/", "\\").rstrip("\\")
+        orig_norm = _normalize_av_path(file_path)
+        if not orig_norm:
+            return False
 
         # 1. Signature and rule definition assets are always protected
         if is_signature_or_rule_file(file_path):
@@ -587,6 +866,16 @@ def is_antivirus_program_file(file_path: Any) -> bool:
         in_av_root = _is_inside_av_roots(orig_norm)
         if in_av_root:
             return True
+
+        # 2b. Resolve symlink/junction/8.3 paths when lexical abspath did not match
+        try:
+            raw_str = str(file_path).strip()
+            if not raw_str.startswith(("Memory://", "\\\\.\\")):
+                real_norm = os.path.realpath(raw_str).lower().replace("/", "\\").rstrip("\\")
+                if real_norm != orig_norm and _is_inside_av_roots(real_norm):
+                    return True
+        except Exception:
+            pass
 
         # 3. Scoped installation/data path markers ONLY inside system/program roots
         #    (prevents malware in Downloads/Temp/Public matching bare '\crazyalchemy\' folder names)
@@ -1097,8 +1386,8 @@ class QuarantineManager:
             try:
                 conn = self._connect_db()
                 conn.execute(
-                    "INSERT OR REPLACE INTO restored_exclusions (original_path, sha256, threat_name, restored_at) VALUES (?, ?, ?, datetime('now'))",
-                    (str(original_path), clean_sha, threat_name)
+                    "INSERT OR REPLACE INTO restored_exclusions (original_path, sha256, threat_name, restored_at) VALUES (?, ?, ?, ?)",
+                    (str(original_path), clean_sha, threat_name, local_now_iso(timespec="seconds"))
                 )
                 conn.commit()
                 conn.close()
@@ -1111,9 +1400,9 @@ class QuarantineManager:
         if not file_path:
             return False
         try:
-            norm_check = str(file_path).lower().replace("/", "\\").rstrip("\\")
-            q_root = str(self.quarantine_dir).lower().replace("/", "\\").rstrip("\\")
-            if norm_check == q_root or norm_check.startswith(q_root + "\\"):
+            norm_check = _normalize_av_path(file_path)
+            q_root = _normalize_av_path(self.quarantine_dir)
+            if norm_check and q_root and (norm_check == q_root or norm_check.startswith(q_root + "\\")):
                 return True
         except Exception:
             pass
@@ -1541,8 +1830,8 @@ class QuarantineManager:
                 try:
                     conn.execute(
                         "INSERT INTO quarantined_items (original_path, quarantine_filename, threat_name, severity, sha256, quarantined_at, signature_status, removal_status) "
-                        "VALUES (?, ?, ?, ?, ?, datetime('now'), ?, ?)",
-                        (str(src), q_name, threat.threat_name, threat.severity, sha_hex, sig_status, removal_mode)
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (str(src), q_name, threat.threat_name, threat.severity, sha_hex, local_now_iso(timespec="seconds"), sig_status, removal_mode)
                     )
                     conn.commit()
                 finally:
@@ -1707,17 +1996,30 @@ class AntivirusEngine:
 
     def set_api_key(self, api_key: Optional[str]):
         """Configures the Abuse.ch / MalwareBazaar Auth-Key for on-demand intelligence checks."""
-        self.api_key = (api_key or "").strip() or None
+        clean = "".join(str(api_key or "").split()).strip('"\' ')
+        self.api_key = clean or None
 
     def get_api_key(self) -> Optional[str]:
-        """Returns the configured Auth-Key or checks environment variables."""
+        """Returns the configured Auth-Key or checks alternate config/environment variables."""
         if self.api_key:
             return self.api_key
-        key = os.environ.get("MALWAREBAZAAR_API_KEY") or os.environ.get("ABUSE_CH_API_KEY") or ""
-        return key.strip() or None
+        for env_name in ("MALWAREBAZAAR_API_KEY", "ABUSE_CH_API_KEY", "ABUSECH_API_KEY", "THREATFOX_API_KEY", "URLHAUS_API_KEY"):
+            raw = os.environ.get(env_name) or ""
+            clean = "".join(raw.split()).strip('"\' ')
+            if clean:
+                return clean
+        return None
 
     def _save_hash_to_db(self, sha256: str, md5: str, family: str, category: str, severity: str, source: str) -> bool:
         """Saves a confirmed threat definition to the local SQLite database for instant future lookups."""
+        sha_clean = (sha256 or "").lower().strip()
+        md5_clean = (md5 or "").lower().strip()
+        if sha_clean in _TRIVIAL_BENIGN_HASHES:
+            sha_clean = ""
+        if md5_clean in _TRIVIAL_BENIGN_HASHES:
+            md5_clean = ""
+        if not sha_clean and not md5_clean:
+            return False
         try:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(self.db_path), timeout=5.0)
@@ -1735,16 +2037,17 @@ class AntivirusEngine:
             """)
             cur.execute("CREATE INDEX IF NOT EXISTS idx_sig_md5 ON signatures(hash_md5)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_sig_family ON signatures(malware_family)")
-            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            now_iso = local_now_iso(timespec="seconds")
+            pk_sha = sha_clean if len(sha_clean) == 64 else f"md5:{md5_clean}"
             try:
                 cur.execute(
                     "INSERT OR IGNORE INTO signatures (hash_sha256, hash_md5, malware_family, threat_category, severity, source, date_added) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (sha256.lower().strip(), (md5 or '').lower().strip(), family, category, severity, source, now_iso)
+                    (pk_sha, md5_clean, family, category, severity, source, now_iso)
                 )
             except sqlite3.OperationalError:
                 cur.execute(
                     "INSERT OR IGNORE INTO signatures (sha256, md5, signature, category, severity, source, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (sha256.lower().strip(), (md5 or '').lower().strip(), family, category, severity, source, now_iso)
+                    (pk_sha, md5_clean, family, category, severity, source, now_iso)
                 )
             conn.commit()
             conn.close()
@@ -1824,16 +2127,20 @@ class AntivirusEngine:
             cols = "signature, category, severity, source" if include_source else "signature, category, severity"
             cur.execute(
                 f"SELECT {cols} FROM signatures "
-                "WHERE (? != '' AND sha256 = ?) OR (? != '' AND md5 = ?) LIMIT 1",
-                (sha_q, sha_q, md5_q, md5_q)
+                "WHERE (? != '' AND sha256 = ?) "
+                "OR (? != '' AND md5 = ? AND (? = '' OR sha256 IS NULL OR sha256 = '' OR sha256 LIKE 'md5:%' OR length(sha256) != 64)) "
+                "LIMIT 1",
+                (sha_q, sha_q, md5_q, md5_q, sha_q)
             )
             return cur.fetchone()
         try:
             cols = "malware_family, threat_category, severity, source" if include_source else "malware_family, threat_category, severity"
             cur.execute(
                 f"SELECT {cols} FROM signatures "
-                "WHERE (? != '' AND hash_sha256 = ?) OR (? != '' AND hash_md5 = ?) LIMIT 1",
-                (sha_q, sha_q, md5_q, md5_q)
+                "WHERE (? != '' AND hash_sha256 = ?) "
+                "OR (? != '' AND hash_md5 = ? AND (? = '' OR hash_sha256 IS NULL OR hash_sha256 = '' OR hash_sha256 LIKE 'md5:%' OR length(hash_sha256) != 64)) "
+                "LIMIT 1",
+                (sha_q, sha_q, md5_q, md5_q, sha_q)
             )
             if schema_holder is not None and mode is None:
                 schema_holder[0] = "modern"
@@ -1842,8 +2149,10 @@ class AntivirusEngine:
             cols = "signature, category, severity, source" if include_source else "signature, category, severity"
             cur.execute(
                 f"SELECT {cols} FROM signatures "
-                "WHERE (? != '' AND sha256 = ?) OR (? != '' AND md5 = ?) LIMIT 1",
-                (sha_q, sha_q, md5_q, md5_q)
+                "WHERE (? != '' AND sha256 = ?) "
+                "OR (? != '' AND md5 = ? AND (? = '' OR sha256 IS NULL OR sha256 = '' OR sha256 LIKE 'md5:%' OR length(sha256) != 64)) "
+                "LIMIT 1",
+                (sha_q, sha_q, md5_q, md5_q, sha_q)
             )
             if schema_holder is not None:
                 schema_holder[0] = "legacy"
@@ -1855,6 +2164,10 @@ class AntivirusEngine:
             return None
         sha_q = (sha256 or "").strip().lower()
         md5_q = (md5 or "").strip().lower()
+        if sha_q in _TRIVIAL_BENIGN_HASHES:
+            sha_q = ""
+        if md5_q in _TRIVIAL_BENIGN_HASHES:
+            md5_q = ""
         if not sha_q and not md5_q:
             return None
 
@@ -1948,6 +2261,17 @@ class AntivirusEngine:
         """Returns True if the file path or hash has been whitelisted/restored, or is an antivirus suite / signature asset."""
         if not file_path:
             return False
+        try:
+            norm_path = _normalize_av_path(file_path)
+            sig_dir = _normalize_av_path(self.db_path.parent)
+            rules_dir = _normalize_av_path(self.rules_dir)
+            if norm_path and (
+                norm_path == sig_dir or norm_path.startswith(sig_dir + "\\")
+                or norm_path == rules_dir or norm_path.startswith(rules_dir + "\\")
+            ):
+                return True
+        except Exception:
+            pass
         if is_antivirus_program_file(file_path):
             return True
         return self.quarantine.is_excluded(file_path, sha256)
@@ -2012,17 +2336,25 @@ class AntivirusEngine:
                 return None
 
             # Engine 1: Hash database matching
+            ext_lower = p.suffix.lower()
             match = self._lookup_hash_record(sha256, md5, include_source=True)
             if match:
                 fam, cat, sev, src = match[0], match[1], match[2], (match[3] or "")
+                fam_lower = (fam or "").strip().lower()
                 is_signed, sig_info = self.get_file_signature_info(file_path)
+                is_generic_fam = (fam_lower in _GENERIC_BULK_FAMILY_NAMES and not p.name.lower().endswith(".sys"))
                 is_unvetted_bulk = (
-                    src.startswith("Community.")
+                    src.startswith(("Community.", "Mirror."))
                     or "Mirror" in src
-                    or (fam == "Trojan.Generic" and not p.name.lower().endswith(".sys"))
+                    or is_generic_fam
                 )
-                if is_signed and is_unvetted_bulk and cat not in ("Rootkit", "Test.Signature"):
-                    logger.debug(f"Suppressed generic community hash hit on valid signed binary: {file_path} ({fam}, {sig_info})")
+                is_md5_static_asset_fp = (
+                    src.startswith("Community.MD5.")
+                    and ext_lower in _STATIC_NON_EXEC_MEDIA_AND_CACHE_EXTS
+                    and cat not in ("Rootkit", "Test.Signature")
+                )
+                if (is_signed and is_unvetted_bulk and cat not in ("Rootkit", "Test.Signature")) or is_md5_static_asset_fp:
+                    logger.debug(f"Suppressed generic/bulk hash hit on legitimate file: {file_path} ({fam}, {src}, {sig_info})")
                 else:
                     return ThreatDetection(
                         file_path=file_path,
@@ -2038,12 +2370,10 @@ class AntivirusEngine:
                         signature_status=sig_info
                     )
 
-            # Engine 2: YARA heuristic rules (skip pure config/code-text files except ransom notes,
-            # and exempt validly Authenticode/Catalog signed executables unless rule forces bypass)
-            ext_lower = p.suffix.lower()
-            ransom_note_exts = {".txt", ".html", ".htm", ".hta", ".rtf"}
-            run_yara = (ext_lower not in NON_EXECUTABLE_DATA_EXTS) or (ext_lower in ransom_note_exts)
-            if self._yara_rules and run_yara:
+            # Engine 2: YARA heuristic rules (scoped strictly to PEs, scripts, or ransom notes;
+            # exempts validly Authenticode/Catalog signed executables unless rule forces bypass)
+            is_pe, is_scannable, allow_ransom_note_only = _classify_scan_target(file_path, ext_lower, header)
+            if self._yara_rules and (is_scannable or allow_ransom_note_only):
                 try:
                     if file_data is not None:
                         matches = self._yara_rules.match(data=file_data)
@@ -2052,7 +2382,7 @@ class AntivirusEngine:
                             matches = self._yara_rules.match(data=f_yar.read())
                     else:
                         matches = self._yara_rules.match(file_path)
-                    if matches and ext_lower in NON_EXECUTABLE_DATA_EXTS:
+                    if matches and allow_ransom_note_only:
                         # Plain text/HTML/RTF files should only match ransom-note extortion rules
                         matches = [m for m in matches if m.rule == "Ransomware_Generic_Note_Patterns"]
                     if matches:
@@ -2082,10 +2412,35 @@ class AntivirusEngine:
 
             # Engine 3: Native Heuristic Fallback & PE Structural Inspection (signed files suppressed lazily on trigger)
             try:
-                # Check heuristic binary patterns (skip non-executable plain text documents/data)
-                if p.suffix.lower() not in NON_EXECUTABLE_DATA_EXTS:
+                scan_buf = file_data if file_data is not None else header
+                low_scan_buf = scan_buf.lower() if (is_scannable or allow_ransom_note_only) else b""
+
+                # Check corroborated ransom-note phrases on text/HTML/RTF notes (never on single-phrase prose)
+                if allow_ransom_note_only:
+                    if _match_ransom_note_heuristics(low_scan_buf):
+                        return ThreatDetection(
+                            file_path=file_path,
+                            file_name=p.name,
+                            threat_name="Ransomware.GenericNote",
+                            threat_category="Heuristic.Pattern",
+                            severity="critical",
+                            detection_engine="heuristic_engine",
+                            hash_sha256=sha256,
+                            hash_md5=md5,
+                            detected_at=time.time(),
+                            has_valid_signature=False,
+                            signature_status="Unsigned"
+                        )
+                elif is_scannable:
                     for pat, threat_label, sev in HEURISTIC_PATTERNS:
-                        if pat in header:
+                        if pat in scan_buf or pat.lower() in low_scan_buf:
+                            if (
+                                pat == _VSS_SHADOW_PREFIX
+                                and _VSS_OLDEST_FLAG in low_scan_buf
+                                and _VSS_ALL_FLAG not in low_scan_buf
+                                and _VSS_QUIET_FLAG not in low_scan_buf
+                            ):
+                                continue
                             is_signed, _ = self.get_file_signature_info(file_path)
                             if is_signed:
                                 return None
@@ -2103,22 +2458,17 @@ class AntivirusEngine:
                                 signature_status="Unsigned"
                             )
 
-                # Check PE Masquerading (e.g. svchost.exe located in Temp / AppData / Downloads)
-                p_lower = p.name.lower()
-                f_path_lower = file_path.lower()
-                if p_lower in CORE_WINDOWS_BINARIES:
-                    suspicious_dirs = ["temp", "downloads", "appdata", "roaming", "users"]
-                    if any(s in f_path_lower for s in suspicious_dirs) and "system32" not in f_path_lower and "syswow64" not in f_path_lower:
+                    if _match_ransom_note_heuristics(low_scan_buf):
                         is_signed, _ = self.get_file_signature_info(file_path)
                         if is_signed:
                             return None
                         return ThreatDetection(
                             file_path=file_path,
                             file_name=p.name,
-                            threat_name=f"DefenseEvasion.Masquerading.{p.name}",
-                            threat_category="DefenseEvasion",
+                            threat_name="Ransomware.GenericNote",
+                            threat_category="Heuristic.Pattern",
                             severity="critical",
-                            detection_engine="heuristic_pe",
+                            detection_engine="heuristic_engine",
                             hash_sha256=sha256,
                             hash_md5=md5,
                             detected_at=time.time(),
@@ -2126,24 +2476,68 @@ class AntivirusEngine:
                             signature_status="Unsigned"
                         )
 
-                # High Entropy Packed PE Section Check (inspects code sections, ignoring installers/overlays/assets)
-                if self._inspect_pe_high_entropy(file_data, header, file_size):
-                    is_signed, _ = self.get_file_signature_info(file_path)
-                    if is_signed:
-                        return None
-                    return ThreatDetection(
-                        file_path=file_path,
-                        file_name=p.name,
-                        threat_name="Heuristic.Packed.HighEntropy",
-                        threat_category="Packer.Suspicious",
-                        severity="medium",
-                        detection_engine="heuristic_entropy",
-                        hash_sha256=sha256,
-                        hash_md5=md5,
-                        detected_at=time.time(),
-                        has_valid_signature=False,
-                        signature_status="Unsigned"
-                    )
+                    corr = _match_corroborated_heuristics(scan_buf, is_pe, ext_lower)
+                    if corr:
+                        threat_label, corr_cat, sev = corr
+                        is_signed, _ = self.get_file_signature_info(file_path)
+                        if is_signed:
+                            return None
+                        return ThreatDetection(
+                            file_path=file_path,
+                            file_name=p.name,
+                            threat_name=threat_label,
+                            threat_category=corr_cat,
+                            severity=sev,
+                            detection_engine="heuristic_engine",
+                            hash_sha256=sha256,
+                            hash_md5=md5,
+                            detected_at=time.time(),
+                            has_valid_signature=False,
+                            signature_status="Unsigned"
+                        )
+
+                if is_pe:
+                    # Check PE Masquerading (e.g. svchost.exe located in Temp / AppData / Downloads)
+                    p_lower = p.name.lower()
+                    f_path_norm = _normalize_av_path(file_path)
+                    if p_lower in CORE_WINDOWS_BINARIES:
+                        suspicious_dirs = ("\\temp\\", "\\tmp\\", "\\downloads\\", "\\appdata\\", "\\roaming\\", "\\users\\")
+                        if any(s in f_path_norm for s in suspicious_dirs) and "\\system32\\" not in f_path_norm and "\\syswow64\\" not in f_path_norm:
+                            is_signed, _ = self.get_file_signature_info(file_path)
+                            if is_signed:
+                                return None
+                            return ThreatDetection(
+                                file_path=file_path,
+                                file_name=p.name,
+                                threat_name=f"DefenseEvasion.Masquerading.{p.name}",
+                                threat_category="DefenseEvasion",
+                                severity="critical",
+                                detection_engine="heuristic_pe",
+                                hash_sha256=sha256,
+                                hash_md5=md5,
+                                detected_at=time.time(),
+                                has_valid_signature=False,
+                                signature_status="Unsigned"
+                            )
+
+                    # High Entropy Packed PE Section Check (inspects code sections, ignoring installers/overlays/assets)
+                    if self._inspect_pe_high_entropy(file_data, header, file_size):
+                        is_signed, _ = self.get_file_signature_info(file_path)
+                        if is_signed:
+                            return None
+                        return ThreatDetection(
+                            file_path=file_path,
+                            file_name=p.name,
+                            threat_name="Heuristic.Packed.HighEntropy",
+                            threat_category="Packer.Suspicious",
+                            severity="medium",
+                            detection_engine="heuristic_entropy",
+                            hash_sha256=sha256,
+                            hash_md5=md5,
+                            detected_at=time.time(),
+                            has_valid_signature=False,
+                            signature_status="Unsigned"
+                        )
             except Exception:
                 pass
 
@@ -2219,11 +2613,14 @@ class AntivirusEngine:
                 dirs[:] = []
                 continue
 
-            if is_windows_tree:
+            in_windows_tree = is_windows_tree or ("\\windows\\" in (root_norm + "\\")) or root_norm.endswith(":\\windows")
+            if in_windows_tree:
                 dirs[:] = [d for d in dirs if d.lower() not in skip_sys_dirs]
                 # When scanning root C:\Windows, prevent re-scanning System32 & SysWOW64 if System32 was an explicit target
                 if root_norm == sys_root_norm and any("system32" in t for t in explicit_norms):
                     dirs[:] = [d for d in dirs if d.lower() not in {"system32", "syswow64"}]
+            else:
+                dirs[:] = [d for d in dirs if d.lower() not in {"$recycle.bin", "system volume information"}]
 
             filtered_dirs = []
             for d in dirs:
@@ -2337,6 +2734,8 @@ class AntivirusEngine:
             return None
         if is_gaming_or_anticheat_process(name, exe_path):
             return None
+        if exe_path and not is_path_in_untrusted_staging_dir(exe_path) and is_trusted_signed_binary_cached(exe_path):
+            return None
 
         try:
             import ctypes
@@ -2440,6 +2839,21 @@ class AntivirusEngine:
                                         detected_at=time.time(),
                                         pid=pid,
                                     )
+                            corr = _match_corroborated_heuristics(chunk, is_pe=True, ext_lower=".exe")
+                            if corr:
+                                threat_label, corr_cat, sev = corr
+                                return ThreatDetection(
+                                    file_path=f"Memory://PID_{pid}/0x{int(mbi.BaseAddress or 0):X}",
+                                    file_name=f"{name} (PID {pid})",
+                                    threat_name=f"Memory.{threat_label}",
+                                    threat_category=corr_cat,
+                                    severity=sev,
+                                    detection_engine="memory_heuristic",
+                                    hash_sha256="",
+                                    hash_md5="",
+                                    detected_at=time.time(),
+                                    pid=pid,
+                                )
                     next_addr = (mbi.BaseAddress or addr) + region_size
                     if next_addr <= addr:
                         break
@@ -2593,7 +3007,7 @@ class AntivirusEngine:
         try:
             mb_data = f"query=get_info&hash={clean}".encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.3.6 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.3.8 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -2626,7 +3040,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.3.6 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.3.8 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -2660,7 +3074,7 @@ class AntivirusEngine:
         try:
             uh_payload = f"sha256_hash={clean}".encode('utf-8') if len(clean) == 64 else f"md5_hash={clean}".encode('utf-8')
             uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.3.6 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.3.8 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -2820,6 +3234,8 @@ class AntivirusEngine:
                     for f in driver_dir.glob("*.sys"):
                         if cancel_event and cancel_event.is_set():
                             break
+                        if self.is_excluded(str(f)):
+                            continue
                         f_lower = f.name.lower()
                         if f_lower in known_rootkit_drivers:
                             if f_lower in dual_use_vendor_drivers and verify_file_signature(str(f))[0]:
@@ -3134,7 +3550,7 @@ class AntivirusEngine:
                             overlay = b""
 
                             if f_lower.endswith(".png"):
-                                iend_idx = data.find(b"IEND\xaeB`\x82")
+                                iend_idx = data.rfind(b"IEND\xaeB`\x82")
                                 if iend_idx != -1 and (iend_idx + 8) < len(data):
                                     overlay = data[iend_idx + 8:]
                             elif f_lower.endswith((".jpg", ".jpeg")):

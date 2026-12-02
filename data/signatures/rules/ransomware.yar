@@ -19,9 +19,18 @@ rule Ransomware_ShadowCopy_Deletion
         $s4 = "wbadmin delete catalog -quiet" nocase
         $s5 = "bcdedit /set {default} bootstatuspolicy ignoreallfailures" nocase
         $s6 = "bcdedit /set {default} recoveryenabled no" nocase
+        $benign_oldest = /\/oldest(\s|$)/ nocase
+        $all_flag = /\/all(\s|$)/ nocase
+        $quiet_flag = /\/quiet(\s|$)/ nocase
 
     condition:
-        any of ($s*)
+        (uint16(0) == 0x5A4D or filesize < 5MB) and
+        filesize < 25MB and
+        (
+            any of ($s1, $s2, $s3, $s4)
+            or all of ($s5, $s6)
+        ) and
+        not ($benign_oldest and not $all_flag and not $quiet_flag and not $s1 and not any of ($s3, $s4))
 }
 
 rule Ransomware_Generic_Note_Patterns
@@ -43,5 +52,6 @@ rule Ransomware_Generic_Note_Patterns
         $p4 = "restore-files.txt" nocase
 
     condition:
-        3 of ($e*) or (2 of ($e*) and 1 of ($p*)) or (1 of ($e*) and 2 of ($p*))
+        filesize < 5MB and
+        (3 of ($e*) or (2 of ($e*) and 1 of ($p*)) or (1 of ($e*) and 2 of ($p*)))
 }
