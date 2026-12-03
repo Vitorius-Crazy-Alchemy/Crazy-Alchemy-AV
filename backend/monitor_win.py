@@ -1,13 +1,26 @@
 """
 Vitorius Firewall Win - Network Monitor for Windows 11
-Real-time network connection monitoring and per-adapter bandwidth tracking using psutil.
+Real-time network connection monitoring, accurate inbound/outbound direction
+classification, Windows Firewall pfirewall.log tailing, passive inbound SYN/UDP/ICMP
+probe observation, and per-adapter bandwidth tracking.
 """
 
-import time
-import socket
+from __future__ import annotations
+
+import ctypes
+import ipaddress
 import logging
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
 import threading
-from typing import List, Dict, Any, Optional, Set, Tuple
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger('vitorius.win.monitor')
 
@@ -16,7 +29,7 @@ try:
     HAS_PSUTIL = True
 except ImportError:
     HAS_PSUTIL = False
-    logger.warning("psutil not available — network monitor requires psutil.")
+    logger.warning("psutil not available — network monitor using netstat fallback.")
 
 
 KNOWN_SERVICES = {
@@ -28,12 +41,110 @@ KNOWN_SERVICES = {
     27015: 'Steam', 25565: 'Minecraft', 6667: 'IRC', 50001: 'Discord',
 }
 
+# Registered local server / daemon ports commonly targeted by inbound peers
+WELL_KNOWN_SERVER_PORTS: Set[int] = {
+    20, 21, 22, 23, 25, 53, 67, 68, 80, 110, 123, 135, 137, 138, 139, 143,
+    443, 445, 465, 587, 993, 995, 1433, 1900, 3000, 3074, 3306, 3389,
+    5000, 5353, 5357, 5432, 5900, 5985, 5986, 6379, 8000, 8080, 8443,
+    8888, 9000, 9090, 25565, 27015, 27016, 27017, 32400,
+}
+
+_SIO_RCVALL = 0x98000001
+_RCVALL_OFF = 0
+_RCVALL_ON = 1
+_CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+
+def _is_admin_process() -> bool:
+    if sys.platform != "win32":
+        return os.geteuid() == 0 if hasattr(os, "geteuid") else False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def normalize_ip_addr(ip: str) -> str:
+    """Strips brackets/zone-ids and unwraps IPv4-mapped IPv6 addresses (::ffff:x.x.x.x)."""
+    clean = (ip or "").strip().strip("[]")
+    if "%" in clean:
+        clean = clean.split("%", 1)[0].strip()
+    if not clean or clean == "*":
+        return ""
+    try:
+        addr = ipaddress.ip_address(clean)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        return str(addr)
+    except ValueError:
+        return clean
+
+
+def is_loopback_or_unspecified_ip(ip: str) -> bool:
+    clean = normalize_ip_addr(ip).lower()
+    return clean in ("", "*", "0.0.0.0", "::", "127.0.0.1", "::1") or clean.startswith("127.")
+
+
+def classify_connection_direction(
+    protocol: str,
+    local_port: int,
+    remote_ip: str,
+    remote_port: int,
+    state: str,
+    pid: int = 0,
+    listen_tcp_by_pid_port: Optional[Set[Tuple[int, int]]] = None,
+    listen_tcp_ports: Optional[Set[int]] = None,
+    listen_udp_ports: Optional[Set[int]] = None,
+    local_nic_ips: Optional[Set[str]] = None,
+) -> str:
+    """
+    Accurately classifies a socket as LISTEN, UNBOUND, INTERNAL, INBOUND, or OUTBOUND.
+    Handles cross-PID Windows handoffs (PID 4 System / HTTP.sys / svchost / PID 0 teardown),
+    listening UDP sockets, and well-known local service ports.
+    """
+    proto_u = (protocol or "TCP").upper()
+    st_u = (state or "").upper()
+    rip = normalize_ip_addr(remote_ip)
+    lport = int(local_port or 0)
+    rport = int(remote_port or 0)
+
+    if st_u == "LISTEN":
+        return "LISTEN"
+    if not rip or rip in ("0.0.0.0", "::", "*"):
+        return "LISTEN" if (proto_u == "UDP" and lport > 0) else "UNBOUND"
+    if is_loopback_or_unspecified_ip(rip) or (local_nic_ips and rip in local_nic_ips):
+        return "INTERNAL"
+    if st_u == "SYN_RECV":
+        return "INBOUND"
+
+    if proto_u == "TCP":
+        if listen_tcp_by_pid_port and (int(pid or 0), lport) in listen_tcp_by_pid_port:
+            return "INBOUND"
+        if listen_tcp_ports and lport in listen_tcp_ports:
+            if rport >= 1024 or lport < rport or int(pid or 0) in (0, 4):
+                return "INBOUND"
+    elif proto_u == "UDP":
+        if listen_udp_ports and lport in listen_udp_ports:
+            if rport >= 1024 or lport < rport or lport < 49152:
+                return "INBOUND"
+
+    # Server-port heuristic for transient/worker-owned sockets whose listener closed or belongs to kernel
+    if lport > 0 and lport != rport:
+        if (lport < 1024 or lport in WELL_KNOWN_SERVER_PORTS) and rport >= 1024:
+            return "INBOUND"
+        if lport < 49152 and rport >= 49152 and st_u in ("SYN_RECV", "ESTABLISHED", "CLOSE_WAIT", "TIME_WAIT"):
+            # Only treat as inbound if lport is not a common ephemeral client-to-443/80/etc. case
+            if rport not in WELL_KNOWN_SERVER_PORTS and rport >= 49152 and lport in WELL_KNOWN_SERVER_PORTS:
+                return "INBOUND"
+
+    return "OUTBOUND"
+
 
 class ConnectionInfo:
     """Represents a single active network connection on Windows 11."""
     __slots__ = (
         'protocol', 'local_ip', 'local_port', 'remote_ip', 'remote_port',
-        'state', 'pid', 'program', 'service'
+        'state', 'pid', 'program', 'service', 'direction'
     )
 
     def __init__(self, **kwargs):
@@ -99,13 +210,174 @@ class WindowsBandwidthTracker:
             return {k: dict(v) for k, v in self._rates.items()}
 
 
-class WindowsNetworkMonitor:
-    """Real-time network connection and socket monitor."""
+class _PfirewallLogTailer:
+    """
+    Incrementally parses newly appended lines from Windows Firewall pfirewall.log
+    to surface DROP RECEIVE (blocked incoming) and ALLOW RECEIVE events.
+    """
 
-    def __init__(self, fw_core: Optional[Any] = None):
+    DEFAULT_FIELDS = [
+        "date", "time", "action", "protocol", "src-ip", "dst-ip",
+        "src-port", "dst-port", "size", "tcpflags", "tcpsyn",
+        "tcpack", "tcpwin", "icmptype", "icmpcode", "info", "path",
+    ]
+
+    def __init__(self, log_path: Optional[Path] = None):
+        if log_path is not None:
+            self.log_path = Path(log_path)
+        else:
+            sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+            self.log_path = Path(sys_root) / "System32" / "LogFiles" / "Firewall" / "pfirewall.log"
+        self._offset: Optional[int] = None
+        self._fields: List[str] = list(self.DEFAULT_FIELDS)
+
+    def poll_new_inbound(self, local_nic_ips: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
+        if not self.log_path.is_file():
+            return []
+        events: List[Dict[str, Any]] = []
+        try:
+            st = self.log_path.stat()
+            size = int(st.st_size)
+            if self._offset is None:
+                # Start near tail (last 32 KB) so first poll catches very recent drops without parsing MBs
+                self._offset = max(0, size - 32768)
+            elif size < self._offset:
+                # Log file rotated/truncated
+                self._offset = 0
+
+            if size == self._offset:
+                return []
+
+            with open(self.log_path, "r", encoding="utf-8", errors="ignore") as fh:
+                fh.seek(self._offset)
+                chunk = fh.read(262144)
+                self._offset = fh.tell()
+
+            local_set = local_nic_ips or set()
+            for raw_line in chunk.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("#Fields:"):
+                    cols = line[len("#Fields:"):].strip().split()
+                    if cols:
+                        self._fields = [c.lower() for c in cols]
+                    continue
+                if line.startswith("#"):
+                    continue
+
+                parts = line.split()
+                if len(parts) < 8:
+                    continue
+                row = {
+                    self._fields[i]: parts[i]
+                    for i in range(min(len(self._fields), len(parts)))
+                }
+                path_val = row.get("path", "").upper()
+                if path_val and path_val != "RECEIVE":
+                    continue
+                action = row.get("action", "").upper()
+                if action not in ("DROP", "ALLOW"):
+                    continue
+
+                src_ip = normalize_ip_addr(row.get("src-ip", ""))
+                dst_ip = normalize_ip_addr(row.get("dst-ip", ""))
+                if not src_ip or is_loopback_or_unspecified_ip(src_ip) or src_ip in local_set:
+                    continue
+
+                proto = row.get("protocol", "TCP").upper()
+                try:
+                    sport = int(row.get("src-port", 0) or 0)
+                except ValueError:
+                    sport = 0
+                try:
+                    dport = int(row.get("dst-port", 0) or 0)
+                except ValueError:
+                    dport = 0
+
+                events.append({
+                    "source_ip": src_ip,
+                    "source_port": sport,
+                    "local_ip": dst_ip,
+                    "local_port": dport,
+                    "protocol": proto,
+                    "action": action,
+                    "state": "FW DROPPED" if action == "DROP" else "FW ALLOWED",
+                    "source": "fw_log",
+                })
+        except (OSError, PermissionError):
+            pass
+        except Exception as exc:
+            logger.debug(f"pfirewall.log tail notice: {exc}")
+        return events
+
+
+def _parse_netstat_fallback() -> List[Tuple[str, str, int, str, int, str, int]]:
+    """Parses `netstat -ano` if psutil socket table calls fail."""
+    if sys.platform != "win32":
+        return []
+    rows: List[Tuple[str, str, int, str, int, str, int]] = []
+    try:
+        res = subprocess.run(
+            ["netstat", "-ano"],
+            capture_output=True, text=True, timeout=5, creationflags=_CREATE_NO_WINDOW
+        )
+        if res.returncode != 0 or not res.stdout:
+            return []
+        for raw_ln in res.stdout.splitlines():
+            ln = raw_ln.strip()
+            if not ln.startswith(("TCP", "UDP")):
+                continue
+            parts = ln.split()
+            if len(parts) < 4:
+                continue
+            proto = parts[0].upper()
+            l_str = parts[1]
+            r_str = parts[2]
+            if proto == "TCP" and len(parts) >= 5:
+                state = parts[3].upper()
+                pid_s = parts[4]
+            else:
+                state = "NONE"
+                pid_s = parts[-1]
+            try:
+                pid = int(pid_s)
+            except ValueError:
+                pid = 0
+
+            def _split_hp(ep: str) -> Tuple[str, int]:
+                if ep in ("*:*", "*"):
+                    return "", 0
+                if ep.startswith("["):
+                    ip_p, _, port_p = ep[1:].partition("]:")
+                else:
+                    ip_p, _, port_p = ep.rpartition(":")
+                try:
+                    pt = int(port_p) if port_p and port_p != "*" else 0
+                except ValueError:
+                    pt = 0
+                return normalize_ip_addr(ip_p), pt
+
+            lip, lp = _split_hp(l_str)
+            rip, rp = _split_hp(r_str)
+            if state == "LISTENING":
+                state = "LISTEN"
+            rows.append((proto, lip, lp, rip, rp, state, pid))
+    except Exception:
+        pass
+    return rows
+
+
+class WindowsNetworkMonitor:
+    """Real-time network connection and socket monitor with full inbound visibility."""
+
+    def __init__(self, fw_core: Optional[Any] = None, enable_passive_probe: bool = True):
         self.fw_core = fw_core
+        self.enable_passive_probe = bool(enable_passive_probe)
         self._running = False
         self._thread: Optional[threading.Thread] = None
+        self._probe_threads: List[threading.Thread] = []
+        self._probe_stop = threading.Event()
         self._connections: List[ConnectionInfo] = []
         self._bandwidth = WindowsBandwidthTracker()
         self._lock = threading.Lock()
@@ -114,23 +386,270 @@ class WindowsNetworkMonitor:
         self._pid_name_cache: Dict[int, str] = {}
         self._pid_exe_cache: Dict[int, str] = {}
         self._known_conn_tuples: Set[Tuple[int, str, str, int, str, int]] = set()
+        self._local_nic_ips: Set[str] = set()
+        self._listen_ports_all: Set[int] = set()
+        self._listen_owner_pid: Dict[int, Tuple[int, str]] = {}
+        self._recent_inbound: Dict[Tuple[str, str, int, str], Dict[str, Any]] = {}
+        self._inbound_lock = threading.Lock()
+        self._fw_tailer = _PfirewallLogTailer()
+        self._probe_rate_window: Deque[float] = deque(maxlen=256)
 
     def start(self):
         if self._running:
             return
         self._running = True
+        self._probe_stop.clear()
         self._thread = threading.Thread(target=self._monitor_loop, daemon=True, name="win-net-monitor")
         self._thread.start()
+        if self.enable_passive_probe and sys.platform == "win32" and _is_admin_process():
+            if os.environ.get("VFW_DISABLE_PASSIVE_PROBE") != "1":
+                self._start_passive_inbound_probe()
 
     def stop(self):
         self._running = False
+        self._probe_stop.set()
         if self._thread:
             self._thread.join(timeout=2)
             self._thread = None
+        for pt in list(self._probe_threads):
+            if pt.is_alive():
+                pt.join(timeout=1.0)
+        self._probe_threads = []
+
+    def _gather_local_nic_ips(self) -> Set[str]:
+        ips: Set[str] = set()
+        if HAS_PSUTIL:
+            try:
+                for addrs in psutil.net_if_addrs().values():
+                    for a in addrs:
+                        if a.family in (socket.AF_INET, socket.AF_INET6) and a.address:
+                            norm = normalize_ip_addr(a.address)
+                            if norm and not is_loopback_or_unspecified_ip(norm):
+                                ips.add(norm)
+            except Exception:
+                pass
+        return ips
+
+    def _record_inbound_event(
+        self,
+        source_ip: str,
+        source_port: int,
+        local_ip: str,
+        local_port: int,
+        protocol: str,
+        action: str = "ALLOW",
+        state: str = "INBOUND",
+        pid: int = 0,
+        program: str = "",
+        source: str = "socket",
+        timestamp: Optional[float] = None,
+    ):
+        sip = normalize_ip_addr(source_ip)
+        if not sip or is_loopback_or_unspecified_ip(sip):
+            return
+        now = timestamp if timestamp is not None else time.time()
+        proto_u = (protocol or "TCP").upper()
+        act_u = (action or "ALLOW").upper()
+        lport = int(local_port or 0)
+        sport = int(source_port or 0)
+
+        with self._inbound_lock:
+            if not program and lport in self._listen_owner_pid:
+                own_pid, own_prog = self._listen_owner_pid[lport]
+                if not pid:
+                    pid = own_pid
+                program = own_prog
+
+            key = (sip, proto_u, lport, act_u)
+            rec = self._recent_inbound.get(key)
+            if rec is None:
+                if len(self._recent_inbound) >= 320:
+                    oldest = min(self._recent_inbound.items(), key=lambda kv: kv[1]["last_seen"])[0]
+                    self._recent_inbound.pop(oldest, None)
+                self._recent_inbound[key] = {
+                    "source_ip": sip,
+                    "source_port": sport,
+                    "local_ip": normalize_ip_addr(local_ip),
+                    "local_port": lport,
+                    "protocol": proto_u,
+                    "action": act_u,
+                    "state": state,
+                    "pid": int(pid or 0),
+                    "program": program or "System",
+                    "source": source,
+                    "first_seen": now,
+                    "last_seen": now,
+                    "hit_count": 1,
+                }
+            else:
+                rec["last_seen"] = now
+                rec["hit_count"] += 1
+                if sport:
+                    rec["source_port"] = sport
+                if state:
+                    rec["state"] = state
+                if pid:
+                    rec["pid"] = int(pid)
+                if program and program != "System":
+                    rec["program"] = program
+                # Preserve fw_log / DROP specificity over generic probe
+                if source == "fw_log" or act_u == "DROP":
+                    rec["source"] = source
+                    rec["action"] = act_u
+
+    def get_recent_inbound(self, max_age_sec: float = 90.0) -> List[Dict[str, Any]]:
+        cutoff = time.time() - max(5.0, float(max_age_sec))
+        with self._inbound_lock:
+            stale = [k for k, v in self._recent_inbound.items() if v["last_seen"] < cutoff]
+            for k in stale:
+                self._recent_inbound.pop(k, None)
+            items = [dict(v) for v in self._recent_inbound.values()]
+        items.sort(key=lambda d: (-d["last_seen"], -d["hit_count"]))
+        return items
+
+    def get_inbound_stats(self) -> Dict[str, int]:
+        recent = self.get_recent_inbound(max_age_sec=90.0)
+        with self._lock:
+            live_in = sum(1 for c in self._connections if getattr(c, "direction", "") == "INBOUND")
+            listening = sum(1 for c in self._connections if getattr(c, "direction", "") == "LISTEN")
+        dropped = sum(1 for r in recent if r.get("action") == "DROP")
+        return {
+            "live_inbound": live_in,
+            "recent_inbound": len(recent),
+            "dropped_inbound": dropped,
+            "listening": listening,
+        }
+
+    def _start_passive_inbound_probe(self):
+        """
+        Lightweight header-only raw-socket listener recording incoming TCP SYN,
+        incoming ICMP/ICMPv6 Echo, and incoming service-port UDP packets in real time.
+        """
+        local_ips = self._gather_local_nic_ips()
+        self._local_nic_ips = local_ips
+        v4_ips = [ip for ip in local_ips if "." in ip]
+        if not v4_ips:
+            return
+
+        sockets_bound: List[Tuple[socket.socket, str]] = []
+        for bip in v4_ips[:3]:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_IP)
+                s.bind((bip, 0))
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+                s.settimeout(0.5)
+                if hasattr(s, "ioctl") and hasattr(socket, "SIO_RCVALL"):
+                    s.ioctl(socket.SIO_RCVALL, _RCVALL_ON)
+                sockets_bound.append((s, bip))
+            except Exception as exc:
+                logger.debug(f"Passive inbound probe bind notice on {bip}: {exc}")
+
+        if not sockets_bound:
+            return
+
+        def _probe_loop(sock: socket.socket):
+            try:
+                while not self._probe_stop.is_set() and self._running:
+                    try:
+                        raw, _ = sock.recvfrom(2048)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not raw or len(raw) < 20 or (raw[0] >> 4) != 4:
+                        continue
+                    ihl = (raw[0] & 0x0F) * 4
+                    if ihl < 20 or len(raw) < ihl + 4:
+                        continue
+                    proto_num = raw[9]
+                    src_ip = socket.inet_ntoa(raw[12:16])
+                    dst_ip = socket.inet_ntoa(raw[16:20])
+
+                    with self._inbound_lock:
+                        nic_set = self._local_nic_ips or local_ips
+                        lports = self._listen_ports_all
+
+                    if dst_ip not in nic_set or src_ip in nic_set or is_loopback_or_unspecified_ip(src_ip):
+                        continue
+                    # Ignore multicast / broadcast destinations
+                    first_oct = int(dst_ip.split(".", 1)[0])
+                    if first_oct >= 224 or dst_ip.endswith(".255"):
+                        continue
+
+                    l4 = raw[ihl:]
+                    sport = 0
+                    dport = 0
+                    proto_str = ""
+                    state_str = "INBOUND"
+                    action_str = "ALLOW"
+
+                    if proto_num == 6 and len(l4) >= 14:
+                        sport, dport = struct.unpack("!HH", l4[:4])
+                        flags = l4[13]
+                        is_syn = bool(flags & 0x02) and not bool(flags & 0x10)
+                        if not is_syn:
+                            continue
+                        proto_str = "TCP"
+                        state_str = "SYN PROBE"
+                    elif proto_num == 17 and len(l4) >= 8:
+                        sport, dport = struct.unpack("!HH", l4[:4])
+                        if dport not in lports and dport not in WELL_KNOWN_SERVER_PORTS and dport >= 49152:
+                            continue
+                        proto_str = "UDP"
+                        state_str = "UDP IN"
+                    elif proto_num == 1 and len(l4) >= 4:
+                        itype = l4[0]
+                        if itype != 8:  # Echo Request
+                            continue
+                        proto_str = "ICMP"
+                        state_str = "PING IN"
+                    else:
+                        continue
+
+                    is_ip_blk = False
+                    if self.fw_core and hasattr(self.fw_core, "is_ip_blocked"):
+                        try:
+                            is_ip_blk = bool(self.fw_core.is_ip_blocked(src_ip))
+                        except Exception:
+                            is_ip_blk = False
+
+                    if is_ip_blk:
+                        action_str = "DROP"
+                        state_str = "FW DROPPED"
+                    elif proto_str in ("TCP", "UDP") and dport and dport not in lports:
+                        action_str = "PROBE"
+
+                    self._record_inbound_event(
+                        source_ip=src_ip,
+                        source_port=sport,
+                        local_ip=dst_ip,
+                        local_port=dport,
+                        protocol=proto_str,
+                        action=action_str,
+                        state=state_str,
+                        source="raw_probe",
+                    )
+            finally:
+                try:
+                    if hasattr(sock, "ioctl") and hasattr(socket, "SIO_RCVALL"):
+                        sock.ioctl(socket.SIO_RCVALL, _RCVALL_OFF)
+                except Exception:
+                    pass
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        for s, bip in sockets_bound:
+            th = threading.Thread(target=_probe_loop, args=(s,), daemon=True, name=f"inbound-probe-{bip}")
+            th.start()
+            self._probe_threads.append(th)
 
     def _resolve_process_meta(self, pid: Optional[int]) -> Tuple[str, str]:
         if not pid or pid == 0:
             return "System", ""
+        if not HAS_PSUTIL:
+            return f"PID {pid}", ""
         now = time.time()
         cached = self._pid_name_cache.get(pid)
         if cached and isinstance(cached, tuple) and (now - cached[1]) < 15.0:
@@ -152,7 +671,6 @@ class WindowsNetworkMonitor:
             self._pid_exe_cache[pid] = exe_path
             return name, exe_path
         except (psutil.NoSuchProcess, psutil.AccessDenied):
-            # Cache failures briefly (10s) so inaccessible PIDs are not re-probed on every connection
             self._pid_name_cache[pid] = ("Unknown", now - 5.0)
             self._pid_exe_cache[pid] = ""
             return "Unknown", ""
@@ -160,65 +678,155 @@ class WindowsNetworkMonitor:
     def _resolve_process_name(self, pid: Optional[int]) -> str:
         return self._resolve_process_meta(pid)[0]
 
-    def _collect_connections(self) -> List[ConnectionInfo]:
-        if not HAS_PSUTIL:
-            return []
+    def _query_raw_sockets(self) -> List[Tuple[str, str, int, str, int, str, int]]:
+        raw_rows: List[Tuple[str, str, int, str, int, str, int]] = []
+        if HAS_PSUTIL:
+            conns = None
+            try:
+                conns = psutil.net_connections(kind='inet')
+            except Exception:
+                conns = []
+                for fam_kind in ('inet4', 'inet6'):
+                    try:
+                        conns.extend(psutil.net_connections(kind=fam_kind))
+                    except Exception:
+                        pass
+                if not conns:
+                    conns = None
 
-        results = []
+            if conns is not None:
+                for c in conns:
+                    proto = "TCP" if c.type == socket.SOCK_STREAM else "UDP"
+                    l_ip = normalize_ip_addr(c.laddr.ip) if c.laddr else ""
+                    l_port = int(c.laddr.port) if c.laddr else 0
+                    r_ip = normalize_ip_addr(c.raddr.ip) if c.raddr else ""
+                    r_port = int(c.raddr.port) if c.raddr else 0
+                    state = str(c.status or "NONE").upper()
+                    pid = int(c.pid or 0)
+                    raw_rows.append((proto, l_ip, l_port, r_ip, r_port, state, pid))
+                return raw_rows
+
+        return _parse_netstat_fallback()
+
+    def _collect_connections(self) -> List[ConnectionInfo]:
+        raw_rows = self._query_raw_sockets()
+        local_nic_ips = self._gather_local_nic_ips()
+
+        # Pass 1: gather all active TCP/UDP listening ports across all PIDs
+        listen_tcp_by_pid_port: Set[Tuple[int, int]] = set()
+        listen_tcp_ports: Set[int] = set()
+        listen_udp_ports: Set[int] = set()
+        listen_owner_pid: Dict[int, Tuple[int, str]] = {}
+        proc_meta_map: Dict[int, Tuple[str, str]] = {}
+
+        for proto, l_ip, l_port, r_ip, r_port, state, pid in raw_rows:
+            if pid not in proc_meta_map:
+                proc_meta_map[pid] = self._resolve_process_meta(pid)
+            prog = proc_meta_map[pid][0]
+            if proto == "TCP" and state == "LISTEN" and l_port > 0:
+                listen_tcp_by_pid_port.add((pid, l_port))
+                listen_tcp_ports.add(l_port)
+                listen_owner_pid.setdefault(l_port, (pid, prog))
+            elif proto == "UDP" and not r_ip and l_port > 0:
+                listen_udp_ports.add(l_port)
+                listen_owner_pid.setdefault(l_port, (pid, prog))
+
+        with self._inbound_lock:
+            self._local_nic_ips = local_nic_ips
+            self._listen_ports_all = listen_tcp_ports | listen_udp_ports
+            self._listen_owner_pid = listen_owner_pid
+
+        results: List[ConnectionInfo] = []
         new_conn_tuples: Set[Tuple[int, str, str, int, str, int]] = set()
         _IGNORED_TEARDOWN_STATES = {"TIME_WAIT", "CLOSE_WAIT", "CLOSING", "LAST_ACK", "FIN_WAIT_1", "FIN_WAIT_2", "LISTEN"}
-        try:
-            conns = psutil.net_connections(kind='inet')
-            for c in conns:
-                proto = "TCP" if c.type == socket.SOCK_STREAM else "UDP"
-                l_ip = c.laddr.ip if c.laddr else ""
-                l_port = c.laddr.port if c.laddr else 0
-                r_ip = c.raddr.ip if c.raddr else ""
-                r_port = c.raddr.port if c.raddr else 0
-                state = c.status if c.status else "NONE"
-                prog, exe_path = self._resolve_process_meta(c.pid)
 
-                results.append(ConnectionInfo(
-                    protocol=proto,
+        for proto, l_ip, l_port, r_ip, r_port, state, pid in raw_rows:
+            prog, exe_path = proc_meta_map.get(pid, ("System", ""))
+            direction = classify_connection_direction(
+                protocol=proto,
+                local_port=l_port,
+                remote_ip=r_ip,
+                remote_port=r_port,
+                state=state,
+                pid=pid,
+                listen_tcp_by_pid_port=listen_tcp_by_pid_port,
+                listen_tcp_ports=listen_tcp_ports,
+                listen_udp_ports=listen_udp_ports,
+                local_nic_ips=local_nic_ips,
+            )
+
+            results.append(ConnectionInfo(
+                protocol=proto,
+                local_ip=l_ip,
+                local_port=l_port,
+                remote_ip=r_ip,
+                remote_port=r_port,
+                state=state,
+                pid=pid,
+                program=prog,
+                direction=direction,
+            ))
+
+            if direction == "INBOUND" and r_ip and not is_loopback_or_unspecified_ip(r_ip):
+                self._record_inbound_event(
+                    source_ip=r_ip,
+                    source_port=r_port,
                     local_ip=l_ip,
                     local_port=l_port,
-                    remote_ip=r_ip,
-                    remote_port=r_port,
+                    protocol=proto,
+                    action="ALLOW",
                     state=state,
-                    pid=c.pid or 0,
-                    program=prog
-                ))
+                    pid=pid,
+                    program=prog,
+                    source="socket",
+                )
 
-                conn_tuple = (c.pid or 0, proto, l_ip, l_port, r_ip, r_port)
-                new_conn_tuples.add(conn_tuple)
+            conn_tuple = (pid, proto, l_ip, l_port, r_ip, r_port)
+            new_conn_tuples.add(conn_tuple)
 
-                # Real-time Pillar 2: LineageGuard & BeaconEntropyShaper evaluation on active new outbound sockets
-                if conn_tuple not in self._known_conn_tuples and state not in _IGNORED_TEARDOWN_STATES:
-                    if self.fw_core and r_ip and r_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1"):
-                        try:
-                            if hasattr(self.fw_core, "lineage_guard") and self.fw_core.lineage_guard.is_enabled():
-                                self.fw_core.lineage_guard.evaluate_socket_attempt(
-                                    pid=c.pid or 0, remote_ip=r_ip, remote_port=r_port, process_name_override=prog
+            # Evaluate LineageGuard & BeaconEntropyShaper ONLY on active OUTBOUND sockets
+            if (
+                direction == "OUTBOUND"
+                and conn_tuple not in self._known_conn_tuples
+                and state not in _IGNORED_TEARDOWN_STATES
+            ):
+                if self.fw_core and r_ip and not is_loopback_or_unspecified_ip(r_ip):
+                    try:
+                        if hasattr(self.fw_core, "lineage_guard") and self.fw_core.lineage_guard.is_enabled():
+                            self.fw_core.lineage_guard.evaluate_socket_attempt(
+                                pid=pid, remote_ip=r_ip, remote_port=r_port, process_name_override=prog
+                            )
+                        if hasattr(self.fw_core, "beacon_shaper") and self.fw_core.beacon_shaper.is_enabled():
+                            try:
+                                self.fw_core.beacon_shaper.record_connection_event(
+                                    remote_ip=r_ip,
+                                    remote_port=r_port,
+                                    process_name=prog,
+                                    protocol=proto,
+                                    exe_path=exe_path,
+                                    pid=pid,
                                 )
-                            if hasattr(self.fw_core, "beacon_shaper") and self.fw_core.beacon_shaper.is_enabled():
-                                try:
-                                    self.fw_core.beacon_shaper.record_connection_event(
-                                        remote_ip=r_ip,
-                                        remote_port=r_port,
-                                        process_name=prog,
-                                        protocol=proto,
-                                        exe_path=exe_path,
-                                        pid=c.pid or 0,
-                                    )
-                                except TypeError:
-                                    self.fw_core.beacon_shaper.record_connection_event(
-                                        remote_ip=r_ip, remote_port=r_port, process_name=prog
-                                    )
-                        except Exception:
-                            pass
-            self._known_conn_tuples = new_conn_tuples
-        except Exception as e:
-            logger.debug(f"Error gathering connections: {e}")
+                            except TypeError:
+                                self.fw_core.beacon_shaper.record_connection_event(
+                                    remote_ip=r_ip, remote_port=r_port, process_name=prog
+                                )
+                    except Exception:
+                        pass
+
+        self._known_conn_tuples = new_conn_tuples
+
+        # Tail Windows Firewall pfirewall.log for dropped/allowed incoming traffic
+        for fw_ev in self._fw_tailer.poll_new_inbound(local_nic_ips=local_nic_ips):
+            self._record_inbound_event(
+                source_ip=fw_ev["source_ip"],
+                source_port=fw_ev["source_port"],
+                local_ip=fw_ev["local_ip"],
+                local_port=fw_ev["local_port"],
+                protocol=fw_ev["protocol"],
+                action=fw_ev["action"],
+                state=fw_ev["state"],
+                source="fw_log",
+            )
 
         return results
 
@@ -248,12 +856,16 @@ class WindowsNetworkMonitor:
             total = len(self._connections)
             established = sum(1 for c in self._connections if c.state == 'ESTABLISHED')
             listening = sum(1 for c in self._connections if c.state == 'LISTEN')
+            inbound = sum(1 for c in self._connections if getattr(c, 'direction', '') == 'INBOUND')
+            outbound = sum(1 for c in self._connections if getattr(c, 'direction', '') == 'OUTBOUND')
             tcp_count = sum(1 for c in self._connections if c.protocol == 'TCP')
             udp_count = total - tcp_count
             return {
                 'total': total,
                 'established': established,
                 'listening': listening,
+                'inbound': inbound,
+                'outbound': outbound,
                 'tcp': tcp_count,
                 'udp': udp_count,
             }

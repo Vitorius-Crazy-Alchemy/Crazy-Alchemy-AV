@@ -271,11 +271,15 @@ class AppPrintEngine:
         except Exception:
             return
 
-        # Identify listening server sockets per (pid, local_port) to exclude inbound ephemeral client ports
+        # Identify listening server sockets across all PIDs (and well-known server ports)
+        # so inbound client connections (including cross-PID System/svchost handoffs) are excluded.
         listen_ports: Set[Tuple[int, int]] = set()
+        all_listen_ports: Set[int] = set()
         for c in conns:
-            if c.pid and c.laddr and getattr(c, "status", "") == "LISTEN":
-                listen_ports.add((c.pid, c.laddr.port))
+            if c.laddr and (getattr(c, "status", "") == "LISTEN" or (c.type != 1 and not c.raddr)):
+                all_listen_ports.add(c.laddr.port)
+                if c.pid:
+                    listen_ports.add((c.pid, c.laddr.port))
 
         # Group by application
         app_activity: Dict[str, Dict[str, Any]] = {}
@@ -283,7 +287,9 @@ class AppPrintEngine:
         for c in conns:
             if not c.pid or not c.raddr:
                 continue
-            if c.laddr and (c.pid, c.laddr.port) in listen_ports:
+            if getattr(c, "status", "") == "SYN_RECV":
+                continue
+            if c.laddr and ((c.pid, c.laddr.port) in listen_ports or (c.laddr.port in all_listen_ports and c.raddr.port >= 1024)):
                 continue
 
             r_ip = c.raddr.ip

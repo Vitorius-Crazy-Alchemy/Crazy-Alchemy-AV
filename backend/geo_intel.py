@@ -12,6 +12,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import os
 import re
 import ssl
 import threading
@@ -21,6 +22,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from backend.net_intel import (
@@ -34,7 +36,7 @@ from backend.network_safeguards import PUBLIC_DNS_RESOLVERS, get_active_dns_serv
 
 logger = logging.getLogger("crazyalchemy.geo_intel")
 
-_USER_AGENT = "VitoriusCrazyAlchemy/3.4.0 (Gibson3D-GeoIntel; Windows)"
+_USER_AGENT = "VitoriusCrazyAlchemy/3.4.4 (Gibson3D-GeoIntel; Windows)"
 _GEO_CACHE_TTL_SEC = 1800.0
 _GEO_CACHE_MAX = 1024
 _CIDR_CACHE_TTL_SEC = 3600.0
@@ -50,6 +52,20 @@ _cidr_cache: Dict[str, Tuple[float, Tuple[List[str], List[str], str]]] = {}
 
 _attack_report_lock = threading.Lock()
 _last_attack_report: Optional["AttackOriginReport"] = None
+_known_geo_attack_ips: Dict[str, Dict[str, Any]] = {}
+_geo_attack_cache_loaded: bool = False
+_GEO_ATTACK_CACHE_TTL_SEC = 48.0 * 3600.0
+
+
+def _geo_attack_cache_path() -> Path:
+    """Returns persistent disk path for cached Geo-Attack database IPs."""
+    env_dir = os.environ.get("VITORIUS_DATA_DIR") or ""
+    if env_dir.strip():
+        return Path(env_dir.strip()) / "geo_attack_db_cache.json"
+    local_app = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or ""
+    if local_app.strip():
+        return Path(local_app.strip()) / "VitoriusFirewall" / "geo_attack_db_cache.json"
+    return Path.home() / ".vitorius_firewall" / "geo_attack_db_cache.json"
 
 
 def _urlopen(req: urllib.request.Request, timeout: float = 6.0):
@@ -1264,10 +1280,228 @@ def get_last_attack_report() -> Optional[AttackOriginReport]:
         return _last_attack_report
 
 
+def _record_geo_attack_entry(
+    target_map: Dict[str, Dict[str, Any]],
+    ip_raw: str,
+    info: Dict[str, Any],
+    now_ts: Optional[float] = None,
+) -> None:
+    try:
+        ip_norm = normalize_target_ip(str(ip_raw or "").strip())
+    except ValueError:
+        return
+    if classify_ip_scope(ip_norm) != "WAN":
+        return
+
+    ts = float(now_ts if now_ts is not None else info.get("updated_at") or time.time())
+    existing = target_map.get(ip_norm)
+    cc = str(info.get("country_code") or info.get("country") or "").strip().upper()
+    if cc == "UK":
+        cc = "GB"
+    cname = str(info.get("country_name") or "").strip()
+    if not cname and cc:
+        prof = get_country_profile(cc)
+        if prof:
+            cname = prof.name
+    vec = str(info.get("vector") or "").strip()
+    src = str(info.get("source") or "").strip()
+    dscore = int(info.get("danger_score", 0) or 0)
+    dtier = str(info.get("danger_tier") or (danger_tier_for_score(dscore) if dscore else "HIGH")).strip()
+    attacks = max(1, int(info.get("attacks", 1) or 1))
+    is_local = bool(info.get("is_local", False))
+    is_blocked = bool(info.get("is_blocked", False))
+
+    if existing is None:
+        target_map[ip_norm] = {
+            "ip": ip_norm,
+            "country_code": cc,
+            "country_name": cname,
+            "danger_score": dscore,
+            "danger_tier": dtier,
+            "attacks": attacks,
+            "vector": vec or "Geo-Attack Threat Feed",
+            "source": src or "Geo-Attack DB",
+            "org": str(info.get("org") or "").strip(),
+            "asn": str(info.get("asn") or "").strip(),
+            "is_local": is_local,
+            "is_blocked": is_blocked,
+            "updated_at": ts,
+        }
+    else:
+        existing["attacks"] = max(int(existing.get("attacks", 1) or 1), attacks)
+        existing["danger_score"] = max(int(existing.get("danger_score", 0) or 0), dscore)
+        if existing["danger_score"]:
+            existing["danger_tier"] = danger_tier_for_score(existing["danger_score"])
+        if cc and not existing.get("country_code"):
+            existing["country_code"] = cc
+        if cname and not existing.get("country_name"):
+            existing["country_name"] = cname
+        if vec and vec not in str(existing.get("vector", "")):
+            existing["vector"] = f"{existing['vector']}; {vec}" if existing.get("vector") else vec
+        if src and src not in str(existing.get("source", "")):
+            existing["source"] = f"{existing['source']}, {src}" if existing.get("source") else src
+        if info.get("org") and not existing.get("org"):
+            existing["org"] = str(info["org"]).strip()
+        if info.get("asn") and not existing.get("asn"):
+            existing["asn"] = str(info["asn"]).strip()
+        existing["is_local"] = bool(existing.get("is_local") or is_local)
+        existing["is_blocked"] = bool(existing.get("is_blocked") or is_blocked)
+        existing["updated_at"] = max(float(existing.get("updated_at", 0.0) or 0.0), ts)
+
+
+def _save_geo_attack_cache_unlocked() -> None:
+    try:
+        cache_p = _geo_attack_cache_path()
+        cache_p.parent.mkdir(parents=True, exist_ok=True)
+        # Keep up to 4096 highest-priority / freshest entries on disk
+        entries = sorted(
+            _known_geo_attack_ips.values(),
+            key=lambda x: (-int(bool(x.get("is_local"))), -int(x.get("attacks", 0) or 0), -float(x.get("updated_at", 0.0) or 0.0)),
+        )[:4096]
+        payload = {
+            "saved_at": time.time(),
+            "entries": entries,
+        }
+        tmp_p = cache_p.with_suffix(".tmp")
+        tmp_p.write_text(json.dumps(payload), encoding="utf-8")
+        tmp_p.replace(cache_p)
+    except Exception:
+        pass
+
+
+def _load_geo_attack_cache_unlocked() -> None:
+    global _geo_attack_cache_loaded
+    if _geo_attack_cache_loaded:
+        return
+    _geo_attack_cache_loaded = True
+    try:
+        cache_p = _geo_attack_cache_path()
+        if not cache_p.is_file():
+            return
+        data = json.loads(cache_p.read_text(encoding="utf-8"))
+        entries = data.get("entries") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            return
+        cutoff = time.time() - _GEO_ATTACK_CACHE_TTL_SEC
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            ts = float(item.get("updated_at") or data.get("saved_at") or 0.0)
+            if ts and ts < cutoff:
+                continue
+            _record_geo_attack_entry(_known_geo_attack_ips, str(item.get("ip") or ""), item, now_ts=ts or time.time())
+    except Exception:
+        pass
+
+
+def register_geo_attack_ips(entries: Iterable[Dict[str, Any]], persist: bool = False) -> int:
+    """Registers Geo-Attack IP entries into the fast thread-safe lookup index."""
+    added_or_updated = 0
+    now_ts = time.time()
+    with _attack_report_lock:
+        _load_geo_attack_cache_unlocked()
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            ip_val = str(item.get("ip") or "").strip()
+            if not ip_val:
+                continue
+            _record_geo_attack_entry(_known_geo_attack_ips, ip_val, item, now_ts=now_ts)
+            added_or_updated += 1
+        if persist:
+            _save_geo_attack_cache_unlocked()
+    return added_or_updated
+
+
+def clear_geo_attack_db_cache(remove_disk_cache: bool = True) -> None:
+    """Clears in-memory (and optionally disk) Geo-Attack DB cache and report."""
+    global _last_attack_report, _geo_attack_cache_loaded
+    with _attack_report_lock:
+        _last_attack_report = None
+        _known_geo_attack_ips.clear()
+        _geo_attack_cache_loaded = True
+    if remove_disk_cache:
+        try:
+            cache_p = _geo_attack_cache_path()
+            if cache_p.exists():
+                cache_p.unlink()
+        except Exception:
+            pass
+
+
+def get_known_geo_attack_ips() -> Dict[str, Dict[str, Any]]:
+    """
+    Returns {normalized_wan_ip: metadata} for every IP currently known in the
+    Geo-Attack database (latest AttackOriginReport + persisted feed/attacker index).
+    """
+    with _attack_report_lock:
+        _load_geo_attack_cache_unlocked()
+        out: Dict[str, Dict[str, Any]] = {ip: dict(rec) for ip, rec in _known_geo_attack_ips.items()}
+        rep = _last_attack_report
+        if rep is not None:
+            for crow in getattr(rep, "countries", []) or []:
+                for ip_rec in getattr(crow, "top_ips", []) or []:
+                    if not isinstance(ip_rec, dict):
+                        continue
+                    enriched = dict(ip_rec)
+                    enriched.setdefault("country_code", getattr(crow, "country_code", ""))
+                    enriched.setdefault("country_name", getattr(crow, "country_name", ""))
+                    enriched.setdefault("danger_score", getattr(crow, "danger_score", 0))
+                    enriched.setdefault("danger_tier", getattr(crow, "danger_tier", ""))
+                    _record_geo_attack_entry(out, str(ip_rec.get("ip") or ""), enriched, now_ts=float(getattr(rep, "checked_at", time.time()) or time.time()))
+        return out
+
+
+def lookup_geo_attack_ip(ip_str: str) -> Optional[Dict[str, Any]]:
+    """Returns Geo-Attack DB entry if ip_str matches a known attacker IP, else None."""
+    try:
+        ip_norm = normalize_target_ip(str(ip_str or "").strip())
+    except ValueError:
+        return None
+    if classify_ip_scope(ip_norm) != "WAN":
+        return None
+    known = get_known_geo_attack_ips()
+    rec = known.get(ip_norm)
+    return dict(rec) if rec else None
+
+
+def sync_geo_attack_feed_db(timeout: float = 5.5) -> Tuple[int, List[str], List[str]]:
+    """
+    Lightweight Geo-Attack DB feed refresh (SANS DShield, Feodo C2, Blocklist.de)
+    without per-IP RDAP/WHOIS scanning. Updates and persists get_known_geo_attack_ips().
+    """
+    feed_jobs = (
+        ("DShield", lambda: _fetch_sans_dshield_attackers(timeout=timeout)),
+        ("Feodo", lambda: _fetch_feodo_c2_attackers(timeout=timeout)),
+        ("BlocklistSSH", lambda: _fetch_blocklist_de_feed("ssh", "SSH Brute-Force (:22)", limit=80, timeout=timeout)),
+        ("BlocklistLogin", lambda: _fetch_blocklist_de_feed("bruteforcelogin", "Web Login Brute-Force", limit=60, timeout=timeout)),
+        ("BlocklistBots", lambda: _fetch_blocklist_de_feed("bots", "Automated Bot Scanners", limit=80, timeout=timeout)),
+    )
+    feeds_ok: List[str] = []
+    feeds_err: List[str] = []
+    collected: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=len(feed_jobs), thread_name_prefix="geo_db_sync") as pool:
+        futs = [pool.submit(fn) for _, fn in feed_jobs]
+        for fut in as_completed(futs):
+            try:
+                fname, items, err = fut.result()
+                if items:
+                    feeds_ok.append(fname)
+                    collected.extend(items)
+                else:
+                    feeds_err.append(f"{fname}: {err}")
+            except Exception as exc:
+                feeds_err.append(str(exc))
+
+    if collected:
+        register_geo_attack_ips(collected, persist=True)
+    return len(collected), feeds_ok, feeds_err
+
+
 def _fetch_sans_dshield_attackers(timeout: float = 6.5) -> Tuple[str, List[Dict[str, Any]], str]:
     """Queries SANS ISC DShield global sensor attack telemetry."""
     headers = {
-        "User-Agent": "CrazyAlchemyGibson3D/3.4.0 (SecurityTelemetry; contact=security@vitorius.local)",
+        "User-Agent": "CrazyAlchemyGibson3D/3.4.4 (SecurityTelemetry; contact=security@vitorius.local)",
         "Accept": "application/json",
     }
     urls = (
@@ -1835,6 +2069,43 @@ def check_attack_origins_to_known_networks(
         countries=country_rows,
         notes=notes,
     )
+    now_rep = report.checked_at
     with _attack_report_lock:
+        _load_geo_attack_cache_unlocked()
         _last_attack_report = report
+        for crow in country_rows:
+            cc_b = by_cc.get(crow.country_code, {})
+            cc_ip_vals = list(cc_b.get("ips", {}).values()) if isinstance(cc_b, dict) else []
+            for ip_rec in (cc_ip_vals or crow.top_ips):
+                enriched = dict(ip_rec)
+                enriched["country_code"] = crow.country_code
+                enriched["country_name"] = crow.country_name
+                enriched["danger_score"] = crow.danger_score
+                enriched["danger_tier"] = crow.danger_tier
+                _record_geo_attack_entry(_known_geo_attack_ips, str(ip_rec.get("ip") or ""), enriched, now_ts=now_rep)
+        for ev in filtered_events:
+            ip_s = str(ev.get("ip") or "").strip()
+            if ip_s and ip_s not in _known_geo_attack_ips:
+                cc_ev = str(ev.get("country") or "").strip().upper()
+                prof_ev = get_country_profile(cc_ev) if cc_ev else None
+                _record_geo_attack_entry(
+                    _known_geo_attack_ips,
+                    ip_s,
+                    {
+                        "ip": ip_s,
+                        "country_code": cc_ev,
+                        "country_name": prof_ev.name if prof_ev else "",
+                        "danger_score": prof_ev.baseline_risk if prof_ev else 70,
+                        "danger_tier": danger_tier_for_score(prof_ev.baseline_risk) if prof_ev else "HIGH",
+                        "attacks": int(ev.get("attacks", 1) or 1),
+                        "vector": str(ev.get("vector") or ""),
+                        "source": str(ev.get("source") or ""),
+                        "org": str(ev.get("org") or ""),
+                        "asn": str(ev.get("asn") or ""),
+                        "is_local": bool(ev.get("is_local")),
+                        "is_blocked": bool(ev.get("is_blocked")),
+                    },
+                    now_ts=now_rep,
+                )
+        _save_geo_attack_cache_unlocked()
     return report

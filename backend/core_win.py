@@ -2716,6 +2716,9 @@ class WindowsFirewallCore:
             # 7. Apply ICMP ping echo stealth posture
             self.block_icmp(bool(profile_data.get("icmp_block", False)))
 
+            # 7b. Ensure Windows Firewall dropped/allowed logging matches profile posture
+            self._apply_firewall_logging(str(profile_data.get("logging", "minimal") or "minimal"))
+
             # 8. Set profile policy only when it actually differs
             in_action = "blockinbound" if block_inbound else "allowinbound"
             out_action = "allowoutbound" if allow_outbound else "blockoutbound"
@@ -2727,6 +2730,23 @@ class WindowsFirewallCore:
         except Exception as e:
             logger.error(f"Failed to apply profile rules: {e}")
             return False
+
+    def _apply_firewall_logging(self, logging_level: str = "minimal") -> None:
+        """Enables Windows Firewall dropped-packet logging (and allowed logging in 'full' mode)."""
+        if sys.platform != "win32" or not self._is_elevated_or_service():
+            return
+        lvl = str(logging_level or "minimal").strip().lower()
+        allow_val = "enable" if lvl == "full" else "disable"
+        cmds = [
+            ['netsh', 'advfirewall', 'set', 'allprofiles', 'logging', 'droppedconnections', 'enable'],
+            ['netsh', 'advfirewall', 'set', 'allprofiles', 'logging', 'allowedconnections', allow_val],
+            ['netsh', 'advfirewall', 'set', 'allprofiles', 'logging', 'maxfilesize', '4096'],
+        ]
+        for cmd in cmds:
+            try:
+                _run_cmd(cmd, timeout=5)
+            except Exception:
+                pass
 
     def get_rule_count(self) -> int:
         rules = self.list_all_rules()

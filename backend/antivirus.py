@@ -1981,7 +1981,18 @@ class AntivirusEngine:
         self._db_pool_lock = threading.Lock()
         self._db_pool_conns: Dict[int, tuple] = {}
         self._active_dir_scans: int = 0
+        self._recent_infected_lock = threading.Lock()
+        self._recent_infected_paths: Set[str] = set()
         self._load_yara_rules()
+
+    def record_infected_path(self, file_path: str) -> None:
+        if file_path:
+            with self._recent_infected_lock:
+                self._recent_infected_paths.add(os.path.normcase(os.path.normpath(str(file_path))))
+
+    def get_recent_infected_paths(self) -> List[str]:
+        with self._recent_infected_lock:
+            return list(self._recent_infected_paths)
 
     def get_last_scan_summary(self) -> Dict[str, Any]:
         """Returns the current thread's most recent scan_directory summary counters."""
@@ -3007,7 +3018,7 @@ class AntivirusEngine:
         try:
             mb_data = f"query=get_info&hash={clean}".encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.4.0 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.4.4 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -3040,7 +3051,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.4.0 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.4.4 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -3074,7 +3085,7 @@ class AntivirusEngine:
         try:
             uh_payload = f"sha256_hash={clean}".encode('utf-8') if len(clean) == 64 else f"md5_hash={clean}".encode('utf-8')
             uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.4.0 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.4.4 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:

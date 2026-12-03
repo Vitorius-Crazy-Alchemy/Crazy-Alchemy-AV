@@ -62,11 +62,11 @@ except (ImportError, AttributeError):
     wintypes = None
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.4.0"
+APP_VERSION = "3.4.4"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.4.0"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.4.4"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 
 REQUIRED_PREREQUISITES = {
@@ -75,7 +75,10 @@ REQUIRED_PREREQUISITES = {
     "watchdog": {"min_version": "3.0.0", "module": "watchdog", "pip_name": "watchdog>=3.0.0"},
     "yara-python": {"min_version": "4.3.0", "module": "yara", "pip_name": "yara-python>=4.3.0"},
     "pywin32": {"min_version": "306", "module": "win32api", "pip_name": "pywin32>=306", "win_only": True},
+    "scapy": {"min_version": "2.5.0", "module": "scapy", "pip_name": "scapy>=2.5.0"},
 }
+
+NPCAP_DOWNLOAD_URL = "https://nmap.org/npcap/dist/npcap-1.90.exe"
 
 
 # ── Python Interpreter & Prerequisites Management ─────────────────────
@@ -271,7 +274,91 @@ def check_prerequisite(pkg_name: str, py_exe: Optional[str] = None) -> Tuple[boo
     return is_ok, str(installed_ver), min_ver
 
 
-def install_all_prerequisites_flow(wheels_dir: Optional[Path] = None) -> bool:
+def is_npcap_installed() -> bool:
+    """Checks whether the Npcap Windows packet capture driver (wpcap.dll) is present."""
+    if sys.platform != "win32":
+        return False
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    wpcap = Path(sys_root) / "System32" / "Npcap" / "wpcap.dll"
+    if wpcap.is_file():
+        return True
+    if winreg:
+        for reg_path in (r"SOFTWARE\Npcap", r"SOFTWARE\WOW6432Node\Npcap"):
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_path):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def ensure_npcap_installed(prereq_dir: Optional[Path] = None, silent: bool = False) -> bool:
+    """
+    Ensures Npcap packet capture driver is available for enhanced L2/BPF/loopback sniffing.
+    Downloads/uses prerequisites/npcap-setup.exe when missing; never fails setup if skipped.
+    """
+    if sys.platform != "win32":
+        return False
+    if is_npcap_installed():
+        print("  [✓] Npcap Driver   (wpcap.dll detected — L2/BPF & Loopback enabled)")
+        return True
+
+    if silent:
+        print("  [!] Npcap Driver   (not installed; skipping interactive Npcap wizard in silent mode — Raw Sockets active)")
+        return False
+
+    installer_path: Optional[Path] = None
+    if prereq_dir:
+        for cand_name in ("npcap-setup.exe", "npcap-1.90.exe"):
+            cand = prereq_dir / cand_name
+            if cand.is_file():
+                installer_path = cand
+                break
+
+    if installer_path is None:
+        try:
+            ans = input("  [?] Npcap driver not found (enables loopback & L2 capture). Download & install now? [Y/n]: ").strip().lower()
+        except EOFError:
+            ans = "n"
+        if ans not in ("", "y", "yes"):
+            print("  [!] Npcap skipped by user (built-in Raw Socket capture remains available).")
+            return False
+
+        target_dl = (prereq_dir / "npcap-setup.exe") if prereq_dir else (Path(os.environ.get("TEMP", ".")) / "npcap-setup.exe")
+        try:
+            target_dl.parent.mkdir(parents=True, exist_ok=True)
+            print(f"  [→] Downloading Npcap installer from {NPCAP_DOWNLOAD_URL} ...")
+            import urllib.request
+            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy-Setup/3.4.4"})
+            with urllib.request.urlopen(req, timeout=45) as resp, open(target_dl, "wb") as fh:
+                shutil.copyfileobj(resp, fh)
+            if target_dl.is_file() and target_dl.stat().st_size > 100_000:
+                installer_path = target_dl
+        except Exception as exc:
+            print(f"  [!] Could not download Npcap automatically: {exc}")
+            print("      Built-in Raw Socket capture will be used instead.")
+            return False
+
+    if installer_path and installer_path.is_file():
+        print(f"  [→] Launching Npcap installer ({installer_path.name})...")
+        try:
+            subprocess.run([str(installer_path)], check=False)
+        except Exception as exc:
+            print(f"  [!] Could not launch Npcap installer: {exc}")
+            return False
+
+    if is_npcap_installed():
+        print("  [✓] Npcap Driver installed successfully.")
+        return True
+    print("  [!] Npcap not detected after installer exited (built-in Raw Socket capture remains available).")
+    return False
+
+
+def install_all_prerequisites_flow(
+    wheels_dir: Optional[Path] = None,
+    prereq_dir: Optional[Path] = None,
+    silent: bool = False,
+) -> bool:
     """Checks and installs all prerequisites with 1-click execution."""
     print("\n" + "=" * 65)
     print(" [1/5] Checking and Installing Prerequisites...")
@@ -352,6 +439,8 @@ def install_all_prerequisites_flow(wheels_dir: Optional[Path] = None) -> bool:
             except Exception as e:
                 print(f"      [✗] Failed to install {pkg}: {e}")
                 all_satisfied = False
+
+    ensure_npcap_installed(prereq_dir=prereq_dir, silent=silent)
 
     if all_satisfied:
         print("[✓] All prerequisites verified and satisfied.\n")
@@ -1489,8 +1578,13 @@ def run_installation(
     print(f"[*] All-Users & Guest Password Lock: {'ENABLED' if all_users_guest_lock else 'DISABLED (Current Admin Only)'}")
 
     # Phase 1: Prerequisites Check & Installation
-    wheels_path = source_dir / "prerequisites" / "wheels"
-    install_all_prerequisites_flow(wheels_dir=wheels_path if wheels_path.exists() else None)
+    prereq_path = source_dir / "prerequisites"
+    wheels_path = prereq_path / "wheels"
+    install_all_prerequisites_flow(
+        wheels_dir=wheels_path if wheels_path.exists() else None,
+        prereq_dir=prereq_path if prereq_path.exists() else None,
+        silent=silent,
+    )
 
     # Phase 2: Resolve Target Directory
     if not target_dir:

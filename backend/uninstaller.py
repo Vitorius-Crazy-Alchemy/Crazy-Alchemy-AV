@@ -1,5 +1,5 @@
 """
-Crazy Alchemy v3.4.0 LadyZi - Standalone Windows Uninstaller Engine
+Crazy Alchemy v3.4.4 LadyZi - Standalone Windows Uninstaller Engine
 Enterprise-Grade Windows 11 Endpoint Security Suite Uninstaller
 
 Handles comprehensive, clean, and complete uninstallation:
@@ -40,11 +40,11 @@ if not logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.4.0"
+APP_VERSION = "3.4.4"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.4.0"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.4.4"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -57,6 +57,7 @@ _APP_NAME_TOKENS = (
 
 _LNK_TARGET_MARKERS = (
     "crazyalchemy.securitysuite.",
+    "crazyalchemy.securitysuite.3.4.4",
     "crazyalchemy.securitysuite.3.4.0",
     "crazyalchemy.securitysuite.3.3.9",
     "crazyalchemy.securitysuite.3.3.8",
