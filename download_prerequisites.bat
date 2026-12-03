@@ -1,10 +1,10 @@
 @echo off
 setlocal enabledelayedexpansion
-title Crazy Alchemy v3.4.0 - Prerequisites Downloader
+title Crazy Alchemy v3.4.4 - Prerequisites Downloader
 color 0B
 
 echo ===============================================================================
-echo   Crazy Alchemy v3.4.0 LadyZi - Prerequisites Downloader
+echo   Crazy Alchemy v3.4.4 LadyZi - Prerequisites Downloader
 echo   Downloads Python 3.12 installer and all offline wheels for air-gapped setups
 echo ===============================================================================
 echo.
@@ -16,6 +16,8 @@ set "REQ_FILE=%SCRIPT_DIR%requirements.txt"
 set "REQ_BUILD=%SCRIPT_DIR%requirements-build.txt"
 set "PY_URL=https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe"
 set "PY_INSTALLER=%PREREQ_DIR%\python-3.12.8-amd64.exe"
+set "NPCAP_URL=https://nmap.org/npcap/dist/npcap-1.90.exe"
+set "NPCAP_INSTALLER=%PREREQ_DIR%\npcap-setup.exe"
 
 REM Step 1: Create target directories
 echo [*] [1/4] Creating prerequisites directories...
@@ -42,6 +44,26 @@ if exist "%PY_INSTALLER%" (
         echo [OK] Successfully downloaded: %PY_INSTALLER%
     ) else (
         echo [!] Warning: Failed to download Python installer automatically.
+    )
+)
+echo.
+
+REM Step 2b: Download Npcap Windows packet capture driver installer
+echo [*] [2b/4] Downloading Npcap packet capture driver installer...
+if exist "%NPCAP_INSTALLER%" (
+    echo [OK] Npcap installer already present: %NPCAP_INSTALLER%
+) else (
+    echo [*] Fetching from: %NPCAP_URL%
+    where curl.exe >nul 2>nul
+    if !errorlevel! equ 0 (
+        curl.exe -L --progress-bar -o "%NPCAP_INSTALLER%" "%NPCAP_URL%"
+    ) else (
+        powershell -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object System.Net.WebClient).DownloadFile('%NPCAP_URL%', '%NPCAP_INSTALLER%')"
+    )
+    if exist "%NPCAP_INSTALLER%" (
+        echo [OK] Successfully downloaded: %NPCAP_INSTALLER%
+    ) else (
+        echo [!] Warning: Failed to download Npcap installer automatically ^(Raw Socket capture will still work^).
     )
 )
 echo.
@@ -137,6 +159,9 @@ echo   Download Summary
 echo ===============================================================================
 if exist "%PY_INSTALLER%" (
     echo   [OK] Python Installer: %PY_INSTALLER%
+)
+if exist "%NPCAP_INSTALLER%" (
+    echo   [OK] Npcap Installer:  %NPCAP_INSTALLER%
 )
 dir /b "%WHEELS_DIR%\*.whl" 2>nul | find /c /v "" > "%TEMP%\whl_count.tmp"
 set /p WHL_COUNT=<"%TEMP%\whl_count.tmp"

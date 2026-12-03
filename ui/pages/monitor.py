@@ -72,18 +72,30 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         top_bar = QHBoxLayout()
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Filter connections by program name, IP, or port...")
-        self.search_input.textChanged.connect(self._refresh_sockets)
+        self.search_input.textChanged.connect(lambda *_: self._refresh_sockets(force_poll=False))
         top_bar.addWidget(self.search_input, stretch=1)
 
         self.proto_combo = QComboBox()
-        self.proto_combo.addItems(["All Protocols", "TCP", "UDP"])
-        self.proto_combo.currentIndexChanged.connect(self._refresh_sockets)
+        self.proto_combo.addItems(["All Protocols", "TCP", "UDP", "ICMP"])
+        self.proto_combo.currentIndexChanged.connect(lambda *_: self._refresh_sockets(force_poll=False))
         top_bar.addWidget(self.proto_combo)
+
+        self.dir_combo = QComboBox()
+        self.dir_combo.addItems([
+            "All Directions",
+            "↙ Inbound (Active & Blocked)",
+            "↗ Outbound",
+            "👂 Listening",
+            "🔁 Internal",
+            "🚫 FW Dropped In",
+        ])
+        self.dir_combo.currentIndexChanged.connect(lambda *_: self._refresh_sockets(force_poll=False))
+        top_bar.addWidget(self.dir_combo)
 
         self.chk_hide_trapnet = QCheckBox("Hide TrapNet Decoys")
         self.chk_hide_trapnet.setChecked(True)
         self.chk_hide_trapnet.setToolTip("Filter out TrapNet deception decoy listeners owned by Crazy Alchemy")
-        self.chk_hide_trapnet.toggled.connect(self._refresh_sockets)
+        self.chk_hide_trapnet.toggled.connect(lambda *_: self._refresh_sockets(force_poll=False))
         top_bar.addWidget(self.chk_hide_trapnet)
 
         btn_cyber_map = QPushButton("🏙️ 3D Cyber Map")
@@ -97,17 +109,18 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         top_bar.addWidget(btn_refresh)
         ts_lay.addLayout(top_bar)
 
-        self.table_sockets = QTableWidget(0, 6)
-        self.table_sockets.setHorizontalHeaderLabels(["Proto", "Program / PID", "Local Address:Port", "Remote Address:Port", "State", "Action"])
+        self.table_sockets = QTableWidget(0, 7)
+        self.table_sockets.setHorizontalHeaderLabels(["Proto", "Dir", "Program / PID", "Local Address:Port", "Remote Address:Port", "State", "Action"])
         self.table_sockets.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_sockets.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.table_sockets.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        self.table_sockets.horizontalHeader().resizeSection(2, 160)
+        self.table_sockets.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.table_sockets.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.table_sockets.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        self.table_sockets.horizontalHeader().resizeSection(3, 160)
-        self.table_sockets.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_sockets.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
-        self.table_sockets.horizontalHeader().resizeSection(5, 225)
+        self.table_sockets.horizontalHeader().resizeSection(3, 155)
+        self.table_sockets.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        self.table_sockets.horizontalHeader().resizeSection(4, 155)
+        self.table_sockets.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self.table_sockets.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+        self.table_sockets.horizontalHeader().resizeSection(6, 225)
         self.table_sockets.horizontalHeader().setMinimumSectionSize(65)
         ts_lay.addWidget(self.table_sockets)
 
@@ -1025,7 +1038,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         lay.addWidget(btn_close)
         dialog.exec()
 
-    def _refresh_sockets(self, force_poll: bool = False):
+    def _refresh_sockets(self, *_args, force_poll: bool = False):
         if not HAS_PYQT6:
             return
 
@@ -1036,8 +1049,14 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                 pass
 
         conns = self.monitor.get_connections()
+        recent_inbound = (
+            self.monitor.get_recent_inbound(max_age_sec=90.0)
+            if hasattr(self.monitor, "get_recent_inbound")
+            else []
+        )
         search_txt = self.search_input.text().strip().lower()
         selected_proto = self.proto_combo.currentText()
+        selected_dir = self.dir_combo.currentText() if hasattr(self, "dir_combo") else "All Directions"
         hide_trapnet = getattr(self, 'chk_hide_trapnet', None) and self.chk_hide_trapnet.isChecked()
         cur_pid = os.getpid()
         active_trap_ports = set()
@@ -1046,62 +1065,163 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             with hp._lock:
                 active_trap_ports = set(getattr(hp, '_active_trapped_ports', set()) or set())
 
-        filtered = []
+        # Build unified display rows combining live sockets + recent/dropped inbound attempts
+        unified_rows: List[Dict[str, Any]] = []
+        active_in_keys = set()
         hidden_trap_count = 0
+
         for c in conns:
             is_trap_sock = bool(active_trap_ports and c.pid == cur_pid and c.state == "LISTEN" and c.local_port in active_trap_ports)
             if hide_trapnet and is_trap_sock:
                 hidden_trap_count += 1
                 continue
-            if selected_proto != "All Protocols" and c.protocol != selected_proto:
+            c_dir = str(getattr(c, "direction", "") or "").upper()
+            if not c_dir:
+                if c.state == "LISTEN":
+                    c_dir = "LISTEN"
+                elif not c.remote_ip or c.remote_ip in ("0.0.0.0", "::", "*"):
+                    c_dir = "LISTEN" if c.protocol == "UDP" else "UNBOUND"
+                elif c.remote_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                    c_dir = "INTERNAL"
+                elif c.state == "SYN_RECV":
+                    c_dir = "INBOUND"
+                else:
+                    c_dir = "OUTBOUND"
+
+            if c_dir == "INBOUND" and c.remote_ip:
+                active_in_keys.add((c.remote_ip, c.protocol, int(c.local_port or 0)))
+
+            unified_rows.append({
+                "protocol": c.protocol,
+                "direction": c_dir,
+                "is_dropped": False,
+                "pid": c.pid,
+                "program": c.program,
+                "local_ip": c.local_ip,
+                "local_port": c.local_port,
+                "remote_ip": c.remote_ip,
+                "remote_port": c.remote_port,
+                "state": c.state,
+                "is_trap": is_trap_sock,
+            })
+
+        for iev in recent_inbound:
+            sip = str(iev.get("source_ip", "") or "")
+            proto = str(iev.get("protocol", "TCP") or "TCP").upper()
+            lport = int(iev.get("local_port", 0) or 0)
+            act = str(iev.get("action", "ALLOW") or "ALLOW").upper()
+            if act != "DROP" and (sip, proto, lport) in active_in_keys:
                 continue
+            hits = int(iev.get("hit_count", 1) or 1)
+            st_lbl = str(iev.get("state", "INBOUND") or "INBOUND")
+            if hits > 1:
+                st_lbl = f"{st_lbl} x{hits}"
+            unified_rows.append({
+                "protocol": proto,
+                "direction": "INBOUND",
+                "is_dropped": (act == "DROP"),
+                "pid": int(iev.get("pid", 0) or 0),
+                "program": str(iev.get("program", "System") or "System"),
+                "local_ip": str(iev.get("local_ip", "") or "*"),
+                "local_port": lport,
+                "remote_ip": sip,
+                "remote_port": int(iev.get("source_port", 0) or 0),
+                "state": st_lbl,
+                "is_trap": False,
+            })
+
+        # Order Inbound (Dropped & Active) at top when viewing All or Inbound so they're immediately visible
+        unified_rows.sort(key=lambda r: (
+            0 if r["is_dropped"] else (1 if r["direction"] == "INBOUND" else (2 if r["direction"] == "OUTBOUND" else 3)),
+            str(r["program"]),
+        ))
+
+        filtered = []
+        for r in unified_rows:
+            if selected_proto != "All Protocols" and r["protocol"] != selected_proto:
+                continue
+            if selected_dir.startswith("↙ Inbound") and r["direction"] != "INBOUND":
+                continue
+            elif selected_dir.startswith("↗ Outbound") and r["direction"] != "OUTBOUND":
+                continue
+            elif selected_dir.startswith("👂 Listening") and r["direction"] != "LISTEN":
+                continue
+            elif selected_dir.startswith("🔁 Internal") and r["direction"] != "INTERNAL":
+                continue
+            elif selected_dir.startswith("🚫 FW Dropped") and not r["is_dropped"]:
+                continue
+
             if search_txt:
                 match = (
-                    search_txt in c.program.lower() or
-                    search_txt in c.protocol.lower() or
-                    search_txt in c.local_ip.lower() or
-                    search_txt in str(c.local_port) or
-                    search_txt in c.remote_ip.lower() or
-                    search_txt in str(c.remote_port) or
-                    search_txt in str(c.pid) or
-                    search_txt in c.state.lower()
+                    search_txt in r["program"].lower() or
+                    search_txt in r["protocol"].lower() or
+                    search_txt in r["direction"].lower() or
+                    search_txt in r["local_ip"].lower() or
+                    search_txt in str(r["local_port"]) or
+                    search_txt in r["remote_ip"].lower() or
+                    search_txt in str(r["remote_port"]) or
+                    search_txt in str(r["pid"]) or
+                    search_txt in r["state"].lower()
                 )
                 if not match:
                     continue
-            filtered.append((c, is_trap_sock))
+            filtered.append(r)
 
         can_check_ip = hasattr(self.app_core, "is_ip_blocked")
         ip_block_cache: Dict[str, bool] = {}
         rows_with_blk = []
-        for c, is_trap in filtered:
-            rip = c.remote_ip
+        for r in filtered:
+            rip = r["remote_ip"]
             if rip and rip not in ("0.0.0.0", "::", "127.0.0.1", "::1", "*", "::ffff:127.0.0.1"):
                 if rip not in ip_block_cache:
                     ip_block_cache[rip] = bool(self.app_core.is_ip_blocked(rip)) if can_check_ip else False
                 ip_blk = ip_block_cache[rip]
             else:
                 ip_blk = False
-            rows_with_blk.append((c, is_trap, ip_blk))
+            rows_with_blk.append((r, ip_blk))
 
         sig = (
             search_txt,
             selected_proto,
+            selected_dir,
             bool(hide_trapnet),
             tuple(
-                (c.protocol, c.pid, c.program, c.local_ip, c.local_port, c.remote_ip, c.remote_port, c.state, is_trap, ip_blk)
-                for c, is_trap, ip_blk in rows_with_blk
+                (r["protocol"], r["direction"], r["is_dropped"], r["pid"], r["program"], r["local_ip"], r["local_port"], r["remote_ip"], r["remote_port"], r["state"], r["is_trap"], ip_blk)
+                for r, ip_blk in rows_with_blk
             ),
         )
         if self._should_render("sockets", sig):
             def _populate():
                 self.table_sockets.setRowCount(len(rows_with_blk))
-                for row, (c, is_trap_sock, ip_blocked) in enumerate(rows_with_blk):
-                    self.table_sockets.setItem(row, 0, QTableWidgetItem(c.protocol))
-                    prog_label = f"{c.program} ({c.pid}) [TrapNet Decoy]" if is_trap_sock else f"{c.program} ({c.pid})"
-                    self.table_sockets.setItem(row, 1, QTableWidgetItem(prog_label))
-                    self.table_sockets.setItem(row, 2, QTableWidgetItem(f"{c.local_ip}:{c.local_port}"))
-                    self.table_sockets.setItem(row, 3, QTableWidgetItem(f"{c.remote_ip}:{c.remote_port}"))
-                    self.table_sockets.setItem(row, 4, QTableWidgetItem(c.state))
+                for row, (r, ip_blocked) in enumerate(rows_with_blk):
+                    self.table_sockets.setItem(row, 0, QTableWidgetItem(r["protocol"]))
+
+                    if r["is_dropped"]:
+                        dir_lbl = "🚫 DROP IN"
+                        dir_col = QColor("#f87171")
+                    elif r["direction"] == "INBOUND":
+                        dir_lbl = "↙ INBOUND"
+                        dir_col = QColor("#fb923c")
+                    elif r["direction"] == "OUTBOUND":
+                        dir_lbl = "↗ OUTBOUND"
+                        dir_col = QColor("#38bdf8")
+                    elif r["direction"] == "LISTEN":
+                        dir_lbl = "👂 LISTEN"
+                        dir_col = QColor("#94a3b8")
+                    else:
+                        dir_lbl = "🔁 INTERNAL"
+                        dir_col = QColor("#34d399")
+                    dir_item = QTableWidgetItem(dir_lbl)
+                    dir_item.setForeground(dir_col)
+                    self.table_sockets.setItem(row, 1, dir_item)
+
+                    prog_label = f"{r['program']} ({r['pid']}) [TrapNet Decoy]" if r["is_trap"] else (
+                        f"{r['program']} ({r['pid']})" if r["pid"] else r["program"]
+                    )
+                    self.table_sockets.setItem(row, 2, QTableWidgetItem(prog_label))
+                    self.table_sockets.setItem(row, 3, QTableWidgetItem(f"{r['local_ip']}:{r['local_port']}"))
+                    self.table_sockets.setItem(row, 4, QTableWidgetItem(f"{r['remote_ip']}:{r['remote_port']}"))
+                    self.table_sockets.setItem(row, 5, QTableWidgetItem(r["state"]))
                     self.table_sockets.setRowHeight(row, 36)
 
                     act_cell = QWidget()
@@ -1109,7 +1229,8 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                     act_lay.setContentsMargins(2, 2, 2, 2)
                     act_lay.setSpacing(4)
 
-                    target_query = c.remote_ip if (c.remote_ip and c.remote_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1", "*", "::ffff:127.0.0.1")) else str(c.pid or c.program)
+                    rip_val = r["remote_ip"]
+                    target_query = rip_val if (rip_val and rip_val not in ("0.0.0.0", "::", "127.0.0.1", "::1", "*", "::ffff:127.0.0.1")) else str(r["pid"] or r["program"])
                     if hasattr(self.main_win, "focus_on_cyber_map"):
                         btn_3d = QPushButton("3D")
                         btn_3d.setProperty("class", "table-action")
@@ -1117,33 +1238,38 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                         btn_3d.clicked.connect(lambda _=False, q=target_query: self.main_win.focus_on_cyber_map(q))
                         act_lay.addWidget(btn_3d)
 
-                    if c.remote_ip and c.remote_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1", "*", "::ffff:127.0.0.1"):
+                    if rip_val and rip_val not in ("0.0.0.0", "::", "127.0.0.1", "::1", "*", "::ffff:127.0.0.1"):
                         if ip_blocked:
                             btn_block = QPushButton("Unblock IP")
                             btn_block.setProperty("class", "suggested-action table-action")
-                            btn_block.clicked.connect(lambda _=False, ip=c.remote_ip: self._quick_unblock(ip))
+                            btn_block.clicked.connect(lambda _=False, ip=rip_val: self._quick_unblock(ip))
                         else:
                             btn_block = QPushButton("Block IP")
                             btn_block.setProperty("class", "destructive-action table-action")
-                            btn_block.clicked.connect(lambda _=False, ip=c.remote_ip: self._quick_block(ip))
+                            btn_block.clicked.connect(lambda _=False, ip=rip_val: self._quick_block(ip))
                         act_lay.addWidget(btn_block)
 
-                    if c.pid and c.pid > 4 and c.pid != cur_pid:
+                    pid_val = r["pid"]
+                    if pid_val and pid_val > 4 and pid_val != cur_pid:
                         btn_kill = QPushButton("Kill PID")
                         btn_kill.setProperty("class", "destructive-action table-action")
-                        btn_kill.clicked.connect(lambda _=False, p=c.pid: self._kill_pid(p))
+                        btn_kill.clicked.connect(lambda _=False, p=pid_val: self._kill_pid(p))
                         act_lay.addWidget(btn_kill)
 
-                    self.table_sockets.setCellWidget(row, 5, act_cell)
+                    self.table_sockets.setCellWidget(row, 6, act_cell)
 
             self._with_preserved_scroll(self.table_sockets, _populate)
 
         bw = self.monitor.get_bandwidth()
         total_rx = sum(v.get('rx_bytes_sec', 0) for v in bw.values()) / 1024
         total_tx = sum(v.get('tx_bytes_sec', 0) for v in bw.values()) / 1024
+        in_cnt = sum(1 for r in unified_rows if r["direction"] == "INBOUND")
+        drop_cnt = sum(1 for r in unified_rows if r["is_dropped"])
+        out_cnt = sum(1 for r in unified_rows if r["direction"] == "OUTBOUND")
+        listen_cnt = sum(1 for r in unified_rows if r["direction"] == "LISTEN")
         trap_note = f" • {hidden_trap_count} TrapNet decoys hidden" if hidden_trap_count > 0 else ""
         self.lbl_socket_stats.setText(
-            f"Active sockets: {len(conns)} total{trap_note} • Down: {total_rx:.1f} KB/s • Up: {total_tx:.1f} KB/s"
+            f"Sockets: {len(conns)} live (↙ {in_cnt} Inbound / {drop_cnt} FW Drop • ↗ {out_cnt} Outbound • 👂 {listen_cnt} Listen){trap_note} • Down: {total_rx:.1f} KB/s • Up: {total_tx:.1f} KB/s"
         )
 
     def _quick_toggle_ip_block(self, ip: str, block: bool):

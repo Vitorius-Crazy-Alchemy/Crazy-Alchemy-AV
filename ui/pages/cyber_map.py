@@ -19,6 +19,7 @@ import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ui.pages.common import *
+from ui.pages.packet_inspector import PacketAnalyzerDialog, PacketAnalyzerWidget
 from backend.core_win import terminate_process_pid
 from backend.cyber_map_engine import (
     CyberCitySnapshot,
@@ -56,8 +57,11 @@ from backend.geo_intel import (
     geolocate_ip,
     get_cached_geo,
     get_country_profile,
+    get_known_geo_attack_ips,
     get_last_attack_report,
+    lookup_geo_attack_ip,
     set_manual_geo_override,
+    sync_geo_attack_feed_db,
 )
 
 if HAS_PYQT6:
@@ -89,6 +93,8 @@ ROLE_COLORS: Dict[str, Tuple[str, str]] = {
     "system": ("#94a3b8", "#475569"),
     "warning": ("#fbbf24", "#d97706"),
     "alert": ("#fb7185", "#e11d48"),
+    "infected": ("#ff3b3b", "#dc2626"),
+    "geo_attack": ("#991b1b", "#450a0a"),
     "blocked": ("#ef4444", "#991b1b"),
     "decoy": ("#f59e0b", "#b45309"),
     "lan": ("#2dd4bf", "#0f766e"),
@@ -118,9 +124,21 @@ if HAS_PYQT6:
         direction: QColor(c_hex)
         for direction, c_hex in EDGE_COLORS.items()
     }
+    _SELECTED_EDGE_QCOLOR = QColor("#22c55e")
+    _SELECTED_PKT_QCOLOR = QColor("#86efac")
+    _INFECTED_EDGE_QCOLOR = QColor("#ff3b3b")
+    _INFECTED_PKT_QCOLOR = QColor("#fca5a5")
+    _GEO_ATTACK_EDGE_QCOLOR = QColor("#991b1b")
+    _GEO_ATTACK_PKT_QCOLOR = QColor("#dc2626")
 else:
     _ROLE_QCOLORS = {}
     _EDGE_QCOLORS = {}
+    _SELECTED_EDGE_QCOLOR = None
+    _SELECTED_PKT_QCOLOR = None
+    _INFECTED_EDGE_QCOLOR = None
+    _INFECTED_PKT_QCOLOR = None
+    _GEO_ATTACK_EDGE_QCOLOR = None
+    _GEO_ATTACK_PKT_QCOLOR = None
 
 
 def _wrap_angle_delta(target: float, current: float) -> float:
@@ -1033,12 +1051,15 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self.search_query: str = ""
         self.selected_node_id: Optional[str] = "core:citadel"
         self.selected_edge_id: Optional[str] = None
+        self._has_user_selection: bool = False
         self.hovered_node_id: Optional[str] = None
         self.hovered_edge_id: Optional[str] = None
         self.blast_radius_active: bool = False
         self.blast_nodes: Set[str] = set()
         self.blast_edges: Set[str] = set()
         self._traceroute_overlay: Optional[Dict[str, Any]] = None
+        self.active_capture_ip: str = ""
+        self.active_capture_stats: Optional[Dict[str, Any]] = None
 
         self.show_minimap: bool = True
         self.show_world_map: bool = True
@@ -1220,12 +1241,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             else:
                 spark_3d = None
 
-            if edge.is_blocked or edge.severity in ("critical", "blocked"):
-                base_col = _ROLE_QCOLORS["blocked"][0] if HAS_PYQT6 else "#ef4444"
-            elif edge.severity == "warning":
-                base_col = _ROLE_QCOLORS["warning"][0] if HAS_PYQT6 else "#fbbf24"
-            else:
-                base_col = _EDGE_QCOLORS.get(edge.direction, _EDGE_QCOLORS.get("OUTBOUND")) if HAS_PYQT6 else EDGE_COLORS.get(edge.direction, "#38bdf8")
+            base_col, _ = self._resolve_edge_color(edge, src, dst)
 
             seed = _stable_unit_hash(edge.edge_id)
             edge_cache[edge.edge_id] = (p0, p1, ctrl, tuple(pts_3d), deflected, max_t, spark_3d, seed, base_col)
@@ -1270,6 +1286,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self.search_query = ""
         self.selected_node_id = "core:citadel"
         self.selected_edge_id = None
+        self._has_user_selection = False
         self.hovered_node_id = None
         self.hovered_edge_id = None
         self.blast_radius_active = False
@@ -1303,6 +1320,12 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
     def clear_traceroute_overlay(self):
         self._traceroute_overlay = None
+        if HAS_PYQT6:
+            self.update()
+
+    def set_active_packet_tap(self, target_ip: str = "", stats: Optional[Dict[str, Any]] = None):
+        self.active_capture_ip = str(target_ip or "")
+        self.active_capture_stats = dict(stats) if isinstance(stats, dict) else None
         if HAS_PYQT6:
             self.update()
 
@@ -1381,6 +1404,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             return
         self.selected_node_id = node_id
         self.selected_edge_id = None
+        self._has_user_selection = True
         if self.blast_radius_active:
             self._recompute_blast()
         if dive:
@@ -1533,6 +1557,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             if node_id:
                 self.selected_node_id = node_id
                 self.selected_edge_id = None
+                self._has_user_selection = True
                 if self.blast_radius_active:
                     self._recompute_blast()
                 if self.node_selected:
@@ -1543,6 +1568,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 if edge_id:
                     self.selected_edge_id = edge_id
                     self.selected_node_id = None
+                    self._has_user_selection = True
                     if self.blast_radius_active:
                         self._recompute_blast()
                     if self.edge_selected:
@@ -1613,6 +1639,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             else:
                 self.selected_edge_id = None
                 self.selected_node_id = "core:citadel"
+                self._has_user_selection = False
                 if self.node_selected:
                     self.node_selected.emit("core:citadel")
                 self.update()
@@ -1716,6 +1743,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             if node is not None:
                 self.selected_node_id = node_id
                 self.selected_edge_id = None
+                self._has_user_selection = True
                 if self.node_selected:
                     self.node_selected.emit(node_id)
 
@@ -1733,6 +1761,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 if node.kind == "remote_host":
                     ip = str(md.get("ip", "") or node.label)
                     menu.addSeparator()
+                    menu.addAction(f"🔬 167 Forensics ({ip})", lambda _c=False, t=ip: _emit("analyze_packets", {"ip": t}))
                     menu.addAction(f"🌍 Check Origin in World Map ({ip})", lambda _c=False, t=ip: _emit("check_world_map", {"ip": t}))
                     menu.addAction(f"🎯 Scan Target IP ({ip})", lambda _c=False, t=ip: _emit("scan_ip", {"ip": t}))
                     menu.addAction(f"🔍 Manual WHOIS ({ip})", lambda _c=False, t=ip: _emit("whois_ip", {"ip": t}))
@@ -1780,6 +1809,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             if edge is not None:
                 self.selected_edge_id = edge_id
                 self.selected_node_id = None
+                self._has_user_selection = True
                 if self.edge_selected:
                     self.edge_selected.emit(edge_id)
 
@@ -1791,6 +1821,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 rip = str(edge.metadata.get("remote_ip", "") or "")
                 if rip and classify_ip_scope(rip) != "LOOPBACK":
                     ip_blk = _is_ip_blocked(rip, fallback=False)
+                    menu.addAction(f"🔬 167 Forensics ({rip})", lambda _c=False, t=rip: _emit("analyze_packets", {"ip": t}))
                     menu.addAction(f"🌍 Check Origin in World Map ({rip})", lambda _c=False, t=rip: _emit("check_world_map", {"ip": t}))
                     menu.addAction(f"🎯 Scan Target IP ({rip})", lambda _c=False, t=rip: _emit("scan_ip", {"ip": t}))
                     menu.addAction(f"🔍 Manual WHOIS {rip}", lambda _c=False, t=rip: _emit("whois_ip", {"ip": t}))
@@ -1887,8 +1918,77 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         if self.traffic_lens == "INTERNAL":
             return edge.direction == "INTERNAL"
         if self.traffic_lens == "THREATS":
-            return edge.is_blocked or edge.is_beacon or edge.severity in ("critical", "warning", "blocked")
+            return edge.is_blocked or edge.is_beacon or edge.severity in (
+                "geo_attack", "infected", "critical", "warning", "blocked"
+            )
         return True
+
+    def _active_selected_node_id(self) -> Optional[str]:
+        """Returns the actively pressed/selected node ID (excluding unclicked default Citadel)."""
+        nid = self.selected_node_id
+        if not nid:
+            return None
+        if self._has_user_selection or nid != "core:citadel":
+            return nid
+        return None
+
+    def _edge_is_selected_highlight(self, edge: CyberEdge) -> bool:
+        if edge.edge_id == self.selected_edge_id:
+            return True
+        sel_nid = self._active_selected_node_id()
+        return sel_nid is not None and (edge.source_id == sel_nid or edge.target_id == sel_nid)
+
+    def _resolve_edge_color(
+        self,
+        edge: CyberEdge,
+        src: Optional[CyberNode],
+        dst: Optional[CyberNode],
+    ) -> Tuple[Any, str]:
+        """
+        Determines edge display color and state tag with strict threat/selection priority:
+          1. geo_attack     -> Darker Red (#991b1b)
+          2. infected       -> Red (#ff3b3b)
+          3. selected_green -> Green (#22c55e) when connected to pressed IP/service or selected edge
+          4. blocked        -> Standard Blocked Red (#ef4444)
+          5. warning        -> Amber (#fbbf24)
+          6. normal         -> Direction color (OUTBOUND/INBOUND/INTERNAL/INTEL)
+        """
+        is_geo_atk = bool(
+            edge.severity == "geo_attack"
+            or (edge.metadata or {}).get("is_geo_attacker")
+            or (src is not None and (src.color_role == "geo_attack" or (src.metadata or {}).get("is_geo_attacker")))
+            or (dst is not None and (dst.color_role == "geo_attack" or (dst.metadata or {}).get("is_geo_attacker")))
+        )
+        if is_geo_atk:
+            col = _GEO_ATTACK_EDGE_QCOLOR if (HAS_PYQT6 and _GEO_ATTACK_EDGE_QCOLOR is not None) else "#991b1b"
+            return col, "geo_attack"
+
+        is_infected = bool(
+            edge.severity == "infected"
+            or (edge.metadata or {}).get("is_infected")
+            or (src is not None and (src.color_role == "infected" or (src.metadata or {}).get("is_infected")))
+            or (dst is not None and (dst.color_role == "infected" or (dst.metadata or {}).get("is_infected")))
+        )
+        if is_infected:
+            col = _INFECTED_EDGE_QCOLOR if (HAS_PYQT6 and _INFECTED_EDGE_QCOLOR is not None) else "#ff3b3b"
+            return col, "infected"
+
+        if self._edge_is_selected_highlight(edge):
+            col = _SELECTED_EDGE_QCOLOR if (HAS_PYQT6 and _SELECTED_EDGE_QCOLOR is not None) else "#22c55e"
+            return col, "selected_green"
+
+        if edge.is_blocked or edge.severity in ("critical", "blocked"):
+            col = _ROLE_QCOLORS["blocked"][0] if HAS_PYQT6 else "#ef4444"
+            return col, "blocked"
+        if edge.severity == "warning":
+            col = _ROLE_QCOLORS["warning"][0] if HAS_PYQT6 else "#fbbf24"
+            return col, "warning"
+        col = (
+            _EDGE_QCOLORS.get(edge.direction, _EDGE_QCOLORS.get("OUTBOUND"))
+            if HAS_PYQT6
+            else EDGE_COLORS.get(edge.direction, "#38bdf8")
+        )
+        return col, "normal"
 
     def _node_in_zone_filter(self, node: CyberNode) -> bool:
         if self.zone_filter == "ALL" or node.kind == "citadel":
@@ -2261,14 +2361,17 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         full_xs: List[float] = []
         full_ys: List[float] = []
         edge_alpha = int(235 * opacity) if not (is_selected or is_hovered) else 255
-        fill_alpha = int((98 if is_selected else 62) * opacity)
+        if node.color_role == "geo_attack":
+            fill_alpha = int((145 if is_selected else 118) * opacity)
+        elif node.color_role == "infected":
+            fill_alpha = int((128 if is_selected else 92) * opacity)
+        else:
+            fill_alpha = int((98 if is_selected else 62) * opacity)
         seed_bits = self._node_seeds.get(node.node_id, 0)
         p_r, p_g, p_b = primary.red(), primary.green(), primary.blue()
         g_r, g_g, g_b = glow_c.red(), glow_c.green(), glow_c.blue()
-        border_pen = QPen(
-            QColor(p_r, p_g, p_b, edge_alpha),
-            2.2 if (is_selected or is_hovered) else (1.5 if node.kind == "citadel" else 1.1),
-        )
+        border_w = 2.4 if node.color_role == "geo_attack" else (2.2 if (is_selected or is_hovered or node.color_role == "infected") else (1.5 if node.kind == "citadel" else 1.1))
+        border_pen = QPen(QColor(p_r, p_g, p_b, edge_alpha), border_w)
         phase_tick = int(self._anim_phase * 2.0)
 
         half_w = w * 0.5
@@ -2429,7 +2532,28 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self._hit_nodes.append((z_cam, face_polys, bbox, node.node_id))
 
             if is_selected or is_hovered:
-                self._draw_target_reticle(painter, bbox.left() - 6, bbox.top() - 6, bbox.right() + 6, bbox.bottom() + 6, primary, is_selected)
+                if node.color_role == "geo_attack":
+                    ret_col = QColor("#dc2626")
+                elif node.color_role == "infected":
+                    ret_col = QColor("#ff3b3b")
+                elif self._active_selected_node_id() == node.node_id and is_selected:
+                    ret_col = QColor("#22c55e")
+                else:
+                    ret_col = primary
+                self._draw_target_reticle(painter, bbox.left() - 6, bbox.top() - 6, bbox.right() + 6, bbox.bottom() + 6, ret_col, is_selected)
+            if node.color_role in ("geo_attack", "infected") and roof_center is not None and opacity >= 0.4:
+                atk_pulse = (self._anim_phase * (2.1 if node.color_role == "geo_attack" else 1.5)) % 1.0
+                atk_r = 9.0 + atk_pulse * (20.0 if node.color_role == "geo_attack" else 15.0)
+                atk_rgb = (153, 27, 27) if node.color_role == "geo_attack" else (255, 59, 59)
+                painter.setPen(QPen(QColor(*atk_rgb, int(235 * (1.0 - atk_pulse) * opacity)), 2.2 if node.color_role == "geo_attack" else 1.8))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(roof_center[0], roof_center[1]), atk_r, atk_r * 0.55)
+            if node.kind == "remote_host" and self.active_capture_ip and node.metadata.get("ip") == self.active_capture_ip and roof_center is not None:
+                tap_pulse = (self._anim_phase * 1.6) % 1.0
+                tap_r = 8.0 + tap_pulse * 18.0
+                painter.setPen(QPen(QColor(52, 211, 153, int(235 * (1.0 - tap_pulse))), 2.0))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(roof_center[0], roof_center[1]), tap_r, tap_r * 0.55)
             if roof_center is None:
                 return (bbox.center().x(), bbox.top())
 
@@ -2490,7 +2614,11 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         bbox = QRectF(min(xs), min(ys), max(1.0, max(xs) - min(xs)), max(1.0, max(ys) - min(ys)))
         self._hit_nodes.append((z_cam, face_polys, bbox, node.node_id))
         if is_selected or is_hovered:
-            self._draw_target_reticle(painter, bbox.left() - 6, bbox.top() - 6, bbox.right() + 6, bbox.bottom() + 6, col, is_selected)
+            ret_c = (
+                QColor("#ff3b3b") if node.color_role == "infected"
+                else (QColor("#22c55e") if (self._active_selected_node_id() == node.node_id and is_selected) else col)
+            )
+            self._draw_target_reticle(painter, bbox.left() - 6, bbox.top() - 6, bbox.right() + 6, bbox.bottom() + 6, ret_c, is_selected)
         return (apex[0], apex[1]) if apex is not None else (bbox.center().x(), bbox.top())
 
     def _draw_orbital_node(
@@ -2542,7 +2670,11 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         bbox = QRectF(min(xs), min(ys), max(1.0, max(xs) - min(xs)), max(1.0, max(ys) - min(ys)))
         self._hit_nodes.append((z_cam, face_polys, bbox, node.node_id))
         if is_selected or is_hovered:
-            self._draw_target_reticle(painter, bbox.left() - 6, bbox.top() - 6, bbox.right() + 6, bbox.bottom() + 6, col, is_selected)
+            ret_c = (
+                QColor("#ff3b3b") if node.color_role == "infected"
+                else (QColor("#22c55e") if (self._active_selected_node_id() == node.node_id and is_selected) else col)
+            )
+            self._draw_target_reticle(painter, bbox.left() - 6, bbox.top() - 6, bbox.right() + 6, bbox.bottom() + 6, ret_c, is_selected)
         top_p = self.camera.project(*top_v, w, h)
         return (top_p[0], top_p[1]) if top_p is not None else (bbox.center().x(), bbox.top())
 
@@ -2672,12 +2804,22 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
             self._hit_edges.append((pts_2d, edge.edge_id))
 
-            is_sel = (edge.edge_id == self.selected_edge_id)
+            is_sel = self._edge_is_selected_highlight(edge)
             is_hov = (edge.edge_id == self.hovered_edge_id)
-            line_alpha = int((240 if (is_sel or is_hov) else (175 if edge.severity in ("critical", "blocked", "elevated") else 115)) * opacity)
-            b_r, b_g, b_b = base_col.red(), base_col.green(), base_col.blue()
+            draw_col, edge_tag = self._resolve_edge_color(edge, src, dst)
+            hi_alpha = (
+                245 if (is_sel or is_hov or edge_tag in ("geo_attack", "infected"))
+                else (175 if edge.severity in ("critical", "blocked", "elevated") else 115)
+            )
+            line_alpha = int(hi_alpha * opacity)
+            b_r, b_g, b_b = draw_col.red(), draw_col.green(), draw_col.blue()
             pen_style = Qt.PenStyle.DashLine if edge.is_blocked else Qt.PenStyle.SolidLine
-            line_w = 2.8 if (is_sel or is_hov) else (1.9 if edge.conn_count > 2 or edge.is_beacon else 1.2)
+            if is_sel or is_hov:
+                line_w = 3.1 if edge_tag in ("geo_attack", "infected") else 2.8
+            elif edge_tag in ("geo_attack", "infected"):
+                line_w = 2.4
+            else:
+                line_w = 1.9 if edge.conn_count > 2 or edge.is_beacon else 1.2
             painter.setPen(QPen(QColor(b_r, b_g, b_b, line_alpha), line_w, pen_style))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPolyline(poly)
@@ -2685,8 +2827,15 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             # Animated directional telemetry packets!
             if opacity >= 0.35:
                 num_pkts = 1 if edge.conn_count <= 2 else 2
-                halo_col = QColor(b_r, b_g, b_b, int(120 * opacity))
-                base_pkt = blk_pkt if edge.is_blocked else white_pkt
+                halo_col = QColor(b_r, b_g, b_b, int((155 if (is_sel or edge_tag in ("geo_attack", "infected")) else 120) * opacity))
+                if edge_tag == "geo_attack":
+                    base_pkt = _GEO_ATTACK_PKT_QCOLOR or blk_pkt
+                elif edge_tag == "infected":
+                    base_pkt = _INFECTED_PKT_QCOLOR or blk_pkt
+                elif edge_tag == "selected_green":
+                    base_pkt = _SELECTED_PKT_QCOLOR or white_pkt
+                else:
+                    base_pkt = blk_pkt if edge.is_blocked else white_pkt
                 pkt_col = QColor(base_pkt.red(), base_pkt.green(), base_pkt.blue(), int(240 * opacity))
                 painter.setPen(Qt.PenStyle.NoPen)
                 phase_rate = self._anim_phase * (0.45 * edge.packet_rate) + seed
@@ -3119,21 +3268,44 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             lines.append(f"{n.subtitle} • Risk {int(n.risk_score * 100)}%")
             md = n.metadata
             if n.kind == "remote_host":
+                if md.get("is_geo_attacker"):
+                    lines.append("🚨 GEO-ATTACK DB FLAG (Darker Red)")
+                elif md.get("is_infected"):
+                    lines.append("☣️ INFECTED PEER (Red)")
                 extra = " • ".join(x for x in (md.get("org_name"), md.get("asn"), md.get("country"), md.get("ptr_hostname")) if x)
                 if extra:
                     lines.append(extra[:48])
+                if self.active_capture_ip and md.get("ip") == self.active_capture_ip and isinstance(self.active_capture_stats, dict):
+                    st = self.active_capture_stats
+                    fa = int(st.get("forensic_alert_count", 0) or 0)
+                    fa_txt = f" | 🧠 {fa} Alert{'s' if fa != 1 else ''}" if fa else ""
+                    lines.append(
+                        f"● LIVE TAP: {st.get('pps', 0)} pkt/s | ↓{st.get('rx_kbps', 0.0):.1f} ↑{st.get('tx_kbps', 0.0):.1f} KB/s{fa_txt}"
+                    )
+            elif n.kind == "citadel" and self.active_capture_ip == "*" and isinstance(self.active_capture_stats, dict):
+                st = self.active_capture_stats
+                fa = int(st.get("forensic_alert_count", 0) or 0)
+                fa_txt = f" | 🧠 {fa} Alert{'s' if fa != 1 else ''}" if fa else ""
+                lines.append(
+                    f"● HOST TAP (*): {st.get('pps', 0)} pkt/s | {st.get('total_packets', 0)} pkts{fa_txt}"
+                )
             elif n.kind == "process":
+                if md.get("is_infected"):
+                    lines.append("☣️ INFECTED PROCESS (Red)")
                 lines.append(f"OUT:{md.get('outbound_count', 0)} IN:{md.get('inbound_count', 0)} INT:{md.get('internal_count', 0)}")
             lines.append("Click:Inspect • Dbl-Click:Dive • R-Click:Menu")
         elif self.hovered_edge_id:
             edge = next((e for e in visible_edges if e.edge_id == self.hovered_edge_id), None)
             if edge is None:
                 return
-            accent = QColor("#ef4444" if edge.is_blocked else EDGE_COLORS.get(edge.direction, "#38bdf8"))
-            src_lbl = node_map[edge.source_id].label if edge.source_id in node_map else edge.source_id
-            dst_lbl = node_map[edge.target_id].label if edge.target_id in node_map else edge.target_id
+            src_n = node_map.get(edge.source_id)
+            dst_n = node_map.get(edge.target_id)
+            accent, h_tag = self._resolve_edge_color(edge, src_n, dst_n)
+            src_lbl = src_n.label if src_n else edge.source_id
+            dst_lbl = dst_n.label if dst_n else edge.target_id
             lines.append(f"{edge.direction}: {src_lbl[:18]} → {dst_lbl[:18]}")
-            lines.append(f"{edge.label}" + (" [BLOCKED]" if edge.is_blocked else ""))
+            tag_note = " [GEO-ATTACK DB]" if h_tag == "geo_attack" else (" [INFECTED]" if h_tag == "infected" else (" [BLOCKED]" if edge.is_blocked else ""))
+            lines.append(f"{edge.label}{tag_note}")
             lines.append("Click:Inspect Conduit • R-Click:Actions")
         else:
             return
@@ -3175,6 +3347,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
     geo_block_finished = pyqtSignal(str, bool, str) if HAS_PYQT6 else None
     attack_check_progress = pyqtSignal(int, str) if HAS_PYQT6 else None
     attack_check_finished = pyqtSignal(int, object) if HAS_PYQT6 else None
+    geo_db_synced = pyqtSignal(int, object) if HAS_PYQT6 else None
 
     def __init__(self, main_win):
         if HAS_PYQT6:
@@ -3220,6 +3393,16 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self._wan_enrich_lock = threading.Lock()
         self._wan_enrich_inflight: Set[str] = set()
         self._wan_enrich_done: Set[str] = set()
+        self._packet_dialog: Optional[PacketAnalyzerDialog] = None
+        self._packet_dock_layout: Optional[QVBoxLayout] = None
+        self._geo_attack_hits: List[Dict[str, Any]] = []
+        self._geo_alarm_flash_state: bool = False
+        self._geo_alarm_cycle_idx: int = 0
+        self._geo_db_sync_inflight: bool = False
+        self._geo_alarm_timer = QTimer(self) if HAS_PYQT6 else None
+        if self._geo_alarm_timer is not None:
+            self._geo_alarm_timer.setInterval(480)
+            self._geo_alarm_timer.timeout.connect(self._on_geo_alarm_flash_tick)
 
         self._init_ui()
         if HAS_PYQT6:
@@ -3233,6 +3416,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.geo_block_finished.connect(self._on_geo_block_finished)
             self.attack_check_progress.connect(self._on_attack_check_progress)
             self.attack_check_finished.connect(self._on_attack_check_finished)
+            self.geo_db_synced.connect(self._on_geo_db_synced)
             app_inst = QApplication.instance()
             if app_inst:
                 app_inst.aboutToQuit.connect(self._cleanup_on_quit)
@@ -3283,6 +3467,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.lbl_hud_stats.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
         self.lbl_hud_stats.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row1.addWidget(self.lbl_hud_stats, stretch=1)
+
+        self.btn_geo_alarm = QPushButton("🚨 GEO-ATTACK: 0")
+        self.btn_geo_alarm.setVisible(False)
+        self.btn_geo_alarm.setToolTip("Geo-Attack Database IP Alert: Click to inspect and focus offending IP on the 3D Map.")
+        self.btn_geo_alarm.clicked.connect(self._on_click_geo_attack_alarm)
+        row1.addWidget(self.btn_geo_alarm)
 
         self.btn_scan_mode = QPushButton("⏭️ Auto-Scan: OFF")
         self.btn_scan_mode.setCheckable(True)
@@ -3503,6 +3693,18 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         # Tab 4: Geolocation IP Blocker & Known-Network Attack-Origin Checker
         self.drawer_tabs.addTab(self._build_geo_attacks_tab(), "🌍 Geo & Attacks")
         self.drawer_tabs.currentChanged.connect(self._on_geo_tab_visibility_changed)
+
+        # Tab 5: 167 Forensics IP Packet & Wire Analyzer
+        tab_packets = QWidget()
+        self._packet_dock_layout = QVBoxLayout(tab_packets)
+        self._packet_dock_layout.setContentsMargins(0, 0, 0, 0)
+        self.packet_widget = PacketAnalyzerWidget(main_win=self.main_win, parent=tab_packets)
+        self.packet_widget.capture_state_changed.connect(self._on_packet_capture_state_changed)
+        self.packet_widget.summary_updated.connect(self._on_packet_summary_updated)
+        self.packet_widget.pop_out_toggled.connect(self._on_toggle_packet_popout)
+        self._packet_dock_layout.addWidget(self.packet_widget)
+        self.telemetry.packet_tap_provider = self.packet_widget.get_live_tap_snapshot
+        self.drawer_tabs.addTab(tab_packets, "🔬 167 Forensics")
 
         d_lay.addWidget(self.drawer_tabs)
         splitter.addWidget(drawer)
@@ -3873,6 +4075,21 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
     def _cleanup_on_quit(self):
         self.stop_traceroute(quiet=True)
+        if getattr(self, "_geo_alarm_timer", None) is not None:
+            try:
+                self._geo_alarm_timer.stop()
+            except Exception:
+                pass
+        if hasattr(self, "packet_widget") and self.packet_widget is not None:
+            try:
+                self.packet_widget.stop_capture()
+            except Exception:
+                pass
+        if getattr(self, "_packet_dialog", None) is not None:
+            try:
+                self._packet_dialog.close()
+            except Exception:
+                pass
 
     def closeEvent(self, event):
         self._cleanup_on_quit()
@@ -3996,6 +4213,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 self.search_input.clear()
         elif action == "scan_ip" and data.get("ip"):
             self.scan_target_ip(str(data["ip"]), include_whois=True, include_traceroute=True, switch_tab=True)
+        elif action == "analyze_packets" and data.get("ip"):
+            self.analyze_packets_for_ip(str(data["ip"]), switch_tab=True)
         elif action == "check_world_map" and data.get("ip"):
             self.check_ip_in_world_map(str(data["ip"]), ensure_visible=True)
         elif action == "toggle_world_map":
@@ -4058,6 +4277,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self._wan_enrich_enabled = False
         self._set_map_setting("gibson_manual_ip_scan_only", self._manual_scan_only)
         self._sync_manual_scan_controls()
+        if not self._manual_scan_only and not get_known_geo_attack_ips():
+            self._trigger_geo_attack_db_sync()
         if HAS_PYQT6 and hasattr(self, "lbl_whois_status"):
             if self._manual_scan_only:
                 self.lbl_whois_status.setText(
@@ -4117,6 +4338,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                     f"🎯 Target {ip_str} ({reason}) — auto-scan skipped. Click Scan Target / WHOIS / Traceroute manually."
                 )
         self._sync_world_map_target_selection(ip_str, auto_trigger=(not self._world_map_manual_only))
+        if hasattr(self, "packet_widget") and self.packet_widget is not None:
+            if not self.packet_widget.get_live_tap_snapshot():
+                self.packet_widget.set_target_ip_passive(ip_str)
         return ip_str
 
     def _populate_scan_target_menu(self):
@@ -4126,6 +4350,14 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         menu.clear()
         cand = self._current_target_ip_candidate()
         suffix = f" ({cand})" if cand else " (Select or Enter IP)"
+        menu.addAction(
+            f"🔬 167 Forensics{suffix}",
+            lambda _=False, ip=cand: self.analyze_packets_for_ip(ip, switch_tab=True) if ip else self.drawer_tabs.setCurrentIndex(4),
+        )
+        menu.addAction(
+            "🌐 167 Forensics: All Traffic (*)",
+            lambda _=False: self.analyze_packets_for_ip("*", switch_tab=True),
+        )
         menu.addAction(
             f"🌍 Check Origin in World Map{suffix}",
             lambda _=False, ip=cand: self.check_ip_in_world_map(ip, ensure_visible=True) if ip else self._open_manual_scan_tab(),
@@ -4147,6 +4379,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         act_manual.setCheckable(True)
         act_manual.setChecked(self._manual_scan_only)
         act_manual.triggered.connect(self._on_toggle_manual_scan_only)
+        menu.addAction("⚔️ Sync Geo-Attack DB Feeds", self._trigger_geo_attack_db_sync)
         menu.addAction("🌐 Open WHOIS & Trace Panel...", self._open_manual_scan_tab)
 
     def _open_manual_scan_tab(self):
@@ -4304,12 +4537,17 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         st = snap.stats
         eapm_pct = snap.eapm.get("eapm_pct", 5)
         bastion = bool(snap.eapm.get("financial_bastion_active", False))
+        in_cnt = st.get("inbound_flows", 0)
+        in_drop = st.get("inbound_blocked_flows", 0)
+        in_lbl = f"{in_cnt} ({in_drop} Drop)" if in_drop else f"{in_cnt}"
         self.lbl_hud_stats.setText(
             f"Profile: {snap.active_profile} | EAPM: {eapm_pct}% | "
-            f"OUT: {st.get('outbound_flows', 0)} | IN: {st.get('inbound_flows', 0)} | "
+            f"OUT: {st.get('outbound_flows', 0)} | IN: {in_lbl} | "
             f"INSIDE: {st.get('internal_flows', 0)} | BLOCKED: {st.get('blocked_flows', 0)} | "
             f"BW ↓{snap.bandwidth_rx_kbps:.1f} ↑{snap.bandwidth_tx_kbps:.1f} KB/s"
         )
+        if hasattr(self, "lens_buttons") and "INBOUND" in self.lens_buttons:
+            self.lens_buttons["INBOUND"].setText(f"↙ In ({in_cnt})" if in_cnt else "↙ In")
         if hasattr(self, "btn_bastion"):
             self.btn_bastion.setText("🟢 Bastion" if bastion else "🛡️ Bastion")
             repolish_widget(self.btn_bastion, "suggested-action" if bastion else "")
@@ -4327,6 +4565,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             b_geos, ranked = self._compute_geo_ranking(snap=snap)
         self._sync_world_map_hotspots(ranked=ranked, blocked_geos=b_geos)
         self._refresh_geo_blocker_table(ranked=ranked, blocked_geos=b_geos, defer_if_hidden=True)
+        self._update_geo_attack_alarm(st.get("geo_attack_hits", []))
 
         if self._pending_focus_query:
             q = self._pending_focus_query
@@ -4334,17 +4573,131 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.search_input.setText(q)
             self._jump_to_first_match()
 
+    def _update_geo_attack_alarm(self, hits: List[Dict[str, Any]]):
+        self._geo_attack_hits = list(hits or [])
+        if not HAS_PYQT6 or not hasattr(self, "btn_geo_alarm"):
+            return
+        if not self._geo_attack_hits:
+            if getattr(self, "_geo_alarm_timer", None) is not None and self._geo_alarm_timer.isActive():
+                self._geo_alarm_timer.stop()
+            self._geo_alarm_flash_state = False
+            self.btn_geo_alarm.setVisible(False)
+            return
+
+        top = self._geo_attack_hits[0]
+        top_ip = str(top.get("ip") or "")
+        cc = str(top.get("country_code") or "").strip()
+        cc_tag = f" [{cc}]" if cc else ""
+        cnt = len(self._geo_attack_hits)
+        tip_lines = [
+            f"GEO-ATTACK DATABASE MATCH ({cnt} IP{'s' if cnt != 1 else ''})",
+            "Flagged in darker red on the Gibson 3D Map. Click to locate & inspect:",
+        ]
+        for h in self._geo_attack_hits[:8]:
+            tip_lines.append(
+                f"  • {h.get('ip')} [{h.get('country_code') or '??'}] — {h.get('state')} "
+                f"({h.get('vector') or h.get('source') or 'Geo-Attack DB'})"
+            )
+        self.btn_geo_alarm.setToolTip("\n".join(tip_lines))
+        icon = "🚨" if not self._geo_alarm_flash_state else "☣️"
+        if cnt == 1:
+            self.btn_geo_alarm.setText(f"{icon} GEO-ATTACK: {top_ip}{cc_tag}")
+        else:
+            self.btn_geo_alarm.setText(f"{icon} GEO-ATTACK: {cnt} IPs ({top_ip}{cc_tag})")
+        self.btn_geo_alarm.setVisible(True)
+        if getattr(self, "_geo_alarm_timer", None) is not None and not self._geo_alarm_timer.isActive():
+            self._geo_alarm_timer.start()
+        self._apply_geo_alarm_flash_style()
+
+    def _apply_geo_alarm_flash_style(self):
+        if not HAS_PYQT6 or not hasattr(self, "btn_geo_alarm") or not self._geo_attack_hits:
+            return
+        top = self._geo_attack_hits[0]
+        top_ip = str(top.get("ip") or "")
+        cc = str(top.get("country_code") or "").strip()
+        cc_tag = f" [{cc}]" if cc else ""
+        cnt = len(self._geo_attack_hits)
+        icon = "☣️" if self._geo_alarm_flash_state else "🚨"
+        if cnt == 1:
+            self.btn_geo_alarm.setText(f"{icon} GEO-ATTACK: {top_ip}{cc_tag}")
+        else:
+            self.btn_geo_alarm.setText(f"{icon} GEO-ATTACK: {cnt} IPs ({top_ip}{cc_tag})")
+        if self._geo_alarm_flash_state:
+            self.btn_geo_alarm.setStyleSheet(
+                "QPushButton { background-color: #7f1d1d; color: #ffffff; "
+                "border: 1.5px solid #ef4444; border-radius: 5px; font-weight: bold; padding: 4px 9px; }"
+            )
+        else:
+            self.btn_geo_alarm.setStyleSheet(
+                "QPushButton { background-color: #450a0a; color: #fca5a5; "
+                "border: 1.5px solid #991b1b; border-radius: 5px; font-weight: bold; padding: 4px 9px; }"
+            )
+
+    def _on_geo_alarm_flash_tick(self):
+        if not self._geo_attack_hits:
+            if getattr(self, "_geo_alarm_timer", None) is not None:
+                self._geo_alarm_timer.stop()
+            return
+        self._geo_alarm_flash_state = not self._geo_alarm_flash_state
+        self._apply_geo_alarm_flash_style()
+
+    def _on_click_geo_attack_alarm(self):
+        if not self._geo_attack_hits:
+            return
+        idx = self._geo_alarm_cycle_idx % len(self._geo_attack_hits)
+        self._geo_alarm_cycle_idx += 1
+        hit = self._geo_attack_hits[idx]
+        target_nid = str(hit.get("node_id") or f"ext:{hit.get('ip', '')}")
+        if self._snapshot and any(n.node_id == target_nid for n in self._snapshot.nodes):
+            self.canvas.focus_node(target_nid, dive=True)
+            self._on_node_selected(target_nid)
+            if hasattr(self, "drawer_tabs"):
+                self.drawer_tabs.setCurrentIndex(0)
+
+    def _trigger_geo_attack_db_sync(self):
+        if self._geo_db_sync_inflight:
+            return
+        self._geo_db_sync_inflight = True
+
+        def _worker():
+            cnt = 0
+            feeds: List[str] = []
+            try:
+                cnt, feeds, _ = sync_geo_attack_feed_db()
+            except Exception:
+                pass
+            try:
+                if HAS_PYQT6 and hasattr(self, "geo_db_synced"):
+                    self.geo_db_synced.emit(cnt, feeds)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="gibson_geo_db_sync").start()
+
+    def _on_geo_db_synced(self, count: int, feeds: List[str]):
+        self._geo_db_sync_inflight = False
+        if count > 0:
+            self.refresh(force_poll=True)
+        if HAS_PYQT6 and hasattr(self, "lbl_attack_status"):
+            if count > 0:
+                self.lbl_attack_status.setText(
+                    f"✅ Geo-Attack DB synced: {count:,} attacker IPs loaded ({', '.join(feeds or [])})."
+                )
+
     def _populate_directory(self, snap: CyberCitySnapshot):
         ranked = sorted(
             snap.nodes,
             key=lambda n: (
-                0 if n.risk_score >= 0.5 else 1,
+                0 if (n.risk_score >= 0.5 or n.metadata.get("inbound_count", 0) > 0) else 1,
                 0 if n.kind == "process" else (1 if n.kind == "remote_host" else 2),
                 -n.metadata.get("conn_count", n.metadata.get("hit_count", 0)),
                 n.label,
             ),
         )[:90]
-        ent_sig = tuple((n.node_id, n.label, n.subtitle, round(n.risk_score, 2)) for n in ranked)
+        ent_sig = tuple(
+            (n.node_id, n.label, n.subtitle, round(n.risk_score, 2), int(n.metadata.get("inbound_count", 0) or 0))
+            for n in ranked
+        )
         if self._render_sigs.get("entities") != ent_sig:
             self._render_sigs["entities"] = ent_sig
             vbar = self.list_entities.verticalScrollBar()
@@ -4352,8 +4705,15 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.list_entities.clear()
             for n in ranked:
                 zone_tag = "IN" if n.zone in ("CORE", "INSIDE") else ("WALL" if n.zone == "PERIMETER" else "OUT")
-                badge = "🚨" if n.risk_score >= 0.8 else ("⚠️" if n.risk_score >= 0.45 else ("🍯" if n.kind == "decoy_tower" else "💠"))
-                item = QListWidgetItem(f"{badge} [{zone_tag}] {n.label} — {n.subtitle}")
+                has_in = int(n.metadata.get("inbound_count", 0) or 0) > 0
+                if n.color_role == "geo_attack":
+                    badge = "☣️"
+                elif n.color_role == "infected":
+                    badge = "🔴"
+                else:
+                    badge = "🚨" if n.risk_score >= 0.8 else ("⚠️" if n.risk_score >= 0.45 else ("↙️" if has_in else ("🍯" if n.kind == "decoy_tower" else "💠")))
+                in_tag = f" [↙{n.metadata['inbound_count']}]" if has_in else ""
+                item = QListWidgetItem(f"{badge} [{zone_tag}] {n.label}{in_tag} — {n.subtitle}")
                 item.setData(Qt.ItemDataRole.UserRole, n.node_id)
                 self.list_entities.addItem(item)
             if vbar:
@@ -4428,11 +4788,13 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 self.drawer_tabs.setCurrentIndex(0)
 
     def _on_canvas_node_selected(self, node_id: str):
+        self.canvas._has_user_selection = True
         self._on_node_selected(node_id)
         if hasattr(self, "drawer_tabs") and self.drawer_tabs.currentIndex() == 1:
             self.drawer_tabs.setCurrentIndex(0)
 
     def _on_canvas_edge_selected(self, edge_id: str):
+        self.canvas._has_user_selection = True
         self._on_edge_selected(edge_id)
         if hasattr(self, "drawer_tabs") and self.drawer_tabs.currentIndex() == 1:
             self.drawer_tabs.setCurrentIndex(0)
@@ -4479,6 +4841,10 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 return
         self.canvas.selected_node_id = node_id
         self.canvas.selected_edge_id = None
+        if sync_target:
+            self.canvas._has_user_selection = True
+        if HAS_PYQT6:
+            self.canvas.update()
 
         self.lbl_sel_title.setText(node.label)
         flags_txt = " • ".join(node.status_flags) if node.status_flags else node.zone
@@ -4505,6 +4871,19 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             f"Risk    : {int(node.risk_score * 100)}%",
         ]
         md = node.metadata
+        if md.get("is_geo_attacker"):
+            ginfo = md.get("geo_attack_info") or {}
+            lines.append(
+                f"GEO-ATK : FLAGGED DARK-RED IN GEO-ATTACK DB "
+                f"({ginfo.get('country_name') or ginfo.get('country_code') or 'Unknown'} | "
+                f"{ginfo.get('vector') or 'Known Attack Feed'})"
+            )
+            lines.append(
+                f"Feed/Hit: {ginfo.get('source') or 'Geo-Attack DB'} ({ginfo.get('attacks', 1)} recorded attacks)"
+            )
+        if md.get("is_infected"):
+            inf_reasons = ", ".join(md.get("infection_reasons") or []) or "Compromised / Infected Threat State"
+            lines.append(f"INFECTED: FLAGGED RED — {inf_reasons}")
         if node.kind == "citadel":
             eapm = md.get("eapm", {})
             mir = md.get("miragenet", {})
@@ -4712,6 +5091,10 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             return
         self.canvas.selected_edge_id = edge_id
         self.canvas.selected_node_id = None
+        if sync_target:
+            self.canvas._has_user_selection = True
+        if HAS_PYQT6:
+            self.canvas.update()
         self.lbl_sel_title.setText(f"CONDUIT: {edge.direction}")
         self.lbl_sel_badges.setText(f"{edge.protocol} • {edge.category.upper()} • {edge.state}")
         rip = str(edge.metadata.get("remote_ip", "") or "")
@@ -4727,6 +5110,13 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             f"Blocked  : {'YES' if (edge.is_blocked or ip_is_blocked) else 'NO'}",
             f"Label    : {edge.label}",
         ]
+        if edge.metadata.get("is_geo_attacker"):
+            ginfo = edge.metadata.get("geo_attack_info") or {}
+            lines.append(
+                f"GEO-ATK  : FLAGGED DARK-RED ({ginfo.get('country_name') or ginfo.get('country_code') or 'Attack DB'} • {ginfo.get('vector') or 'Known Attacker'})"
+            )
+        if edge.metadata.get("is_infected"):
+            lines.append("INFECTED : FLAGGED RED (Endpoint or flow tied to active infection)")
         if edge.is_beacon:
             lines.append(f"Beacon   : ~{edge.beacon_interval}s periodic interval detected!")
         insp_text = "\n".join(lines)
@@ -4746,6 +5136,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 btns.append((f"🟢 Unblock {rip}", "suggested-action", lambda _=False, ip=rip: self._action_block_ip(ip, False)))
             else:
                 btns.append((f"🚫 Block IP {rip}", "destructive-action", lambda _=False, ip=rip: self._action_block_ip(ip, True)))
+            btns.append(("🔬 167 Forensics", "suggested-action", lambda _=False, ip=rip: self.analyze_packets_for_ip(ip, switch_tab=True)))
             btns.append(("🌍 Check in World Map", "suggested-action", lambda _=False, ip=rip: self.check_ip_in_world_map(ip, ensure_visible=True)))
             btns.append(("🎯 Scan Target IP", "", lambda _=False, ip=rip: self.scan_target_ip(ip, include_whois=True, include_traceroute=True, switch_tab=True)))
             btns.append(("🔍 Manual WHOIS", "", lambda _=False, ip=rip: self.whois_for_ip(ip, switch_tab=True)))
@@ -4791,6 +5182,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 top_edge = max(connected_remote_edges, key=lambda e: e.conn_count)
                 top_rip = str(top_edge.metadata.get("remote_ip", "") or "")
                 if top_rip and classify_ip_scope(top_rip) != "LOOPBACK":
+                    buttons.append((f"🔬 167 Forensics {top_rip}", "suggested-action", lambda _=False, ip=top_rip: self.analyze_packets_for_ip(ip, switch_tab=True)))
                     buttons.append((f"🌍 World Map {top_rip}", "suggested-action", lambda _=False, ip=top_rip: self.check_ip_in_world_map(ip, ensure_visible=True)))
                     buttons.append((f"🔍 WHOIS {top_rip}", "", lambda _=False, ip=top_rip: self.whois_for_ip(ip, switch_tab=True)))
                     buttons.append((f"🛰️ Trace {top_rip}", "", lambda _=False, ip=top_rip: self.traceroute_for_ip(ip, switch_tab=True)))
@@ -4799,6 +5191,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         elif node.kind == "remote_host":
             ip = str(md.get("ip", "") or node.label)
+            buttons.append(("🔬 167 Forensics", "suggested-action", lambda _=False, target=ip: self.analyze_packets_for_ip(target, switch_tab=True)))
             buttons.append(("🌍 Check in World Map", "suggested-action", lambda _=False, target=ip: self.check_ip_in_world_map(target, ensure_visible=True)))
             buttons.append(("🎯 Scan Target IP", "", lambda _=False, target=ip: self.scan_target_ip(target, include_whois=True, include_traceroute=True, switch_tab=True)))
             buttons.append(("🔍 Manual WHOIS", "", lambda _=False, target=ip: self.whois_for_ip(target, switch_tab=True)))
@@ -4948,6 +5341,63 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 self.canvas.focus_ip_target(hop.ip, dive=True)
                 if not self._manual_scan_only:
                     self.whois_for_ip(hop.ip, switch_tab=False)
+
+    def analyze_packets_for_ip(self, raw_ip: str, switch_tab: bool = True) -> bool:
+        """Opens 167 Forensics and starts live packet capture for an IP or '*'."""
+        if not HAS_PYQT6 or not hasattr(self, "packet_widget") or self.packet_widget is None:
+            return False
+        raw_clean = (raw_ip or "*").strip()
+        if raw_clean in ("*", "ALL", "all"):
+            ip_str = "*"
+        else:
+            try:
+                ip_str = normalize_target_ip(raw_clean)
+            except ValueError:
+                return False
+            self._load_target_ip_passively(ip_str, reason="packet tap", force_input=True)
+
+        if self._packet_dialog is not None and self._packet_dialog.isVisible():
+            self._packet_dialog.raise_()
+            self._packet_dialog.activateWindow()
+        elif switch_tab and hasattr(self, "drawer_tabs"):
+            self.drawer_tabs.setCurrentIndex(4)
+        return self.packet_widget.start_capture_for_ip(ip_str)
+
+    def _on_packet_capture_state_changed(self, active: bool, target_ip: str):
+        if HAS_PYQT6 and hasattr(self, "canvas"):
+            self.canvas.set_active_packet_tap(target_ip if active else "", None)
+
+    def _on_packet_summary_updated(self, summary: Dict[str, Any]):
+        if HAS_PYQT6 and hasattr(self, "canvas") and isinstance(summary, dict):
+            if summary.get("running"):
+                self.canvas.set_active_packet_tap(str(summary.get("target_ip", "")), summary)
+
+    def _on_toggle_packet_popout(self, pop_out: bool):
+        if not HAS_PYQT6 or not hasattr(self, "packet_widget") or self.packet_widget is None:
+            return
+        if pop_out:
+            if self._packet_dialog is None:
+                self._packet_dialog = PacketAnalyzerDialog(self)
+                self._packet_dialog.closed_to_dock.connect(self._on_packet_dialog_closed)
+            if self._packet_dock_layout is not None:
+                self._packet_dock_layout.removeWidget(self.packet_widget)
+            self._packet_dialog.host_widget(self.packet_widget)
+            self.packet_widget.set_popped_out_state(True)
+            self._packet_dialog.show()
+            self._packet_dialog.raise_()
+        else:
+            if self._packet_dialog is not None:
+                self._packet_dialog.close()
+
+    def _on_packet_dialog_closed(self):
+        if not HAS_PYQT6 or not hasattr(self, "packet_widget") or self.packet_widget is None:
+            return
+        if self._packet_dock_layout is not None:
+            self._packet_dock_layout.addWidget(self.packet_widget)
+            self.packet_widget.show()
+        self.packet_widget.set_popped_out_state(False)
+        if hasattr(self, "drawer_tabs"):
+            self.drawer_tabs.setCurrentIndex(4)
 
     def scan_target_ip(
         self,
@@ -5397,6 +5847,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             return
         threat = av.scan_file(exe_path)
         if threat:
+            if hasattr(av, "record_infected_path"):
+                av.record_infected_path(exe_path)
+            self.refresh(force_poll=True)
             QMessageBox.critical(
                 self,
                 "Threat Detected!",
@@ -6061,6 +6514,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         )
         self._populate_attack_table(rep)
         self._sync_geo_and_world_views(force_table=True)
+        self.refresh(force_poll=True)
 
     def _populate_attack_table(self, rep: AttackOriginReport):
         if not HAS_PYQT6 or not hasattr(self, "attack_table"):

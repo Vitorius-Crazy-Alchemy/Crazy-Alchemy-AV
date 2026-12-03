@@ -4,7 +4,7 @@ title Crazy Alchemy - Setup.exe Builder
 color 0B
 
 echo ===============================================================================
-echo   Crazy Alchemy v3.4.0 LadyZi - 1-Click Setup.exe Compiler
+echo   Crazy Alchemy v3.4.4 LadyZi - 1-Click Setup.exe Compiler
 echo   Builds standalone native Windows installer (setup.exe)
 echo ===============================================================================
 echo.
