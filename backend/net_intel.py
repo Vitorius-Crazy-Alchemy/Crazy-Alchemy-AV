@@ -567,7 +567,7 @@ def _query_rdap(ip_str: str, timeout: float = 5.0) -> Tuple[Dict[str, Any], str]
         url,
         headers={
             "Accept": "application/rdap+json, application/json",
-            "User-Agent": "VitoriusCrazyAlchemy/3.4.5",
+            "User-Agent": "VitoriusCrazyAlchemy/3.4.6",
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:

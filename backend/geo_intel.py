@@ -36,7 +36,7 @@ from backend.network_safeguards import PUBLIC_DNS_RESOLVERS, get_active_dns_serv
 
 logger = logging.getLogger("crazyalchemy.geo_intel")
 
-_USER_AGENT = "VitoriusCrazyAlchemy/3.4.5 (Gibson3D-GeoIntel; Windows)"
+_USER_AGENT = "VitoriusCrazyAlchemy/3.4.6 (Gibson3D-GeoIntel; Windows)"
 _GEO_CACHE_TTL_SEC = 1800.0
 _GEO_CACHE_MAX = 1024
 _CIDR_CACHE_TTL_SEC = 3600.0
@@ -1040,20 +1040,45 @@ def build_ranked_geolocations(
         except Exception:
             pass
 
-    # 3. Correlate Attack-Origin Checker report
+    # 3. Correlate Attack-Origin Checker report + persisted/synced Geo-Attack DB cache
     global_hits_by_cc: Dict[str, int] = {}
     global_ips_by_cc: Dict[str, int] = {}
+    seen_global_ips_by_cc: Dict[str, Set[str]] = {}
     if report is not None:
         for row in report.countries:
             cc = row.country_code
             global_hits_by_cc[cc] = row.total_attacks
             global_ips_by_cc[cc] = row.unique_attacker_ips
+            seen_set = seen_global_ips_by_cc.setdefault(cc, set())
             for t_ip in row.top_ips:
                 ip_s = str(t_ip.get("ip") or "").strip()
                 if ip_s:
+                    seen_set.add(ip_s)
                     threat_ips_by_cc.setdefault(cc, [])
                     if ip_s not in threat_ips_by_cc[cc]:
                         threat_ips_by_cc[cc].append(ip_s)
+
+    known_feed_ips = get_known_geo_attack_ips()
+    for ip_s, rec in known_feed_ips.items():
+        if not ip_s or not isinstance(rec, dict):
+            continue
+        cc = str(rec.get("country_code") or "").strip().upper()
+        if cc == "UK":
+            cc = "GB"
+        if not cc or cc not in COUNTRY_CATALOG:
+            cg = get_cached_geo(ip_s)
+            if cg and cg.success and cg.country_code in COUNTRY_CATALOG:
+                cc = cg.country_code
+            else:
+                continue
+        threat_ips_by_cc.setdefault(cc, [])
+        if ip_s not in threat_ips_by_cc[cc]:
+            threat_ips_by_cc[cc].append(ip_s)
+        seen_set = seen_global_ips_by_cc.setdefault(cc, set())
+        if not rec.get("is_local") and ip_s not in seen_set:
+            seen_set.add(ip_s)
+            global_ips_by_cc[cc] = global_ips_by_cc.get(cc, 0) + 1
+            global_hits_by_cc[cc] = global_hits_by_cc.get(cc, 0) + max(1, int(rec.get("attacks", 1) or 1))
 
     rows: List[GeolocationRiskRow] = []
     for cc, prof in COUNTRY_CATALOG.items():
@@ -1280,6 +1305,107 @@ def get_last_attack_report() -> Optional[AttackOriginReport]:
         return _last_attack_report
 
 
+def build_attack_report_from_cache(fw_core: Any = None) -> Optional[AttackOriginReport]:
+    """Builds an AttackOriginReport from persisted/synced Geo-Attack DB entries without network I/O."""
+    known = get_known_geo_attack_ips()
+    if not known:
+        return None
+    has_is_ip_blocked = fw_core is not None and hasattr(fw_core, "is_ip_blocked")
+    by_cc: Dict[str, Dict[str, Any]] = {}
+    geolocated_ips = 0
+    for ip_s, rec in known.items():
+        cc = str(rec.get("country_code") or "").strip().upper()
+        if cc == "UK":
+            cc = "GB"
+        prof = get_country_profile(cc) if cc else None
+        if prof is None:
+            cg = get_cached_geo(ip_s)
+            if cg and cg.success and cg.country_code in COUNTRY_CATALOG:
+                prof = get_country_profile(cg.country_code)
+        if prof is None:
+            continue
+        geolocated_ips += 1
+        b = by_cc.setdefault(
+            prof.code,
+            {
+                "prof": prof,
+                "total_attacks": 0,
+                "local_hits": 0,
+                "global_hits": 0,
+                "vectors": set(),
+                "sources": set(),
+                "ips": [],
+            },
+        )
+        atk_cnt = max(1, int(rec.get("attacks", 1) or 1))
+        b["total_attacks"] += atk_cnt
+        if rec.get("is_local"):
+            b["local_hits"] += atk_cnt
+        else:
+            b["global_hits"] += atk_cnt
+        if rec.get("vector"):
+            b["vectors"].add(str(rec["vector"]))
+        if rec.get("source"):
+            b["sources"].add(str(rec["source"]))
+        is_blk = bool(rec.get("is_blocked"))
+        if not is_blk and has_is_ip_blocked:
+            try:
+                is_blk = bool(fw_core.is_ip_blocked(ip_s))
+            except Exception:
+                pass
+        b["ips"].append({
+            "ip": ip_s,
+            "attacks": atk_cnt,
+            "vector": str(rec.get("vector") or ""),
+            "source": str(rec.get("source") or ""),
+            "org": str(rec.get("org") or ""),
+            "asn": str(rec.get("asn") or ""),
+            "is_local": bool(rec.get("is_local")),
+            "is_blocked": is_blk,
+        })
+    if not by_cc:
+        return None
+    countries: List[AttackOriginCountryRow] = []
+    for cc, b in by_cc.items():
+        prof = b["prof"]
+        ip_list = sorted(b["ips"], key=lambda x: (-int(x["is_local"]), -int(x["attacks"]), x["ip"]))
+        local_boost = min(22, len([x for x in ip_list if x["is_local"]]) * 6 + min(10, b["local_hits"]))
+        global_boost = min(14, len(ip_list) * 2 + (5 if b["global_hits"] >= 500 else 2))
+        dyn = int(min(100, prof.baseline_risk + local_boost + global_boost))
+        countries.append(
+            AttackOriginCountryRow(
+                country_code=cc,
+                country_name=prof.name,
+                region=prof.region,
+                lat=prof.lat,
+                lon=prof.lon,
+                total_attacks=b["total_attacks"],
+                unique_attacker_ips=len(ip_list),
+                local_hits=b["local_hits"],
+                global_hits=b["global_hits"],
+                danger_score=dyn,
+                danger_tier=danger_tier_for_score(dyn),
+                targeted_networks=sorted(b["vectors"])[:6],
+                sources_matched=sorted(b["sources"]),
+                top_ips=ip_list[:50],
+            )
+        )
+    countries.sort(
+        key=lambda r: (-r.local_hits, -r.total_attacks, -r.unique_attacker_ips, -r.danger_score, r.country_name)
+    )
+    return AttackOriginReport(
+        checked_at=time.time(),
+        target_scope="ALL",
+        custom_filter="",
+        mode="Synced Global Threat Feeds (Manual Block Only)",
+        total_attacks=sum(r.total_attacks for r in countries),
+        total_ips_analyzed=len(known),
+        total_ips_geolocated=geolocated_ips,
+        feeds_succeeded=sorted({s for c in countries for s in c.sources_matched})[:6],
+        countries=countries,
+    )
+
+
 def _record_geo_attack_entry(
     target_map: Dict[str, Dict[str, Any]],
     ip_raw: str,
@@ -1494,6 +1620,35 @@ def sync_geo_attack_feed_db(timeout: float = 5.5) -> Tuple[int, List[str], List[
                 feeds_err.append(str(exc))
 
     if collected:
+        # Fast-batch geolocate feed IPs lacking a country code (e.g. Blocklist.de lists)
+        # so global threats propagate cleanly to World Map hotspots and Geo Blocker.
+        missing_cc_ips = list(dict.fromkeys(
+            str(it.get("ip") or "").strip()
+            for it in collected
+            if it.get("ip") and not str(it.get("country") or "").strip()
+        ))
+        if missing_cc_ips:
+            try:
+                geo_resolved = geolocate_ips_batch(
+                    missing_cc_ips,
+                    allow_network=True,
+                    deep_fallback=False,
+                    max_network_queries=120,
+                )
+                for it in collected:
+                    ip_s = str(it.get("ip") or "").strip()
+                    if not str(it.get("country") or "").strip() and ip_s in geo_resolved:
+                        gr = geo_resolved[ip_s]
+                        if gr and gr.success and gr.country_code and gr.country_code != "LOCAL":
+                            it["country"] = gr.country_code
+                            if gr.country_name and not it.get("country_name"):
+                                it["country_name"] = gr.country_name
+                            if gr.org_name and not it.get("org"):
+                                it["org"] = gr.org_name
+                            if gr.asn and not it.get("asn"):
+                                it["asn"] = gr.asn
+            except Exception:
+                pass
         register_geo_attack_ips(collected, persist=True)
     return len(collected), feeds_ok, feeds_err
 
@@ -1501,7 +1656,7 @@ def sync_geo_attack_feed_db(timeout: float = 5.5) -> Tuple[int, List[str], List[
 def _fetch_sans_dshield_attackers(timeout: float = 6.5) -> Tuple[str, List[Dict[str, Any]], str]:
     """Queries SANS ISC DShield global sensor attack telemetry."""
     headers = {
-        "User-Agent": "CrazyAlchemyGibson3D/3.4.5 (SecurityTelemetry; contact=security@vitorius.local)",
+        "User-Agent": "CrazyAlchemyGibson3D/3.4.6 (SecurityTelemetry; contact=security@vitorius.local)",
         "Accept": "application/json",
     }
     urls = (
@@ -2032,7 +2187,7 @@ def check_attack_origins_to_known_networks(
                 danger_tier=danger_tier_for_score(dyn),
                 targeted_networks=sorted(b["vectors"])[:6],
                 sources_matched=sorted(b["sources"]),
-                top_ips=ip_list[:15],
+                top_ips=ip_list[:50],
             )
         )
 

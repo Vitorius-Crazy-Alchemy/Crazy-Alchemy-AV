@@ -79,7 +79,7 @@ class BeaconEntropyShaper:
     Examines packet arrival intervals to unmask covert TLS/HTTPS heartbeats.
     """
 
-    def __init__(self, tarpit_callback: Optional[Any] = None):
+    def __init__(self, tarpit_callback: Optional[Any] = None, auto_block: bool = False):
         self._lock = threading.RLock()
         self.tarpit_callback = tarpit_callback
 
@@ -88,6 +88,15 @@ class BeaconEntropyShaper:
         self._alerts: List[BeaconAlert] = []
         self._total_beacons_trapped = 0
         self._is_enabled = True
+        self._auto_block = bool(auto_block)
+
+    def set_auto_block(self, enabled: bool):
+        with self._lock:
+            self._auto_block = bool(enabled)
+
+    def is_auto_block_enabled(self) -> bool:
+        with self._lock:
+            return self._auto_block
 
     def is_enabled(self) -> bool:
         with self._lock:
@@ -231,7 +240,7 @@ class BeaconEntropyShaper:
 
         tarpitted = False
         action_taken = "DETECTED (Monitor Only)"
-        if tarpit_cb:
+        if tarpit_cb and self._auto_block:
             try:
                 try:
                     cb_res = tarpit_cb(remote_ip, remote_port, process_name, exe_path=exe_path, pid=pid)

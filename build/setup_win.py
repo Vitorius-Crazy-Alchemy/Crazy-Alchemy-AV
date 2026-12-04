@@ -62,11 +62,11 @@ except (ImportError, AttributeError):
     wintypes = None
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.4.5"
+APP_VERSION = "3.4.6"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.4.5"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.4.6"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 
 REQUIRED_PREREQUISITES = {

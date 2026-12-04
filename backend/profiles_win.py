@@ -116,7 +116,7 @@ BUILTIN_FACTORY_PROFILES = {
         "windows_profile": "Private",
         "tier": "standard",
         "icon": "user-home",
-        "allowed_services": ["FileAndPrinterSharing", "mDNS", "CoreNetworking", "RemoteDesktopLocal"],
+        "allowed_services": ["FileAndPrinterSharing", "mDNS", "CoreNetworking", "RemoteDesktopLocal", "SteamClient", "GamingPlatforms", "DiscordVoice"],
         "blocked_ports": [],
         "allowed_ports": [],
         "logging": "minimal",
@@ -160,21 +160,12 @@ BUILTIN_FACTORY_PROFILES = {
     },
     "Gaming": {
         "description": "High-performance posture optimized for ultra-low packet latency, game server browsers, voice chat (Discord), and major gaming platforms.",
-        "windows_profile": "Private,Public",
+        "windows_profile": "All",
         "tier": "standard",
         "icon": "input-gaming",
-        "allowed_services": ["CoreNetworking", "SteamClient", "GamingPlatforms", "DiscordVoice"],
+        "allowed_services": ["CoreNetworking", "mDNS", "SteamClient", "GamingPlatforms", "DiscordVoice", "UPnP"],
         "blocked_ports": [],
-        "allowed_ports": [
-            {"port": "27015-27030", "protocol": "tcp"},
-            {"port": "27015-27030", "protocol": "udp"},
-            {"port": "3478-3480", "protocol": "udp"},
-            {"port": "27000-27100", "protocol": "udp"},
-            {"port": "4380", "protocol": "udp"},
-            {"port": "3074", "protocol": "udp"},
-            {"port": "25565", "protocol": "tcp"},
-            {"port": "50000-65535", "protocol": "udp"}
-        ],
+        "allowed_ports": [],
         "logging": "minimal",
         "icmp_block": False,
         "block_inbound": True,
@@ -321,11 +312,22 @@ class WindowsProfileManager:
                     self._config["profiles"] = json.loads(json.dumps(BUILTIN_FACTORY_PROFILES))
                 if not self._active_profile or self._active_profile not in self._config["profiles"]:
                     self._active_profile = "Home" if "Home" in self._config["profiles"] else next(iter(self._config["profiles"]))
-                # Migrate legacy Gaming profile bound only to Private so Public-classified Ethernet/Wi-Fi adapters work too
+                # Migrate legacy Gaming profile so VPN/Domain/Public/Private adapters, mDNS, and UPnP all work cleanly
                 gaming_prof = self._config.get("profiles", {}).get("Gaming")
-                if isinstance(gaming_prof, dict) and str(gaming_prof.get("windows_profile", "")).strip().lower() == "private":
-                    gaming_prof["windows_profile"] = "Private,Public"
-                    self.save_config()
+                if isinstance(gaming_prof, dict):
+                    changed_gaming = False
+                    wp = str(gaming_prof.get("windows_profile", "")).strip().lower()
+                    if wp in ("private", "private,public"):
+                        gaming_prof["windows_profile"] = "All"
+                        changed_gaming = True
+                    svcs = list(gaming_prof.get("allowed_services") or [])
+                    for req_svc in ("mDNS", "GamingPlatforms", "DiscordVoice", "UPnP"):
+                        if req_svc not in svcs:
+                            svcs.append(req_svc)
+                            changed_gaming = True
+                    if changed_gaming:
+                        gaming_prof["allowed_services"] = svcs
+                        self.save_config()
                 return
             except Exception as e:
                 logger.warning(f"Error loading config, falling back to defaults: {e}")
@@ -343,8 +345,8 @@ class WindowsProfileManager:
 
         if not loaded_from_default:
             self._config = {
-                "version": "3.4.5 LadyZi",
-                "app_name": "Crazy Alchemy v3.4.5 LadyZi",
+                "version": "3.4.6 LadyZi",
+                "app_name": "Crazy Alchemy v3.4.6 LadyZi",
                 "active_profile": "Home",
                 "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
                 "settings": {
@@ -577,7 +579,7 @@ class WindowsProfileManager:
             return False
         payload = {
             "format": "crazy_alchemy_profile",
-            "version": "3.4.5",
+            "version": "3.4.6",
             "exported_at": local_now_iso(),
             "profile_name": name,
             "profile_data": prof

@@ -747,14 +747,26 @@ KNOWN_SECURITY_SERVICES: Dict[str, List[Dict[str, str]]] = {
         {"port": "1119", "protocol": "TCP", "dir": "out", "desc": "BattleNet_TCP_Out"},
         {"port": "3724", "protocol": "TCP", "dir": "out", "desc": "BattleNet_Auth_Out"},
         {"port": "6112", "protocol": "TCP", "dir": "out", "desc": "BattleNet_Game_Out"},
+        {"port": "5000-5500", "protocol": "UDP", "dir": "in", "desc": "Riot_Game_UDP_In"},
         {"port": "5000-5500", "protocol": "UDP", "dir": "out", "desc": "Riot_Game_UDP_Out"},
         {"port": "8393-8400", "protocol": "TCP", "dir": "out", "desc": "Riot_PVP_TCP_Out"},
         {"port": "2099", "protocol": "TCP", "dir": "out", "desc": "Riot_Chat_TCP_Out"},
         {"port": "25565", "protocol": "TCP", "dir": "in", "desc": "Minecraft_Server_In"},
         {"port": "25565", "protocol": "TCP", "dir": "out", "desc": "Minecraft_Client_Out"},
+        {"port": "19132-19133", "protocol": "UDP", "dir": "in", "desc": "Minecraft_Bedrock_In"},
+        {"port": "19132-19133", "protocol": "UDP", "dir": "out", "desc": "Minecraft_Bedrock_Out"},
         {"port": "3074", "protocol": "UDP", "dir": "in", "desc": "XboxLive_Multiplayer_In"},
         {"port": "3074", "protocol": "UDP", "dir": "out", "desc": "XboxLive_Multiplayer_Out"},
         {"port": "88", "protocol": "UDP", "dir": "out", "desc": "XboxLive_Kerberos_Out"},
+        {"port": "7777-7784", "protocol": "UDP", "dir": "in", "desc": "Unreal_Game_UDP_In"},
+        {"port": "7777-7784", "protocol": "UDP", "dir": "out", "desc": "Unreal_Game_UDP_Out"},
+        {"port": "3658-3659", "protocol": "UDP", "dir": "in", "desc": "EA_PSN_P2P_UDP_In"},
+        {"port": "3658-3659", "protocol": "UDP", "dir": "out", "desc": "EA_PSN_P2P_UDP_Out"},
+        {"port": "6672", "protocol": "UDP", "dir": "in", "desc": "Rockstar_P2P_UDP_In"},
+        {"port": "6672", "protocol": "UDP", "dir": "out", "desc": "Rockstar_P2P_UDP_Out"},
+        {"port": "61455-61458", "protocol": "UDP", "dir": "in", "desc": "Rockstar_Social_UDP_In"},
+        {"port": "14000-14016", "protocol": "UDP", "dir": "in", "desc": "Ubisoft_Game_UDP_In"},
+        {"port": "9000-9010", "protocol": "UDP", "dir": "in", "desc": "Gaming_P2P_UDP_In"},
     ],
     "DiscordVoice": [
         {"port": "50000-65535", "protocol": "UDP", "dir": "out", "desc": "Discord_Media_Out"},
@@ -806,6 +818,7 @@ class WindowsFirewallCore:
     def __init__(self, disabled_rules: Optional[Set[str]] = None, defer_os_sync: bool = False):
         self._lock = threading.RLock()
         self._panic_op_lock = threading.RLock()
+        self._profile_apply_lock = threading.RLock()
         self._cache: Dict[str, Any] = {}
         self._cache_time: Dict[str, float] = {}
         self._cache_epoch: int = 0
@@ -813,6 +826,7 @@ class WindowsFirewallCore:
         self._running_in_service: bool = False
         self._active_profile: str = "Private"
         self._active_profile_rules: List[str] = []
+        self._last_logging_level: Optional[str] = None
 
         # Novel Pillar 2 Engines: LineageGuard™ & BeaconEntropyShaper™
         self.lineage_guard = LineageGuardEngine(firewall_block_cb=self.block_ip)
@@ -1079,6 +1093,12 @@ class WindowsFirewallCore:
     ) -> bool:
         """Tarpits suspected C2 endpoints with safety safeguards for gaming, DNS, signed binaries, and tools."""
         try:
+            if hasattr(self, "beacon_shaper") and not self.beacon_shaper.is_auto_block_enabled():
+                logger.info(
+                    f"[Phantom Tarpit] Alert-only mode active for {remote_ip}:{remote_port} ({process_name}); skipping auto-ban."
+                )
+                return False
+
             if is_protected_ip(remote_ip) or is_non_routable_or_critical_ip(remote_ip, include_private=True):
                 logger.debug(f"Skipping tarpit on protected/critical IP {remote_ip}")
                 return False
@@ -2067,6 +2087,25 @@ class WindowsFirewallCore:
             logger.error(f"Failed to unblock IP {clean_ip}: {e}")
             return False
 
+    def clear_blocked_ips(self) -> int:
+        """Removes all VitoriusFW_Block_IP_* and VFW_Block_IP_* firewall rules and clears blocked IP history."""
+        removed = 0
+        try:
+            idx = self._get_rule_index()
+            rule_names = sorted(idx.get("block_ip_names", set()))
+            for rn in rule_names:
+                if self.delete_rule_by_name(rn):
+                    removed += 1
+            for tracked_ip in list(self.ip_history.get_tracked_blocked_ips(active_only=True)):
+                try:
+                    self.ip_history.mark_ip_unblocked(tracked_ip)
+                except Exception:
+                    pass
+            self.invalidate_cache()
+        except Exception as e:
+            logger.error(f"Failed to clear blocked IPs: {e}")
+        return removed
+
     # ── Geolocation IP/CIDR Blocking (VitoriusFW_Block_Geo_<CC>_*) ────
 
     def get_blocked_geos(self) -> Dict[str, Dict[str, Any]]:
@@ -3047,6 +3086,12 @@ class WindowsFirewallCore:
                     cmd.extend([f'profile={win_profile}', f'enable={enable_val}'])
                     desired[rule_name] = {
                         "sig": (direction, "allow", proto, WindowsFirewallCore._norm_port_spec(port_spec), target_mask),
+                        "direction": direction,
+                        "action": "allow",
+                        "protocol": proto,
+                        "port": port_spec,
+                        "profile_mask": target_mask,
+                        "remote_ip": None,
                         "enabled": (enable_val == "yes"),
                         "cmd": cmd,
                     }
@@ -3069,6 +3114,12 @@ class WindowsFirewallCore:
                 ]
                 desired[rule_name] = {
                     "sig": (direction, action, proto, WindowsFirewallCore._norm_port_spec(port_num), target_mask),
+                    "direction": direction,
+                    "action": action,
+                    "protocol": proto,
+                    "port": port_num,
+                    "profile_mask": target_mask,
+                    "remote_ip": None,
                     "enabled": (enable_val == "yes"),
                     "cmd": cmd,
                 }
@@ -3094,107 +3145,271 @@ class WindowsFirewallCore:
                     cmd.append(f'remoteip={remote_ip}')
                 desired[r_name] = {
                     "sig": ("out", "allow", proto, port_val, 7),
+                    "direction": "out",
+                    "action": "allow",
+                    "protocol": proto,
+                    "port": port_val,
+                    "profile_mask": 7,
+                    "remote_ip": remote_ip,
                     "enabled": True,
                     "cmd": cmd,
                 }
 
         return desired
 
+    def _apply_profile_rules_com(
+        self,
+        existing_prof_rules: Dict[str, Dict[str, Any]],
+        desired_rules: Dict[str, Dict[str, Any]],
+    ) -> Optional[Set[str]]:
+        """
+        Applies VitoriusFW_Prof_* rule additions, updates, toggles, and removals inside
+        a single HNetCfg.FwPolicy2 COM session (adds/updates before removing obsolete rules
+        to eliminate WFP churn and coverage gaps). Returns set of handled rule names, or None if COM fails.
+        """
+        if sys.platform != "win32":
+            return None
+        coinit = False
+        policy = None
+        rules_col = None
+        rule_obj = None
+        proto_to_num = {"TCP": 6, "UDP": 17, "ICMPV4": 1, "ICMPV6": 58, "ANY": 256}
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            coinit = True
+            policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
+            rules_col = policy.Rules
+
+            handled: Set[str] = set()
+            to_toggle: Dict[str, bool] = {}
+            to_delete: List[str] = []
+
+            for r_name, meta in existing_prof_rules.items():
+                spec = desired_rules.get(r_name)
+                existing_sig = (
+                    meta["direction"], meta["action"], meta["protocol"],
+                    meta["port"], meta["profile_mask"]
+                )
+                if spec is None:
+                    to_delete.append(r_name)
+                elif meta.get("duplicate") or existing_sig != spec["sig"]:
+                    to_delete.append(r_name)
+                else:
+                    handled.add(r_name)
+                    if bool(meta.get("enabled", True)) != bool(spec["enabled"]):
+                        to_toggle[r_name] = bool(spec["enabled"])
+
+            # Toggle existing kept rules in one pass if needed
+            if to_toggle:
+                for r in rules_col:
+                    try:
+                        rn = str(r.Name or "")
+                        if rn in to_toggle:
+                            r.Enabled = bool(to_toggle[rn])
+                    except Exception:
+                        continue
+                r = None
+
+            # Delete mismatched/duplicate rules that will be replaced right below,
+            # keeping non-conflicting removals for after new rules are added.
+            replace_names = {rn for rn in to_delete if rn in desired_rules}
+            obsolete_names = [rn for rn in to_delete if rn not in desired_rules]
+            for rn in replace_names:
+                for _ in range(3):
+                    try:
+                        rules_col.Remove(rn)
+                    except Exception:
+                        break
+
+            # Add all missing or replaced rules via COM
+            for r_name, spec in desired_rules.items():
+                if r_name in handled:
+                    continue
+                rule_obj = win32com.client.Dispatch("HNetCfg.FWRule")
+                rule_obj.Name = r_name
+                rule_obj.Description = "Crazy Alchemy Security Profile Rule"
+                rule_obj.Direction = 2 if spec["direction"] == "out" else 1
+                rule_obj.Action = 0 if spec["action"] == "block" else 1
+                proto_str = str(spec["protocol"] or "ANY").upper()
+                rule_obj.Protocol = proto_to_num.get(proto_str, 256)
+                port_val = str(spec["port"] or "any").strip()
+                if port_val.lower() != "any" and proto_str in ("TCP", "UDP"):
+                    if spec["direction"] == "in":
+                        rule_obj.LocalPorts = port_val
+                    else:
+                        rule_obj.RemotePorts = port_val
+                if spec.get("remote_ip"):
+                    rule_obj.RemoteAddresses = str(spec["remote_ip"])
+                pmask = int(spec["profile_mask"]) & 7
+                rule_obj.Profiles = 0x7FFFFFFF if pmask == 7 else (pmask or 0x7FFFFFFF)
+                rule_obj.Enabled = bool(spec["enabled"])
+                rules_col.Add(rule_obj)
+                rule_obj = None
+                handled.add(r_name)
+
+            # Finally remove obsolete rules from the previous profile
+            for rn in obsolete_names:
+                for _ in range(3):
+                    try:
+                        rules_col.Remove(rn)
+                    except Exception:
+                        break
+
+            return handled
+        except Exception as exc:
+            logger.debug(f"COM profile rule batch apply fallback to netsh: {exc}")
+            return None
+        finally:
+            rule_obj = None
+            rules_col = None
+            policy = None
+            if coinit:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+    def _get_mismatched_policy_profiles(self, desired_in_block: bool, desired_out_allow: bool) -> List[str]:
+        """Returns list of netsh profile names ('domainprofile','privateprofile','publicprofile') whose policy differs."""
+        if sys.platform != "win32":
+            return []
+        coinit = False
+        policy = None
+        exp_in = 0 if desired_in_block else 1
+        exp_out = 1 if desired_out_allow else 0
+        bit_to_name = ((1, "domainprofile"), (2, "privateprofile"), (4, "publicprofile"))
+        mismatched: List[str] = []
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            coinit = True
+            policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
+            for bit, pname in bit_to_name:
+                try:
+                    in_act = int(self._read_com_fw_profile_prop(policy, "DefaultInboundAction", bit))
+                    out_act = int(self._read_com_fw_profile_prop(policy, "DefaultOutboundAction", bit))
+                    if in_act != exp_in or out_act != exp_out:
+                        mismatched.append(pname)
+                except Exception:
+                    mismatched.append(pname)
+            return mismatched
+        except Exception:
+            return ["allprofiles"]
+        finally:
+            policy = None
+            if coinit:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
     def apply_profile_rules(self, profile_name: str, profile_data: Dict[str, Any], disabled_rules: Optional[List[str]] = None) -> bool:
         """
         Applies a security profile's configuration to the Windows Firewall:
-        1. Preserves user-disabled rule states and diffs existing VitoriusFW_Prof_* rules to avoid WFP churn.
+        1. Preserves user-disabled rule states and diffs existing VitoriusFW_Prof_* rules in a single COM batch to avoid WFP churn/disconnects.
         2. Ensures loopback (127.0.0.1 / ::1) is configured while respecting disabled rules.
         3. Applies allowed_services, allowed_ports, blocked_ports, blocked_ips, and ICMP posture.
-        4. Sets inbound / outbound posture via firewallpolicy only if changed.
+        4. Sets inbound / outbound posture per-profile only on profiles that actually differ.
         """
-        try:
-            logger.info(f"Applying profile rules for: {profile_name}")
-            self.set_active_profile_context(profile_name)
+        with self._profile_apply_lock:
+            try:
+                logger.info(f"Applying profile rules for: {profile_name}")
+                self.set_active_profile_context(profile_name)
 
-            disabled_set: Set[str] = set(disabled_rules or ())
+                disabled_set: Set[str] = set(disabled_rules or ())
 
-            raw_win_prof = str(profile_data.get("windows_profile", "any")).strip()
-            win_profile = "any" if not raw_win_prof or raw_win_prof.lower() == "all" else raw_win_prof.lower()
-            # Ensure Gaming rules remain active on both Private and Public Windows NLA profiles
-            if profile_name == "Gaming" and win_profile == "private":
-                win_profile = "private,public"
+                raw_win_prof = str(profile_data.get("windows_profile", "any")).strip()
+                win_profile = "any" if not raw_win_prof or raw_win_prof.lower() == "all" else raw_win_prof.lower()
+                # Ensure Gaming rules remain active across Private, Public, and Domain/VPN adapters
+                if profile_name == "Gaming" and win_profile in ("private", "private,public"):
+                    win_profile = "any"
 
-            block_inbound = bool(profile_data.get("block_inbound", True))
-            allow_outbound = bool(profile_data.get("allow_outbound", True))
+                block_inbound = bool(profile_data.get("block_inbound", True))
+                allow_outbound = bool(profile_data.get("allow_outbound", True))
 
-            # Inspect existing dynamic profile rules via COM before mutating anything
-            com_state = self._inspect_com_profile_state(block_inbound, allow_outbound)
-            existing_prof_rules: Dict[str, Dict[str, Any]] = {}
-            policy_already_matches = False
+                # Inspect existing dynamic profile rules via COM before mutating anything
+                com_state = self._inspect_com_profile_state(block_inbound, allow_outbound)
+                existing_prof_rules: Dict[str, Dict[str, Any]] = {}
+                policy_already_matches = False
 
-            if com_state is not None:
-                existing_prof_rules, policy_already_matches = com_state
-                for r_name, meta in existing_prof_rules.items():
-                    if not meta.get("enabled", True):
-                        disabled_set.add(r_name)
-            else:
-                for r in self.list_vitorius_rules():
-                    r_name = r.get("name", "")
-                    if not r.get("enabled", True):
-                        disabled_set.add(r_name)
-                    if r_name.startswith(f"{RULE_PREFIX}Prof_"):
-                        self.delete_rule_by_name(r_name)
+                if com_state is not None:
+                    existing_prof_rules, policy_already_matches = com_state
+                    for r_name, meta in existing_prof_rules.items():
+                        if not meta.get("enabled", True):
+                            disabled_set.add(r_name)
 
-            # 2. Ensure loopback rules while honoring disabled state
-            self.ensure_loopback_and_dev_rules(disabled_rules=disabled_set)
+                # 2. Ensure loopback rules while honoring disabled state
+                self.ensure_loopback_and_dev_rules(disabled_rules=disabled_set)
 
-            # 3-5 (+ Essential Outbound): Compute desired rule specs and apply only diffs
-            desired_rules = self._build_desired_profile_rules(
-                profile_name, profile_data, win_profile, disabled_set, allow_outbound
-            )
+                # 3-5 (+ Essential Outbound): Compute desired rule specs and apply diffs
+                desired_rules = self._build_desired_profile_rules(
+                    profile_name, profile_data, win_profile, disabled_set, allow_outbound
+                )
 
-            kept_rules: Set[str] = set()
-            if com_state is not None:
-                for r_name, meta in existing_prof_rules.items():
-                    spec = desired_rules.get(r_name)
-                    existing_sig = (
-                        meta["direction"], meta["action"], meta["protocol"],
-                        meta["port"], meta["profile_mask"]
-                    )
-                    if spec is None or meta.get("duplicate") or existing_sig != spec["sig"]:
-                        self.delete_rule_by_name(r_name)
+                kept_rules: Optional[Set[str]] = None
+                if com_state is not None:
+                    kept_rules = self._apply_profile_rules_com(existing_prof_rules, desired_rules)
+
+                if kept_rules is None:
+                    # Fallback to netsh only if COM is unavailable; add desired rules before removing obsolete ones
+                    if com_state is None:
+                        existing_names = {
+                            r.get("name", "") for r in self.list_vitorius_rules()
+                            if r.get("name", "").startswith(f"{RULE_PREFIX}Prof_")
+                        }
                     else:
-                        kept_rules.add(r_name)
-                        if bool(meta.get("enabled", True)) != bool(spec["enabled"]):
-                            self.toggle_rule_enabled(r_name, bool(spec["enabled"]))
+                        existing_names = set(existing_prof_rules.keys())
+                        for r_name, meta in existing_prof_rules.items():
+                            spec = desired_rules.get(r_name)
+                            existing_sig = (
+                                meta["direction"], meta["action"], meta["protocol"],
+                                meta["port"], meta["profile_mask"]
+                            )
+                            if spec is None or meta.get("duplicate") or existing_sig != spec["sig"]:
+                                self.delete_rule_by_name(r_name)
+                    for r_name, spec in desired_rules.items():
+                        if com_state is None and r_name in existing_names:
+                            self.delete_rule_by_name(r_name)
+                        _run_cmd(spec["cmd"])
+                    for old_name in existing_names:
+                        if old_name not in desired_rules:
+                            self.delete_rule_by_name(old_name)
 
-            for r_name, spec in desired_rules.items():
-                if r_name not in kept_rules:
-                    _run_cmd(spec["cmd"])
+                # 6. Apply blocked IPs
+                for ip in profile_data.get("blocked_ips", []):
+                    self.block_ip(ip)
 
-            # 6. Apply blocked IPs
-            for ip in profile_data.get("blocked_ips", []):
-                self.block_ip(ip)
+                # 7. Apply ICMP ping echo stealth posture
+                self.block_icmp(bool(profile_data.get("icmp_block", False)))
 
-            # 7. Apply ICMP ping echo stealth posture
-            self.block_icmp(bool(profile_data.get("icmp_block", False)))
+                # 7b. Ensure Windows Firewall dropped/allowed logging matches profile posture
+                self._apply_firewall_logging(str(profile_data.get("logging", "minimal") or "minimal"))
 
-            # 7b. Ensure Windows Firewall dropped/allowed logging matches profile posture
-            self._apply_firewall_logging(str(profile_data.get("logging", "minimal") or "minimal"))
+                # 8. Set profile policy only on profiles that actually differ (never reset matching profiles)
+                if not policy_already_matches and not self.get_panic_mode(force_refresh=True):
+                    in_action = "blockinbound" if block_inbound else "allowinbound"
+                    out_action = "allowoutbound" if allow_outbound else "blockoutbound"
+                    for prof_target in self._get_mismatched_policy_profiles(block_inbound, allow_outbound):
+                        _run_cmd(['netsh', 'advfirewall', 'set', prof_target, 'firewallpolicy', f'{in_action},{out_action}'])
 
-            # 8. Set profile policy only when it actually differs
-            in_action = "blockinbound" if block_inbound else "allowinbound"
-            out_action = "allowoutbound" if allow_outbound else "blockoutbound"
-            if not policy_already_matches and not self.get_panic_mode(force_refresh=True):
-                _run_cmd(['netsh', 'advfirewall', 'set', 'allprofiles', 'firewallpolicy', f'{in_action},{out_action}'])
-
-            self.invalidate_cache()
-            return True
-        except Exception as e:
-            logger.error(f"Failed to apply profile rules: {e}")
-            return False
+                self.invalidate_cache()
+                return True
+            except Exception as e:
+                logger.error(f"Failed to apply profile rules: {e}")
+                return False
 
     def _apply_firewall_logging(self, logging_level: str = "minimal") -> None:
         """Enables Windows Firewall dropped-packet logging (and allowed logging in 'full' mode)."""
         if sys.platform != "win32" or not self._is_elevated_or_service():
             return
         lvl = str(logging_level or "minimal").strip().lower()
+        if self._last_logging_level == lvl:
+            return
         allow_val = "enable" if lvl == "full" else "disable"
         cmds = [
             ['netsh', 'advfirewall', 'set', 'allprofiles', 'logging', 'droppedconnections', 'enable'],
@@ -3206,6 +3421,7 @@ class WindowsFirewallCore:
                 _run_cmd(cmd, timeout=5)
             except Exception:
                 pass
+        self._last_logging_level = lvl
 
     def get_rule_count(self) -> int:
         rules = self.list_all_rules()

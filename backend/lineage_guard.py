@@ -76,7 +76,7 @@ class LineageGuardEngine:
     for all active outbound network connections.
     """
 
-    def __init__(self, firewall_block_cb: Optional[Any] = None):
+    def __init__(self, firewall_block_cb: Optional[Any] = None, auto_block: bool = False):
         self._lock = threading.RLock()
         self.firewall_block_cb = firewall_block_cb
         self._events: List[LineageEvent] = []
@@ -84,6 +84,15 @@ class LineageGuardEngine:
         self._inspected_connections_count = 0
         self._recent_violations: Dict[Tuple[int, str, str], float] = {}
         self._is_enabled = True
+        self._auto_block = bool(auto_block)
+
+    def set_auto_block(self, enabled: bool):
+        with self._lock:
+            self._auto_block = bool(enabled)
+
+    def is_auto_block_enabled(self) -> bool:
+        with self._lock:
+            return self._auto_block
 
     def is_enabled(self) -> bool:
         with self._lock:
@@ -330,10 +339,10 @@ class LineageGuardEngine:
     ):
         logger.critical(f"🛑 [LineageGuard] OUTBOUND CONNECTION VIOLATION! {reason}")
 
-        # Only apply system-wide IP firewall blocks for high-confidence macro->LOLBin chains;
-        # injected_thread telemetry logs an alert without blackholing shared Microsoft/CDN IPs.
+        # Only apply system-wide IP firewall blocks for high-confidence macro->LOLBin chains when auto_block is enabled;
+        # otherwise record alert telemetry without blackholing remote IPs.
         action_taken = "DETECTED (Monitor Only)"
-        if kind == "macro_lolbin" and self.firewall_block_cb:
+        if kind == "macro_lolbin" and self._auto_block and self.firewall_block_cb:
             try:
                 cb_res = self.firewall_block_cb(remote_ip)
                 if cb_res is False:

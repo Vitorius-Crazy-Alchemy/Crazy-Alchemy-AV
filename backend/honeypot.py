@@ -910,7 +910,7 @@ class HoneypotManager:
                  block_callback: Optional[Callable[[str], bool]] = None,
                  alert_callback: Optional[Callable[[TrapEvent], None]] = None,
                  db_path: Optional[Path] = None,
-                 ban_mode: str = "permanent",
+                 ban_mode: str = "alert_only",
                  auto_whitelist_lan: bool = True,
                  exclude_loopback: bool = True):
         self.trap_ports = trap_ports or dict(DEFAULT_TRAP_PORTS)
