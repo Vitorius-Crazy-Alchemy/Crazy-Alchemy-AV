@@ -51,6 +51,7 @@ from backend.geo_intel import (
     GeoIpResult,
     GeolocationRiskRow,
     WORLD_MAP_POLYGONS,
+    build_attack_report_from_cache,
     build_ranked_geolocations,
     check_attack_origins_to_known_networks,
     clear_manual_geo_override,
@@ -3415,7 +3416,10 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self._geo_selected_cc: str = ""
         self._geo_block_busy: bool = False
         self._attack_req_id = 0
-        self._last_attack_report: Optional[AttackOriginReport] = get_last_attack_report()
+        self._last_attack_report: Optional[AttackOriginReport] = (
+            get_last_attack_report()
+            or build_attack_report_from_cache(fw_core=getattr(main_win, "fw_core", None))
+        )
         self._attack_selected_cc: str = ""
 
         # Strict manual-only scan policy: nothing triggers automatic WHOIS, RDAP, PTR,
@@ -3459,6 +3463,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 app_inst.aboutToQuit.connect(self._cleanup_on_quit)
             # Defer Geo Blocker table population until first background snapshot or tab activation
             self._geo_table_dirty = True
+            if self._last_attack_report is not None:
+                self._populate_attack_table(self._last_attack_report)
 
     def _get_map_setting(self, key: str, default: Any = None) -> Any:
         profs = getattr(self.main_win, "profiles", None)
@@ -4030,6 +4036,13 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         )
         ak_opt_row.addWidget(self.chk_attack_deep, stretch=1)
 
+        self.btn_sync_global_feeds = QPushButton("⚔️ Sync Global Feeds")
+        self.btn_sync_global_feeds.setToolTip(
+            "Download SANS DShield, Abuse.ch Feodo C2, and Blocklist.de global threats for display (manual block only)"
+        )
+        self.btn_sync_global_feeds.clicked.connect(self._trigger_geo_attack_db_sync)
+        ak_opt_row.addWidget(self.btn_sync_global_feeds)
+
         self.btn_run_attack_check = QPushButton("🔥 Check Attacks")
         self.btn_run_attack_check.setProperty("class", "suggested-action")
         self.btn_run_attack_check.clicked.connect(self._on_click_run_attack_check)
@@ -4064,10 +4077,27 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         self.txt_attack_detail = QTextEdit()
         self.txt_attack_detail.setReadOnly(True)
-        self.txt_attack_detail.setMaximumHeight(105)
+        self.txt_attack_detail.setMaximumHeight(95)
         self.txt_attack_detail.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10px;")
-        self.txt_attack_detail.setPlainText("Run attack checker to inspect top offending IPs, ASNs, and targeted networks.")
+        self.txt_attack_detail.setPlainText("Sync global feeds or run Attack Checker to inspect offending IPs and manually block chosen targets.")
         ak_lay.addWidget(self.txt_attack_detail)
+
+        ip_pick_row = QHBoxLayout()
+        ip_pick_row.setSpacing(5)
+        self.combo_atk_ip = QComboBox()
+        self.combo_atk_ip.setToolTip("Select an individual offending IP from this geolocation to inspect or manually block")
+        ip_pick_row.addWidget(self.combo_atk_ip, stretch=1)
+
+        self.btn_atk_block_one = QPushButton("🚫 Block Selected IP")
+        self.btn_atk_block_one.setProperty("class", "destructive-action")
+        self.btn_atk_block_one.clicked.connect(lambda: self._on_click_block_selected_attack_ip(True))
+        ip_pick_row.addWidget(self.btn_atk_block_one)
+
+        self.btn_atk_unblock_one = QPushButton("🟢 Unblock IP")
+        self.btn_atk_unblock_one.setProperty("class", "suggested-action")
+        self.btn_atk_unblock_one.clicked.connect(lambda: self._on_click_block_selected_attack_ip(False))
+        ip_pick_row.addWidget(self.btn_atk_unblock_one)
+        ak_lay.addLayout(ip_pick_row)
 
         abtn_row = QHBoxLayout()
         abtn_row.setSpacing(5)
@@ -4715,6 +4745,11 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         if self._geo_db_sync_inflight:
             return
         self._geo_db_sync_inflight = True
+        if HAS_PYQT6:
+            if hasattr(self, "btn_sync_global_feeds"):
+                self.btn_sync_global_feeds.setEnabled(False)
+            if hasattr(self, "lbl_attack_status"):
+                self.lbl_attack_status.setText("⏳ Syncing global threat feeds (DShield, Feodo C2, Blocklist.de)...")
 
         def _worker():
             cnt = 0
@@ -4733,13 +4768,23 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
     def _on_geo_db_synced(self, count: int, feeds: List[str]):
         self._geo_db_sync_inflight = False
+        if HAS_PYQT6 and hasattr(self, "btn_sync_global_feeds"):
+            self.btn_sync_global_feeds.setEnabled(True)
+        fw = getattr(self.main_win, "fw_core", None)
+        cached_rep = build_attack_report_from_cache(fw_core=fw)
+        if cached_rep is not None and (count > 0 or self._last_attack_report is None):
+            self._last_attack_report = cached_rep
+            self._populate_attack_table(cached_rep)
+        self._sync_geo_and_world_views(force_table=True)
         if count > 0:
             self.refresh(force_poll=True)
         if HAS_PYQT6 and hasattr(self, "lbl_attack_status"):
             if count > 0:
                 self.lbl_attack_status.setText(
-                    f"✅ Geo-Attack DB synced: {count:,} attacker IPs loaded ({', '.join(feeds or [])})."
+                    f"✅ Global threats synced: {count:,} attacker IPs propagated ({', '.join(feeds or [])}). Blocking remains manual."
                 )
+            else:
+                self.lbl_attack_status.setText("⚠️ Global threat feed sync returned no new entries (check network access).")
 
     def _populate_directory(self, snap: CyberCitySnapshot):
         ranked = sorted(
@@ -5952,6 +5997,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 except Exception:
                     pass
             self._apply_optimistic_ip_block_state(norm_ip, block)
+            if self._last_attack_report is not None:
+                for crow in getattr(self._last_attack_report, "countries", []) or []:
+                    for ip_rec in getattr(crow, "top_ips", []) or []:
+                        if str(ip_rec.get("ip") or "") == norm_ip:
+                            ip_rec["is_blocked"] = bool(block)
+                self._on_attack_row_selected()
             self._render_sigs.pop("actions", None)
             self._render_sigs.pop("insp_text", None)
             self._sync_intel_block_button()
@@ -6595,6 +6646,14 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 "Run '🔥 Attack Checker' first or use '🚫 Block Geo CIDRs'."
             )
             return
+        confirm = QMessageBox.question(
+            self,
+            f"Block Observed Threat IPs ({row.country_code})",
+            f"Manually block {len(targets)} observed threat IP(s) from {row.country_name} ({row.country_code})?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
         if not self.main_win.authorize_admin_change(f"block {len(targets)} observed IP(s) from {row.country_code}"):
             return
         fw = self.main_win.fw_core
@@ -6806,17 +6865,52 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         if row is None:
             return
         self._attack_selected_cc = row.country_code
+        fw = getattr(self.main_win, "fw_core", None)
+        can_chk = fw is not None and hasattr(fw, "is_ip_blocked")
         lines = [
             f"{row.country_code} • {row.country_name} | Attacks={row.total_attacks:,} (Local={row.local_hits}) | IPs={row.unique_attacker_ips} | Risk={row.danger_score}/100",
             f"Targeted: {', '.join(row.targeted_networks[:4])}",
             f"Sources : {', '.join(row.sources_matched)}",
             "Top Offending IPs:",
         ]
-        for ip_rec in row.top_ips[:6]:
+        if HAS_PYQT6 and hasattr(self, "combo_atk_ip"):
+            prev_ip = str(self.combo_atk_ip.currentData() or "")
+            self.combo_atk_ip.blockSignals(True)
+            self.combo_atk_ip.clear()
+        else:
+            prev_ip = ""
+
+        for idx, ip_rec in enumerate(row.top_ips):
+            ip_val = str(ip_rec.get("ip") or "")
+            if can_chk and ip_val:
+                try:
+                    ip_rec["is_blocked"] = bool(fw.is_ip_blocked(ip_val))
+                except Exception:
+                    pass
             blk = " [BLOCKED]" if ip_rec.get("is_blocked") else ""
             org = f" ({ip_rec['org'][:22]})" if ip_rec.get("org") else ""
-            lines.append(f"  • {ip_rec['ip']}{blk} — {ip_rec['attacks']} hits • {ip_rec.get('vector', '')}{org}")
+            if idx < 8:
+                lines.append(f"  • {ip_val}{blk} — {ip_rec['attacks']} hits • {ip_rec.get('vector', '')}{org}")
+            if HAS_PYQT6 and hasattr(self, "combo_atk_ip") and ip_val:
+                self.combo_atk_ip.addItem(f"{ip_val}{blk} ({ip_rec['attacks']} hits)", ip_val)
+
+        if HAS_PYQT6 and hasattr(self, "combo_atk_ip"):
+            if prev_ip:
+                p_idx = self.combo_atk_ip.findData(prev_ip)
+                if p_idx >= 0:
+                    self.combo_atk_ip.setCurrentIndex(p_idx)
+            self.combo_atk_ip.blockSignals(False)
+
         self.txt_attack_detail.setPlainText("\n".join(lines))
+
+    def _on_click_block_selected_attack_ip(self, block: bool):
+        if not HAS_PYQT6 or not hasattr(self, "combo_atk_ip"):
+            return
+        ip_val = str(self.combo_atk_ip.currentData() or "").strip()
+        if not ip_val:
+            self.lbl_attack_status.setText("⚠️ Select an offending IP first.")
+            return
+        self._action_block_ip(ip_val, block)
 
     def _inspect_attack_row_in_world_map(self, row_idx: int, allow_network: bool = False):
         if not self._last_attack_report or row_idx < 0 or not hasattr(self, "attack_table"):
@@ -6878,6 +6972,14 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         ips = [str(x["ip"]) for x in row.top_ips[:15] if x.get("ip") and not x.get("is_blocked")]
         if not ips:
             self.lbl_attack_status.setText(f"✅ Top attacking IPs from {row.country_code} are already blocked.")
+            return
+        confirm = QMessageBox.question(
+            self,
+            f"Block Top Threat IPs ({row.country_code})",
+            f"Manually block {len(ips)} top attacking IP(s) from {row.country_name} ({row.country_code}) in Windows Firewall?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
             return
         if not self.main_win.authorize_admin_change(f"block {len(ips)} attacking IP(s) from {row.country_code}"):
             return

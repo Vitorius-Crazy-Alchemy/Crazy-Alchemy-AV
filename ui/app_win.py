@@ -7,6 +7,7 @@ and stacked page views replicating the Linux workflow 1:1.
 import sys
 import os
 import logging
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -122,6 +123,9 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self.pages = {}
         self.taskbar = WindowsTaskbarProgress()
         self.current_theme = self.profiles.get_setting("theme", "dark")
+        self._profile_switch_lock = threading.Lock()
+        self._profile_gen_lock = threading.Lock()
+        self._profile_switch_gen = 0
         self._init_ui()
 
         # Initialize System Tray
@@ -580,59 +584,81 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v3.4.5 LadyZi</h2>"
+            "<h2>Crazy Alchemy v3.4.6 LadyZi</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
             "<p>Featuring ALCHEMAP™ Gibson 3D Map, 167 Forensics, TrapNet Deception Decoy Ports, ChainGuard Ancestry Validation, and AppPrint Network DNA.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.4.5 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.4.6 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
         if not self.authorize_admin_change(f"switch security profile to '{name}'"):
             return
-        # Auto-backup firewall rules before profile switch if enabled in settings
-        backup_path = None
-        if self.profiles.get_setting("backup_on_profile_change", True):
-            try:
-                backup_path = self.profiles.backup_rules()
-                if backup_path:
-                    self.fw_logger.log_event("profile_backup", "info", f"Pre-switch firewall policy backup saved: {backup_path}")
-            except Exception as e:
-                logger.debug(f"Pre-switch backup notice: {e}")
 
-        if self.profiles.set_active_profile(name):
-            prof_data = self.profiles.get_profiles().get(name, {})
-            disabled_rules = self.profiles.get_setting("disabled_firewall_rules", [])
-            self.profiles.update_settings({"block_icmp": bool(prof_data.get("icmp_block", False))})
-            self.fw_core.apply_profile_rules(name, prof_data, disabled_rules=disabled_rules)
+        if not self.profiles.set_active_profile(name):
+            return
 
-            # Synchronize exploit shield hardening profile with profile posture
-            if self.exploit_shield:
-                try:
-                    if name in ("Maximum Security", "Corporate"):
-                        self.exploit_shield.apply_hardening_profile("Strict")
-                    elif name == "Gaming":
-                        self.exploit_shield.apply_hardening_profile("Audit")
-                    else:
-                        saved_ep = self.profiles.get_setting("anti_exploit_profile", "Recommended")
-                        if saved_ep not in ("Recommended", "Strict", "Audit"):
-                            saved_ep = "Recommended"
-                        self.exploit_shield.apply_hardening_profile(saved_ep)
-                except Exception as e:
-                    logger.debug(f"Exploit shield sync notice: {e}")
+        prof_data = dict(self.profiles.get_profiles().get(name, {}) or {})
+        disabled_rules = list(self.profiles.get_setting("disabled_firewall_rules", []) or [])
+        should_backup = bool(self.profiles.get_setting("backup_on_profile_change", True))
+        saved_ep = self.profiles.get_setting("anti_exploit_profile", "Recommended")
+        if saved_ep not in ("Recommended", "Strict", "Audit"):
+            saved_ep = "Recommended"
 
-            self.fw_logger.log_event("profile_switch", "info", f"Switched security posture to {name}", {
-                "profile": name,
-                "tier": prof_data.get("tier", "standard"),
-                "icmp_block": prof_data.get("icmp_block", False),
-                "allow_outbound": prof_data.get("allow_outbound", True),
-                "backup_created": bool(backup_path)
-            })
-            self.tray.show_notification("Profile Changed", f"Security posture set to {name}")
-            self._update_status_ui()
-            if HAS_PYQT6 and hasattr(self, "stack") and self.stack:
-                current_page = self.stack.currentWidget()
-                if current_page and hasattr(current_page, "refresh"):
-                    current_page.refresh()
+        self.profiles.update_settings({"block_icmp": bool(prof_data.get("icmp_block", False))})
+        if hasattr(self.fw_core, "set_active_profile_context"):
+            self.fw_core.set_active_profile_context(name)
+
+        with self._profile_gen_lock:
+            self._profile_switch_gen += 1
+            switch_gen = self._profile_switch_gen
+
+        def _apply_profile_bg():
+            backup_path = None
+            with self._profile_switch_lock:
+                if switch_gen != self._profile_switch_gen:
+                    return
+                if should_backup:
+                    try:
+                        backup_path = self.profiles.backup_rules()
+                        if backup_path:
+                            self.fw_logger.log_event(
+                                "profile_backup", "info",
+                                f"Pre-switch firewall policy backup saved: {backup_path}"
+                            )
+                    except Exception as e:
+                        logger.debug(f"Pre-switch backup notice: {e}")
+
+                if switch_gen != self._profile_switch_gen:
+                    return
+
+                self.fw_core.apply_profile_rules(name, prof_data, disabled_rules=disabled_rules)
+
+                if self.exploit_shield:
+                    try:
+                        if name in ("Maximum Security", "Corporate"):
+                            self.exploit_shield.apply_hardening_profile("Strict")
+                        elif name == "Gaming":
+                            self.exploit_shield.apply_hardening_profile("Audit")
+                        else:
+                            self.exploit_shield.apply_hardening_profile(saved_ep)
+                    except Exception as e:
+                        logger.debug(f"Exploit shield sync notice: {e}")
+
+                self.fw_logger.log_event("profile_switch", "info", f"Switched security posture to {name}", {
+                    "profile": name,
+                    "tier": prof_data.get("tier", "standard"),
+                    "icmp_block": prof_data.get("icmp_block", False),
+                    "allow_outbound": prof_data.get("allow_outbound", True),
+                    "backup_created": bool(backup_path)
+                })
+
+        threading.Thread(target=_apply_profile_bg, daemon=True, name=f"profile-switch-{name}").start()
+        self.tray.show_notification("Profile Changed", f"Security posture set to {name}")
+        self._update_status_ui()
+        if HAS_PYQT6 and hasattr(self, "stack") and self.stack:
+            current_page = self.stack.currentWidget()
+            if current_page and hasattr(current_page, "refresh"):
+                current_page.refresh()
 
     def _update_status_ui(self, force_refresh: bool = False):
         if not HAS_PYQT6:

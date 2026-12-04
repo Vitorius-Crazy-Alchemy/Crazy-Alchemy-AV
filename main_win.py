@@ -12,12 +12,12 @@ import subprocess
 from pathlib import Path
 import logging
 
-__version__ = '3.4.5'
+__version__ = '3.4.6'
 __codename__ = 'LadyZi'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.4.5 LadyZi'
+__full_title__ = 'Crazy Alchemy v3.4.6 LadyZi'
 
 # Ensure project root is in sys.path
 from backend.paths import get_resource_dir, ensure_seeded_data
@@ -263,6 +263,8 @@ def main():
     profiles = WindowsProfileManager(str(default_config))
     startup_disabled_rules = set(profiles.get_setting("disabled_firewall_rules", []) or ())
     fw_core = WindowsFirewallCore(disabled_rules=startup_disabled_rules, defer_os_sync=True)
+    fw_core.beacon_shaper.set_auto_block(bool(profiles.get_setting("auto_block_beacons", False)))
+    fw_core.lineage_guard.set_auto_block(bool(profiles.get_setting("auto_block_lineage", False)))
     av_engine = AntivirusEngine(data_dir=runtime_data_dir)
     monitor = WindowsNetworkMonitor(fw_core=fw_core)
     fw_core.connection_monitor = monitor
@@ -340,6 +342,7 @@ def main():
     honeypot_mgr = HoneypotManager(
         block_callback=fw_core.block_ip,
         alert_callback=lambda ev: fw_logger.log_event("honeypot_trap", "critical", f"Intruder banned: {ev.source_ip} on port {ev.trap_port}"),
+        ban_mode=str(profiles.get_setting("honeypot_ban_mode", "alert_only") or "alert_only"),
         exclude_loopback=profiles.get_setting("honeypot_exclude_loopback", True)
     )
     fw_core.honeypot_mgr = honeypot_mgr

@@ -4,7 +4,7 @@ title Crazy Alchemy - Setup & Installation
 color 0B
 
 echo ===============================================================================
-echo   Crazy Alchemy v3.4.5 LadyZi - 1-Click Installer
+echo   Crazy Alchemy v3.4.6 LadyZi - 1-Click Installer
 echo   Prerequisites Installation + Desktop Icon + System Tray Autostart
 echo ===============================================================================
 echo.

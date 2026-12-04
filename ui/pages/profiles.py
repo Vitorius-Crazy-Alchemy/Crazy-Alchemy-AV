@@ -405,7 +405,8 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
                 return
 
             # Extract services
-            selected_svcs = []
+            checkbox_svcs = {"CoreNetworking", "FileAndPrinterSharing", "mDNS", "SteamClient", "RemoteDesktopLocal"}
+            selected_svcs = [s for s in (prof.get("allowed_services") or []) if s not in checkbox_svcs]
             if chk_core.isChecked(): selected_svcs.append("CoreNetworking")
             if chk_fps.isChecked(): selected_svcs.append("FileAndPrinterSharing")
             if chk_mdns.isChecked(): selected_svcs.append("mDNS")
@@ -557,7 +558,8 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
         lay.addLayout(btn_box)
 
         def _do_update():
-            selected_svcs = []
+            checkbox_svcs = {"CoreNetworking", "FileAndPrinterSharing", "mDNS", "SteamClient", "RemoteDesktopLocal"}
+            selected_svcs = [s for s in (prof.get("allowed_services") or []) if s not in checkbox_svcs]
             if chk_core.isChecked(): selected_svcs.append("CoreNetworking")
             if chk_fps.isChecked(): selected_svcs.append("FileAndPrinterSharing")
             if chk_mdns.isChecked(): selected_svcs.append("mDNS")

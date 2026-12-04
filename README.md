@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.4.5 LadyZi
+# ⚡ Crazy Alchemy v3.4.6 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,26 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.4.5 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.4.6 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station requiring ultra-low latency, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without degrading system performance.
 
 ---
 
-## 🚀 What's New in Version 3.4.5 LadyZi
+## 🚀 What's New in Version 3.4.6 LadyZi
+
+- 🎮 **Multiplayer Gaming Stability & Anti-Crash Safeguards ([`backend/exploit_shield.py`](backend/exploit_shield.py), [`backend/core_win.py`](backend/core_win.py), [`backend/network_safeguards.py`](backend/network_safeguards.py), [`backend/profiles_win.py`](backend/profiles_win.py), [`ui/app_win.py`](ui/app_win.py))**:
+  - Removed system-wide `StrictHandleCheck` and `SEHOP` enforcement from the default `Recommended` Exploit Protection profile (reserving them for `Strict` mode only) to prevent `STATUS_INVALID_HANDLE` crashes in multiplayer games, DirectX overlays, and anti-cheats, and updated `Audit`/`Gaming` mode to explicitly revert intrusive system mitigations instead of leaving them active.
+  - Eliminated profile-switch disconnects by batching `VitoriusFW_Prof_*` rule updates inside a single `HNetCfg.FwPolicy2` COM session (adding/updating rules before removing obsolete ones), updating `DefaultInboundAction`/`DefaultOutboundAction` only on mismatched profiles, and running profile switch OS sync in a serialized background worker.
+  - Enabled `SteamClient`, `GamingPlatforms`, and `DiscordVoice` on the default `Home` profile, added `mDNS` and `UPnP` with `All`-adapter coverage to `Gaming`, expanded `GamingPlatforms` P2P/dedicated server ports (Unreal `7777-7784`, Riot `5000-5500`, EA/PSN `3658-3659`, Rockstar `6672`/`61455-61458`, Minecraft Bedrock `19132-19133`, Ubisoft `14000-14016`, general P2P `9000-9010`), and expanded anti-cheat/launcher/custom-library exemptions (`EA AntiCheat`, `SGuard64`, `GameMon`, `\SteamLibrary\`, `\Games\`, etc.).
+- 🛑 **Alert-Only Default for Autonomous IP Blocking ([`backend/beacon_shaper.py`](backend/beacon_shaper.py), [`backend/lineage_guard.py`](backend/lineage_guard.py), [`backend/honeypot.py`](backend/honeypot.py), [`backend/core_win.py`](backend/core_win.py), [`data/default_config_win.json`](data/default_config_win.json))**:
+  - Changed `BeaconEntropyShaper`, `LineageGuardEngine`, and `HoneypotManager` (`honeypot_ban_mode: "alert_only"`) to monitor and alert by default rather than silently adding `VitoriusFW_Block_IP_*` rules unless explicitly opted in (`auto_block_beacons`, `auto_block_lineage`), and added `WindowsFirewallCore.clear_blocked_ips()`.
+- 🌍 **Gibson 3D Map Global Threat Propagation & Manual Blocking Controls ([`backend/geo_intel.py`](backend/geo_intel.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py))**:
+  - Updated `sync_geo_attack_feed_db()` to batch-geolocate feed IPs lacking country codes (such as Blocklist.de lists) and fused `get_known_geo_attack_ips()` into `build_ranked_geolocations()` and `build_attack_report_from_cache()` so synced/cached global threats propagate immediately to **Geo Blocker**, **World Map hotspots**, and **Attack Checker**.
+  - Added an **`⚔️ Sync Global Feeds`** button and per-IP selector (`combo_atk_ip`) with **`🚫 Block Selected IP`** / **`🟢 Unblock IP`** buttons and confirmation prompts on bulk-block actions so all global threat blocking remains strictly manual.
+
+<details>
+<summary>📋 Earlier Highlights from v3.4.5 LadyZi</summary>
 
 - 📜 **Persistent Blocked IP Connection & Service History ([`backend/ip_history.py`](backend/ip_history.py), [`backend/monitor_win.py`](backend/monitor_win.py), [`backend/cyber_map_engine.py`](backend/cyber_map_engine.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py))**:
   - Tracks active socket flows, local processes/PIDs, ports, protocols, inbound/outbound directions, decoy traps, and resolved service names (`HTTPS`, `QUIC/HTTP3`, `SSH`, `RDP`, `MySQL`, `Steam`, etc.) in `IPConnectionHistoryStore` (`blocked_ip_history.json`).
@@ -27,6 +40,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
 - 🛡️ **Strict Manual-Only Scans & Gibson 3D Map Fixes ([`ui/pages/cyber_map.py`](ui/pages/cyber_map.py))**:
   - Enforced manual-only scan behavior so opening, refreshing, clicking/double-clicking 3D nodes or trace hops, switching dropdown IPs, or double-clicking Geo/Attack table rows never triggers automatic WHOIS, RDAP, Traceroute, PTR, or GeoIP network lookups.
   - Fixed `Camera Presets` context menu lambdas, added `GibsonCity3DWidget.leaveEvent` hover-card cleanup, prevented World Map HUD overlap with the top-left Telemetry card, clamped skyscraper roof alpha, avoided redundant World Map redraws and Geo table scroll resets, and added IPv6 event navigation.
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v3.4.4 LadyZi</summary>
@@ -378,7 +393,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_3_4_5/
+CrazyAlchemy_3_4_6/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -399,14 +414,14 @@ CrazyAlchemy_3_4_5/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_4_5`).
+1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_4_6`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd G:\Vitorius\CrazyAlchemy_3_4_5
+cd G:\Vitorius\CrazyAlchemy_3_4_6
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -414,7 +429,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.4.5 LadyZi
+# 4. Launch Crazy Alchemy v3.4.6 LadyZi
 python main_win.py
 ```
 
@@ -442,5 +457,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.4.5
+- **Edition:** Crazy Alchemy v3.4.6
 - **License:** Released under the [MIT License](LICENSE).
