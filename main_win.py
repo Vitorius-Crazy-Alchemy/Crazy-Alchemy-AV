@@ -12,12 +12,12 @@ import subprocess
 from pathlib import Path
 import logging
 
-__version__ = '3.4.4'
+__version__ = '3.4.5'
 __codename__ = 'LadyZi'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.4.4 LadyZi'
+__full_title__ = 'Crazy Alchemy v3.4.5 LadyZi'
 
 # Ensure project root is in sys.path
 from backend.paths import get_resource_dir, ensure_seeded_data
@@ -265,6 +265,7 @@ def main():
     fw_core = WindowsFirewallCore(disabled_rules=startup_disabled_rules, defer_os_sync=True)
     av_engine = AntivirusEngine(data_dir=runtime_data_dir)
     monitor = WindowsNetworkMonitor(fw_core=fw_core)
+    fw_core.connection_monitor = monitor
     scanner = WindowsServiceAppScanner()
     fw_logger = FirewallLogger()
 

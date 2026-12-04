@@ -10,6 +10,7 @@ Browser Shield, DarkWeb Monitor, and AegisChameleon EAPM).
 from __future__ import annotations
 
 from collections import deque
+import ipaddress
 import json
 import math
 import os
@@ -21,6 +22,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from ui.pages.common import *
 from ui.pages.packet_inspector import PacketAnalyzerDialog, PacketAnalyzerWidget
 from backend.core_win import terminate_process_pid
+from backend.ip_history import normalize_history_ip, resolve_service_name
 from backend.cyber_map_engine import (
     CyberCitySnapshot,
     CyberEdge,
@@ -414,9 +416,34 @@ class _WorldMapCanvas(QWidget if HAS_PYQT6 else object):
             self.update()
 
     def set_hotspots(self, hotspots: List[Dict[str, Any]], host_nodes: Optional[List[Dict[str, Any]]] = None):
-        self._hotspots = list(hotspots or [])
-        if host_nodes is not None:
-            self._host_nodes = list(host_nodes)
+        new_hotspots = list(hotspots or [])
+        new_hosts = list(host_nodes) if host_nodes is not None else self._host_nodes
+        new_sig = (
+            tuple(
+                (
+                    h.get("cc"),
+                    int(h.get("risk", 0) or 0),
+                    int(h.get("attacks", 0) or 0),
+                    bool(h.get("blocked", False)),
+                )
+                for h in new_hotspots
+            ),
+            tuple(
+                (
+                    hn.get("ip"),
+                    bool(hn.get("is_blocked", False)),
+                    bool(hn.get("is_geo_attacker", False)),
+                    bool(hn.get("is_infected", False)),
+                )
+                for hn in new_hosts
+            ),
+        )
+        prev_sig = getattr(self, "_hotspots_sig", None)
+        self._hotspots = new_hotspots
+        self._host_nodes = new_hosts
+        if new_sig == prev_sig:
+            return
+        self._hotspots_sig = new_sig
         self._base_dirty = True
         if HAS_PYQT6:
             self.update()
@@ -845,24 +872,29 @@ class GibsonWorldMapOverlay(QFrame if HAS_PYQT6 else object):
             self.visibility_toggled.emit(False)
 
     def _on_mode_toggled(self, checked: bool):
-        self._manual_only = bool(checked)
+        # Manual mode is enforced for World Map so selecting an IP never launches background lookups automatically.
+        self._manual_only = True
         if HAS_PYQT6:
-            self.btn_mode.setText("Manual" if self._manual_only else "Auto")
+            if not checked and hasattr(self, "btn_mode"):
+                self.btn_mode.blockSignals(True)
+                self.btn_mode.setChecked(True)
+                self.btn_mode.blockSignals(False)
+            self.btn_mode.setText("Manual")
             self.map_canvas.set_geo_result(
-                self._current_geo, pending_ip=self._current_ip, manual_only=self._manual_only, busy=self._busy
+                self._current_geo, pending_ip=self._current_ip, manual_only=True, busy=self._busy
             )
         if self.manual_mode_toggled:
-            self.manual_mode_toggled.emit(self._manual_only)
+            self.manual_mode_toggled.emit(True)
 
-    def set_manual_mode(self, manual_only: bool):
-        self._manual_only = bool(manual_only)
+    def set_manual_mode(self, _manual_only: bool):
+        self._manual_only = True
         if HAS_PYQT6:
             self.btn_mode.blockSignals(True)
-            self.btn_mode.setChecked(self._manual_only)
-            self.btn_mode.setText("Manual" if self._manual_only else "Auto")
+            self.btn_mode.setChecked(True)
+            self.btn_mode.setText("Manual")
             self.btn_mode.blockSignals(False)
             self.map_canvas.set_geo_result(
-                self._current_geo, pending_ip=self._current_ip, manual_only=self._manual_only, busy=self._busy
+                self._current_geo, pending_ip=self._current_ip, manual_only=True, busy=self._busy
             )
 
     def _on_combo_ip_activated(self, _idx: int):
@@ -875,8 +907,6 @@ class GibsonWorldMapOverlay(QFrame if HAS_PYQT6 else object):
             self.set_geo_result(cached)
         else:
             self.set_pending_ip(ip_txt)
-        if not self._manual_only and self.check_ip_requested:
-            self.check_ip_requested.emit(ip_txt)
 
     def _on_check_clicked(self):
         ip_txt = self.combo_ip.currentText().strip()
@@ -1018,16 +1048,6 @@ class GibsonWorldMapOverlay(QFrame if HAS_PYQT6 else object):
         )
 
 
-def _point_to_segment_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
-    dx = x2 - x1
-    dy = y2 - y1
-    seg_sq = dx * dx + dy * dy
-    if seg_sq <= 1e-6:
-        return math.hypot(px - x1, py - y1)
-    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / seg_sq))
-    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
-
-
 class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
     """Hardware-clean 3D Gibson Cyber-City viewport with real-time packet particles, radar minimap, and picking."""
 
@@ -1119,11 +1139,12 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             return
         w = self.width()
         h = self.height()
-        too_small = (w < 540 or h < 310)
+        ov_w = self.world_map_overlay.width()
+        # Telemetry HUD occupies x=[14..262]; ensure overlay starts strictly right of it and clears minimap
+        too_small = (w < (288 + ov_w) or h < 340)
         should_show = bool(self.show_world_map and not too_small)
         self.world_map_overlay.setVisible(should_show)
         if should_show:
-            ov_w = self.world_map_overlay.width()
             x = max(16, w - ov_w - 16)
             self.world_map_overlay.move(x, 16)
             self.world_map_overlay.raise_()
@@ -1598,6 +1619,16 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self.camera.clamp_targets()
         self.update()
 
+    def leaveEvent(self, event):
+        if HAS_PYQT6:
+            had_hover = (self.hovered_node_id is not None or self.hovered_edge_id is not None)
+            self.hovered_node_id = None
+            self.hovered_edge_id = None
+            self._mouse_pos = None
+            if had_hover:
+                self.update()
+            super().leaveEvent(event)
+
     def keyPressEvent(self, event):
         if not HAS_PYQT6:
             return
@@ -1847,7 +1878,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             ("topdown", "📡 Top-Down Radar"),
             ("street", "🏙️ Street Skyline"),
         ):
-            cam_menu.addAction(lbl, lambda p=preset_id: _emit("set_preset", {"preset": p}))
+            cam_menu.addAction(lbl, lambda _checked=False, p=preset_id: _emit("set_preset", {"preset": p}))
 
         view_menu = menu.addMenu("🗺️ Map Layers")
         a_world = view_menu.addAction("🌍 Origin World Map (G)")
@@ -2420,7 +2451,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 int(g_r * 0.55 + p_r * 0.45 * shade),
                 int(g_g * 0.55 + p_g * 0.45 * shade),
                 int(g_b * 0.55 + p_b * 0.45 * shade),
-                fill_alpha if not is_roof else int(fill_alpha * 1.35),
+                fill_alpha if not is_roof else min(255, int(fill_alpha * 1.35)),
             )
             painter.setPen(border_pen)
             painter.setBrush(face_col)
@@ -3275,6 +3306,12 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 extra = " • ".join(x for x in (md.get("org_name"), md.get("asn"), md.get("country"), md.get("ptr_hostname")) if x)
                 if extra:
                     lines.append(extra[:48])
+                svcs = [str(s) for s in (md.get("services") or ()) if s]
+                progs = [str(p) for p in (md.get("programs") or ()) if p]
+                if svcs or progs:
+                    svc_txt = ", ".join(svcs[:3]) if svcs else "—"
+                    prog_txt = ", ".join(progs[:2]) if progs else "—"
+                    lines.append(f"Svc: {svc_txt} • App: {prog_txt}"[:50])
                 if self.active_capture_ip and md.get("ip") == self.active_capture_ip and isinstance(self.active_capture_stats, dict):
                     st = self.active_capture_stats
                     fa = int(st.get("forensic_alert_count", 0) or 0)
@@ -3381,12 +3418,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self._last_attack_report: Optional[AttackOriginReport] = get_last_attack_report()
         self._attack_selected_cc: str = ""
 
-        # Passive / manual-only defaults so navigating, clicking, or double-clicking
-        # never triggers automatic WHOIS, RDAP, PTR, GeoIP, or Traceroute scans.
-        self._manual_scan_only: bool = bool(self._get_map_setting("gibson_manual_ip_scan_only", True))
-        self._trace_resolve_ptr: bool = bool(self._get_map_setting("gibson_trace_resolve_ptr", False))
-        self._whois_include_ptr: bool = bool(self._get_map_setting("gibson_whois_include_ptr", False))
-        self._world_map_manual_only: bool = bool(self._get_map_setting("gibson_world_map_manual_only", True))
+        # Strict manual-only scan policy: nothing triggers automatic WHOIS, RDAP, PTR,
+        # GeoIP network queries, Geo-Attack DB downloads, or Traceroute on startup/click/dbl-click.
+        self._manual_scan_only: bool = True
+        self._trace_resolve_ptr: bool = False
+        self._whois_include_ptr: bool = False
+        self._world_map_manual_only: bool = True
         self._world_map_visible: bool = bool(self._get_map_setting("gibson_world_map_visible", True))
 
         self._wan_enrich_enabled: bool = False
@@ -3909,7 +3946,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             ghdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
             ghdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.geo_table.itemSelectionChanged.connect(self._on_geo_row_selected)
-        self.geo_table.cellDoubleClicked.connect(lambda r, _c: self._pin_geo_row_to_world_map(r))
+        self.geo_table.cellDoubleClicked.connect(lambda r, _c: self._pin_geo_row_to_world_map(r, allow_network=False))
         bl_lay.addWidget(self.geo_table, stretch=1)
 
         self.lbl_geo_status = QLabel("Sorted descending: most dangerous attack-origin geolocations at top.")
@@ -4022,7 +4059,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             ahdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
             ahdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.attack_table.itemSelectionChanged.connect(self._on_attack_row_selected)
-        self.attack_table.cellDoubleClicked.connect(lambda r, _c: self._inspect_attack_row_in_world_map(r))
+        self.attack_table.cellDoubleClicked.connect(lambda r, _c: self._inspect_attack_row_in_world_map(r, allow_network=False))
         ak_lay.addWidget(self.attack_table, stretch=1)
 
         self.txt_attack_detail = QTextEdit()
@@ -4127,6 +4164,18 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         q = self.search_input.text().strip().lower()
         if not q:
             return
+        self._pending_focus_query = None
+        exact = next(
+            (
+                n for n in self._snapshot.nodes
+                if n.label.lower() == q or str(n.metadata.get("ip", "") or "").lower() == q
+            ),
+            None,
+        )
+        if exact is not None:
+            self.canvas.focus_node(exact.node_id, dive=True)
+            self._on_node_selected(exact.node_id)
+            return
         for n in self._snapshot.nodes:
             if self.canvas._node_matches_search(n):
                 self.canvas.focus_node(n.node_id, dive=True)
@@ -4137,8 +4186,10 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         preset = self.combo_camera.currentData()
         if preset:
             self.canvas.camera.apply_preset(preset)
-            if HAS_PYQT6 and hasattr(self, "btn_flyover"):
-                self._sync_flyover_button(preset == "flyover")
+            if HAS_PYQT6:
+                self.canvas.update()
+                if hasattr(self, "btn_flyover"):
+                    self._sync_flyover_button(preset == "flyover")
 
     def _toggle_flyover(self, checked: bool):
         self.canvas.set_flyover_enabled(bool(checked))
@@ -4271,23 +4322,16 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.chk_resolve_ptr.setChecked(bool(self._trace_resolve_ptr))
             self.chk_resolve_ptr.blockSignals(False)
 
-    def _on_toggle_manual_scan_only(self, checked: bool):
-        self._manual_scan_only = bool(checked)
-        if self._manual_scan_only:
-            self._wan_enrich_enabled = False
-        self._set_map_setting("gibson_manual_ip_scan_only", self._manual_scan_only)
+    def _on_toggle_manual_scan_only(self, _checked: bool):
+        # Auto-scans are kept permanently off to ensure WHOIS/Traceroute/GeoIP never fire implicitly.
+        self._manual_scan_only = True
+        self._wan_enrich_enabled = False
+        self._set_map_setting("gibson_manual_ip_scan_only", True)
         self._sync_manual_scan_controls()
-        if not self._manual_scan_only and not get_known_geo_attack_ips():
-            self._trigger_geo_attack_db_sync()
         if HAS_PYQT6 and hasattr(self, "lbl_whois_status"):
-            if self._manual_scan_only:
-                self.lbl_whois_status.setText(
-                    "Manual mode active: automatic scans are skipped. Click Scan Target, WHOIS, or Traceroute manually."
-                )
-            else:
-                self.lbl_whois_status.setText(
-                    "Double-click WHOIS enabled (background bulk WAN sweeps remain disabled)."
-                )
+            self.lbl_whois_status.setText(
+                "Manual mode active: automatic WHOIS/Traceroute/GeoIP scans are disabled. Use manual scan buttons."
+            )
         if self._snapshot is not None and self.canvas.selected_node_id:
             self._on_node_selected(self.canvas.selected_node_id, sync_target=False)
 
@@ -4317,11 +4361,23 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             return self.intel_ip_input.text().strip()
         return ""
 
-    def _load_target_ip_passively(self, raw_ip: str, reason: str = "selected", force_input: bool = False) -> Optional[str]:
-        """Loads a target IP into the Gibson UI without sending WHOIS, RDAP, PTR, or Traceroute probes."""
+    @staticmethod
+    def _normalize_block_target(raw_target: str) -> Optional[str]:
+        """Normalizes a single IP or CIDR target suitable for firewall blocking/unblocking."""
+        raw = str(raw_target or "").strip()
+        if not raw:
+            return None
         try:
-            ip_str = normalize_target_ip(raw_ip)
+            return normalize_target_ip(raw)
         except ValueError:
+            pass
+        norm = normalize_history_ip(raw)
+        return norm or None
+
+    def _load_target_ip_passively(self, raw_ip: str, reason: str = "selected", force_input: bool = False) -> Optional[str]:
+        """Loads a target IP or CIDR into the Gibson UI without sending WHOIS, RDAP, PTR, or Traceroute probes."""
+        ip_str = self._normalize_block_target(raw_ip)
+        if not ip_str:
             return None
         if not HAS_PYQT6:
             return ip_str
@@ -4337,10 +4393,11 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 self.lbl_whois_status.setText(
                     f"🎯 Target {ip_str} ({reason}) — auto-scan skipped. Click Scan Target / WHOIS / Traceroute manually."
                 )
-        self._sync_world_map_target_selection(ip_str, auto_trigger=(not self._world_map_manual_only))
-        if hasattr(self, "packet_widget") and self.packet_widget is not None:
-            if not self.packet_widget.get_live_tap_snapshot():
-                self.packet_widget.set_target_ip_passive(ip_str)
+        if "/" not in ip_str:
+            self._sync_world_map_target_selection(ip_str, auto_trigger=False)
+            if hasattr(self, "packet_widget") and self.packet_widget is not None:
+                if not self.packet_widget.get_live_tap_snapshot():
+                    self.packet_widget.set_target_ip_passive(ip_str)
         return ip_str
 
     def _populate_scan_target_menu(self):
@@ -4634,8 +4691,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             )
 
     def _on_geo_alarm_flash_tick(self):
-        if not self._geo_attack_hits:
-            if getattr(self, "_geo_alarm_timer", None) is not None:
+        if not self._geo_attack_hits or not self.isVisible() or not self.btn_geo_alarm.isVisible():
+            if not self._geo_attack_hits and getattr(self, "_geo_alarm_timer", None) is not None:
                 self._geo_alarm_timer.stop()
             return
         self._geo_alarm_flash_state = not self._geo_alarm_flash_state
@@ -4746,8 +4803,16 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
         blob = f"{msg} {' '.join(str(v) for v in details.values())}"
 
-        # 1. Check for IP address match in current nodes
-        for ip_cand in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", blob):
+        # 1. Check for IPv4 / IPv6 address match in current nodes
+        ip_candidates: List[str] = []
+        for tok in re.split(r"[\s,;()\[\]<>{}\"']+", blob):
+            cand = tok.strip().strip(".")
+            if not cand or ("." not in cand and ":" not in cand):
+                continue
+            norm_tok = self._normalize_block_target(cand)
+            if norm_tok and norm_tok not in ip_candidates:
+                ip_candidates.append(norm_tok)
+        for ip_cand in ip_candidates:
             nid = f"ext:{ip_cand}"
             if any(n.node_id == nid for n in self._snapshot.nodes):
                 self.canvas.focus_node(nid, dive=True)
@@ -4806,12 +4871,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         if node and node.kind == "remote_host":
             ip = str(node.metadata.get("ip", "") or node.label)
             if ip:
-                self._load_target_ip_passively(ip, reason="double-click", force_input=True)
-                if not self._manual_scan_only:
-                    self.whois_for_ip(ip, switch_tab=True)
-                elif hasattr(self, "drawer_tabs"):
-                    self.drawer_tabs.setCurrentIndex(0)
-        elif hasattr(self, "drawer_tabs"):
+                self._load_target_ip_passively(ip, reason="double-click (manual scan only)", force_input=True)
+                self._on_node_selected(node_id, sync_target=False)
+        if hasattr(self, "drawer_tabs"):
             self.drawer_tabs.setCurrentIndex(0)
 
     # ── Inspector & Kinetic Controls ────────────────────────────────────
@@ -4940,6 +5002,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             rip = str(md.get("ip", "") or node.label)
             if sync_target:
                 self._load_target_ip_passively(rip, reason="selected")
+            ip_is_blocked = self._is_ip_currently_blocked(rip, fallback=bool(md.get("is_blocked", False)))
             cached_g = get_cached_geo(rip)
             if cached_g and cached_g.success:
                 origin_str = f"{cached_g.display_location} [{cached_g.country_code}] • {cached_g.danger_tier} ({cached_g.danger_score}/100)"
@@ -4947,12 +5010,68 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 origin_str = f"{md.get('geo_city') or ''} {md.get('geo_country_name') or md.get('country')} [{md.get('country') or ''}]".strip()
             else:
                 origin_str = "Not checked — click '🌍 Check in World Map'"
+
+            hist_records: List[Dict[str, Any]] = []
+            blocked_at_ts = float(md.get("blocked_at", 0.0) or 0.0)
+            unblocked_at_ts = float(md.get("unblocked_at", 0.0) or 0.0)
+            block_reason = str(md.get("block_reason", "") or "")
+            fw_obj = getattr(self.main_win, "fw_core", None)
+            hist_store = getattr(fw_obj, "ip_history", None) or getattr(self.telemetry, "ip_history", None)
+            if hist_store is not None and hasattr(hist_store, "get_ip_history"):
+                try:
+                    live_hist = hist_store.get_ip_history(rip, limit=25)
+                    hist_records = list(live_hist.get("records") or [])
+                    if live_hist.get("blocked_at"):
+                        blocked_at_ts = float(live_hist.get("blocked_at") or blocked_at_ts)
+                    if live_hist.get("unblocked_at"):
+                        unblocked_at_ts = float(live_hist.get("unblocked_at") or unblocked_at_ts)
+                    if live_hist.get("block_reason"):
+                        block_reason = str(live_hist.get("block_reason") or block_reason)
+                except Exception:
+                    hist_records = list(md.get("connection_history") or [])
+            else:
+                hist_records = list(md.get("connection_history") or [])
+
+            services_seen: List[str] = []
+            apps_seen: List[str] = []
+            for hrec in hist_records:
+                svc = str(hrec.get("service", "") or "").strip()
+                prog = str(hrec.get("program", "") or "").strip()
+                if svc and svc not in services_seen:
+                    services_seen.append(svc)
+                if prog and prog != "System" and prog not in apps_seen:
+                    apps_seen.append(prog)
+            for e in out_edges + in_edges:
+                esvc = str(e.metadata.get("service", "") or "") or resolve_service_name(
+                    protocol=e.protocol, local_port=e.local_port, remote_port=e.remote_port, direction=e.direction
+                )
+                if esvc and esvc not in services_seen:
+                    services_seen.append(esvc)
+                for p in e.metadata.get("programs") or ():
+                    if p and p != "System" and p not in apps_seen:
+                        apps_seen.append(str(p))
+
+            if ip_is_blocked:
+                blk_parts = ["IP BLOCKED"]
+                if blocked_at_ts > 0:
+                    blk_parts.append(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(blocked_at_ts)))
+                if block_reason:
+                    blk_parts.append(block_reason)
+                fw_line = f"Firewall : {' • '.join(blk_parts)}"
+            else:
+                if unblocked_at_ts > 0:
+                    fw_line = f"Firewall : PERMITTED (Unblocked {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(unblocked_at_ts))})"
+                else:
+                    fw_line = "Firewall : PERMITTED"
+
             lines.extend([
                 f"Remote IP: {md.get('ip')} ({'LAN' if md.get('is_lan') else 'WAN'} /16={md.get('subnet')})",
                 f"Origin   : {origin_str}",
-                f"Firewall : {'IP BLOCKED' if md.get('is_blocked') else 'PERMITTED'}",
+                fw_line,
+                f"Services : {', '.join(services_seen[:8]) if services_seen else 'None observed yet'}",
+                f"Local App: {', '.join(apps_seen[:6]) if apps_seen else 'System / Unknown'}",
                 f"Flows    : OUT={md.get('outbound_count', 0)} | IN={md.get('inbound_count', 0)}",
-                f"Intel    : {'SKIPPED AUTOMATICALLY (Manual Scan Only)' if self._manual_scan_only else 'Auto-WHOIS on Double-Click'}",
+                "Intel    : Manual scan only (no auto WHOIS/Tracert/GeoIP)",
             ])
             if md.get("ptr_hostname"):
                 lines.append(f"PTR Host : {md.get('ptr_hostname')}")
@@ -4969,6 +5088,32 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             for ms in md.get("mirage_sessions", [])[:3]:
                 cmds = ", ".join((ms.get("commands_executed") or [])[:4]) or "none"
                 lines.append(f"MirageNet Shell :{ms.get('remote_port')} ({ms.get('duration_sec', 0)}s) Cmds: {cmds}")
+            if hist_records:
+                lines.append(f"\n── CONNECTION & SERVICE HISTORY ({len(hist_records)}) ──")
+                for hrec in hist_records[:16]:
+                    ts_val = float(hrec.get("last_seen", 0.0) or 0.0)
+                    ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts_val)) if ts_val > 0 else "—"
+                    h_dir = str(hrec.get("direction", "OUTBOUND") or "OUTBOUND")
+                    arrow = "↙" if h_dir == "INBOUND" else "↗"
+                    h_prog = str(hrec.get("program", "") or "System")
+                    h_pid = int(hrec.get("pid", 0) or 0)
+                    prog_lbl = f"{h_prog} (PID {h_pid})" if h_pid > 0 else h_prog
+                    h_proto = str(hrec.get("protocol", "TCP") or "TCP")
+                    h_lport = int(hrec.get("local_port", 0) or 0)
+                    h_rport = int(hrec.get("remote_port", 0) or 0)
+                    port_part = f":{h_lport}" if (h_dir == "INBOUND" and h_lport) else (
+                        f":{h_rport}" if h_rport else (f":{h_lport}" if h_lport else "")
+                    )
+                    h_svc = str(hrec.get("service", "") or "")
+                    svc_part = f" [{h_svc}]" if h_svc else ""
+                    h_state = str(hrec.get("state", "") or "")
+                    st_part = f" ({h_state})" if h_state else ""
+                    hits = int(hrec.get("hit_count", 1) or 1)
+                    hit_part = f" x{hits}" if hits > 1 else ""
+                    lines.append(f"  {arrow} {ts_str} | {h_dir} | {prog_lbl} | {h_proto} {port_part}{svc_part}{st_part}{hit_part}")
+            elif ip_is_blocked:
+                lines.append("\n── CONNECTION & SERVICE HISTORY ──")
+                lines.append("  No prior connections or services observed before this IP was blocked.")
         elif node.kind == "decoy_tower":
             lines.extend([
                 f"Decoy Port: {md.get('port')}/{md.get('protocol')} ({md.get('category')})",
@@ -5101,13 +5246,18 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         if sync_target and rip and classify_ip_scope(rip) != "LOOPBACK":
             self._load_target_ip_passively(rip, reason="edge")
         ip_is_blocked = self._is_ip_currently_blocked(rip) if rip else False
+        edge_svc = str(edge.metadata.get("service", "") or "") or resolve_service_name(
+            protocol=edge.protocol, local_port=edge.local_port, remote_port=edge.remote_port, direction=edge.direction
+        )
+        edge_progs = [str(p) for p in (edge.metadata.get("programs") or ()) if p]
         lines = [
             f"Source   : {edge.source_id}",
             f"Target   : {edge.target_id}",
             f"Direction: {edge.direction}",
+            f"Service  : {edge_svc or '—'}" + (f" ({', '.join(edge_progs)})" if edge_progs else ""),
             f"Ports    : local={edge.local_port} -> remote={edge.remote_port}",
             f"State    : {edge.state} ({edge.conn_count} flow(s))",
-            f"Blocked  : {'YES' if (edge.is_blocked or ip_is_blocked) else 'NO'}",
+            f"Blocked  : {'YES' if (ip_is_blocked or (not rip and edge.is_blocked)) else 'NO'}",
             f"Label    : {edge.label}",
         ]
         if edge.metadata.get("is_geo_attacker"):
@@ -5279,14 +5429,13 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         if not HAS_PYQT6 or not hasattr(self, "btn_intel_block"):
             return
         raw = self.intel_ip_input.text().strip()
-        try:
-            ip_str = normalize_target_ip(raw)
-        except ValueError:
+        ip_str = self._normalize_block_target(raw)
+        if not ip_str:
             self.btn_intel_block.setText("🚫 Block IP")
             self.btn_intel_block.setEnabled(False)
             return
 
-        if classify_ip_scope(ip_str) == "LOOPBACK":
+        if "/" not in ip_str and classify_ip_scope(ip_str) == "LOOPBACK":
             self.btn_intel_block.setText("🚫 Loopback")
             self.btn_intel_block.setEnabled(False)
             return
@@ -5325,9 +5474,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.lbl_whois_status.setText(f"🎯 Focused {ip_str} on 3D map (auto-scan skipped).")
 
     def _on_click_block_intel_ip(self):
-        try:
-            ip_str = normalize_target_ip(self.intel_ip_input.text())
-        except ValueError:
+        ip_str = self._normalize_block_target(self.intel_ip_input.text())
+        if not ip_str:
             return
         blocked = self._is_ip_currently_blocked(ip_str)
         self._action_block_ip(ip_str, not blocked)
@@ -5339,8 +5487,6 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             if hop.ip:
                 self._load_target_ip_passively(hop.ip, reason="hop selected", force_input=True)
                 self.canvas.focus_ip_target(hop.ip, dive=True)
-                if not self._manual_scan_only:
-                    self.whois_for_ip(hop.ip, switch_tab=False)
 
     def analyze_packets_for_ip(self, raw_ip: str, switch_tab: bool = True) -> bool:
         """Opens 167 Forensics and starts live packet capture for an IP or '*'."""
@@ -5718,28 +5864,110 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         )
         self.refresh()
 
+    def _collect_snapshot_observations_for_ip(self, ip: str) -> List[Dict[str, Any]]:
+        norm_ip = self._normalize_block_target(ip) or str(ip or "").strip()
+        if not norm_ip or not self._snapshot:
+            return []
+        obs: List[Dict[str, Any]] = []
+        node_map = {n.node_id: n for n in self._snapshot.nodes}
+        for e in self._snapshot.edges:
+            rip = self._normalize_block_target(str(e.metadata.get("remote_ip", "") or ""))
+            if rip != norm_ip:
+                continue
+            local_nid = e.source_id if e.direction == "OUTBOUND" else e.target_id
+            local_node = node_map.get(local_nid)
+            progs = list(e.metadata.get("programs") or ())
+            pids = list(e.metadata.get("pids") or ())
+            prog_name = progs[0] if progs else (
+                str(local_node.metadata.get("program", "") or local_node.label) if local_node else "System"
+            )
+            pid_val = pids[0] if pids else (int(local_node.metadata.get("pid", 0) or 0) if local_node else 0)
+            obs.append({
+                "ip": norm_ip,
+                "direction": e.direction,
+                "protocol": e.protocol,
+                "local_port": e.local_port,
+                "remote_port": e.remote_port,
+                "service": e.metadata.get("service", ""),
+                "program": prog_name,
+                "pid": pid_val,
+                "state": e.state,
+                "source": e.category or "socket",
+                "hit_count": e.conn_count,
+            })
+        return obs
+
+    def _apply_optimistic_ip_block_state(self, ip: str, block: bool) -> None:
+        norm_ip = self._normalize_block_target(ip) or str(ip or "").strip()
+        if not block:
+            self.telemetry.pin_ip(norm_ip, duration_sec=45.0)
+        if self._snapshot is not None:
+            for n in self._snapshot.nodes:
+                if n.kind == "remote_host" and (
+                    n.node_id == f"ext:{norm_ip}" or str(n.metadata.get("ip", "") or "").strip() == norm_ip
+                ):
+                    n.metadata["is_blocked"] = bool(block)
+                    if block:
+                        n.metadata["blocked_at"] = time.time()
+                        n.color_role = "blocked"
+                        if "IP BLOCKED" not in n.status_flags:
+                            n.status_flags.append("IP BLOCKED")
+                    else:
+                        n.metadata["unblocked_at"] = time.time()
+                        n.metadata["fw_dropped_in"] = False
+                        n.status_flags = [f for f in n.status_flags if f not in ("IP BLOCKED", "FW DROPPED IN")]
+                        if n.metadata.get("is_geo_attacker"):
+                            n.color_role = "geo_attack"
+                        elif n.metadata.get("is_infected"):
+                            n.color_role = "infected"
+                        else:
+                            n.color_role = "lan" if n.metadata.get("is_lan") else "wan"
+            for e in self._snapshot.edges:
+                if str(e.metadata.get("remote_ip", "") or "").strip() == norm_ip:
+                    e.is_blocked = bool(block)
+            self.canvas.set_snapshot(self._snapshot)
+
+        if self._last_attack_report is not None:
+            for crow in self._last_attack_report.countries:
+                for ip_rec in crow.top_ips:
+                    if str(ip_rec.get("ip", "") or "").strip() == norm_ip:
+                        ip_rec["is_blocked"] = bool(block)
+
     def _action_block_ip(self, ip: str, block: bool):
+        norm_ip = self._normalize_block_target(ip) or str(ip or "").strip()
         verb = "block" if block else "unblock"
-        if not self.main_win.authorize_admin_change(f"{verb} IP address {ip}"):
+        if not self.main_win.authorize_admin_change(f"{verb} IP address {norm_ip}"):
             return
+        pre_snap_obs = self._collect_snapshot_observations_for_ip(norm_ip) if block else []
         fw = self.main_win.fw_core
-        ok = fw.block_ip(ip) if block else fw.unblock_ip(ip)
+        ok = fw.block_ip(norm_ip) if block else fw.unblock_ip(norm_ip)
         if ok:
+            hist_store = getattr(fw, "ip_history", None) or getattr(self.telemetry, "ip_history", None)
+            if hist_store is not None:
+                try:
+                    if block and pre_snap_obs and hasattr(hist_store, "mark_ip_blocked"):
+                        hist_store.mark_ip_blocked(norm_ip, reason="Gibson 3D Map Block", extra_observations=pre_snap_obs)
+                    elif not block and hasattr(hist_store, "mark_ip_unblocked"):
+                        hist_store.mark_ip_unblocked(norm_ip)
+                except Exception:
+                    pass
+            self._apply_optimistic_ip_block_state(norm_ip, block)
             self._render_sigs.pop("actions", None)
             self._render_sigs.pop("insp_text", None)
             self._sync_intel_block_button()
             if self.canvas.selected_edge_id:
-                self._on_edge_selected(self.canvas.selected_edge_id)
+                self._on_edge_selected(self.canvas.selected_edge_id, sync_target=False)
             elif self.canvas.selected_node_id:
-                self._on_node_selected(self.canvas.selected_node_id)
+                self._on_node_selected(self.canvas.selected_node_id, sync_target=False)
+            self._sync_geo_and_world_views(force_table=False)
             self.main_win.fw_logger.log_event(
                 "ip_blocked" if block else "ip_unblocked",
                 "warning" if block else "info",
-                f"Gibson 3D Map {verb}ed IP: {ip}"
+                f"Gibson 3D Map {verb}ed IP: {norm_ip}"
             )
             self.refresh(force_poll=True)
         else:
-            QMessageBox.warning(self, "Firewall Action Failed", f"Could not {verb} IP {ip}. Verify Administrator privileges.")
+            QMessageBox.warning(self, "Firewall Action Failed", f"Could not {verb} IP {norm_ip}. Verify Administrator privileges.")
 
     def _action_toggle_app(self, app_name: str, exec_path: str, allow: bool):
         verb = "allow" if allow else "block"
@@ -5886,9 +6114,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             if hasattr(self, "canvas"):
                 self.canvas.set_world_map_visible(self._world_map_visible)
 
-    def _on_world_map_manual_mode_toggled(self, manual_only: bool):
-        self._world_map_manual_only = bool(manual_only)
-        self._set_map_setting("gibson_world_map_manual_only", self._world_map_manual_only)
+    def _on_world_map_manual_mode_toggled(self, _manual_only: bool):
+        self._world_map_manual_only = True
+        self._set_map_setting("gibson_world_map_manual_only", True)
 
     def _compute_geo_ranking(
         self,
@@ -6226,8 +6454,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             it = self.geo_table.item(r, 0)
             if it and it.data(Qt.ItemDataRole.UserRole) == cc_up:
                 self.geo_table.selectRow(r)
-                self.geo_table.scrollToItem(it)
                 if not switch_only_row:
+                    self.geo_table.scrollToItem(it)
                     self._on_geo_row_selected()
                 return
 
@@ -6256,7 +6484,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         ]
         self.txt_geo_detail.setPlainText("\n".join(detail_lines))
 
-    def _pin_geo_row_to_world_map(self, row_idx: int):
+    def _pin_geo_row_to_world_map(self, row_idx: int, allow_network: bool = False):
         if not HAS_PYQT6 or not hasattr(self, "geo_table"):
             return
         it = self.geo_table.item(row_idx, 0)
@@ -6270,30 +6498,37 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             wm = self.canvas.world_map_overlay
             if wm._collapsed:
                 wm._toggle_collapsed()
-            target_ip = (row.threat_ips or row.active_ips or [""])[0]
+            cands = list(row.threat_ips or row.active_ips or [])
+            target_ip = cands[0] if cands else ""
             if target_ip:
-                self.check_ip_in_world_map(target_ip, ensure_visible=True)
-            else:
-                pin_res = GeoIpResult(
-                    ip=f"GEO:{row.country_code}",
-                    success=True,
-                    country_code=row.country_code,
-                    country_name=row.country_name,
-                    region=row.region,
-                    city=f"Centroid ({row.danger_tier})",
-                    latitude=row.lat,
-                    longitude=row.lon,
-                    source="Geo Blocker Pin",
-                    scope="WAN",
-                    danger_score=row.dynamic_risk,
-                    danger_tier=row.danger_tier,
-                )
-                wm.set_geo_result(pin_res)
+                if allow_network:
+                    self.check_ip_in_world_map(target_ip, ensure_visible=True)
+                    return
+                cached = get_cached_geo(target_ip)
+                wm.set_candidate_ips(target_ip, cands)
+                if cached and cached.success:
+                    wm.set_geo_result(cached)
+                    return
+            pin_res = GeoIpResult(
+                ip=target_ip or f"GEO:{row.country_code}",
+                success=True,
+                country_code=row.country_code,
+                country_name=row.country_name,
+                region=row.region,
+                city=f"Centroid ({row.danger_tier})",
+                latitude=row.lat,
+                longitude=row.lon,
+                source="Geo Blocker Pin (Offline)",
+                scope="WAN",
+                danger_score=row.dynamic_risk,
+                danger_tier=row.danger_tier,
+            )
+            wm.set_geo_result(pin_res)
 
     def _on_click_geo_pin_world(self):
         row_idx = self.geo_table.currentRow()
         if row_idx >= 0:
-            self._pin_geo_row_to_world_map(row_idx)
+            self._pin_geo_row_to_world_map(row_idx, allow_network=True)
 
     def _on_click_block_geo_cidrs(self):
         row = self._selected_geo_row()
@@ -6583,7 +6818,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             lines.append(f"  • {ip_rec['ip']}{blk} — {ip_rec['attacks']} hits • {ip_rec.get('vector', '')}{org}")
         self.txt_attack_detail.setPlainText("\n".join(lines))
 
-    def _inspect_attack_row_in_world_map(self, row_idx: int):
+    def _inspect_attack_row_in_world_map(self, row_idx: int, allow_network: bool = False):
         if not self._last_attack_report or row_idx < 0 or not hasattr(self, "attack_table"):
             return
         it = self.attack_table.item(row_idx, 0)
@@ -6593,35 +6828,48 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             return
         if row.top_ips:
             top_ip = str(row.top_ips[0]["ip"])
-            self.check_ip_in_world_map(top_ip, ensure_visible=True)
-            if hasattr(self, "canvas") and self.canvas.world_map_overlay is not None:
-                self.canvas.world_map_overlay.set_candidate_ips(
-                    top_ip, [str(x["ip"]) for x in row.top_ips]
-                )
-        else:
-            pin_res = GeoIpResult(
-                ip=f"ATTACK:{row.country_code}",
-                success=True,
-                country_code=row.country_code,
-                country_name=row.country_name,
-                region=row.region,
-                city=f"{row.total_attacks:,} attacks",
-                latitude=row.lat,
-                longitude=row.lon,
-                source="Attack Origin Checker",
-                scope="WAN",
-                danger_score=row.danger_score,
-                danger_tier=row.danger_tier,
-            )
+            cands = [str(x["ip"]) for x in row.top_ips]
+            if allow_network:
+                self.check_ip_in_world_map(top_ip, ensure_visible=True)
+                if hasattr(self, "canvas") and self.canvas.world_map_overlay is not None:
+                    self.canvas.world_map_overlay.set_candidate_ips(top_ip, cands)
+                return
             if not self._world_map_visible:
                 self._on_toggle_world_map_overlay(True)
             if hasattr(self, "canvas") and self.canvas.world_map_overlay is not None:
-                self.canvas.world_map_overlay.set_geo_result(pin_res)
+                wm = self.canvas.world_map_overlay
+                if wm._collapsed:
+                    wm._toggle_collapsed()
+                wm.set_candidate_ips(top_ip, cands)
+                cached = get_cached_geo(top_ip)
+                if cached and cached.success:
+                    wm.set_geo_result(cached)
+                    return
+        else:
+            top_ip = ""
+        pin_res = GeoIpResult(
+            ip=top_ip or f"ATTACK:{row.country_code}",
+            success=True,
+            country_code=row.country_code,
+            country_name=row.country_name,
+            region=row.region,
+            city=f"{row.total_attacks:,} attacks",
+            latitude=row.lat,
+            longitude=row.lon,
+            source="Attack Origin Checker (Offline)",
+            scope="WAN",
+            danger_score=row.danger_score,
+            danger_tier=row.danger_tier,
+        )
+        if not self._world_map_visible:
+            self._on_toggle_world_map_overlay(True)
+        if hasattr(self, "canvas") and self.canvas.world_map_overlay is not None:
+            self.canvas.world_map_overlay.set_geo_result(pin_res)
 
     def _on_click_attack_check_world_map(self):
         r_idx = self.attack_table.currentRow()
         if r_idx >= 0:
-            self._inspect_attack_row_in_world_map(r_idx)
+            self._inspect_attack_row_in_world_map(r_idx, allow_network=True)
 
     def _on_click_block_attack_top_ips(self):
         row = self._selected_attack_row()

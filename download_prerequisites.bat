@@ -1,10 +1,10 @@
 @echo off
 setlocal enabledelayedexpansion
-title Crazy Alchemy v3.4.4 - Prerequisites Downloader
+title Crazy Alchemy v3.4.5 - Prerequisites Downloader
 color 0B
 
 echo ===============================================================================
-echo   Crazy Alchemy v3.4.4 LadyZi - Prerequisites Downloader
+echo   Crazy Alchemy v3.4.5 LadyZi - Prerequisites Downloader
 echo   Downloads Python 3.12 installer and all offline wheels for air-gapped setups
 echo ===============================================================================
 echo.

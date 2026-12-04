@@ -755,6 +755,17 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
         self._sync_countermeasure_buttons()
         self._render_forensics_view()
 
+    def _is_target_ip_blocked(self, tip: str) -> bool:
+        if not tip or self.main_win is None:
+            return False
+        fw = getattr(self.main_win, "fw_core", None)
+        if fw is not None and hasattr(fw, "is_ip_blocked"):
+            try:
+                return bool(fw.is_ip_blocked(tip))
+            except Exception:
+                pass
+        return False
+
     def _sync_countermeasure_buttons(self):
         if not HAS_PYQT6:
             return
@@ -762,7 +773,14 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
         tpid = int(getattr(self, "_forensics_target_pid", 0) or 0)
         if hasattr(self, "btn_cm_block_ip"):
             self.btn_cm_block_ip.setEnabled(bool(tip))
-            self.btn_cm_block_ip.setText(f"🚫 Block {tip}" if tip else "🚫 Block IP")
+            if not tip:
+                self.btn_cm_block_ip.setText("🚫 Block IP")
+            elif self._is_target_ip_blocked(tip):
+                self.btn_cm_block_ip.setText(f"🟢 Unblock {tip}")
+                repolish_widget(self.btn_cm_block_ip, "suggested-action")
+            else:
+                self.btn_cm_block_ip.setText(f"🚫 Block {tip}")
+                repolish_widget(self.btn_cm_block_ip, "destructive-action")
         if hasattr(self, "btn_cm_kill_pid"):
             self.btn_cm_kill_pid.setEnabled(bool(tpid > 4 and tpid != os.getpid()))
             self.btn_cm_kill_pid.setText(f"💀 Kill PID {tpid}" if tpid > 4 else "💀 Kill App")
@@ -822,19 +840,45 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
         ip = getattr(self, "_forensics_target_ip", "")
         if not ip or self.main_win is None:
             return
+        currently_blocked = self._is_target_ip_blocked(ip)
+        will_block = not currently_blocked
+        verb = "block" if will_block else "unblock"
         if hasattr(self.main_win, "authorize_admin_change"):
-            if not self.main_win.authorize_admin_change(f"block remote IP {ip} from Wire Forensics"):
+            if not self.main_win.authorize_admin_change(f"{verb} remote IP {ip} from Wire Forensics"):
                 return
         fw = getattr(self.main_win, "fw_core", None)
-        if fw is not None and hasattr(fw, "block_ip"):
-            ok = fw.block_ip(ip)
+        if fw is not None and hasattr(fw, "block_ip") and hasattr(fw, "unblock_ip"):
+            ok = fw.block_ip(ip) if will_block else fw.unblock_ip(ip)
             fw_log = getattr(self.main_win, "fw_logger", None)
-            if fw_log and hasattr(fw_log, "log_event"):
-                fw_log.log_event("wire_forensics_block_ip", "warning", f"Blocked {ip} via Wire Forensics Countermeasure")
+            if ok and fw_log and hasattr(fw_log, "log_event"):
+                fw_log.log_event(
+                    "wire_forensics_block_ip" if will_block else "wire_forensics_unblock_ip",
+                    "warning" if will_block else "info",
+                    f"{'Blocked' if will_block else 'Unblocked'} {ip} via Wire Forensics Countermeasure",
+                )
+            self._sync_countermeasure_buttons()
             if ok:
-                QMessageBox.information(self, "IP Blocked", f"Blocked IP {ip} in Windows Firewall.")
+                pages = getattr(self.main_win, "pages", None)
+                cmap = pages.get("cybermap") if isinstance(pages, dict) else None
+                if cmap is not None:
+                    try:
+                        if hasattr(cmap, "_apply_optimistic_ip_block_state"):
+                            cmap._apply_optimistic_ip_block_state(ip, will_block)
+                        cmap._sync_intel_block_button()
+                        cmap.refresh(force_poll=True)
+                    except Exception:
+                        pass
+                QMessageBox.information(
+                    self,
+                    "IP Blocked" if will_block else "IP Unblocked",
+                    f"{'Blocked' if will_block else 'Unblocked'} IP {ip} in Windows Firewall.",
+                )
             else:
-                QMessageBox.warning(self, "Block Failed", f"Could not block IP {ip}.")
+                QMessageBox.warning(
+                    self,
+                    f"{verb.capitalize()} Failed",
+                    f"Could not {verb} IP {ip}. Verify Administrator privileges.",
+                )
 
     def _on_cm_kill_pid(self):
         pid = int(getattr(self, "_forensics_target_pid", 0) or 0)
