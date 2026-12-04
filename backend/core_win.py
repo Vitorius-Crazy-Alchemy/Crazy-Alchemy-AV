@@ -27,6 +27,7 @@ except ImportError:
 
 from backend.lineage_guard import LineageGuardEngine
 from backend.beacon_shaper import BeaconEntropyShaper
+from backend.ip_history import get_ip_history_store
 from backend.network_safeguards import (
     is_gaming_or_anticheat_process,
     is_non_routable_or_critical_ip,
@@ -279,7 +280,7 @@ def _ipv4_int_to_str(val: int) -> str:
 
 
 def _fast_normalize_com_token(tok: str) -> str:
-    """Fast-path normalizer for common COM RemoteAddresses tokens (IPv4 and IPv4/netmask)."""
+    """Fast-path normalizer for common COM RemoteAddresses tokens (IPv4, IPv4/netmask, and ranges)."""
     if "." in tok and ":" not in tok and "-" not in tok and not any(ch.isspace() for ch in tok):
         slash_idx = tok.find("/")
         if slash_idx == -1:
@@ -301,6 +302,22 @@ def _fast_normalize_com_token(tok: str) -> str:
                         return _ipv4_int_to_str(v)
                     mask = (0xFFFFFFFF << (32 - pref)) & 0xFFFFFFFF if pref > 0 else 0
                     return f"{_ipv4_int_to_str(v & mask)}/{pref}"
+    if "-" in tok and "/" not in tok:
+        parsed = _parse_ip_range_spec(tok)
+        if parsed is not None:
+            ver, start, end = parsed
+            cls_addr = ipaddress.IPv4Address if ver == 4 else ipaddress.IPv6Address
+            a_addr = cls_addr(start)
+            if start == end:
+                return str(a_addr)
+            b_addr = cls_addr(end)
+            try:
+                nets = list(ipaddress.summarize_address_range(a_addr, b_addr))
+                if len(nets) == 1:
+                    return str(nets[0])
+            except Exception:
+                pass
+            return f"{a_addr}-{b_addr}"
     return _normalize_ip_or_cidr(tok)
 
 
@@ -381,6 +398,78 @@ def _parse_ip_range_spec(spec: str) -> Optional[Tuple[int, int, int]]:
         return (net.version, int(net.network_address), int(net.broadcast_address))
     except ValueError:
         return None
+
+
+def _network_to_rule_token(net: Any) -> str:
+    """Formats an IPv4/IPv6 network cleanly as a bare IP for /32 or /128, or CIDR otherwise."""
+    if (net.version == 4 and net.prefixlen == 32) or (net.version == 6 and net.prefixlen == 128):
+        return str(net.network_address)
+    return str(net)
+
+
+def _token_to_networks(tok: str) -> List[Any]:
+    """Converts a rule remote_ip token (IP, CIDR, mask, or start-end range) to normalized ip_network objects."""
+    parsed = _parse_ip_range_spec(tok)
+    if parsed is None:
+        return []
+    ver, start, end = parsed
+    addr_cls = ipaddress.IPv4Address if ver == 4 else ipaddress.IPv6Address
+    a_addr = addr_cls(start)
+    b_addr = addr_cls(end)
+    if start == end:
+        prefix = 32 if ver == 4 else 128
+        return [ipaddress.ip_network(f"{a_addr}/{prefix}", strict=False)]
+    try:
+        return list(ipaddress.summarize_address_range(a_addr, b_addr))
+    except Exception:
+        return []
+
+
+def _subtract_target_from_remote_ip(rip_spec: str, target_spec: str) -> Tuple[bool, str]:
+    """
+    Removes or carves out `target_spec` (single IP or CIDR) from a rule's comma-separated
+    `remote_ip` spec. Returns `(overlapped, updated_remote_ip_spec)`.
+    """
+    norm_target = _normalize_ip_or_cidr(target_spec)
+    if not norm_target:
+        return False, rip_spec
+    try:
+        target_net = ipaddress.ip_network(norm_target, strict=False)
+    except ValueError:
+        return False, rip_spec
+
+    raw_s = str(rip_spec or "").strip()
+    if not raw_s or raw_s.lower() in ("any", "*", "localsubnet", "dns", "dhcp", "wins", "defaultgateway"):
+        return False, raw_s
+
+    overlapped = False
+    remaining_tokens: List[str] = []
+    seen_tokens: Set[str] = set()
+
+    def _emit(tok_str: str):
+        if tok_str and tok_str not in seen_tokens:
+            seen_tokens.add(tok_str)
+            remaining_tokens.append(tok_str)
+
+    for raw_tok in raw_s.split(","):
+        tok = raw_tok.strip()
+        if not tok or tok == "*":
+            continue
+        nets = _token_to_networks(tok)
+        if not nets:
+            _emit(_fast_normalize_com_token(tok) or tok)
+            continue
+        for net in nets:
+            if net.version != target_net.version or not net.overlaps(target_net):
+                _emit(_network_to_rule_token(net))
+                continue
+            overlapped = True
+            if net.subnet_of(target_net):
+                continue
+            for sub in net.address_exclude(target_net):
+                _emit(_network_to_rule_token(sub))
+
+    return overlapped, ",".join(remaining_tokens)
 
 
 def _merge_intervals(intervals: List[Tuple[int, int]]) -> Tuple[List[int], List[int]]:
@@ -729,10 +818,217 @@ class WindowsFirewallCore:
         self.lineage_guard = LineageGuardEngine(firewall_block_cb=self.block_ip)
         self.beacon_shaper = BeaconEntropyShaper(tarpit_callback=self._tarpit_c2_endpoint)
         self.honeypot_mgr: Optional[Any] = None
+        self.connection_monitor: Optional[Any] = None
+        self.ip_history = get_ip_history_store()
 
         if not defer_os_sync:
             self.ensure_loopback_and_dev_rules(disabled_rules=disabled_rules)
             self._check_firewall_status()
+
+    def _with_fw_policy(self, callback):
+        """Runs callback(policy, rules_col) under COM CoInitialize/CoUninitialize, returning None on error."""
+        if sys.platform != "win32":
+            return None
+        coinit = False
+        policy = None
+        rules_col = None
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            coinit = True
+            policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
+            rules_col = policy.Rules
+            return callback(policy, rules_col)
+        except Exception as exc:
+            logger.debug(f"COM HNetCfg.FwPolicy2 operation notice: {exc}")
+            return None
+        finally:
+            rules_col = None
+            policy = None
+            if coinit:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+    def _com_delete_rule(self, rule_name: str) -> bool:
+        """Deletes all Windows Firewall rules matching rule_name via COM. Returns True if at least one was removed."""
+        def _op(_policy, rules_col):
+            matches = 0
+            for r in rules_col:
+                try:
+                    if str(getattr(r, "Name", "") or "") == rule_name:
+                        matches += 1
+                except Exception:
+                    continue
+            if matches == 0:
+                return False
+            for _ in range(matches):
+                rules_col.Remove(rule_name)
+            return True
+
+        return bool(self._with_fw_policy(_op))
+
+    def _com_update_rule_remote_ip(self, rule_name: str, remote_spec: str) -> bool:
+        """Updates RemoteAddresses on existing firewall rule(s) via COM."""
+        def _op(_policy, rules_col):
+            updated = False
+            for r in rules_col:
+                try:
+                    if str(getattr(r, "Name", "") or "") == rule_name:
+                        r.RemoteAddresses = remote_spec
+                        updated = True
+                except Exception:
+                    continue
+            return updated
+
+        return bool(self._with_fw_policy(_op))
+
+    def _capture_monitor_history_for_ip(self, clean_target: str) -> List[Dict[str, Any]]:
+        """Captures matching live connections & recent inbound events from connection_monitor before blocking drops sockets."""
+        mon = getattr(self, "connection_monitor", None)
+        if mon is None or not clean_target:
+            return []
+        try:
+            target_net = ipaddress.ip_network(clean_target, strict=False)
+        except ValueError:
+            return []
+
+        def _matches(raw_ip: str) -> bool:
+            norm = _normalize_ip_or_cidr(str(raw_ip or ""))
+            if not norm or "/" in norm:
+                return norm == clean_target
+            try:
+                addr = ipaddress.ip_address(norm)
+                return addr.version == target_net.version and addr in target_net
+            except ValueError:
+                return False
+
+        captured: List[Dict[str, Any]] = []
+        try:
+            if hasattr(mon, "get_connections"):
+                for conn in mon.get_connections() or []:
+                    r_ip = getattr(conn, "remote_ip", "")
+                    if not r_ip or not _matches(r_ip):
+                        continue
+                    captured.append({
+                        "ip": r_ip,
+                        "direction": getattr(conn, "direction", "OUTBOUND"),
+                        "protocol": getattr(conn, "protocol", "TCP"),
+                        "local_port": getattr(conn, "local_port", 0),
+                        "remote_port": getattr(conn, "remote_port", 0),
+                        "program": getattr(conn, "program", "System"),
+                        "pid": getattr(conn, "pid", 0),
+                        "state": getattr(conn, "state", ""),
+                        "source": "socket",
+                    })
+        except Exception:
+            pass
+        try:
+            if hasattr(mon, "get_recent_inbound"):
+                for rev in mon.get_recent_inbound(max_age_sec=600.0) or []:
+                    s_ip = rev.get("source_ip", "")
+                    if not s_ip or not _matches(s_ip):
+                        continue
+                    captured.append({
+                        "ip": s_ip,
+                        "direction": "INBOUND",
+                        "protocol": rev.get("protocol", "TCP"),
+                        "local_port": rev.get("local_port", 0),
+                        "remote_port": rev.get("source_port", 0),
+                        "program": rev.get("program", "System"),
+                        "pid": rev.get("pid", 0),
+                        "state": rev.get("state", "INBOUND"),
+                        "source": rev.get("source", "inbound"),
+                    })
+        except Exception:
+            pass
+        return captured
+
+    def _sync_ip_unblocked_state(self, clean_ip: str) -> None:
+        """Clears tarpit flags, monitor drop alerts, and updates persistent history after an IP unblock."""
+        if not clean_ip:
+            return
+        try:
+            shaper = getattr(self, "beacon_shaper", None)
+            if shaper is not None:
+                try:
+                    target_net = ipaddress.ip_network(clean_ip, strict=False)
+                except ValueError:
+                    target_net = None
+                lock = getattr(shaper, "_lock", None)
+                targets_map = getattr(shaper, "_targets", None)
+                if targets_map is not None:
+                    def _clear_targets():
+                        for ep in list(targets_map.values()):
+                            rh = str(getattr(ep, "remote_host", "") or "").rsplit(":", 1)[0].strip("[]")
+                            norm_rh = _normalize_ip_or_cidr(rh)
+                            matched = norm_rh == clean_ip
+                            if not matched and target_net is not None and norm_rh and "/" not in norm_rh:
+                                try:
+                                    addr = ipaddress.ip_address(norm_rh)
+                                    matched = addr.version == target_net.version and addr in target_net
+                                except ValueError:
+                                    matched = False
+                            if matched:
+                                ep.is_tarpitted = False
+                                ep.is_beacon_confirmed = False
+                    if lock is not None:
+                        with lock:
+                            _clear_targets()
+                    else:
+                        _clear_targets()
+        except Exception:
+            pass
+
+        try:
+            self.ip_history.mark_ip_unblocked(clean_ip)
+        except Exception:
+            pass
+
+        try:
+            mon = getattr(self, "connection_monitor", None)
+            if mon is not None and hasattr(mon, "clear_ip_drop_state"):
+                mon.clear_ip_drop_state(clean_ip)
+        except Exception:
+            pass
+
+    def _extract_rule_ip_targets(self, rule_name: str) -> List[str]:
+        """Extracts normalized IP/CIDR tokens referenced by a rule name before it is deleted or disabled."""
+        targets: List[str] = []
+        seen: Set[str] = set()
+        for r in self.list_vitorius_rules():
+            if str(r.get("name", "") or "") != rule_name:
+                continue
+            if str(r.get("action", "") or "").lower() != "block":
+                continue
+            rip_spec = str(r.get("remote_ip", "") or "")
+            for tok in rip_spec.split(","):
+                norm = _fast_normalize_com_token(tok.strip())
+                if norm and norm.lower() not in ("any", "*") and norm not in seen:
+                    seen.add(norm)
+                    targets.append(norm)
+        for pfx in (f"{RULE_PREFIX}Block_IP_", "VFW_Block_IP_"):
+            if rule_name.startswith(pfx):
+                raw_mid = rule_name[len(pfx):]
+                for sfx in ("_IN", "_OUT"):
+                    if raw_mid.endswith(sfx):
+                        raw_mid = raw_mid[:-len(sfx)]
+                        break
+                cand = raw_mid
+                if "_" in cand:
+                    parts = cand.rsplit("_", 1)
+                    if parts[1].isdigit() and 0 <= int(parts[1]) <= 128:
+                        cand = f"{parts[0]}/{parts[1]}"
+                norm = _normalize_ip_or_cidr(cand)
+                if not norm and ":" not in raw_mid:
+                    norm = _normalize_ip_or_cidr(raw_mid.replace("_", ":"))
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    targets.append(norm)
+        return targets
 
     def _rule_exists(self, rule_name: str) -> bool:
         """Checks whether a Windows Firewall rule with the given exact name already exists."""
@@ -1294,6 +1590,7 @@ class WindowsFirewallCore:
 
     def toggle_rule_enabled(self, rule_name: str, enabled: bool) -> bool:
         """Enables or disables an existing Windows Firewall rule by name."""
+        affected_ips = [] if enabled else self._extract_rule_ip_targets(rule_name)
         try:
             # 1. Try locale-independent COM API first
             if sys.platform == "win32":
@@ -1314,6 +1611,9 @@ class WindowsFirewallCore:
                             continue
                     if toggled:
                         self.invalidate_cache()
+                        for ip_t in affected_ips:
+                            if not self.is_ip_blocked(ip_t):
+                                self._sync_ip_unblocked_state(ip_t)
                         return True
                 except Exception as com_err:
                     logger.debug(f"COM toggle fallback to netsh for {rule_name}: {com_err}")
@@ -1333,6 +1633,9 @@ class WindowsFirewallCore:
             ])
             if res.returncode == 0:
                 self.invalidate_cache()
+                for ip_t in affected_ips:
+                    if not self.is_ip_blocked(ip_t):
+                        self._sync_ip_unblocked_state(ip_t)
                 return True
 
             # 3. Fallback to LocalSystem Background Service IPC if running unelevated
@@ -1341,12 +1644,18 @@ class WindowsFirewallCore:
                 "rule_name": rule_name,
                 "enabled": bool(enabled)
             }):
+                for ip_t in affected_ips:
+                    if not self.is_ip_blocked(ip_t):
+                        self._sync_ip_unblocked_state(ip_t)
                 return True
 
             # 4. Fallback to elevated UAC netsh if service isn't running
             if not self._is_elevated_or_service() and _safe_netsh_rule_token(rule_name):
                 if _run_cmd_elevated(f'netsh advfirewall firewall set rule name="{rule_name}" new enable={val}'):
                     self.invalidate_cache()
+                    for ip_t in affected_ips:
+                        if not self.is_ip_blocked(ip_t):
+                            self._sync_ip_unblocked_state(ip_t)
                     return True
             return False
         except Exception as e:
@@ -1377,7 +1686,8 @@ class WindowsFirewallCore:
         )
 
         block_ip_names: Set[str] = set()
-        explicit_blocked_ips: List[str] = []
+        explicit_single_ips: List[str] = []
+        explicit_cidr_ips: List[str] = []
         explicit_blocked_seen: Set[str] = set()
         seen_remote_specs: Set[str] = set()
         v4_exact: Set[int] = set()
@@ -1421,30 +1731,44 @@ class WindowsFirewallCore:
                         if ver == 4:
                             if start == end:
                                 v4_exact.add(start)
+                                if len(explicit_single_ips) < 192:
+                                    s_ip = _ipv4_int_to_str(start)
+                                    if s_ip not in explicit_blocked_seen:
+                                        explicit_blocked_seen.add(s_ip)
+                                        explicit_single_ips.append(s_ip)
                             else:
                                 v4_raw_ivs.append((start, end))
                         else:
                             if start == end:
                                 v6_exact.add(start)
+                                if len(explicit_single_ips) < 192:
+                                    s_ip = str(ipaddress.IPv6Address(start))
+                                    if s_ip not in explicit_blocked_seen:
+                                        explicit_blocked_seen.add(s_ip)
+                                        explicit_single_ips.append(s_ip)
                             else:
                                 v6_raw_ivs.append((start, end))
                 continue
 
-            if action == "block" and (rname.startswith(ip_prefix) or (
+            if action == "block" and (rname.startswith(ip_prefix) or rname.startswith("VFW_Block_IP_") or (
                 str(r.get("remote_ip", "any") or "any").strip().lower() not in ("any", "*", "")
                 and str(r.get("program", "any") or "any").strip().lower() in ("any", "*", "")
                 and str(r.get("port", "any") or "any").strip().lower() in ("any", "*", "")
             )):
-                if rname.startswith(ip_prefix):
+                if rname.startswith(ip_prefix) or rname.startswith("VFW_Block_IP_"):
                     block_ip_names.add(rname)
                 rip_spec = str(r.get("remote_ip", "") or "").strip()
                 if rip_spec and rip_spec.lower() not in ("any", "*", "localsubnet", "dns", "dhcp", "wins", "defaultgateway"):
                     toks = [t.strip() for t in rip_spec.split(",") if t.strip() and t.strip() != "*"]
                     for tok in toks:
                         norm_tok = _fast_normalize_com_token(tok) or tok
-                        if norm_tok and norm_tok not in explicit_blocked_seen and len(explicit_blocked_ips) < 128:
+                        if norm_tok and norm_tok not in explicit_blocked_seen:
                             explicit_blocked_seen.add(norm_tok)
-                            explicit_blocked_ips.append(norm_tok)
+                            if "/" not in norm_tok and "-" not in norm_tok:
+                                if len(explicit_single_ips) < 256:
+                                    explicit_single_ips.append(norm_tok)
+                            elif len(explicit_cidr_ips) < 128:
+                                explicit_cidr_ips.append(norm_tok)
                     if rip_spec in seen_remote_specs:
                         continue
                     seen_remote_specs.add(rip_spec)
@@ -1478,6 +1802,7 @@ class WindowsFirewallCore:
 
         v4_starts, v4_ends = _merge_intervals(v4_raw_ivs)
         v6_starts, v6_ends = _merge_intervals(v6_raw_ivs)
+        explicit_blocked_ips = (explicit_single_ips + explicit_cidr_ips)[:256]
 
         index: Dict[str, Any] = {
             "block_ip_names": block_ip_names,
@@ -1529,28 +1854,83 @@ class WindowsFirewallCore:
         """Returns True if an active Vitorius IP/CIDR block rule currently covers ip_or_cidr."""
         return self.is_ip_in_rule_index(ip_or_cidr, self._get_rule_index())
 
-    def _find_block_ip_rules(self, clean_ip: str) -> List[str]:
-        """Finds canonical and normalized-alias VitoriusFW_Block_IP_* rule names for clean_ip."""
+    def _find_matching_ip_block_rules(self, clean_ip: str) -> List[Dict[str, str]]:
+        """
+        Finds all Vitorius IP/Geo/multi-IP firewall block rules covering or overlapping clean_ip.
+        Returns a list of {"name": rule_name, "remaining": updated_remote_ip_spec}, where an empty
+        remaining string means the whole rule should be removed.
+        """
         safe_name = clean_ip.replace('/', '_').replace(':', '_')
-        canonical = [
+        canonical_names = (
             f"{RULE_PREFIX}Block_IP_{safe_name}_IN",
             f"{RULE_PREFIX}Block_IP_{safe_name}_OUT",
-        ]
-        found: List[str] = []
-        for rn in canonical:
-            if self._rule_exists(rn):
-                found.append(rn)
-        for r in self.list_vitorius_rules():
-            rn = r.get("name", "")
-            if not rn.startswith(f"{RULE_PREFIX}Block_IP_") or rn in found:
-                continue
-            rip_spec = str(r.get("remote_ip", "") or "")
-            parts = [_normalize_ip_or_cidr(p) for p in rip_spec.split(",") if p.strip()]
-            if clean_ip in parts:
-                found.append(rn)
-        return found
+            f"VFW_Block_IP_{safe_name}_IN",
+            f"VFW_Block_IP_{safe_name}_OUT",
+        )
+        canonical_set = set(canonical_names)
 
-    def block_ip(self, ip_or_cidr: str) -> bool:
+        by_name: Dict[str, Dict[str, str]] = {}
+        seen_in_list: Set[str] = set()
+
+        for r in self.list_vitorius_rules():
+            rn = str(r.get("name", "") or "")
+            if not rn:
+                continue
+            seen_in_list.add(rn)
+            action = str(r.get("action", "") or "").lower()
+            if action != "block":
+                continue
+
+            if rn in canonical_set:
+                by_name[rn] = {"name": rn, "remaining": ""}
+                continue
+
+            if not r.get("enabled", True):
+                continue
+
+            prog = str(r.get("program", "any") or "any").strip().lower()
+            port = str(r.get("port", "any") or "any").strip().lower()
+            is_ip_rule_prefix = rn.startswith(f"{RULE_PREFIX}Block_IP_") or rn.startswith("VFW_Block_IP_")
+            if not is_ip_rule_prefix and (prog not in ("any", "*", "") or port not in ("any", "*", "")):
+                continue
+
+            rip_spec = str(r.get("remote_ip", "") or "")
+            overlapped, remaining = _subtract_target_from_remote_ip(rip_spec, clean_ip)
+            if overlapped:
+                by_name[rn] = {"name": rn, "remaining": remaining}
+
+        for rn in canonical_names[:2]:
+            if rn not in seen_in_list and self._rule_exists(rn):
+                by_name[rn] = {"name": rn, "remaining": ""}
+
+        return list(by_name.values())
+
+    def _find_block_ip_rules(self, clean_ip: str) -> List[str]:
+        """Finds canonical and normalized-alias block rule names affecting clean_ip."""
+        return [entry["name"] for entry in self._find_matching_ip_block_rules(clean_ip)]
+
+    def _apply_ip_rule_removal_or_carve(self, rn: str, remaining: str) -> bool:
+        """Deletes rule rn when remaining is empty, or updates remoteip to remaining via netsh/COM."""
+        if not remaining:
+            res = _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rn}'])
+            if res.returncode == 0:
+                return True
+            if self._com_delete_rule(rn):
+                return True
+            return False
+
+        if len(remaining) <= 1800:
+            res = _run_cmd([
+                'netsh', 'advfirewall', 'firewall', 'set', 'rule',
+                f'name={rn}', 'new', f'remoteip={remaining}'
+            ])
+            if res.returncode == 0:
+                return True
+        if self._com_update_rule_remote_ip(rn, remaining):
+            return True
+        return False
+
+    def block_ip(self, ip_or_cidr: str, reason: str = "Firewall Block") -> bool:
         """Block an IPv4/IPv6 address or CIDR range in both inbound and outbound directions."""
         clean_ip = _normalize_ip_or_cidr(ip_or_cidr)
         if not clean_ip:
@@ -1560,9 +1940,16 @@ class WindowsFirewallCore:
             logger.warning(f"Prevented block on protected/loopback IP: {clean_ip}")
             return False
 
+        pre_obs = self._capture_monitor_history_for_ip(clean_ip)
         safe_name = clean_ip.replace('/', '_').replace(':', '_')
         in_rule = f"{RULE_PREFIX}Block_IP_{safe_name}_IN"
         out_rule = f"{RULE_PREFIX}Block_IP_{safe_name}_OUT"
+
+        def _record_blocked():
+            try:
+                self.ip_history.mark_ip_blocked(clean_ip, reason=reason, extra_observations=pre_obs)
+            except Exception:
+                pass
 
         try:
             _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={in_rule}'])
@@ -1577,6 +1964,7 @@ class WindowsFirewallCore:
             ])
             self.invalidate_cache()
             if res_in.returncode == 0 and res_out.returncode == 0:
+                _record_blocked()
                 logger.info(f"Blocked IP/Subnet on Windows 11: {clean_ip}")
                 return True
             if res_in.returncode == 0:
@@ -1584,6 +1972,7 @@ class WindowsFirewallCore:
             if res_out.returncode == 0:
                 _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={out_rule}'])
             if self._exec_fw_ipc({"action": "BLOCK_IP", "ip": clean_ip}):
+                _record_blocked()
                 logger.info(f"Blocked IP/Subnet via Service IPC: {clean_ip}")
                 return True
             if not self._is_elevated_or_service() and _safe_netsh_rule_token(clean_ip):
@@ -1596,6 +1985,7 @@ class WindowsFirewallCore:
                 if _run_cmd_elevated(elev_cmd):
                     self.invalidate_cache()
                     if self._rule_exists(in_rule) and self._rule_exists(out_rule):
+                        _record_blocked()
                         logger.info(f"Blocked IP/Subnet via UAC elevation: {clean_ip}")
                         return True
             logger.error(f"Failed to block IP {clean_ip}: rc_in={res_in.returncode}, rc_out={res_out.returncode}")
@@ -1605,7 +1995,7 @@ class WindowsFirewallCore:
             return False
 
     def unblock_ip(self, ip_or_cidr: str) -> bool:
-        """Removes inbound and outbound Vitorius block rules for ip_or_cidr and verifies removal."""
+        """Removes or carves out Vitorius firewall block rules matching ip_or_cidr and verifies removal."""
         clean_ip = _normalize_ip_or_cidr(ip_or_cidr)
         if not clean_ip:
             logger.warning(f"Rejected invalid IP/CIDR for unblock_ip: {ip_or_cidr!r}")
@@ -1615,43 +2005,63 @@ class WindowsFirewallCore:
         out_rule = f"{RULE_PREFIX}Block_IP_{safe_name}_OUT"
 
         try:
-            targets = self._find_block_ip_rules(clean_ip)
-            had_rules = bool(targets)
-            to_delete = list(dict.fromkeys([in_rule, out_rule] + targets))
+            targets = self._find_matching_ip_block_rules(clean_ip)
+            work_items: Dict[str, str] = {in_rule: "", out_rule: ""}
+            for entry in targets:
+                work_items[entry["name"]] = entry["remaining"]
 
-            deleted_any = False
-            for rn in to_delete:
-                res = _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rn}'])
-                if res.returncode == 0:
-                    deleted_any = True
-            self.invalidate_cache()
-
-            remaining = self._find_block_ip_rules(clean_ip)
-            if not remaining and (deleted_any or had_rules):
+            if not targets and not self.is_ip_blocked(clean_ip):
+                self._sync_ip_unblocked_state(clean_ip)
                 return True
 
-            if remaining:
+            for rn, remaining in work_items.items():
+                self._apply_ip_rule_removal_or_carve(rn, remaining)
+            self.invalidate_cache()
+
+            remaining_rules = self._find_matching_ip_block_rules(clean_ip)
+            if not remaining_rules and not self.is_ip_blocked(clean_ip):
+                self._sync_ip_unblocked_state(clean_ip)
+                logger.info(f"Unblocked IP/Subnet on Windows 11: {clean_ip}")
+                return True
+
+            # Escalate remaining rule removals / carve-outs via Background Service IPC or UAC
+            if remaining_rules:
                 self._exec_fw_ipc({"action": "UNBLOCK_IP", "ip": clean_ip})
-                for rn in list(remaining):
-                    if rn not in (in_rule, out_rule):
+                for entry in list(remaining_rules):
+                    rn = entry["name"]
+                    if not entry["remaining"] and rn not in (in_rule, out_rule):
                         self._exec_fw_ipc({"action": "DELETE_RULE", "rule_name": rn})
                 self.invalidate_cache()
-                remaining = self._find_block_ip_rules(clean_ip)
-                if not remaining:
+                remaining_rules = self._find_matching_ip_block_rules(clean_ip)
+                if not remaining_rules and not self.is_ip_blocked(clean_ip):
+                    self._sync_ip_unblocked_state(clean_ip)
+                    logger.info(f"Unblocked IP/Subnet via Service IPC: {clean_ip}")
                     return True
 
                 if not self._is_elevated_or_service():
-                    safe_rns = [rn for rn in remaining if _safe_netsh_rule_token(rn)]
-                    if safe_rns:
-                        elev_cmd = " & ".join(
-                            f'netsh advfirewall firewall delete rule name="{rn}"' for rn in safe_rns
-                        )
-                        if _run_cmd_elevated(elev_cmd):
-                            self.invalidate_cache()
-                            remaining = self._find_block_ip_rules(clean_ip)
-                            if not remaining:
-                                return True
+                    uac_cmds: List[str] = []
+                    for entry in remaining_rules:
+                        rn = entry["name"]
+                        rem = entry["remaining"]
+                        if not _safe_netsh_rule_token(rn):
+                            continue
+                        if not rem:
+                            uac_cmds.append(f'(netsh advfirewall firewall delete rule name="{rn}" >nul 2>&1 || ver>nul)')
+                        elif len(rem) <= 1800 and _safe_netsh_rule_token(rem.replace(",", "")):
+                            uac_cmds.append(
+                                f'(netsh advfirewall firewall set rule name="{rn}" new remoteip={rem} >nul 2>&1 || ver>nul)'
+                            )
+                    if uac_cmds:
+                        for pos in range(0, len(uac_cmds), 16):
+                            _run_cmd_elevated(" & ".join(uac_cmds[pos : pos + 16]), timeout=45)
+                        self.invalidate_cache()
+                        remaining_rules = self._find_matching_ip_block_rules(clean_ip)
+                        if not remaining_rules and not self.is_ip_blocked(clean_ip):
+                            self._sync_ip_unblocked_state(clean_ip)
+                            logger.info(f"Unblocked IP/Subnet via UAC elevation: {clean_ip}")
+                            return True
 
+            logger.error(f"Failed to unblock IP {clean_ip}; remaining rules={[e['name'] for e in remaining_rules]}")
             return False
         except Exception as e:
             logger.error(f"Failed to unblock IP {clean_ip}: {e}")
@@ -1832,8 +2242,27 @@ class WindowsFirewallCore:
         if not chunks:
             return False, 0
 
+        single_geo_ips = [t for t in cleaned if "/" not in t] if len(cleaned) <= 256 else []
+        pre_geo_obs: Dict[str, List[Dict[str, Any]]] = {
+            ip_s: self._capture_monitor_history_for_ip(ip_s) for ip_s in single_geo_ips
+        }
+
+        def _record_geo_blocked():
+            if not single_geo_ips:
+                return
+            for ip_s in single_geo_ips:
+                try:
+                    self.ip_history.mark_ip_blocked(
+                        ip_s,
+                        reason=f"Geo/Threat Block ({cc})",
+                        extra_observations=pre_geo_obs.get(ip_s),
+                    )
+                except Exception:
+                    pass
+
         if self._apply_geo_rules_com(cc, chunks, start_idx=start_idx):
             self.invalidate_cache()
+            _record_geo_blocked()
             logger.info(f"Geo-blocked {cc}: {len(cleaned)} CIDR/IP targets across {len(chunks)} rule pairs via COM.")
             return True, len(chunks)
 
@@ -1860,6 +2289,7 @@ class WindowsFirewallCore:
                 break
         if ok_netsh and created == len(chunks):
             self.invalidate_cache()
+            _record_geo_blocked()
             return True, created
 
         # Non-elevated Service IPC fallback (send bounded batches under 32 KB pipe limit)
@@ -1880,6 +2310,7 @@ class WindowsFirewallCore:
                 cur_idx += len(chunks[batch_pos : batch_pos + 4])
             if ipc_ok:
                 self.invalidate_cache()
+                _record_geo_blocked()
                 return True, len(chunks)
 
             # UAC fallback for reasonably sized rule sets
@@ -1896,9 +2327,19 @@ class WindowsFirewallCore:
                     cmds.append(f'netsh advfirewall firewall add rule name="{out_rule}" dir=out action=block remoteip={addr_spec} profile=any')
                 if cmds and _run_cmd_elevated(" & ".join(cmds), timeout=45):
                     self.invalidate_cache()
+                    _record_geo_blocked()
                     return True, len(chunks)
 
         return False, 0
+
+    def _sync_tracked_after_geo_unblock(self) -> None:
+        try:
+            idx = self._get_rule_index()
+            for tracked_ip in self.ip_history.get_tracked_blocked_ips(active_only=True):
+                if not self.is_ip_in_rule_index(tracked_ip, idx):
+                    self._sync_ip_unblocked_state(tracked_ip)
+        except Exception:
+            pass
 
     def unblock_geo(self, country_code: str) -> Tuple[bool, int]:
         """Removes all VitoriusFW_Block_Geo_<CC>_* firewall rules for `country_code`."""
@@ -1916,6 +2357,7 @@ class WindowsFirewallCore:
         if com_removed is not None:
             self.invalidate_cache()
             if not self._find_block_geo_rules(cc):
+                self._sync_tracked_after_geo_unblock()
                 logger.info(f"Geo-unblocked {cc}: removed {com_removed} firewall rules via COM.")
                 return True, com_removed
 
@@ -1927,19 +2369,24 @@ class WindowsFirewallCore:
         self.invalidate_cache()
         remaining = self._find_block_geo_rules(cc)
         if not remaining:
+            self._sync_tracked_after_geo_unblock()
             return True, removed or len(existing)
 
         if not self._is_elevated_or_service():
             if self._exec_fw_ipc({"action": "UNBLOCK_GEO", "country_code": cc}):
                 self.invalidate_cache()
                 if not self._find_block_geo_rules(cc):
+                    self._sync_tracked_after_geo_unblock()
                     return True, len(existing)
             safe_rns = [rn for rn in remaining if _safe_netsh_rule_token(rn)]
             if safe_rns:
-                elev_cmd = " & ".join(f'netsh advfirewall firewall delete rule name="{rn}"' for rn in safe_rns[:32])
+                elev_cmd = " & ".join(
+                    f'(netsh advfirewall firewall delete rule name="{rn}" >nul 2>&1 || ver>nul)' for rn in safe_rns[:32]
+                )
                 if _run_cmd_elevated(elev_cmd, timeout=45):
                     self.invalidate_cache()
                     if not self._find_block_geo_rules(cc):
+                        self._sync_tracked_after_geo_unblock()
                         return True, len(existing)
 
         return False, 0
@@ -2382,18 +2829,30 @@ class WindowsFirewallCore:
 
     def delete_rule_by_name(self, rule_name: str) -> bool:
         """Deletes any Windows Firewall rule by its exact name."""
+        affected_ips = self._extract_rule_ip_targets(rule_name)
+
+        def _sync_deleted():
+            for ip_t in affected_ips:
+                if not self.is_ip_blocked(ip_t):
+                    self._sync_ip_unblocked_state(ip_t)
+
         try:
             res = _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_name}'])
             self.invalidate_cache()
-            if res.returncode == 0:
+            if res.returncode == 0 or self._com_delete_rule(rule_name):
+                self.invalidate_cache()
+                _sync_deleted()
                 return True
             if self._rule_exists(rule_name):
                 if self._exec_fw_ipc({"action": "DELETE_RULE", "rule_name": rule_name}):
+                    _sync_deleted()
                     return True
                 if not self._is_elevated_or_service() and _safe_netsh_rule_token(rule_name):
                     if _run_cmd_elevated(f'netsh advfirewall firewall delete rule name="{rule_name}"'):
                         self.invalidate_cache()
-                        return not self._rule_exists(rule_name)
+                        if not self._rule_exists(rule_name):
+                            _sync_deleted()
+                            return True
             return False
         except Exception as e:
             logger.error(f"Failed to delete rule {rule_name}: {e}")

@@ -22,6 +22,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
+from backend.ip_history import PORT_SERVICE_MAP, get_ip_history_store, resolve_service_name
+
 logger = logging.getLogger('vitorius.win.monitor')
 
 try:
@@ -33,12 +35,9 @@ except ImportError:
 
 
 KNOWN_SERVICES = {
-    22: 'SSH', 53: 'DNS', 80: 'HTTP', 443: 'HTTPS', 993: 'IMAPS',
-    995: 'POP3S', 587: 'SMTP', 8080: 'HTTP-Alt', 8443: 'HTTPS-Alt',
-    3306: 'MySQL', 5432: 'PostgreSQL', 6379: 'Redis', 27017: 'MongoDB',
-    21: 'FTP', 25: 'SMTP', 110: 'POP3', 143: 'IMAP', 3389: 'RDP',
-    5900: 'VNC', 1080: 'SOCKS', 8888: 'Alt-HTTP', 9090: 'Web-Admin',
-    27015: 'Steam', 25565: 'Minecraft', 6667: 'IRC', 50001: 'Discord',
+    **PORT_SERVICE_MAP,
+    8888: 'Alt-HTTP',
+    9090: 'Web-Admin',
 }
 
 # Registered local server / daemon ports commonly targeted by inbound peers
@@ -150,10 +149,22 @@ class ConnectionInfo:
     def __init__(self, **kwargs):
         for k in self.__slots__:
             setattr(self, k, kwargs.get(k, ''))
-        if not self.service and isinstance(self.remote_port, int):
-            self.service = KNOWN_SERVICES.get(self.remote_port, '')
-        if not self.service and isinstance(self.local_port, int):
-            self.service = KNOWN_SERVICES.get(self.local_port, '')
+        if not self.service:
+            try:
+                lport = int(self.local_port or 0)
+            except (TypeError, ValueError):
+                lport = 0
+            try:
+                rport = int(self.remote_port or 0)
+            except (TypeError, ValueError):
+                rport = 0
+            self.service = resolve_service_name(
+                protocol=str(self.protocol or "TCP"),
+                local_port=lport,
+                remote_port=rport,
+                direction=str(self.direction or ""),
+                program=str(self.program or ""),
+            )
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.__slots__}
@@ -443,6 +454,7 @@ class WindowsNetworkMonitor:
         program: str = "",
         source: str = "socket",
         timestamp: Optional[float] = None,
+        record_history: bool = True,
     ):
         sip = normalize_ip_addr(source_ip)
         if not sip or is_loopback_or_unspecified_ip(sip):
@@ -496,6 +508,59 @@ class WindowsNetworkMonitor:
                 if source == "fw_log" or act_u == "DROP":
                     rec["source"] = source
                     rec["action"] = act_u
+
+        if record_history:
+            try:
+                get_ip_history_store().record_observation(
+                    sip,
+                    direction="INBOUND",
+                    protocol=proto_u,
+                    local_port=lport,
+                    remote_port=sport,
+                    program=program or "System",
+                    pid=int(pid or 0),
+                    state=f"{act_u} ({state})" if state else act_u,
+                    source=source,
+                    timestamp=now,
+                    increment=True,
+                )
+            except Exception:
+                pass
+
+    def clear_ip_drop_state(self, ip_or_cidr: str) -> int:
+        """Purges cached DROP/raw_probe inbound alert records for ip_or_cidr after unblocking."""
+        raw = (ip_or_cidr or "").strip()
+        if not raw:
+            return 0
+        try:
+            target_net = ipaddress.ip_network(raw, strict=False)
+        except ValueError:
+            norm = normalize_ip_addr(raw)
+            if not norm:
+                return 0
+            try:
+                target_net = ipaddress.ip_network(norm, strict=False)
+            except ValueError:
+                return 0
+
+        removed = 0
+        with self._inbound_lock:
+            keys_to_pop = []
+            for key, rec in self._recent_inbound.items():
+                sip = rec.get("source_ip", "")
+                if not sip:
+                    continue
+                try:
+                    addr = ipaddress.ip_address(sip)
+                except ValueError:
+                    continue
+                if addr.version == target_net.version and addr in target_net:
+                    if rec.get("action") == "DROP" or rec.get("source") == "raw_probe":
+                        keys_to_pop.append(key)
+            for k in keys_to_pop:
+                self._recent_inbound.pop(k, None)
+                removed += 1
+        return removed
 
     def get_recent_inbound(self, max_age_sec: float = 90.0) -> List[Dict[str, Any]]:
         cutoff = time.time() - max(5.0, float(max_age_sec))
@@ -779,10 +844,34 @@ class WindowsNetworkMonitor:
                     pid=pid,
                     program=prog,
                     source="socket",
+                    record_history=False,
                 )
 
             conn_tuple = (pid, proto, l_ip, l_port, r_ip, r_port)
+            is_new_socket = conn_tuple not in self._known_conn_tuples
             new_conn_tuples.add(conn_tuple)
+
+            if (
+                r_ip
+                and direction in ("INBOUND", "OUTBOUND")
+                and not is_loopback_or_unspecified_ip(r_ip)
+            ):
+                try:
+                    get_ip_history_store().record_observation(
+                        r_ip,
+                        direction=direction,
+                        protocol=proto,
+                        local_port=l_port,
+                        remote_port=r_port,
+                        program=prog,
+                        exe_path=exe_path,
+                        pid=pid,
+                        state=state,
+                        source="socket",
+                        increment=is_new_socket,
+                    )
+                except Exception:
+                    pass
 
             # Evaluate LineageGuard & BeaconEntropyShaper ONLY on active OUTBOUND sockets
             if (

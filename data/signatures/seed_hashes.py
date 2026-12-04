@@ -110,7 +110,7 @@ def init_database(db_file: Path = DB_PATH):
         )
 
     cur.execute(
-        "INSERT OR REPLACE INTO sync_meta VALUES ('version', '3.4.4', ?)",
+        "INSERT OR REPLACE INTO sync_meta VALUES ('version', '3.4.5', ?)",
         (now_iso,)
     )
     cur.execute(
