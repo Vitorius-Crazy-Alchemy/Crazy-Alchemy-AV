@@ -18,6 +18,7 @@ from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Callable, Set, Tuple, Any
 
 from backend.network_safeguards import (
+    get_shared_inet_connections,
     is_gaming_or_anticheat_process,
     is_jit_or_dynamic_runtime_process,
     is_non_routable_or_critical_ip,
@@ -102,6 +103,7 @@ class AppPrintEngine:
         self._fingerprints: Dict[str, AppFingerprint] = {}
         self._lock = threading.Lock()
         self._recent_anomalies: List[AnomalyAlert] = []
+        self._last_fp_save_ts: Dict[str, float] = {}
 
         if db_path is None:
             from backend.paths import get_runtime_data_dir
@@ -114,9 +116,19 @@ class AppPrintEngine:
         self._init_db()
         self._load_fingerprints()
 
+    def _open_db(self, timeout: float = 15.0) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=timeout)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=10000")
+        except Exception:
+            pass
+        return conn
+
     def _init_db(self):
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = self._open_db()
             cur = conn.cursor()
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS fingerprints (
@@ -178,9 +190,14 @@ class AppPrintEngine:
         except Exception as e:
             logger.error(f"Failed to load fingerprints: {e}")
 
-    def _save_fingerprint(self, fp: AppFingerprint):
+    def _save_fingerprint(self, fp: AppFingerprint, force: bool = False):
+        now = time.monotonic()
         with self._lock:
             self._fingerprints[fp.app_name] = fp
+            last_save = self._last_fp_save_ts.get(fp.app_name, 0.0)
+            if not force and fp.samples_count > 3 and (now - last_save) < 20.0:
+                return
+            self._last_fp_save_ts[fp.app_name] = now
             snap = (
                 fp.app_name,
                 fp.exe_path,
@@ -194,7 +211,7 @@ class AppPrintEngine:
                 fp.confidence_score,
             )
         try:
-            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+            conn = self._open_db()
             cur = conn.cursor()
             cur.execute("""
                 INSERT OR REPLACE INTO fingerprints
@@ -267,7 +284,7 @@ class AppPrintEngine:
             pid_cache = self._pid_meta_cache
 
         try:
-            conns = psutil.net_connections(kind='inet')
+            conns = get_shared_inet_connections(psutil, max_age_sec=1.2)
         except Exception:
             return
 
@@ -421,7 +438,7 @@ class AppPrintEngine:
 
         # Log to DB
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = self._open_db()
             cur = conn.cursor()
             cur.execute("""
                 INSERT INTO anomalies

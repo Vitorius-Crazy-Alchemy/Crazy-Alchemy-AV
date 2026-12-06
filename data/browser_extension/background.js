@@ -1,6 +1,6 @@
 // Crazy Alchemy Web Shield & Crazy AdBlock Service Worker
 const COMPANION_URL = "http://127.0.0.1:49211";
-const COMPANION_TOKEN = "d9c5c8dd978c7540be7e0a9a386dc10d4fc1574b84a6d8e9225bf6dbcf39a973";
+const COMPANION_TOKEN = "8bf5e949410cfe8eb4692f106236228e1926ae2533ace7fc60dbdf98d844a37a";
 let settings = {
     malware_protection: true,
     adblock_enabled: true,

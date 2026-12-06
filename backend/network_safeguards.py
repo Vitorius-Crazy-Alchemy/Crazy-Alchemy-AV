@@ -203,6 +203,39 @@ _cached_dns_ts: float = 0.0
 _sig_cache_lock = threading.Lock()
 _sig_cache: Dict[str, Tuple[bool, float]] = {}
 
+_net_conn_cache_lock = threading.Lock()
+_net_conn_cache_items: Optional[list] = None
+_net_conn_cache_ts: float = 0.0
+try:
+    import psutil as _psutil_ref
+    _REAL_PSUTIL_NET_CONNECTIONS = getattr(_psutil_ref, "net_connections", None)
+except Exception:
+    _REAL_PSUTIL_NET_CONNECTIONS = None
+
+
+def get_shared_inet_connections(psutil_mod: Any, max_age_sec: float = 1.2) -> list:
+    """
+    Coalesces concurrent psutil.net_connections(kind='inet') calls across monitoring daemons
+    within max_age_sec while preserving direct pass-through if psutil is mocked in tests.
+    """
+    global _net_conn_cache_items, _net_conn_cache_ts
+    fn = getattr(psutil_mod, "net_connections", None)
+    if fn is None:
+        return []
+    if _REAL_PSUTIL_NET_CONNECTIONS is None or fn is not _REAL_PSUTIL_NET_CONNECTIONS:
+        return list(fn(kind="inet"))
+
+    now = time.monotonic()
+    with _net_conn_cache_lock:
+        if _net_conn_cache_items is not None and (now - _net_conn_cache_ts) < max_age_sec:
+            return list(_net_conn_cache_items)
+
+    conns = list(fn(kind="inet"))
+    with _net_conn_cache_lock:
+        _net_conn_cache_items = conns
+        _net_conn_cache_ts = time.monotonic()
+    return list(conns)
+
 
 def is_jit_or_dynamic_runtime_process(process_name: str = "", exe_path: str = "") -> bool:
     """Returns True for known JIT, WebView2, CLR, script runtime, and Electron/CEF processes outside staging dirs."""
@@ -374,9 +407,9 @@ def is_protected_gaming_ip(ip_str: str) -> bool:
 
 
 def is_trusted_signed_binary_cached(exe_path: str) -> bool:
-    """Checks Authenticode signature with a 5-minute in-memory cache (skips staging folders)."""
+    """Checks Authenticode signature with a 10-minute in-memory cache (skips staging folders)."""
     clean_path = (exe_path or "").strip().strip('"')
-    if not clean_path or not os.path.isfile(clean_path):
+    if not clean_path:
         return False
     if is_path_in_untrusted_staging_dir(clean_path):
         return False
@@ -385,8 +418,15 @@ def is_trusted_signed_binary_cached(exe_path: str) -> bool:
     now = time.time()
     with _sig_cache_lock:
         cached = _sig_cache.get(key)
-        if cached and (now - cached[1]) < 300.0:
-            return cached[0]
+        if cached:
+            age = now - cached[1]
+            if age < 30.0:
+                return cached[0]
+            if age < 600.0 and os.path.isfile(clean_path):
+                return cached[0]
+
+    if not os.path.isfile(clean_path):
+        return False
 
     is_valid = False
     try:
@@ -396,7 +436,10 @@ def is_trusted_signed_binary_cached(exe_path: str) -> bool:
         is_valid = False
 
     with _sig_cache_lock:
-        if len(_sig_cache) > 512:
-            _sig_cache.clear()
+        if len(_sig_cache) >= 2048:
+            # Drop oldest half instead of wiping the entire hot cache
+            stale_keys = [k for k, _ in sorted(_sig_cache.items(), key=lambda kv: kv[1][1])[:1024]]
+            for sk in stale_keys:
+                _sig_cache.pop(sk, None)
         _sig_cache[key] = (bool(is_valid), now)
     return bool(is_valid)

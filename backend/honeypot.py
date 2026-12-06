@@ -939,6 +939,9 @@ class HoneypotManager:
         self._lock = threading.Lock()
         self._scan_pause_depth = 0
         self._was_running_before_pause = False
+        self._stats_cache: Optional[Dict[str, Any]] = None
+        self._stats_cache_ts: float = 0.0
+        self._stats_epoch: int = 0
 
         # Database initialization
         if db_path is None:
@@ -1879,13 +1882,26 @@ class HoneypotManager:
             ))
             conn.commit()
             conn.close()
+            self._invalidate_stats_cache()
         except Exception as e:
             logger.error(f"Failed to record trap event to database: {e}")
 
+    def _invalidate_stats_cache(self) -> None:
+        with self._lock:
+            self._stats_cache = None
+            self._stats_cache_ts = 0.0
+            self._stats_epoch += 1
+
     def get_trap_stats(self) -> Dict:
         """Returns statistical overview of trapped intruders and honeytokens."""
+        now = time.monotonic()
         with self._lock:
             active_ports = list(self._active_trapped_ports)
+            if self._stats_cache is not None and (now - self._stats_cache_ts) < 8.0:
+                cached = dict(self._stats_cache)
+                cached["active_trap_ports"] = active_ports
+                return cached
+            epoch = self._stats_epoch
         try:
             conn = _connect_honeypot_db(self.db_path)
             cur = conn.cursor()
@@ -1915,7 +1931,7 @@ class HoneypotManager:
 
             conn.close()
 
-            return {
+            res = {
                 "total_traps": total_traps,
                 "unique_ips": unique_ips,
                 "traps_24h": traps_24h,
@@ -1926,6 +1942,11 @@ class HoneypotManager:
                 "canaries_deployed": canaries_deployed,
                 "canaries_tripped": canaries_tripped
             }
+            with self._lock:
+                if self._stats_epoch == epoch:
+                    self._stats_cache = dict(res)
+                    self._stats_cache_ts = time.monotonic()
+            return res
         except Exception as e:
             logger.error(f"Failed to query trap stats: {e}")
             return {
@@ -1995,5 +2016,6 @@ class HoneypotManager:
             cur.execute("DELETE FROM trap_events")
             conn.commit()
             conn.close()
+            self._invalidate_stats_cache()
         except Exception as e:
             logger.error(f"Failed to clear trap events: {e}")

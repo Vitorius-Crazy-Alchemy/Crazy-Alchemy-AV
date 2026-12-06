@@ -289,7 +289,7 @@ class IPConnectionHistoryStore:
 
     def _save_locked(self, force: bool = True) -> None:
         now = time.monotonic()
-        if not force and (now - self._last_disk_save) < 4.0:
+        if not force and (now - self._last_disk_save) < 15.0:
             self._dirty = True
             return
         try:

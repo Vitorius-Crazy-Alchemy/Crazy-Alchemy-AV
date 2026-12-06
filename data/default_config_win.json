@@ -1,6 +1,6 @@
 {
-  "version": "3.4.8 LadyZi",
-  "app_name": "Crazy Alchemy v3.4.8 LadyZi",
+  "version": "3.5.0 LadyZi",
+  "app_name": "Crazy Alchemy v3.5.0 LadyZi",
   "developer": "Crazy Alchemy",
   "license": "MIT",
   "profiles": {
@@ -145,6 +145,7 @@
     "gibson_packet_snaplen": 2048,
     "gibson_packet_prefer_npcap": true,
     "gibson_hide_blocked_ips": false,
+    "gibson_hide_telemetry_ips": false,
     "gibson_hide_ip_window": "none",
     "telemetry_protection_enabled": true,
     "telemetry_protection_mode": "strict",

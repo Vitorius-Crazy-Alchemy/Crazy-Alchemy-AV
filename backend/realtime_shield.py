@@ -214,28 +214,21 @@ class RealtimeShield:
     def _get_watch_directories(self) -> List[str]:
         dirs = []
         user_home = Path.home()
-
-        # Downloads
-        downloads = user_home / "Downloads"
-        if downloads.exists():
-            dirs.append(str(downloads))
-
-        # Desktop
-        desktop = user_home / "Desktop"
-        if desktop.exists():
-            dirs.append(str(desktop))
-
-        # Temp directory
-        temp = Path(os.environ.get("TEMP", "C:\\Windows\\Temp"))
-        if temp.exists():
-            dirs.append(str(temp))
-
-        # Windows Startup directory
+        candidates = [
+            user_home / "Downloads",
+            user_home / "Desktop",
+            Path(os.environ.get("TEMP", "C:\\Windows\\Temp")),
+        ]
         appdata = os.environ.get("APPDATA")
         if appdata:
-            startup = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-            if startup.exists():
-                dirs.append(str(startup))
+            candidates.append(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup")
+
+        for cand in candidates:
+            try:
+                if cand.exists():
+                    dirs.append(str(cand))
+            except OSError:
+                continue
 
         return dirs
 

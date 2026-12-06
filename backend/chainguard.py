@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Callable, Set, Tuple
 
 from backend.network_safeguards import (
+    get_shared_inet_connections,
     is_non_routable_or_critical_ip,
     is_path_in_untrusted_staging_dir,
     is_trusted_signed_binary_cached,
@@ -233,7 +234,7 @@ class ChainGuardEngine:
         active_pids: Dict[int, List[str]] = {}
 
         try:
-            conns = psutil.net_connections(kind='inet')
+            conns = get_shared_inet_connections(psutil, max_age_sec=1.2)
             for c in conns:
                 if c.pid and c.raddr and not is_non_routable_or_critical_ip(c.raddr.ip, include_private=False):
                     endpoint = f"[{c.raddr.ip}]:{c.raddr.port}" if ":" in c.raddr.ip else f"{c.raddr.ip}:{c.raddr.port}"

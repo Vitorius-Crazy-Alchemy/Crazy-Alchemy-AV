@@ -1829,6 +1829,10 @@ class CyberMapTelemetryEngine:
                 cc_atk = str((geo_atk_info or {}).get("country_code") or "").strip()
                 flags.insert(0, f"GEO-ATTACK DB ({cc_atk})" if cc_atk else "GEO-ATTACK DB")
 
+            hist_info = self.ip_history.get_ip_history(rip, limit=20)
+            hist_records = list(hist_info.get("records") or [])
+            blocked_at_ts = float(hist_info.get("blocked_at", 0.0) or 0.0)
+
             tel_verdict = None
             try:
                 from backend.telemetry_shield import get_telemetry_shield
@@ -1876,9 +1880,6 @@ class CyberMapTelemetryEngine:
             geo_lat = cached_geo.latitude if cached_geo else None
             geo_lon = cached_geo.longitude if cached_geo else None
 
-            hist_info = self.ip_history.get_ip_history(rip, limit=20)
-            hist_records = list(hist_info.get("records") or [])
-            blocked_at_ts = float(hist_info.get("blocked_at", 0.0) or 0.0)
             hist_last_seens = [float(hr.get("last_seen") or 0.0) for hr in hist_records if hr.get("last_seen")]
             hist_first_seens = [
                 float(hr.get("first_seen") or hr.get("last_seen") or 0.0)

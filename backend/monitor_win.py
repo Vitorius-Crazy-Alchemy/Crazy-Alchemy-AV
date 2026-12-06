@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 from backend.ip_history import PORT_SERVICE_MAP, get_ip_history_store, resolve_service_name
+from backend.network_safeguards import get_shared_inet_connections
 
 logger = logging.getLogger('vitorius.win.monitor')
 
@@ -749,7 +750,7 @@ class WindowsNetworkMonitor:
         if HAS_PSUTIL:
             conns = None
             try:
-                conns = psutil.net_connections(kind='inet')
+                conns = get_shared_inet_connections(psutil, max_age_sec=0.8)
             except Exception:
                 conns = []
                 for fam_kind in ('inet4', 'inet6'):

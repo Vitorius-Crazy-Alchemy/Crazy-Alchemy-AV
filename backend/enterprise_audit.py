@@ -242,6 +242,7 @@ class EnterpriseAuditEngine:
         self._active_pid_ips: Dict[int, Set[str]] = {}
         self._active_pid_meta: Dict[int, Tuple[str, str]] = {}  # pid -> (program, exe_path)
         self._watch_paths_cache: List[str] = []
+        self._wal_configured: bool = False
 
         self._init_db()
         self._reload_watchlist_cache()
@@ -287,7 +288,9 @@ class EnterpriseAuditEngine:
     def _connect(self, timeout: float = 15.0) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=timeout, check_same_thread=False)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
+            if not self._wal_configured:
+                conn.execute("PRAGMA journal_mode=WAL")
+                self._wal_configured = True
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=10000")
         except Exception:
@@ -741,6 +744,7 @@ class EnterpriseAuditEngine:
         force_sensitivity: Optional[str] = None,
         force_category: Optional[str] = None,
         now: Optional[float] = None,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Records a process accessing a file, classifies its sensitivity, links active IPs,
@@ -758,11 +762,11 @@ class EnterpriseAuditEngine:
         if sev == "IGNORE":
             return None
 
-        # Dedup rapid re-logging of identical open file handles within 15s (always write CRITICAL immediately on first sight)
+        # Dedup rapid re-logging of identical open file handles within 30s (always write CRITICAL immediately on first sight)
         dedup_k = (int(pid or 0), str(process_name or "").lower(), str(file_path))
         with self._lock:
             last_fw = self._file_write_cache.get(dedup_k, 0.0)
-            is_repeat = (ts - last_fw) < 15.0 and sev != "CRITICAL"
+            is_repeat = (ts - last_fw) < 30.0 and sev != "CRITICAL"
             if is_repeat:
                 return None
             self._file_write_cache[dedup_k] = ts
@@ -770,56 +774,62 @@ class EnterpriseAuditEngine:
             ips_list = sorted(ip for ip in known_ips if ip)
             ips_json = json.dumps(ips_list)
 
-            with closing(self._connect()) as conn:
-                with conn:
-                    row = conn.execute(
-                        "SELECT id FROM audit_file_accesses WHERE pid = ? AND process_name = ? AND file_path = ? ORDER BY id DESC LIMIT 1",
-                        (int(pid or 0), process_name, file_path),
-                    ).fetchone()
-                    if row:
-                        conn.execute("""
-                            UPDATE audit_file_accesses
-                            SET last_seen = ?, hit_count = hit_count + 1, remote_ips_json = ?, details = ?,
-                                sensitivity_level = ?, file_category = ?
-                            WHERE id = ?
-                        """, (ts, ips_json, details, sev, cat, row[0]))
-                    else:
-                        conn.execute("""
-                            INSERT INTO audit_file_accesses (
-                                pid, process_name, exe_path, file_path, file_category,
-                                sensitivity_level, access_source, remote_ips_json, first_seen, last_seen, hit_count, details
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-                        """, (
-                            int(pid or 0), process_name, exe_path, file_path, cat,
-                            sev, access_source, ips_json, ts, ts, details,
-                        ))
+            def _write_ops(c: sqlite3.Connection) -> None:
+                row = c.execute(
+                    "SELECT id FROM audit_file_accesses WHERE pid = ? AND process_name = ? AND file_path = ? ORDER BY id DESC LIMIT 1",
+                    (int(pid or 0), process_name, file_path),
+                ).fetchone()
+                if row:
+                    c.execute("""
+                        UPDATE audit_file_accesses
+                        SET last_seen = ?, hit_count = hit_count + 1, remote_ips_json = ?, details = ?,
+                            sensitivity_level = ?, file_category = ?
+                        WHERE id = ?
+                    """, (ts, ips_json, details, sev, cat, row[0]))
+                else:
+                    c.execute("""
+                        INSERT INTO audit_file_accesses (
+                            pid, process_name, exe_path, file_path, file_category,
+                            sensitivity_level, access_source, remote_ips_json, first_seen, last_seen, hit_count, details
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    """, (
+                        int(pid or 0), process_name, exe_path, file_path, cat,
+                        sev, access_source, ips_json, ts, ts, details,
+                    ))
 
-                    if sev in ("CRITICAL", "HIGH") and ips_list:
-                        for rip in ips_list:
-                            conn.execute(
-                                "UPDATE audit_ips SET sensitive_hits = sensitive_hits + 1, risk_score = MAX(risk_score, ?) WHERE ip = ?",
-                                (92 if sev == "CRITICAL" else 76, rip),
-                            )
-                            conn.execute(
-                                "UPDATE audit_proc_ips SET sensitive_flag = 1 WHERE ip = ? AND (pid_last = ? OR lower(process_name) = lower(?))",
-                                (rip, int(pid or 0), process_name),
-                            )
-
-                    # Exfil-DNA Toxic-Combo Evaluation: Sensitive File + Non-Loopback Network Socket
-                    net_ips = [ip for ip in ips_list if classify_ip_scope(ip) not in ("LOOPBACK", "UNKNOWN", "TIMEOUT")]
-                    if sev in ("CRITICAL", "HIGH") and (net_ips or access_source in ("honeytoken", "chronovault")):
-                        self._upsert_toxic_combo_locked(
-                            conn=conn,
-                            ts=ts,
-                            pid=int(pid or 0),
-                            process_name=process_name,
-                            exe_path=exe_path,
-                            file_path=file_path,
-                            file_category=cat,
-                            sensitivity=sev,
-                            wan_ips=net_ips,
-                            access_source=access_source,
+                if sev in ("CRITICAL", "HIGH") and ips_list:
+                    for rip in ips_list:
+                        c.execute(
+                            "UPDATE audit_ips SET sensitive_hits = sensitive_hits + 1, risk_score = MAX(risk_score, ?) WHERE ip = ?",
+                            (92 if sev == "CRITICAL" else 76, rip),
                         )
+                        c.execute(
+                            "UPDATE audit_proc_ips SET sensitive_flag = 1 WHERE ip = ? AND (pid_last = ? OR lower(process_name) = lower(?))",
+                            (rip, int(pid or 0), process_name),
+                        )
+
+                # Exfil-DNA Toxic-Combo Evaluation: Sensitive File + Non-Loopback Network Socket
+                net_ips = [ip for ip in ips_list if classify_ip_scope(ip) not in ("LOOPBACK", "UNKNOWN", "TIMEOUT")]
+                if sev in ("CRITICAL", "HIGH") and (net_ips or access_source in ("honeytoken", "chronovault")):
+                    self._upsert_toxic_combo_locked(
+                        conn=c,
+                        ts=ts,
+                        pid=int(pid or 0),
+                        process_name=process_name,
+                        exe_path=exe_path,
+                        file_path=file_path,
+                        file_category=cat,
+                        sensitivity=sev,
+                        wan_ips=net_ips,
+                        access_source=access_source,
+                    )
+
+            if conn is not None:
+                _write_ops(conn)
+            else:
+                with closing(self._connect()) as local_conn:
+                    with local_conn:
+                        _write_ops(local_conn)
 
         return {
             "pid": int(pid or 0),
@@ -902,7 +912,7 @@ class EnterpriseAuditEngine:
             candidates = [
                 (pid, self._active_pid_meta.get(pid, ("", "")), list(ips))
                 for pid, ips in self._active_pid_ips.items()
-                if pid > 4 and pid != self_pid and (now - self._pid_sample_ts.get(pid, 0.0)) >= 8.0
+                if pid > 4 and pid != self_pid and (now - self._pid_sample_ts.get(pid, 0.0)) >= 15.0
             ]
 
         candidates = [
@@ -911,7 +921,7 @@ class EnterpriseAuditEngine:
             if not is_gaming_or_anticheat_process(prog, exe)
         ]
         candidates.sort(key=lambda item: -len(item[2]))
-        sampled_events = 0
+        pending_writes: List[Tuple[int, str, str, str, List[str]]] = []
         for pid, (prog, exe), ips in candidates[:max_pids]:
             with self._lock:
                 self._pid_sample_ts[pid] = now
@@ -932,19 +942,27 @@ class EnterpriseAuditEngine:
 
             for f_obj in open_files[:80]:
                 fpath = getattr(f_obj, "path", "") or ""
-                if not fpath:
-                    continue
-                res = self.record_file_access(
-                    pid=pid,
-                    process_name=pname,
-                    exe_path=p_exe,
-                    file_path=fpath,
-                    access_source="open_handle",
-                    remote_ips=ips,
-                    now=now,
-                )
-                if res and res["sensitivity_level"] in ("CRITICAL", "HIGH", "MEDIUM"):
-                    sampled_events += 1
+                if fpath:
+                    pending_writes.append((pid, pname, p_exe, fpath, ips))
+
+        sampled_events = 0
+        if pending_writes:
+            with self._lock:
+                with closing(self._connect()) as conn:
+                    with conn:
+                        for pid, pname, p_exe, fpath, ips in pending_writes:
+                            res = self.record_file_access(
+                                pid=pid,
+                                process_name=pname,
+                                exe_path=p_exe,
+                                file_path=fpath,
+                                access_source="open_handle",
+                                remote_ips=ips,
+                                now=now,
+                                conn=conn,
+                            )
+                            if res and res["sensitivity_level"] in ("CRITICAL", "HIGH", "MEDIUM"):
+                                sampled_events += 1
         return sampled_events
 
     def inspect_pid_open_files(self, pid: int) -> List[Dict[str, Any]]:
@@ -1321,6 +1339,15 @@ class EnterpriseAuditEngine:
             "telemetry_enabled": posture["enabled"],
         }
 
+    def get_telemetry_ips(self) -> Set[str]:
+        """Returns all normalized IPs flagged as telemetry in the Audit Enterprise ledger."""
+        try:
+            with self._lock, closing(self._connect()) as conn:
+                rows = conn.execute("SELECT ip FROM audit_ips WHERE telemetry_flag = 1").fetchall()
+                return {str(r[0]).strip() for r in rows if r and r[0]}
+        except Exception:
+            return set()
+
     # ── 1-Click Containment Seal & Dossier Export ─────────────────────
 
     def contain_incident(
@@ -1396,7 +1423,7 @@ class EnterpriseAuditEngine:
 
         dossier = {
             "generated_at": local_now_iso(timespec="seconds"),
-            "app": "Crazy Alchemy Audit Enterprise v3.4.8 LadyZi",
+            "app": "Crazy Alchemy Audit Enterprise v3.5.0 LadyZi",
             "summary": summary,
             "telemetry_posture": self.telemetry_shield.get_privacy_posture(include_os_audit=False),
             "baseline_drift": drift,

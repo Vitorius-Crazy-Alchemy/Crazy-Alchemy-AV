@@ -1220,6 +1220,24 @@ class TelemetryShieldEngine:
             except Exception:
                 pass
 
+    def get_telemetry_ip_set(self, *, include_builtin: bool = True) -> Set[str]:
+        """Returns normalized telemetry IPs across online-synced, custom, and optional built-in catalogs."""
+        with self._lock:
+            ips: Set[str] = set(self._synced_ips.keys()) | set(self._custom_ips)
+        if include_builtin:
+            ips.update(ip for ip in KNOWN_TELEMETRY_IPS.keys() if ip != "198.51.100.42")
+        return ips
+
+    def is_known_telemetry_ip(self, ip: str, *, include_builtin: bool = True) -> bool:
+        """Returns True if ip belongs to the Telemetry Shield synced, custom, or built-in IP catalogs."""
+        norm_ip = str(ip or "").strip().strip("[]")
+        if not norm_ip:
+            return False
+        with self._lock:
+            if norm_ip in self._synced_ips or norm_ip in self._custom_ips:
+                return True
+        return bool(include_builtin and norm_ip in KNOWN_TELEMETRY_IPS and norm_ip != "198.51.100.42")
+
     # ── Firewall & OS Telemetry Hardening ─────────────────────────────
 
     def block_telemetry_ip(self, ip: str, vendor: str = "Telemetry Endpoint") -> bool:
@@ -1337,7 +1355,7 @@ class TelemetryShieldEngine:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "CrazyAlchemy-TelemetryShield/3.4.8 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-TelemetryShield/3.5.0 (Windows 11 x64)",
                 "Accept": "text/plain, */*",
             },
         )
