@@ -1,0 +1,1160 @@
+"""
+Audit Enterprise Page for Crazy Alchemy GUI.
+Provides enterprise-level historical & live auditing of:
+  1. All connected IPs & full history (counts, ports, services, block & telemetry state)
+  2. Process-to-IP linkage & Sensitive File Access tracking + Custom Confidentiality Watchlist
+  3. Telemetry Protection & Audit recognition (OS/Vendor/Browser telemetry posture + controls)
+  4. Novel Exfil-DNA Toxic-Combo Causality & Known-Good Baseline Drift Diff + 1-Click Containment Seal
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from ui.pages.common import *
+from backend.enterprise_audit import get_enterprise_audit
+from backend.telemetry_shield import get_telemetry_shield
+
+try:
+    from PyQt6.QtWidgets import QAbstractItemView, QHeaderView, QMenu, QSplitter
+except ImportError:
+    QAbstractItemView = object  # type: ignore
+    QHeaderView = object  # type: ignore
+    QMenu = object  # type: ignore
+    QSplitter = object  # type: ignore
+
+
+def _fmt_ts(ts_val: Any) -> str:
+    try:
+        t = float(ts_val or 0.0)
+    except (TypeError, ValueError):
+        return "—"
+    if t <= 0.0:
+        return "—"
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+
+
+class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
+    """Enterprise Security Audit, Sensitive File Correlation, Telemetry Recognition & Baseline Drift View."""
+
+    sample_completed = pyqtSignal(int) if HAS_PYQT6 else None
+
+    def __init__(self, main_win):
+        if HAS_PYQT6:
+            super().__init__()
+        self.main_win = main_win
+        self.fw_core = getattr(main_win, "fw_core", None)
+        self.profiles = getattr(main_win, "profiles", None)
+        self.fw_logger = getattr(main_win, "fw_logger", None)
+
+        self.telemetry_shield = getattr(main_win, "telemetry_shield", None) or get_telemetry_shield(
+            fw_core=self.fw_core, profiles=self.profiles, fw_logger=self.fw_logger
+        )
+        self.audit_engine = getattr(main_win, "enterprise_audit", None) or get_enterprise_audit(
+            fw_core=self.fw_core,
+            profiles=self.profiles,
+            fw_logger=self.fw_logger,
+            telemetry_shield=self.telemetry_shield,
+        )
+
+        self._selected_ip: str = ""
+        self._last_refresh_sig: Any = None
+        self._sample_inflight: bool = False
+        self._init_ui()
+        if HAS_PYQT6 and self.sample_completed:
+            self.sample_completed.connect(self._on_sample_completed)
+
+    def _init_ui(self):
+        if not HAS_PYQT6:
+            return
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        # ── Header Bar ────────────────────────────────────────────────
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        lbl_title = QLabel("🛡️ Audit Enterprise — IP Forensics, Sensitive File & Telemetry Intelligence")
+        lbl_title.setStyleSheet("font-size: 16px; font-weight: bold;")
+        title_box.addWidget(lbl_title)
+        lbl_sub = QLabel(
+            "Persistent connection history, process-to-IP lineage, sensitive file handle correlation, "
+            "telemetry privacy scoring & Exfil-DNA baseline drift analysis."
+        )
+        lbl_sub.setProperty("class", "subtitle-text")
+        lbl_sub.setStyleSheet("font-size: 11px;")
+        title_box.addWidget(lbl_sub)
+        hdr.addLayout(title_box, stretch=1)
+
+        self.btn_refresh = QPushButton("🔄 Refresh")
+        self.btn_refresh.clicked.connect(lambda: self.refresh(force=True))
+        hdr.addWidget(self.btn_refresh)
+
+        self.btn_scan_handles = QPushButton("🔍 Inspect Open Files")
+        self.btn_scan_handles.setToolTip("Sample open file handles across all active networked processes now")
+        self.btn_scan_handles.clicked.connect(self._trigger_handle_sample)
+        hdr.addWidget(self.btn_scan_handles)
+
+        self.btn_capture_base = QPushButton("📸 Capture Baseline")
+        self.btn_capture_base.setProperty("class", "suggested-action")
+        self.btn_capture_base.setToolTip("Save a known-good enterprise snapshot for drift diffing")
+        self.btn_capture_base.clicked.connect(self._on_capture_baseline)
+        hdr.addWidget(self.btn_capture_base)
+
+        self.btn_export_dossier = QPushButton("📤 Export Dossier")
+        self.btn_export_dossier.setToolTip("Export full Audit Enterprise report (JSON or CSV with SHA-256 hash)")
+        self.btn_export_dossier.clicked.connect(self._on_export_dossier)
+        hdr.addWidget(self.btn_export_dossier)
+
+        root.addLayout(hdr)
+
+        # ── Top KPI Cards Row ─────────────────────────────────────────
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+        self.lbl_kpi_ips = self._make_kpi_card(kpi_row, "🌐 Audited IPs", "0", "#38bdf8")
+        self.lbl_kpi_procs = self._make_kpi_card(kpi_row, "💻 Processes", "0", "#a78bfa")
+        self.lbl_kpi_sens = self._make_kpi_card(kpi_row, "🔐 Sensitive File Hits", "0", "#f59e0b")
+        self.lbl_kpi_tel = self._make_kpi_card(kpi_row, "📡 Telemetry Shield", "—%", "#22c55e")
+        self.lbl_kpi_inc = self._make_kpi_card(kpi_row, "🧬 Exfil / Alerts", "0", "#ef4444")
+        root.addLayout(kpi_row)
+
+        # ── Main Enterprise Sub-Tabs ──────────────────────────────────
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_ips_tab(), "🌐 Connected IPs & History")
+        self.tabs.addTab(self._build_process_files_tab(), "🔐 Processes & Sensitive Files")
+        self.tabs.addTab(self._build_telemetry_tab(), "📡 Telemetry Protection & Audit")
+        self.tabs.addTab(self._build_exfil_drift_tab(), "🧬 Exfil-DNA & Baseline Drift")
+        self.tabs.currentChanged.connect(lambda _: self.refresh(force=True))
+        root.addWidget(self.tabs, stretch=1)
+
+        self.lbl_status_bar = QLabel("Audit Enterprise online.")
+        self.lbl_status_bar.setProperty("class", "subtitle-text")
+        self.lbl_status_bar.setStyleSheet("font-size: 11px;")
+        root.addWidget(self.lbl_status_bar)
+
+    def _make_kpi_card(self, parent_lay: QHBoxLayout, caption: str, init_val: str, color: str) -> QLabel:
+        card = QFrame()
+        card.setProperty("class", "stat-card")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(2)
+        c_lbl = QLabel(caption)
+        c_lbl.setProperty("class", "subtitle-text")
+        c_lbl.setStyleSheet("font-size: 11px;")
+        v_lbl = QLabel(init_val)
+        v_lbl.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {color};")
+        lay.addWidget(c_lbl)
+        lay.addWidget(v_lbl)
+        parent_lay.addWidget(card, stretch=1)
+        return v_lbl
+
+    # ── Tab 1: All Connected IPs & History ────────────────────────────
+
+    def _build_ips_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setSpacing(8)
+
+        flt = QHBoxLayout()
+        flt.setSpacing(6)
+        self.ip_search_input = QLineEdit()
+        self.ip_search_input.setPlaceholderText("Filter by IP, hostname/SNI, process name, telemetry vendor, or service...")
+        self.ip_search_input.setClearButtonEnabled(True)
+        self.ip_search_input.textChanged.connect(lambda _: self._refresh_ips_table())
+        flt.addWidget(self.ip_search_input, stretch=1)
+
+        self.combo_ip_scope = QComboBox()
+        self.combo_ip_scope.addItem("All Scopes", "ALL")
+        self.combo_ip_scope.addItem("External WAN", "WAN")
+        self.combo_ip_scope.addItem("Local LAN", "LAN")
+        self.combo_ip_scope.addItem("CGNAT", "CGNAT")
+        self.combo_ip_scope.activated.connect(lambda _: self._refresh_ips_table())
+        flt.addWidget(self.combo_ip_scope)
+
+        self.chk_only_tel = QCheckBox("Telemetry Only")
+        self.chk_only_tel.toggled.connect(lambda _: self._refresh_ips_table())
+        flt.addWidget(self.chk_only_tel)
+
+        self.chk_only_sens = QCheckBox("Sensitive Links")
+        self.chk_only_sens.toggled.connect(lambda _: self._refresh_ips_table())
+        flt.addWidget(self.chk_only_sens)
+
+        self.chk_only_blk = QCheckBox("Blocked Only")
+        self.chk_only_blk.toggled.connect(lambda _: self._refresh_ips_table())
+        flt.addWidget(self.chk_only_blk)
+        lay.addLayout(flt)
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+
+        self.ip_table = QTableWidget(0, 9)
+        self.ip_table.setHorizontalHeaderLabels([
+            "IP Address", "Scope", "Processes", "Service / Port",
+            "Hostname / SNI", "Telemetry Status", "Sens. Hits", "Firewall State", "Last Seen",
+        ])
+        self.ip_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.ip_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.ip_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.ip_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
+        vh = self.ip_table.verticalHeader()
+        if vh:
+            vh.setVisible(False)
+            vh.setDefaultSectionSize(24)
+        hdr = self.ip_table.horizontalHeader()
+        if hdr:
+            for idx in (0, 1, 3, 5, 6, 7, 8):
+                hdr.setSectionResizeMode(idx, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+            hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.ip_table.itemSelectionChanged.connect(self._on_ip_row_selected)
+        self.ip_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.ip_table.customContextMenuRequested.connect(self._on_ip_table_context_menu)
+        splitter.addWidget(self.ip_table)
+
+        # Bottom Dossier Inspector for selected IP
+        det_box = QWidget()
+        det_lay = QVBoxLayout(det_box)
+        det_lay.setContentsMargins(0, 4, 0, 0)
+        det_lay.setSpacing(6)
+
+        det_bar = QHBoxLayout()
+        self.lbl_ip_dossier_title = QLabel("Select an IP row to inspect connected processes, sensitive files & telemetry.")
+        self.lbl_ip_dossier_title.setStyleSheet("font-weight: bold; font-size: 12px; color: #38bdf8;")
+        det_bar.addWidget(self.lbl_ip_dossier_title, stretch=1)
+
+        self.btn_ip_copy = QPushButton("📋 Copy IP")
+        self.btn_ip_copy.clicked.connect(lambda: self._copy_text(self._selected_ip))
+        det_bar.addWidget(self.btn_ip_copy)
+
+        self.btn_ip_block = QPushButton("🚫 Block / Unblock")
+        self.btn_ip_block.setProperty("class", "destructive-action")
+        self.btn_ip_block.clicked.connect(self._on_toggle_selected_ip_block)
+        det_bar.addWidget(self.btn_ip_block)
+
+        self.btn_ip_gibson = QPushButton("🏙️ Locate on Gibson 3D")
+        self.btn_ip_gibson.clicked.connect(lambda: self._jump_to_gibson(self._selected_ip))
+        det_bar.addWidget(self.btn_ip_gibson)
+        det_lay.addLayout(det_bar)
+
+        self.txt_ip_dossier = QTextEdit()
+        self.txt_ip_dossier.setReadOnly(True)
+        self.txt_ip_dossier.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
+        det_lay.addWidget(self.txt_ip_dossier)
+
+        splitter.addWidget(det_box)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        lay.addWidget(splitter, stretch=1)
+        return w
+
+    # ── Tab 2: Process Connections & Sensitive File Access ────────────
+
+    def _build_process_files_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setSpacing(8)
+
+        flt = QHBoxLayout()
+        self.pf_search_input = QLineEdit()
+        self.pf_search_input.setPlaceholderText("Search process name, file path, sensitive category, IP, or exe path...")
+        self.pf_search_input.setClearButtonEnabled(True)
+        self.pf_search_input.textChanged.connect(lambda _: self._refresh_process_files_tab())
+        flt.addWidget(self.pf_search_input, stretch=1)
+
+        self.chk_only_sensitive_files = QCheckBox("Show Sensitive Files Only (CRITICAL / HIGH / MEDIUM)")
+        self.chk_only_sensitive_files.setChecked(True)
+        self.chk_only_sensitive_files.toggled.connect(lambda _: self._refresh_process_files_tab())
+        flt.addWidget(self.chk_only_sensitive_files)
+
+        btn_add_watch = QPushButton("🔐 + Watch Confidential Path...")
+        btn_add_watch.setProperty("class", "suggested-action")
+        btn_add_watch.clicked.connect(self._on_add_watch_path)
+        flt.addWidget(btn_add_watch)
+
+        btn_live_handles = QPushButton("🔎 Live Handles (Selected PID)")
+        btn_live_handles.clicked.connect(self._on_inspect_selected_pid_handles)
+        flt.addWidget(btn_live_handles)
+        lay.addLayout(flt)
+
+        split = QSplitter(Qt.Orientation.Vertical)
+
+        # Process -> IP links table
+        self.proc_table = QTableWidget(0, 9)
+        self.proc_table.setHorizontalHeaderLabels([
+            "Process", "PID", "Trust", "Remote IP", "Dir", "Port / Proto", "Service", "Telemetry", "Last Seen",
+        ])
+        self.proc_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.proc_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.proc_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.proc_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
+        self.proc_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.proc_table.customContextMenuRequested.connect(self._on_proc_table_context_menu)
+        if self.proc_table.horizontalHeader():
+            for idx in (0, 1, 2, 3, 4, 5, 6, 8):
+                self.proc_table.horizontalHeader().setSectionResizeMode(idx, QHeaderView.ResizeMode.ResizeToContents)
+            self.proc_table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        split.addWidget(self.proc_table)
+
+        # Sensitive file accesses + watchlist section
+        bottom_w = QWidget()
+        b_lay = QVBoxLayout(bottom_w)
+        b_lay.setContentsMargins(0, 4, 0, 0)
+        b_lay.setSpacing(6)
+
+        lbl_sf = QLabel("📂 Audited Sensitive File Accesses (tied to networked processes & triggers):")
+        lbl_sf.setStyleSheet("font-weight: bold; font-size: 12px;")
+        b_lay.addWidget(lbl_sf)
+
+        self.files_table = QTableWidget(0, 8)
+        self.files_table.setHorizontalHeaderLabels([
+            "Sensitivity", "Process (PID)", "Category", "File Path", "Source", "Active Remote IPs", "Hits", "Last Seen",
+        ])
+        self.files_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.files_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.files_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
+        if self.files_table.horizontalHeader():
+            for idx in (0, 1, 2, 4, 6, 7):
+                self.files_table.horizontalHeader().setSectionResizeMode(idx, QHeaderView.ResizeMode.ResizeToContents)
+            self.files_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+            self.files_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        b_lay.addWidget(self.files_table, stretch=1)
+
+        watch_row = QHBoxLayout()
+        self.lbl_watchlist = QLabel("Confidential Watchlist: Default Credential/Key/Wallet rules active.")
+        self.lbl_watchlist.setProperty("class", "subtitle-text")
+        self.lbl_watchlist.setStyleSheet("font-size: 11px;")
+        watch_row.addWidget(self.lbl_watchlist, stretch=1)
+
+        btn_manage_watch = QPushButton("Manage Watchlist Paths...")
+        btn_manage_watch.clicked.connect(self._dialog_manage_watchlist)
+        watch_row.addWidget(btn_manage_watch)
+        b_lay.addLayout(watch_row)
+
+        split.addWidget(bottom_w)
+        lay.addWidget(split, stretch=1)
+        return w
+
+    # ── Tab 3: Telemetry Protection & Audit Recognition ───────────────
+
+    def _build_telemetry_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setSpacing(10)
+
+        # Controls Card
+        ctrl_card = QFrame()
+        ctrl_card.setProperty("class", "stat-card")
+        c_lay = QVBoxLayout(ctrl_card)
+        c_lay.setContentsMargins(14, 10, 14, 10)
+        c_lay.setSpacing(8)
+
+        top_r = QHBoxLayout()
+        self.lbl_tel_posture = QLabel("Telemetry Shield Posture: Analyzing...")
+        self.lbl_tel_posture.setStyleSheet("font-size: 13px; font-weight: bold; color: #22c55e;")
+        top_r.addWidget(self.lbl_tel_posture, stretch=1)
+
+        self.chk_tel_enabled = QCheckBox("Enable Telemetry Shield")
+        self.chk_tel_enabled.setChecked(self.telemetry_shield.is_enabled())
+        self.chk_tel_enabled.toggled.connect(self._on_tel_config_changed)
+        top_r.addWidget(self.chk_tel_enabled)
+
+        self.combo_tel_mode = QComboBox()
+        self.combo_tel_mode.addItem("Audit / Monitor Only", "monitor")
+        self.combo_tel_mode.addItem("Strict Privacy (Recommended)", "strict")
+        self.combo_tel_mode.addItem("Enterprise Paranoid", "paranoid")
+        cur_m = self.telemetry_shield.get_mode()
+        for idx in range(self.combo_tel_mode.count()):
+            if self.combo_tel_mode.itemData(idx) == cur_m:
+                self.combo_tel_mode.setCurrentIndex(idx)
+                break
+        self.combo_tel_mode.currentIndexChanged.connect(self._on_tel_config_changed)
+        top_r.addWidget(self.combo_tel_mode)
+        c_lay.addLayout(top_r)
+
+        chk_r = QHBoxLayout()
+        self.chk_tel_os = QCheckBox("Block Windows/OS Telemetry Domains")
+        self.chk_tel_vendor = QCheckBox("Block Vendor & Crash SDK Telemetry")
+        self.chk_tel_browser = QCheckBox("Block Browser Trackers & Session Replay")
+        for ck, key in (
+            (self.chk_tel_os, "telemetry_block_os_domains"),
+            (self.chk_tel_vendor, "telemetry_block_vendor_trackers"),
+            (self.chk_tel_browser, "telemetry_block_browser_beacons"),
+        ):
+            val = self.profiles.get_setting(key, True) if self.profiles else True
+            ck.setChecked(bool(val))
+            ck.toggled.connect(self._on_tel_config_changed)
+            chk_r.addWidget(ck)
+        c_lay.addLayout(chk_r)
+
+        act_r = QHBoxLayout()
+        self.btn_harden_os_tel = QPushButton("🔒 Harden Windows OS Telemetry Policy")
+        self.btn_harden_os_tel.setProperty("class", "suggested-action")
+        self.btn_harden_os_tel.clicked.connect(lambda: self._on_harden_os_telemetry(True))
+        act_r.addWidget(self.btn_harden_os_tel)
+
+        self.btn_revert_os_tel = QPushButton("↩ Revert OS Policy")
+        self.btn_revert_os_tel.clicked.connect(lambda: self._on_harden_os_telemetry(False))
+        act_r.addWidget(self.btn_revert_os_tel)
+
+        self.btn_enforce_fw_tel = QPushButton("🧱 Block Known Telemetry IPs in Firewall")
+        self.btn_enforce_fw_tel.setProperty("class", "destructive-action")
+        self.btn_enforce_fw_tel.clicked.connect(self._on_enforce_fw_telemetry)
+        act_r.addWidget(self.btn_enforce_fw_tel)
+
+        btn_custom_tel = QPushButton("+ Add Custom Telemetry Rule")
+        btn_custom_tel.clicked.connect(self._dialog_add_custom_telemetry)
+        act_r.addWidget(btn_custom_tel)
+        act_r.addStretch(1)
+        c_lay.addLayout(act_r)
+
+        self.lbl_os_tel_status = QLabel("Windows OS Telemetry Audit: Checking...")
+        self.lbl_os_tel_status.setProperty("class", "subtitle-text")
+        self.lbl_os_tel_status.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
+        c_lay.addWidget(self.lbl_os_tel_status)
+        lay.addWidget(ctrl_card)
+
+        lbl_tel_ev = QLabel("📡 Recognized Telemetry Traffic & Protection Audit Trail:")
+        lbl_tel_ev.setStyleSheet("font-weight: bold; font-size: 12px;")
+        lay.addWidget(lbl_tel_ev)
+
+        self.tel_table = QTableWidget(0, 8)
+        self.tel_table.setHorizontalHeaderLabels([
+            "Timestamp", "Verdict", "Vendor", "Category", "Endpoint / Domain", "IP", "Process (PID)", "Details",
+        ])
+        self.tel_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tel_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tel_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
+        self.tel_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tel_table.customContextMenuRequested.connect(self._on_tel_table_context_menu)
+        if self.tel_table.horizontalHeader():
+            for idx in (0, 1, 2, 3, 5, 6):
+                self.tel_table.horizontalHeader().setSectionResizeMode(idx, QHeaderView.ResizeMode.ResizeToContents)
+            self.tel_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+            self.tel_table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(self.tel_table, stretch=1)
+        return w
+
+    # ── Tab 4: Novel Exfil-DNA Causality & Baseline Drift Diff ────────
+
+    def _build_exfil_drift_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setSpacing(8)
+
+        split = QSplitter(Qt.Orientation.Vertical)
+
+        # Top: Exfil-DNA Incidents + 1-Click Containment Seal
+        inc_box = QWidget()
+        i_lay = QVBoxLayout(inc_box)
+        i_lay.setContentsMargins(0, 0, 0, 0)
+        i_lay.setSpacing(6)
+
+        ih = QHBoxLayout()
+        lbl_i = QLabel("🧬 Exfil-DNA Toxic-Combo Causality & Telemetry Leak Incidents:")
+        lbl_i.setStyleSheet("font-weight: bold; font-size: 12px; color: #f87171;")
+        ih.addWidget(lbl_i, stretch=1)
+
+        btn_seal = QPushButton("🛑 1-Click Containment Seal (Block IP + Kill PID)")
+        btn_seal.setProperty("class", "destructive-action")
+        btn_seal.clicked.connect(lambda: self._on_contain_selected_incident(kill_pid=True))
+        ih.addWidget(btn_seal)
+
+        btn_block_only = QPushButton("🧱 Block IP/App Only")
+        btn_block_only.clicked.connect(lambda: self._on_contain_selected_incident(kill_pid=False))
+        ih.addWidget(btn_block_only)
+
+        btn_ack = QPushButton("✅ Acknowledge")
+        btn_ack.clicked.connect(self._on_ack_selected_incident)
+        ih.addWidget(btn_ack)
+        i_lay.addLayout(ih)
+
+        self.inc_table = QTableWidget(0, 7)
+        self.inc_table.setHorizontalHeaderLabels([
+            "Risk", "Type", "Status", "Process (PID)", "Remote IP", "Summary", "Last Seen",
+        ])
+        self.inc_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.inc_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.inc_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.inc_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
+        if self.inc_table.horizontalHeader():
+            for idx in (0, 1, 2, 3, 4, 6):
+                self.inc_table.horizontalHeader().setSectionResizeMode(idx, QHeaderView.ResizeMode.ResizeToContents)
+            self.inc_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        i_lay.addWidget(self.inc_table, stretch=1)
+        split.addWidget(inc_box)
+
+        # Bottom: Baseline & Drift Diff
+        dr_box = QWidget()
+        d_lay = QVBoxLayout(dr_box)
+        d_lay.setContentsMargins(0, 4, 0, 0)
+        d_lay.setSpacing(6)
+
+        dh = QHBoxLayout()
+        lbl_d = QLabel("📊 Enterprise Known-Good Baseline & Drift Diff Analyzer:")
+        lbl_d.setStyleSheet("font-weight: bold; font-size: 12px; color: #38bdf8;")
+        dh.addWidget(lbl_d, stretch=1)
+
+        self.combo_baseline = QComboBox()
+        dh.addWidget(self.combo_baseline)
+
+        btn_diff = QPushButton("🔍 Run Drift Diff")
+        btn_diff.setProperty("class", "suggested-action")
+        btn_diff.clicked.connect(self._run_drift_diff)
+        dh.addWidget(btn_diff)
+        d_lay.addLayout(dh)
+
+        self.txt_drift_report = QTextEdit()
+        self.txt_drift_report.setReadOnly(True)
+        self.txt_drift_report.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
+        self.txt_drift_report.setPlainText(
+            "Click '📸 Capture Baseline' to record a known-good snapshot of your IPs, networked processes, "
+            "sensitive file accessors, and telemetry posture, then click '🔍 Run Drift Diff' anytime to spot deviations."
+        )
+        d_lay.addWidget(self.txt_drift_report, stretch=1)
+        split.addWidget(dr_box)
+
+        lay.addWidget(split, stretch=1)
+        return w
+
+    # ── Refresh & Data Population ─────────────────────────────────────
+
+    def focus_ip(self, raw_ip: str):
+        ip_str = str(raw_ip or "").strip()
+        if not ip_str:
+            return
+        self._selected_ip = ip_str
+        if HAS_PYQT6:
+            if hasattr(self, "tabs"):
+                self.tabs.setCurrentIndex(0)
+            if hasattr(self, "ip_search_input"):
+                self.ip_search_input.setText(ip_str)
+            self.refresh(force=True)
+            self._render_ip_dossier(ip_str)
+
+    def refresh(self, force: bool = False):
+        if not HAS_PYQT6:
+            return
+        try:
+            summary = self.audit_engine.get_enterprise_summary()
+        except Exception:
+            return
+
+        sig = (
+            summary.get("total_ips"),
+            summary.get("total_processes"),
+            summary.get("sensitive_file_accesses"),
+            summary.get("telemetry_blocked_ips"),
+            summary.get("open_incidents"),
+            summary.get("privacy_score_pct"),
+            self.tabs.currentIndex() if hasattr(self, "tabs") else 0,
+        )
+        if not force and sig == self._last_refresh_sig:
+            return
+        self._last_refresh_sig = sig
+
+        self.lbl_kpi_ips.setText(f"{summary['total_ips']} ({summary['wan_ips']} WAN)")
+        self.lbl_kpi_procs.setText(str(summary["total_processes"]))
+        self.lbl_kpi_sens.setText(str(summary["sensitive_file_accesses"]))
+        self.lbl_kpi_tel.setText(
+            f"{summary['privacy_score_pct']}% ({summary['telemetry_blocked_ips']}/{summary['telemetry_ips']} Blk)"
+        )
+        self.lbl_kpi_inc.setText(f"{summary['open_incidents']} ({summary['toxic_combos']} Exfil)")
+
+        cur_tab = self.tabs.currentIndex() if hasattr(self, "tabs") else 0
+        if cur_tab == 0 or force:
+            self._refresh_ips_table()
+        if cur_tab == 1 or force:
+            self._refresh_process_files_tab()
+        if cur_tab == 2 or force:
+            self._refresh_telemetry_tab()
+        if cur_tab == 3 or force:
+            self._refresh_exfil_drift_tab()
+
+    def _refresh_ips_table(self):
+        rows = self.audit_engine.query_ips(
+            search=self.ip_search_input.text(),
+            scope_filter=str(self.combo_ip_scope.currentData() or "ALL"),
+            telemetry_only=self.chk_only_tel.isChecked(),
+            sensitive_only=self.chk_only_sens.isChecked(),
+            blocked_only=self.chk_only_blk.isChecked(),
+            limit=400,
+        )
+        self.ip_table.setUpdatesEnabled(False)
+        try:
+            self.ip_table.setRowCount(len(rows))
+            for r_idx, row in enumerate(rows):
+                ip_val = row["ip"]
+                tel_txt = "—"
+                if row.get("telemetry_flag"):
+                    tel_txt = f"{row.get('telemetry_action') or 'DETECTED'}: {row.get('telemetry_vendor') or 'Telemetry'}"
+                svc_txt = f"{row.get('last_service') or row.get('last_protocol')}:{row.get('last_port') or 0}"
+                vals = [
+                    ip_val,
+                    row.get("scope", "WAN"),
+                    row.get("proc_list") or "System",
+                    svc_txt,
+                    row.get("hostname") or "—",
+                    tel_txt,
+                    str(row.get("sensitive_hits", 0)),
+                    row.get("block_state", "PERMITTED"),
+                    _fmt_ts(row.get("last_seen")),
+                ]
+                for c_idx, txt in enumerate(vals):
+                    it = QTableWidgetItem(str(txt))
+                    if c_idx == 0:
+                        it.setData(Qt.ItemDataRole.UserRole, ip_val)
+                    if "BLOCKED" in str(row.get("block_state", "")):
+                        it.setForeground(QColor("#f87171"))
+                    elif row.get("sensitive_hits", 0) > 0:
+                        it.setForeground(QColor("#fbbf24"))
+                    elif row.get("telemetry_flag"):
+                        it.setForeground(QColor("#38bdf8"))
+                    self.ip_table.setItem(r_idx, c_idx, it)
+        finally:
+            self.ip_table.setUpdatesEnabled(True)
+
+    def _on_ip_row_selected(self):
+        sel = self.ip_table.selectedItems()
+        if not sel:
+            return
+        ip_item = self.ip_table.item(sel[0].row(), 0)
+        if ip_item:
+            ip_val = str(ip_item.data(Qt.ItemDataRole.UserRole) or ip_item.text())
+            self._render_ip_dossier(ip_val)
+
+    def _render_ip_dossier(self, ip_val: str):
+        self._selected_ip = ip_val
+        dossier = self.audit_engine.get_ip_dossier(ip_val)
+        s = dossier.get("summary") or {}
+        if not s:
+            self.lbl_ip_dossier_title.setText(f"IP: {ip_val} (no historical record yet)")
+            self.txt_ip_dossier.setPlainText("")
+            return
+
+        tel_status = (
+            f"{s.get('telemetry_action')} — {s.get('telemetry_vendor')} ({s.get('telemetry_category')})"
+            if s.get("telemetry_flag") else "Not flagged as telemetry"
+        )
+        self.lbl_ip_dossier_title.setText(
+            f"IP Dossier: {ip_val} [{s.get('scope')}] • {s.get('block_state')} • Risk {s.get('risk_score')}/100"
+        )
+        lines = [
+            f"IP Address : {ip_val} ({s.get('scope')}) | Hostname/SNI: {s.get('hostname') or '—'}",
+            f"Telemetry  : {tel_status}",
+            f"Traffic    : {s.get('hit_count', 0)} hits (OUT={s.get('outbound_hits', 0)}, IN={s.get('inbound_hits', 0)}, INT={s.get('internal_hits', 0)})",
+            f"Timeline   : First={_fmt_ts(s.get('first_seen'))} | Last={_fmt_ts(s.get('last_seen'))}",
+            f"Firewall   : {s.get('block_state')} {s.get('block_reason') or ''}".strip(),
+            "",
+            f"── PROCESSES CONNECTED TO {ip_val} ({len(dossier.get('processes', []))}) ──",
+        ]
+        for p in dossier.get("processes", [])[:25]:
+            tel_note = f" | Telemetry: {p['telemetry_tag']}" if p.get("telemetry_tag") else ""
+            sens_note = " | ⚠️ SENSITIVE ACCESS" if p.get("sensitive_flag") else ""
+            lines.append(
+                f"  • {p['process_name']} (PID {p['pid_last']}, {p['trust_status']}) "
+                f"{p['direction']} {p['protocol']}:{p['remote_port'] or p['local_port']} "
+                f"[{p['service'] or '—'}] x{p['hit_count']}{tel_note}{sens_note}\n"
+                f"    Exe: {p['exe_path'] or 'System / Protected'}"
+            )
+        files = dossier.get("file_accesses", [])
+        lines.append("")
+        lines.append(f"── FILES ACCESSED BY THESE PROCESSES ({len(files)}) ──")
+        if not files:
+            lines.append("  No sensitive or notable file accesses logged for these processes yet.")
+        for f in files[:30]:
+            lines.append(
+                f"  [{f['sensitivity_level']}] {f['process_name']} (PID {f['pid']}) -> {f['file_path']} "
+                f"({f['file_category']}, via {f['access_source']}, x{f['hit_count']}, {_fmt_ts(f['last_seen'])})"
+            )
+        self.txt_ip_dossier.setPlainText("\n".join(lines))
+
+    def _refresh_process_files_tab(self):
+        q = self.pf_search_input.text()
+        links = self.audit_engine.query_process_activity(search=q, limit=300)
+        self.proc_table.setUpdatesEnabled(False)
+        self.proc_table.setRowCount(len(links))
+        for r_idx, lk in enumerate(links):
+            vals = [
+                lk["process_name"],
+                str(lk["pid_last"]),
+                lk["trust_status"],
+                lk["ip"],
+                lk["direction"],
+                f"{lk['protocol']}:{lk['remote_port'] or lk['local_port']}",
+                lk["service"] or "—",
+                lk["telemetry_tag"] or "—",
+                _fmt_ts(lk["last_seen"]),
+            ]
+            for c_idx, txt in enumerate(vals):
+                it = QTableWidgetItem(str(txt))
+                if c_idx == 0:
+                    it.setData(Qt.ItemDataRole.UserRole, lk)
+                if lk.get("sensitive_flag"):
+                    it.setForeground(QColor("#f87171"))
+                self.proc_table.setItem(r_idx, c_idx, it)
+        self.proc_table.setUpdatesEnabled(True)
+
+        files = self.audit_engine.query_file_accesses(
+            search=q,
+            sensitive_only=self.chk_only_sensitive_files.isChecked(),
+            limit=300,
+        )
+        self.files_table.setUpdatesEnabled(False)
+        self.files_table.setRowCount(len(files))
+        for r_idx, fa in enumerate(files):
+            try:
+                ips_str = ", ".join(json.loads(fa.get("remote_ips_json") or "[]")[:4]) or "None"
+            except Exception:
+                ips_str = "None"
+            vals = [
+                fa["sensitivity_level"],
+                f"{fa['process_name']} ({fa['pid']})",
+                fa["file_category"],
+                fa["file_path"],
+                fa["access_source"],
+                ips_str,
+                str(fa["hit_count"]),
+                _fmt_ts(fa["last_seen"]),
+            ]
+            for c_idx, txt in enumerate(vals):
+                it = QTableWidgetItem(str(txt))
+                if fa["sensitivity_level"] == "CRITICAL":
+                    it.setForeground(QColor("#f87171"))
+                elif fa["sensitivity_level"] == "HIGH":
+                    it.setForeground(QColor("#fbbf24"))
+                self.files_table.setItem(r_idx, c_idx, it)
+        self.files_table.setUpdatesEnabled(True)
+
+        wps = self.audit_engine.get_watch_paths()
+        self.lbl_watchlist.setText(
+            f"Confidential Watchlist: Built-in Credentials/SSH/Wallets + {len(wps)} custom user path(s)."
+        )
+
+    def _refresh_telemetry_tab(self):
+        posture = self.telemetry_shield.get_privacy_posture(include_os_audit=True)
+        self.lbl_tel_posture.setText(
+            f"Telemetry Shield Posture: {posture['privacy_score_pct']}% | "
+            f"Mode={posture['mode'].upper()} | "
+            f"Blocked={posture['total_blocked']} | Exposed={posture['total_exposed']}"
+        )
+        os_p = posture.get("os_posture") or {}
+        self.lbl_os_tel_status.setText(
+            f"Windows OS Audit: AllowTelemetry={os_p.get('allow_telemetry_policy')} | "
+            f"AdvertisingID Disabled={os_p.get('advertising_id_disabled')} | "
+            f"DiagTrack Service={os_p.get('diagtrack_status')} | "
+            f"Catalog={posture['catalog_domains_count']} domains / {posture['catalog_processes_count']} procs / "
+            f"{posture['custom_rules_count']} custom"
+        )
+
+        evs = self.audit_engine.query_telemetry_events(limit=250)
+        self.tel_table.setUpdatesEnabled(False)
+        self.tel_table.setRowCount(len(evs))
+        for r_idx, ev in enumerate(evs):
+            vals = [
+                _fmt_ts(ev["timestamp"]),
+                ev["action"],
+                ev["vendor"],
+                ev["category"],
+                ev["hostname"] or "—",
+                ev["ip"] or "—",
+                f"{ev['process_name']} ({ev['pid']})",
+                ev["details"],
+            ]
+            for c_idx, txt in enumerate(vals):
+                it = QTableWidgetItem(str(txt))
+                if c_idx == 0:
+                    it.setData(Qt.ItemDataRole.UserRole, ev)
+                if ev["action"] == "BLOCKED":
+                    it.setForeground(QColor("#3fb950"))
+                elif ev["action"] == "EXPOSED":
+                    it.setForeground(QColor("#f87171"))
+                self.tel_table.setItem(r_idx, c_idx, it)
+        self.tel_table.setUpdatesEnabled(True)
+
+    def _refresh_exfil_drift_tab(self):
+        incs = self.audit_engine.query_incidents(limit=200)
+        self.inc_table.setUpdatesEnabled(False)
+        self.inc_table.setRowCount(len(incs))
+        for r_idx, inc in enumerate(incs):
+            vals = [
+                f"{inc['risk_score']}/100",
+                inc["incident_type"],
+                inc["status"],
+                f"{inc['process_name']} ({inc['pid']})",
+                inc["remote_ip"] or "—",
+                inc["summary"],
+                _fmt_ts(inc["last_seen"]),
+            ]
+            for c_idx, txt in enumerate(vals):
+                it = QTableWidgetItem(str(txt))
+                if c_idx == 0:
+                    it.setData(Qt.ItemDataRole.UserRole, inc)
+                if inc["status"] == "OPEN" and inc["risk_score"] >= 80:
+                    it.setForeground(QColor("#f87171"))
+                elif inc["status"] == "CONTAINED":
+                    it.setForeground(QColor("#3fb950"))
+                self.inc_table.setItem(r_idx, c_idx, it)
+        self.inc_table.setUpdatesEnabled(True)
+
+        bases = self.audit_engine.list_baselines(limit=15)
+        prev_bid = self.combo_baseline.currentData()
+        self.combo_baseline.blockSignals(True)
+        self.combo_baseline.clear()
+        for b in bases:
+            self.combo_baseline.addItem(
+                f"#{b['id']} {b['name']} ({b['created_at_str']})", b["id"]
+            )
+        if prev_bid:
+            idx = self.combo_baseline.findData(prev_bid)
+            if idx >= 0:
+                self.combo_baseline.setCurrentIndex(idx)
+        self.combo_baseline.blockSignals(False)
+
+    # ── Context Menus & Actions ───────────────────────────────────────
+
+    def _copy_text(self, text: str):
+        val = str(text or "").strip()
+        if not val:
+            return
+        app_inst = QApplication.instance()
+        if app_inst and app_inst.clipboard():
+            app_inst.clipboard().setText(val)
+        self.lbl_status_bar.setText(f"📋 Copied '{val}' to clipboard.")
+
+    def _jump_to_gibson(self, ip_val: str):
+        if not ip_val or not hasattr(self.main_win, "navigate_to"):
+            return
+        self.main_win.navigate_to("cybermap")
+        cmap = self.main_win.pages.get("cybermap")
+        if cmap is not None and hasattr(cmap, "focus_ip"):
+            cmap.focus_ip(ip_val)
+
+    def _on_ip_table_context_menu(self, pos):
+        item = self.ip_table.itemAt(pos)
+        if not item:
+            return
+        ip_item = self.ip_table.item(item.row(), 0)
+        ip_val = str(ip_item.data(Qt.ItemDataRole.UserRole) or ip_item.text()) if ip_item else ""
+        if not ip_val:
+            return
+        menu = QMenu(self)
+        menu.addAction(f"📋 Copy IP ({ip_val})", lambda _c=False, t=ip_val: self._copy_text(t))
+        menu.addAction(f"🏙️ Locate in Gibson 3D ({ip_val})", lambda _c=False, t=ip_val: self._jump_to_gibson(t))
+        blk = self.fw_core and self.fw_core.is_ip_blocked(ip_val)
+        menu.addAction(
+            f"🟢 Unblock {ip_val}" if blk else f"🚫 Block {ip_val}",
+            lambda _c=False, t=ip_val, do_blk=(not blk): self._block_or_unblock_ip(t, do_blk),
+        )
+        menu.addAction(
+            f"📡 Flag as Telemetry Endpoint ({ip_val})",
+            lambda _c=False, t=ip_val: self._add_custom_tel_and_block(t),
+        )
+        menu.exec(self.ip_table.mapToGlobal(pos))
+
+    def _on_proc_table_context_menu(self, pos):
+        item = self.proc_table.itemAt(pos)
+        if not item:
+            return
+        row_it = self.proc_table.item(item.row(), 0)
+        lk = row_it.data(Qt.ItemDataRole.UserRole) if row_it else None
+        if not isinstance(lk, dict):
+            return
+        menu = QMenu(self)
+        ip_val = str(lk.get("ip") or "")
+        pid = int(lk.get("pid_last") or 0)
+        pname = str(lk.get("process_name") or "")
+        exe = str(lk.get("exe_path") or "")
+        if ip_val:
+            menu.addAction(f"📋 Copy IP ({ip_val})", lambda _c=False, t=ip_val: self._copy_text(t))
+        if pid > 4:
+            menu.addAction(f"🔎 Live Inspect Open Handles (PID {pid})", lambda _c=False, p=pid: self._show_pid_handles_dialog(p))
+        if exe and self.fw_core:
+            menu.addAction(f"🧱 Block App Network ({pname})", lambda _c=False, n=pname, ep=exe: self._block_app(n, ep))
+        menu.exec(self.proc_table.mapToGlobal(pos))
+
+    def _on_tel_table_context_menu(self, pos):
+        item = self.tel_table.itemAt(pos)
+        if not item:
+            return
+        row_it = self.tel_table.item(item.row(), 0)
+        ev = row_it.data(Qt.ItemDataRole.UserRole) if row_it else None
+        if not isinstance(ev, dict):
+            return
+        menu = QMenu(self)
+        ip_val = str(ev.get("ip") or "")
+        host = str(ev.get("hostname") or "")
+        vendor = str(ev.get("vendor") or "Telemetry")
+        if ip_val:
+            menu.addAction(f"📋 Copy IP ({ip_val})", lambda _c=False, t=ip_val: self._copy_text(t))
+            menu.addAction(f"🧱 Block Telemetry IP ({ip_val})", lambda _c=False, t=ip_val, v=vendor: self._block_tel_ip(t, v))
+        if host and "." in host:
+            menu.addAction(f"✅ Allowlist Domain ({host})", lambda _c=False, h=host: self._allow_tel_domain(h))
+        menu.exec(self.tel_table.mapToGlobal(pos))
+
+    def _block_tel_ip(self, ip_val: str, vendor: str):
+        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change(f"block telemetry IP {ip_val}"):
+            return
+        ok = self.telemetry_shield.block_telemetry_ip(ip_val, vendor=vendor)
+        self.lbl_status_bar.setText(f"{'✅ Blocked' if ok else '❌ Failed to block'} telemetry IP {ip_val}.")
+        self.refresh(force=True)
+
+    def _allow_tel_domain(self, domain: str):
+        self.telemetry_shield.add_custom_rule("allow_domain", domain)
+        self.lbl_status_bar.setText(f"✅ Allowlisted domain '{domain}' from telemetry blocking.")
+        self.refresh(force=True)
+
+    def _add_custom_tel_and_block(self, ip_val: str):
+        self.telemetry_shield.add_custom_rule("ip", ip_val)
+        self._block_tel_ip(ip_val, "User Telemetry Watchlist")
+
+    def _block_or_unblock_ip(self, ip_val: str, do_block: bool):
+        if not self.fw_core:
+            return
+        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change(f"{'block' if do_block else 'unblock'} IP {ip_val}"):
+            return
+        ok = self.fw_core.block_ip(ip_val, reason="Audit Enterprise Manual Block") if do_block else self.fw_core.unblock_ip(ip_val)
+        self.lbl_status_bar.setText(f"{'🚫 Blocked' if do_block else '🟢 Unblocked'} IP {ip_val}: {'OK' if ok else 'Failed'}")
+        self.refresh(force=True)
+
+    def _on_toggle_selected_ip_block(self):
+        if not self._selected_ip or not self.fw_core:
+            return
+        currently_blk = self.fw_core.is_ip_blocked(self._selected_ip)
+        self._block_or_unblock_ip(self._selected_ip, not currently_blk)
+        self._render_ip_dossier(self._selected_ip)
+
+    def _block_app(self, name: str, exe_path: str):
+        if not self.fw_core:
+            return
+        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change(f"block app {name}"):
+            return
+        ok = self.fw_core.block_app(name, exe_path)
+        self.lbl_status_bar.setText(f"App block '{name}': {'OK' if ok else 'Failed'}")
+
+    def _trigger_handle_sample(self):
+        if self._sample_inflight:
+            return
+        self._sample_inflight = True
+        self.btn_scan_handles.setEnabled(False)
+        self.lbl_status_bar.setText("⏳ Inspecting open files on networked processes...")
+
+        def _worker():
+            cnt = 0
+            try:
+                cnt = self.audit_engine.sample_active_process_files(max_pids=16)
+            except Exception:
+                pass
+            if HAS_PYQT6 and self.sample_completed:
+                self.sample_completed.emit(cnt)
+
+        threading.Thread(target=_worker, daemon=True, name="audit-handle-sweep").start()
+
+    def _on_sample_completed(self, count: int):
+        self._sample_inflight = False
+        self.btn_scan_handles.setEnabled(True)
+        self.lbl_status_bar.setText(f"✅ Handle inspection complete: {count} notable/sensitive file access(es) recorded.")
+        self.refresh(force=True)
+
+    def _on_inspect_selected_pid_handles(self):
+        sel = self.proc_table.selectedItems()
+        if not sel:
+            QMessageBox.information(self, "Inspect Open Handles", "Select a process row above first.")
+            return
+        row_it = self.proc_table.item(sel[0].row(), 0)
+        lk = row_it.data(Qt.ItemDataRole.UserRole) if row_it else None
+        pid = int((lk or {}).get("pid_last") or 0)
+        if pid <= 4:
+            QMessageBox.information(self, "Inspect Open Handles", "Selected entry has no live user PID.")
+            return
+        self._show_pid_handles_dialog(pid)
+
+    def _show_pid_handles_dialog(self, pid: int):
+        handles = self.audit_engine.inspect_pid_open_files(pid)
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Live Open Files — PID {pid}")
+        dlg.setMinimumSize(760, 420)
+        lay = QVBoxLayout(dlg)
+        lbl = QLabel(f"Live Open Files for PID {pid} ({len(handles)} handle(s)):")
+        lbl.setStyleSheet("font-weight: bold;")
+        lay.addWidget(lbl)
+        tbl = QTableWidget(len(handles), 4)
+        tbl.setHorizontalHeaderLabels(["Sensitivity", "Category", "File Path", "Linked Remote IPs"])
+        if tbl.horizontalHeader():
+            tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+            tbl.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        for r, h in enumerate(handles):
+            tbl.setItem(r, 0, QTableWidgetItem(h["sensitivity_level"]))
+            tbl.setItem(r, 1, QTableWidgetItem(h["file_category"]))
+            tbl.setItem(r, 2, QTableWidgetItem(h["file_path"]))
+            tbl.setItem(r, 3, QTableWidgetItem(", ".join(h["remote_ips"]) or "—"))
+        lay.addWidget(tbl)
+        btn = QPushButton("Close")
+        btn.clicked.connect(dlg.accept)
+        lay.addWidget(btn)
+        dlg.exec()
+
+    def _on_add_watch_path(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select Confidential Folder to Monitor in Audit Enterprise")
+        if folder:
+            self.audit_engine.add_watch_path(folder, label=Path(folder).name, sensitivity="HIGH")
+            self.lbl_status_bar.setText(f"🔐 Added confidential watch path: {folder}")
+            self.refresh(force=True)
+
+    def _dialog_manage_watchlist(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Confidential Watchlist Paths — Audit Enterprise")
+        dlg.setMinimumSize(560, 320)
+        lay = QVBoxLayout(dlg)
+        lst = QListWidget()
+        for wp in self.audit_engine.get_watch_paths():
+            lst.addItem(f"[{wp['sensitivity']}] {wp['path']}")
+        lay.addWidget(lst)
+        btns = QHBoxLayout()
+        btn_rm = QPushButton("Remove Selected")
+        def _rm():
+            it = lst.currentItem()
+            if it:
+                p = it.text().split("] ", 1)[-1]
+                self.audit_engine.remove_watch_path(p)
+                lst.takeItem(lst.row(it))
+        btn_rm.clicked.connect(_rm)
+        btns.addWidget(btn_rm)
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(dlg.accept)
+        btns.addWidget(btn_close)
+        lay.addLayout(btns)
+        dlg.exec()
+        self.refresh(force=True)
+
+    def _on_tel_config_changed(self):
+        mode = str(self.combo_tel_mode.currentData() or "strict")
+        self.telemetry_shield.set_config(
+            enabled=self.chk_tel_enabled.isChecked(),
+            mode=mode,
+            block_os_domains=self.chk_tel_os.isChecked(),
+            block_vendor_trackers=self.chk_tel_vendor.isChecked(),
+            block_browser_beacons=self.chk_tel_browser.isChecked(),
+        )
+        bs = getattr(self.main_win, "browser_shield", None)
+        if bs and hasattr(bs, "update_config"):
+            bs.update_config({"telemetry_protection": self.chk_tel_enabled.isChecked()})
+        self.refresh(force=True)
+
+    def _on_harden_os_telemetry(self, enable: bool):
+        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change(
+            f"{'apply' if enable else 'revert'} Windows OS Telemetry privacy policy"
+        ):
+            return
+        ok, msg = self.telemetry_shield.harden_windows_telemetry(enable=enable)
+        self.lbl_status_bar.setText(msg)
+        self.refresh(force=True)
+        if not ok:
+            QMessageBox.warning(self, "OS Telemetry Policy", msg)
+
+    def _on_enforce_fw_telemetry(self):
+        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change(
+            "apply firewall blocks for known telemetry endpoints"
+        ):
+            return
+        cnt = self.telemetry_shield.apply_known_telemetry_blocks()
+        self.lbl_status_bar.setText(f"🧱 Applied firewall Telemetry Shield rules on {cnt} endpoint(s).")
+        self.refresh(force=True)
+
+    def _dialog_add_custom_telemetry(self):
+        kinds = ["domain", "ip", "process", "allow_domain"]
+        kind, ok1 = QInputDialog.getItem(self, "Add Custom Telemetry Rule", "Rule Type:", kinds, 0, False)
+        if not ok1:
+            return
+        val, ok2 = QInputDialog.getText(self, "Add Custom Telemetry Rule", f"Enter {kind}:")
+        if ok2 and val.strip():
+            added = self.telemetry_shield.add_custom_rule(kind, val.strip())
+            self.lbl_status_bar.setText(
+                f"{'✅ Added' if added else '❌ Invalid'} telemetry {kind}: {val.strip()}"
+            )
+            self.refresh(force=True)
+
+    def _on_contain_selected_incident(self, kill_pid: bool = True):
+        sel = self.inc_table.selectedItems()
+        if not sel:
+            QMessageBox.information(self, "Containment Seal", "Select an incident row first.")
+            return
+        row_it = self.inc_table.item(sel[0].row(), 0)
+        inc = row_it.data(Qt.ItemDataRole.UserRole) if row_it else None
+        if not isinstance(inc, dict):
+            return
+        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change(
+            f"contain incident {inc['incident_type']}"
+        ):
+            return
+        ok, msg = self.audit_engine.contain_incident(
+            inc["incident_key"], block_ip=True, block_app=True, kill_pid=kill_pid
+        )
+        self.lbl_status_bar.setText(f"🛑 Containment: {msg}")
+        self.refresh(force=True)
+
+    def _on_ack_selected_incident(self):
+        sel = self.inc_table.selectedItems()
+        if not sel:
+            return
+        row_it = self.inc_table.item(sel[0].row(), 0)
+        inc = row_it.data(Qt.ItemDataRole.UserRole) if row_it else None
+        if isinstance(inc, dict):
+            self.audit_engine.acknowledge_incident(inc["incident_key"])
+            self.refresh(force=True)
+
+    def _on_capture_baseline(self):
+        b = self.audit_engine.capture_baseline(name="Audit Enterprise Known-Good")
+        self.lbl_status_bar.setText(
+            f"📸 Captured Baseline #{b['id']} ({b['snapshot_hash'][:12]}...): "
+            f"{b['counts'].get('ips', 0)} IPs, {b['counts'].get('processes', 0)} Procs."
+        )
+        if hasattr(self, "tabs"):
+            self.tabs.setCurrentIndex(3)
+        self.refresh(force=True)
+        self._run_drift_diff()
+
+    def _run_drift_diff(self):
+        bid = self.combo_baseline.currentData() if hasattr(self, "combo_baseline") else None
+        diff = self.audit_engine.compute_baseline_drift(baseline_id=bid)
+        if not diff.get("has_baseline"):
+            self.txt_drift_report.setPlainText("No baseline captured yet. Click '📸 Capture Baseline' first.")
+            return
+        lines = [
+            f"Baseline   : #{diff['baseline_id']} {diff['baseline_name']} ({diff['baseline_created_at']})",
+            f"SHA-256    : {diff['baseline_hash']}",
+            f"Drift Score: {diff['drift_score']}/100",
+            "",
+            f"NEW EXTERNAL IPs ({len(diff['new_ips'])}): {', '.join(diff['new_ips'][:25]) or 'None'}",
+            f"NEW PROCESSES ({len(diff['new_processes'])}): {', '.join(diff['new_processes'][:20]) or 'None'}",
+            f"NEW PROC→IP EDGES ({len(diff['new_proc_ips'])}): {', '.join(diff['new_proc_ips'][:20]) or 'None'}",
+            f"NEW SENSITIVE FILE ACCESS ({len(diff['new_sensitive_files'])}): {', '.join(diff['new_sensitive_files'][:20]) or 'None'}",
+            f"NEW TELEMETRY VENDORS ({len(diff['new_telemetry_vendors'])}): {', '.join(diff['new_telemetry_vendors'][:20]) or 'None'}",
+        ]
+        self.txt_drift_report.setPlainText("\n".join(lines))
+
+    def _on_export_dossier(self):
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Export Audit Enterprise Compliance Dossier",
+            f"audit_enterprise_dossier_{time.strftime('%Y%m%d_%H%M%S')}.json",
+            "JSON Dossier (*.json);;CSV Spreadsheet (*.csv)",
+        )
+        if not path:
+            return
+        fmt = "csv" if path.lower().endswith(".csv") or "CSV" in selected_filter else "json"
+        ok, digest = self.audit_engine.export_dossier(path, fmt=fmt)
+        if ok:
+            self.lbl_status_bar.setText(f"📤 Exported {fmt.upper()} dossier to {path} (SHA-256: {digest[:16]}...).")
+            QMessageBox.information(
+                self, "Audit Dossier Exported",
+                f"Compliance Audit Dossier saved to:\n{path}\n\nSHA-256 Integrity Digest:\n{digest}"
+            )

@@ -4,7 +4,7 @@ title Crazy Alchemy - Local Uninstaller
 color 0C
 
 echo ===============================================================================
-echo   Crazy Alchemy v3.4.6 LadyZi - Local Uninstaller
+echo   Crazy Alchemy v3.4.7 LadyZi - Local Uninstaller
 echo   Cleanly Remove Windows Service, Firewall Rules, Taskbar Pins, and Traces
 echo ===============================================================================
 echo.
@@ -249,6 +249,7 @@ if "!UNINST_SUCCESS!"=="0" (
         reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\%%~K.exe" /f >nul 2>&1
         reg delete "HKCR\Applications\%%~K.exe" /f >nul 2>&1
     )
+    reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.3.4.7" /f >nul 2>&1
     reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.3.4.6" /f >nul 2>&1
     reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.3.4.5" /f >nul 2>&1
     reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.3.4.0" /f >nul 2>&1

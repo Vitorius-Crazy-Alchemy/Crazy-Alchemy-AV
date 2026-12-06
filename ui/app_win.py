@@ -50,7 +50,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
     def __init__(self, fw_core, av_engine, av_updater, monitor, scanner, profiles, fw_logger, project_dir: Path,
                  honeypot_mgr=None, chainguard_engine=None, appprint_engine=None, realtime_shield=None,
                  offline_scanner=None, darkweb_monitor=None, email_shield=None, exploit_shield=None,
-                 defender_mgr=None, browser_shield=None):
+                 defender_mgr=None, browser_shield=None, telemetry_shield=None, enterprise_audit=None):
         if HAS_PYQT6:
             super().__init__()
 
@@ -74,9 +74,31 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self._force_quit = False
         self._panic_toggle_busy = False
 
+        # Telemetry Shield & Audit Enterprise Engines (persistent IP/process/file/telemetry ledger)
+        try:
+            from backend.telemetry_shield import get_telemetry_shield
+            from backend.enterprise_audit import get_enterprise_audit
+            self.telemetry_shield = telemetry_shield or get_telemetry_shield(
+                fw_core=self.fw_core, profiles=self.profiles, fw_logger=self.fw_logger
+            )
+            self.enterprise_audit = enterprise_audit or get_enterprise_audit(
+                fw_core=self.fw_core,
+                profiles=self.profiles,
+                fw_logger=self.fw_logger,
+                telemetry_shield=self.telemetry_shield,
+            )
+            if self.profiles.get_setting("audit_enterprise_enabled", True) and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                self.enterprise_audit.start_background_sampler(interval_sec=4.0)
+        except Exception as e:
+            logger.debug(f"Audit Enterprise initialization notice: {e}")
+            self.telemetry_shield = None
+            self.enterprise_audit = None
+
         # Browser Web Shield & Crazy-Style AdBlock Companion
         if browser_shield:
             self.browser_shield = browser_shield
+            if getattr(self.browser_shield, "telemetry_shield", None) is None and self.telemetry_shield is not None:
+                self.browser_shield.telemetry_shield = self.telemetry_shield
         else:
             try:
                 from backend.browser_shield import BrowserCompanionServer, ExtensionDeployer
@@ -84,7 +106,8 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                 self.browser_shield = BrowserCompanionServer(
                     port=49211,
                     fw_logger=self.fw_logger,
-                    profiles=self.profiles
+                    profiles=self.profiles,
+                    telemetry_shield=self.telemetry_shield,
                 )
                 if self.profiles.get_setting("browser_protection", True):
                     self.browser_shield.start()
@@ -231,6 +254,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             ("monitor", "📡 Network Monitor"),
             ("apps", "💻 Services & Apps"),
             ("profiles", "🌐 Security Profiles"),
+            ("audit", "🛡️ Audit Enterprise"),
             ("logs", "📜 Event Log"),
             ("settings", "⚙️ Settings"),
         ]
@@ -302,7 +326,9 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self._shortcut_panic = QShortcut(QKeySequence("Alt+P"), self, self.toggle_panic_mode)
         QShortcut(QKeySequence("Ctrl+R"), self, self.reload_firewall)
         for idx in range(len(nav_items)):
-            QShortcut(QKeySequence(f"Ctrl+{idx+1}"), self, lambda i=idx: self.nav_list.setCurrentRow(i))
+            key_num = idx + 1 if idx < 9 else (0 if idx == 9 else None)
+            if key_num is not None:
+                QShortcut(QKeySequence(f"Ctrl+{key_num}"), self, lambda i=idx: self.nav_list.setCurrentRow(i))
 
         c_layout.addWidget(self.header_frame)
 
@@ -310,7 +336,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self.stack = QStackedWidget()
         from ui.pages import (
             DashboardPage, CyberMapPage, AntivirusPage, RulesPage, MonitorPage,
-            AppsPage, ProfilesPage, LogsPage, SettingsPage
+            AppsPage, ProfilesPage, AuditEnterprisePage, LogsPage, SettingsPage
         )
 
         self.pages = {
@@ -321,6 +347,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             "monitor": MonitorPage(self),
             "apps": AppsPage(self),
             "profiles": ProfilesPage(self),
+            "audit": AuditEnterprisePage(self),
             "logs": LogsPage(self),
             "settings": SettingsPage(self),
         }
@@ -584,10 +611,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v3.4.6 LadyZi</h2>"
+            "<h2>Crazy Alchemy v3.4.7 LadyZi</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
-            "<p>Featuring ALCHEMAP™ Gibson 3D Map, 167 Forensics, TrapNet Deception Decoy Ports, ChainGuard Ancestry Validation, and AppPrint Network DNA.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.4.6 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p>Featuring ALCHEMAP™ Gibson 3D Map, 167 Forensics, Audit Enterprise, Telemetry Shield, TrapNet Deception, ChainGuard Ancestry, and AppPrint DNA.</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.4.7 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
@@ -687,6 +714,141 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self.btn_panic.style().polish(self.btn_panic)
 
         self.tray.update_status(profile_name=active_prof, is_panic=is_panic)
+
+    def factory_reset_to_defaults(
+        self,
+        confirm: bool = True,
+        *,
+        sync_firewall: bool = True,
+        sync_os_policies: bool = True,
+    ) -> bool:
+        """
+        Resets the entire application (profiles, firewall customization, settings,
+        theme, Gibson 3D filters, Audit Enterprise DB, Telemetry Shield, Event Logs,
+        and security engines) back to first-launch factory defaults.
+        """
+        if not self.authorize_admin_change(
+            "reset all application settings, firewall customizations, and audit data to factory defaults"
+        ):
+            return False
+
+        if confirm and HAS_PYQT6:
+            ans = QMessageBox.warning(
+                self,
+                "Factory Reset to First-Launch Defaults",
+                "This will permanently reset Crazy Alchemy back to first-launch defaults:\n\n"
+                "• Security profile -> Home (removes custom blocked IPs, app blocks, and custom rules)\n"
+                "• All Settings & Visual Theme -> Factory Defaults\n"
+                "• Gibson 3D Map -> Default camera, World Map ON, IP Filters cleared\n"
+                "• Audit Enterprise DB & Telemetry Shield custom rules -> Cleared\n"
+                "• Event Logs, IP History, ChainGuard, AppPrint & TrapNet Decoys -> Cleared\n\n"
+                "Are you sure you want to reset everything to factory defaults?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return False
+
+        was_timer_active = bool(HAS_PYQT6 and getattr(self, "refresh_timer", None) and self.refresh_timer.isActive())
+        if was_timer_active:
+            self.refresh_timer.stop()
+
+        try:
+            from backend.factory_reset import factory_reset_application
+
+            cmap = self.pages.get("cybermap") if hasattr(self, "pages") and isinstance(self.pages, dict) else None
+            if cmap and hasattr(cmap, "stop_traceroute"):
+                try:
+                    cmap.stop_traceroute(quiet=True)
+                except Exception:
+                    pass
+            if cmap and hasattr(cmap, "packet_widget") and getattr(cmap, "packet_widget", None) is not None:
+                try:
+                    cmap.packet_widget.stop_capture()
+                except Exception:
+                    pass
+
+            report = factory_reset_application(
+                profiles=getattr(self, "profiles", None),
+                fw_core=getattr(self, "fw_core", None),
+                fw_logger=getattr(self, "fw_logger", None),
+                enterprise_audit=getattr(self, "enterprise_audit", None),
+                telemetry_shield=getattr(self, "telemetry_shield", None),
+                honeypot_mgr=getattr(self, "honeypot_mgr", None),
+                chainguard_engine=getattr(self, "chainguard_engine", None),
+                appprint_engine=getattr(self, "appprint_engine", None),
+                browser_shield=getattr(self, "browser_shield", None),
+                darkweb_monitor=getattr(self, "darkweb_monitor", None),
+                offline_scanner=getattr(self, "offline_scanner", None),
+                sync_firewall=sync_firewall,
+                sync_os_policies=sync_os_policies,
+            )
+
+            default_theme = str(self.profiles.get_setting("theme", "dark") or "dark")
+            if HAS_PYQT6:
+                self.apply_theme(default_theme, save_preference=False)
+            else:
+                self.current_theme = default_theme
+
+            if cmap is not None:
+                if hasattr(cmap, "reset_map"):
+                    cmap.reset_map()
+                wm_default = bool(self.profiles.get_setting("gibson_world_map_visible", True))
+                if HAS_PYQT6 and hasattr(cmap, "btn_world_map"):
+                    cmap.btn_world_map.blockSignals(True)
+                    cmap.btn_world_map.setChecked(wm_default)
+                    cmap.btn_world_map.blockSignals(False)
+                if hasattr(cmap, "_on_toggle_world_map_overlay"):
+                    cmap._world_map_visible = wm_default
+                if hasattr(cmap, "canvas") and cmap.canvas is not None:
+                    cmap.canvas.set_world_map_visible(wm_default)
+                    cmap.canvas.set_ip_visibility_filters(
+                        bool(self.profiles.get_setting("gibson_hide_blocked_ips", False)),
+                        str(self.profiles.get_setting("gibson_hide_ip_window", "none") or "none"),
+                        emit_signal=False,
+                    )
+                if hasattr(cmap, "_geo_attack_hits"):
+                    cmap._geo_attack_hits = []
+                if hasattr(cmap, "_update_geo_attack_alarm"):
+                    cmap._update_geo_attack_alarm([])
+
+            if HAS_PYQT6 and hasattr(self, "pages") and isinstance(self.pages, dict):
+                for p_id, page in self.pages.items():
+                    if p_id == "cybermap":
+                        continue
+                    if page is not None and hasattr(page, "refresh"):
+                        try:
+                            page.refresh()
+                        except Exception as exc:
+                            logger.debug(f"Page refresh error after factory reset ({p_id}): {exc}")
+
+            self._last_status_sig = None
+            self._update_status_ui(force_refresh=True)
+            if HAS_PYQT6:
+                self.navigate_to("dashboard")
+
+            if confirm and HAS_PYQT6:
+                if report.warnings:
+                    QMessageBox.warning(
+                        self,
+                        "Factory Reset Completed (With Warnings)",
+                        "Application restored to factory defaults, though some items had notices:\n\n"
+                        + "\n".join(f"• {w}" for w in report.warnings),
+                    )
+                else:
+                    QMessageBox.information(
+                        self,
+                        "Factory Reset Complete",
+                        f"Crazy Alchemy has been restored to clean first-launch factory defaults "
+                        f"(Profile: {report.active_profile}, Theme: {default_theme.title()}, Default Rules & Empty Audit History).",
+                    )
+            return bool(report.success)
+        finally:
+            if HAS_PYQT6 and getattr(self, "refresh_timer", None) is not None:
+                if self.profiles.get_setting("auto_refresh", True):
+                    self.refresh_timer.start(4000)
+                else:
+                    self.refresh_timer.stop()
 
     def _on_timer_tick(self):
         self._update_status_ui()
@@ -867,6 +1029,9 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             except Exception: pass
         if hasattr(self, 'browser_shield') and self.browser_shield:
             try: self.browser_shield.stop()
+            except Exception: pass
+        if hasattr(self, 'enterprise_audit') and self.enterprise_audit:
+            try: self.enterprise_audit.stop()
             except Exception: pass
         if hasattr(self, 'gui_ipc') and self.gui_ipc:
             try:

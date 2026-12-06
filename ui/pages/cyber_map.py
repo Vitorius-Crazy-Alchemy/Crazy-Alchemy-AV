@@ -71,6 +71,7 @@ if HAS_PYQT6:
     from PyQt6.QtCore import QLineF, QPointF, QRectF
     from PyQt6.QtGui import (
         QAction,
+        QActionGroup,
         QBrush,
         QColor,
         QFont,
@@ -83,7 +84,7 @@ if HAS_PYQT6:
         QPolygonF,
         QRadialGradient,
     )
-    from PyQt6.QtWidgets import QAbstractItemView, QMenu, QSplitter
+    from PyQt6.QtWidgets import QAbstractItemView, QMenu, QSplitter, QToolButton
 
 
 # Color palette tuned for the Gibson neon cyber-void
@@ -117,6 +118,24 @@ EDGE_COLORS: Dict[str, str] = {
     "INTERNAL": "#34d399",
     "INTEL": "#c084fc",
 }
+
+IP_HIDE_WINDOW_SECONDS: Dict[str, Optional[float]] = {
+    "none": None,
+    "1h": 3600.0,
+    "6h": 6.0 * 3600.0,
+    "12h": 12.0 * 3600.0,
+    "1w": 7.0 * 86400.0,
+    "beginning": float("inf"),
+}
+
+IP_HIDE_WINDOW_OPTIONS: Tuple[Tuple[str, str, str], ...] = (
+    ("none", "All IPs", "🌐 Show All IPs (No Time Hide)"),
+    ("1h", "-1h", "⏱️ Hide Last 1 Hour IPs"),
+    ("6h", "-6h", "⏱️ Hide Last 6 Hours IPs"),
+    ("12h", "-12h", "⏱️ Hide Last 12 Hours IPs"),
+    ("1w", "-1w", "📆 Hide Last Week IPs"),
+    ("beginning", "No IPs", "🕳️ Hide All IPs (Beginning of Time)"),
+)
 
 if HAS_PYQT6:
     _ROLE_QCOLORS: Dict[str, Tuple[QColor, QColor]] = {
@@ -378,7 +397,7 @@ class _WorldMapCanvas(QWidget if HAS_PYQT6 else object):
         if HAS_PYQT6:
             super().__init__(parent)
             self.setMouseTracking(True)
-            self.setMinimumSize(240, 108)
+            self.setMinimumSize(210, 72)
             self.setFixedHeight(114)
         self._active_geo: Optional[GeoIpResult] = None
         self._pending_ip: str = ""
@@ -719,6 +738,7 @@ class GibsonWorldMapOverlay(QFrame if HAS_PYQT6 else object):
         self._current_ip = ""
         self._current_geo: Optional[GeoIpResult] = None
         self._busy = False
+        self._expanded_size: Tuple[int, int] = (300, 224)
         self._init_ui()
 
     def _init_ui(self):
@@ -841,6 +861,8 @@ class GibsonWorldMapOverlay(QFrame if HAS_PYQT6 else object):
         self.map_canvas = _WorldMapCanvas(self.body_widget)
         self.map_canvas.country_clicked.connect(self._on_map_country_clicked)
         body.addWidget(self.map_canvas)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._on_context_menu)
 
         # Status / Origin Info Readout
         self.lbl_info = QLabel("Manual mode: select IP and click Check")
@@ -851,13 +873,46 @@ class GibsonWorldMapOverlay(QFrame if HAS_PYQT6 else object):
         root.addWidget(self.body_widget)
         self._update_geometry_size()
 
+    def fit_bounds(self, max_w: int, max_h: int):
+        """Adjusts expanded overlay dimensions to fit available canvas bounds without clipping."""
+        if not HAS_PYQT6:
+            return
+        if self._collapsed:
+            target_w = max(180, min(228, int(max_w)))
+            target_h = 34
+            if hasattr(self, "lbl_title") and self.lbl_title is not None:
+                self.lbl_title.setText("🌍 ORIGIN" if target_w < 218 else "🌍 WORLD ORIGIN")
+            if self.width() != target_w or self.height() != target_h:
+                self.setFixedSize(target_w, target_h)
+            return
+        target_w = max(236, min(300, int(max_w)))
+        target_h = max(168, min(224, int(max_h)))
+        map_h = max(68, min(114, target_h - 110))
+        self._expanded_size = (target_w, target_h)
+        if hasattr(self, "lbl_title") and self.lbl_title is not None:
+            self.lbl_title.setText("🌍 ORIGIN" if target_w < 284 else "🌍 WORLD ORIGIN")
+        if hasattr(self, "map_canvas") and self.map_canvas is not None:
+            if self.map_canvas.height() != map_h:
+                self.map_canvas.setFixedHeight(map_h)
+        if self.width() != target_w or self.height() != target_h:
+            self.setFixedSize(target_w, target_h)
+
     def _update_geometry_size(self):
         if not HAS_PYQT6:
             return
         if self._collapsed:
+            if hasattr(self, "lbl_title") and self.lbl_title is not None:
+                self.lbl_title.setText("🌍 WORLD ORIGIN")
             self.setFixedSize(228, 34)
         else:
-            self.setFixedSize(300, 224)
+            ew, eh = getattr(self, "_expanded_size", (300, 224))
+            map_h = max(68, min(114, eh - 110))
+            if hasattr(self, "lbl_title") and self.lbl_title is not None:
+                self.lbl_title.setText("🌍 ORIGIN" if ew < 284 else "🌍 WORLD ORIGIN")
+            if hasattr(self, "map_canvas") and self.map_canvas is not None:
+                if self.map_canvas.height() != map_h:
+                    self.map_canvas.setFixedHeight(map_h)
+            self.setFixedSize(ew, eh)
 
     def _toggle_collapsed(self):
         self._collapsed = not self._collapsed
@@ -925,6 +980,12 @@ class GibsonWorldMapOverlay(QFrame if HAS_PYQT6 else object):
         menu = self._geo_opts_menu
         menu.clear()
         ip_txt = self.combo_ip.currentText().strip() or self._current_ip
+        act_copy = menu.addAction(
+            f"📋 Copy IP ({ip_txt or 'IP'})",
+            lambda _=False, target=ip_txt: self._copy_ip_text(target),
+        )
+        act_copy.setEnabled(bool(ip_txt))
+        menu.addSeparator()
         act_assign = menu.addAction(
             f"🏳️ Manually Choose Country for {ip_txt or 'IP'}...",
             lambda _=False, target=ip_txt: self._prompt_manual_country(target),
@@ -940,6 +1001,20 @@ class GibsonWorldMapOverlay(QFrame if HAS_PYQT6 else object):
         act_hot.setCheckable(True)
         act_hot.setChecked(self.map_canvas._show_hotspots)
         act_hot.triggered.connect(self.map_canvas.set_show_hotspots)
+
+    def _copy_ip_text(self, ip_txt: str):
+        if not ip_txt:
+            return
+        app_inst = QApplication.instance() if HAS_PYQT6 else None
+        if app_inst and app_inst.clipboard():
+            app_inst.clipboard().setText(str(ip_txt))
+        self.lbl_info.setText(f"📋 Copied {ip_txt} to clipboard")
+
+    def _on_context_menu(self, pos):
+        if not HAS_PYQT6:
+            return
+        self._populate_geo_opts_menu()
+        self._geo_opts_menu.exec(self.mapToGlobal(pos))
 
     def _prompt_manual_country(self, ip_txt: str):
         if not ip_txt or not HAS_PYQT6:
@@ -1057,6 +1132,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
     node_activated = pyqtSignal(str) if HAS_PYQT6 else None
     camera_flyover_changed = pyqtSignal(bool) if HAS_PYQT6 else None
     context_action_requested = pyqtSignal(str, object) if HAS_PYQT6 else None
+    ip_filter_changed = pyqtSignal(bool, str) if HAS_PYQT6 else None
 
     def __init__(self, parent=None):
         if HAS_PYQT6:
@@ -1070,6 +1146,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self.traffic_lens: str = "ALL"  # ALL | OUTBOUND | INBOUND | INTERNAL | THREATS
         self.zone_filter: str = "ALL"   # ALL | INSIDE | PERIMETER | OUTSIDE
         self.search_query: str = ""
+        self.hide_blocked_ips: bool = False
+        self.hide_ip_window: str = "none"  # none | 1h | 6h | 12h | 1w | beginning
         self.selected_node_id: Optional[str] = "core:citadel"
         self.selected_edge_id: Optional[str] = None
         self._has_user_selection: bool = False
@@ -1112,9 +1190,12 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self._edge_geom_cache: Dict[str, Tuple[Any, ...]] = {}
         self._visible_edges: List[CyberEdge] = []
         self._connected_ids: Set[str] = set()
+        self._hidden_node_ids: Set[str] = set()
+        self._hidden_ip_count: int = 0
         self._filter_dirty: bool = True
         self._edge_proj_sig: Any = None
         self._edge_proj_cache: Dict[str, Tuple[Optional[QPolygonF], List[Tuple[float, float]], Optional[Tuple[float, float]]]] = {}
+        self.btn_ip_visibility: Optional[QToolButton] = None
 
         if HAS_PYQT6:
             self._font_label = QFont("Consolas", 8, QFont.Weight.Bold)
@@ -1129,26 +1210,186 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 lambda vis: self.context_action_requested.emit("toggle_world_map", {"visible": bool(vis)})
                 if self.context_action_requested else self.set_world_map_visible(vis)
             )
+            self._build_ip_visibility_dropdown()
             self._layout_world_map_overlay()
 
             self._anim_timer = QTimer(self)
             self._anim_timer.timeout.connect(self._on_anim_frame)
             self._anim_timer.start(40)
 
+    def _build_ip_visibility_dropdown(self):
+        if not HAS_PYQT6:
+            return
+        btn = QToolButton(self)
+        btn.setObjectName("gibsonIpFilterButton")
+        btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip("Filter visible external IPs on the 3D Gibson Map (Blocked IPs / Time Windows / Beginning of Time)")
+
+        menu = QMenu(btn)
+        menu.setStyleSheet(
+            "QMenu { background: #071124; color: #e2e8f0; border: 1px solid #38bdf8; border-radius: 6px; padding: 4px; }"
+            "QMenu::item { padding: 6px 14px; border-radius: 4px; font-family: 'Consolas', monospace; font-size: 11px; }"
+            "QMenu::item:selected { background: rgba(56, 189, 248, 0.25); color: #ffffff; }"
+            "QMenu::separator { height: 1px; background: rgba(56, 189, 248, 0.22); margin: 4px 6px; }"
+        )
+
+        self.act_hide_blocked = menu.addAction("🚫 Hide Blocked IPs")
+        self.act_hide_blocked.setCheckable(True)
+        self.act_hide_blocked.setChecked(self.hide_blocked_ips)
+        self.act_hide_blocked.toggled.connect(lambda checked: self.set_hide_blocked_ips(checked))
+
+        menu.addSeparator()
+
+        self.ip_window_group = QActionGroup(menu)
+        self.ip_window_group.setExclusive(True)
+        self._ip_window_actions: Dict[str, QAction] = {}
+        for win_id, _short, title in IP_HIDE_WINDOW_OPTIONS:
+            act = menu.addAction(title)
+            act.setCheckable(True)
+            act.setChecked(self.hide_ip_window == win_id)
+            act.triggered.connect(lambda _c=False, w_id=win_id: self.set_hide_ip_window(w_id))
+            self.ip_window_group.addAction(act)
+            self._ip_window_actions[win_id] = act
+
+        menu.addSeparator()
+        act_reset_ip = menu.addAction("↺ Reset IP Filter Defaults")
+        act_reset_ip.triggered.connect(lambda _c=False: self.set_ip_visibility_filters(False, "none"))
+
+        btn.setMenu(menu)
+        self.ip_filter_menu = menu
+        self.btn_ip_visibility = btn
+        self._sync_ip_visibility_ui()
+
+    def _sync_ip_visibility_ui(self):
+        if not HAS_PYQT6 or not getattr(self, "btn_ip_visibility", None):
+            return
+        if hasattr(self, "act_hide_blocked") and self.act_hide_blocked is not None:
+            self.act_hide_blocked.blockSignals(True)
+            self.act_hide_blocked.setChecked(bool(self.hide_blocked_ips))
+            self.act_hide_blocked.blockSignals(False)
+        for win_id, act in getattr(self, "_ip_window_actions", {}).items():
+            act.blockSignals(True)
+            act.setChecked(self.hide_ip_window == win_id)
+            act.blockSignals(False)
+
+        tags: List[str] = []
+        if self.hide_blocked_ips:
+            tags.append("-Blk")
+        win_short = next((s for wid, s, _t in IP_HIDE_WINDOW_OPTIONS if wid == self.hide_ip_window), "All IPs")
+        if self.hide_ip_window != "none":
+            tags.append(win_short)
+        is_active = bool(tags)
+        hidden_cnt = int(getattr(self, "_hidden_ip_count", 0) or 0)
+        if is_active:
+            summary = ",".join(tags)
+            suffix = f" ({hidden_cnt})" if hidden_cnt > 0 else ""
+            text = f"👁️ {summary}{suffix} ▾"
+            border_c = "#f59e0b"
+            txt_col = "#fef3c7"
+        else:
+            text = "👁️ IP Filter ▾"
+            border_c = "rgba(56, 189, 248, 0.65)"
+            txt_col = "#e2e8f0"
+
+        self.btn_ip_visibility.setText(text)
+        self.btn_ip_visibility.setStyleSheet(
+            f"QToolButton#gibsonIpFilterButton {{ "
+            f"background: rgba(6, 15, 32, 224); color: {txt_col}; "
+            f"border: 1px solid {border_c}; border-radius: 6px; "
+            f"min-width: 0px; max-width: 210px; "
+            f"padding: 4px 9px; font-family: 'Consolas', monospace; font-size: 11px; font-weight: bold; "
+            f"}} "
+            f"QToolButton#gibsonIpFilterButton::menu-indicator {{ image: none; width: 0px; }} "
+            f"QToolButton#gibsonIpFilterButton:hover {{ background: rgba(14, 30, 62, 240); border-color: #38bdf8; color: #ffffff; }}"
+        )
+        self.btn_ip_visibility.adjustSize()
+        self.btn_ip_visibility.setMinimumHeight(28)
+        self._layout_world_map_overlay()
+
     def _layout_world_map_overlay(self):
-        if not HAS_PYQT6 or not getattr(self, "world_map_overlay", None):
+        if not HAS_PYQT6:
             return
         w = self.width()
         h = self.height()
-        ov_w = self.world_map_overlay.width()
-        # Telemetry HUD occupies x=[14..262]; ensure overlay starts strictly right of it and clears minimap
-        too_small = (w < (288 + ov_w) or h < 340)
-        should_show = bool(self.show_world_map and not too_small)
-        self.world_map_overlay.setVisible(should_show)
+
+        # Telemetry HUD occupies x=[16..264], y=[16..90] when w >= 360
+        hud_shown = (w >= 360)
+        hud_right = 264 if hud_shown else 0
+        hud_bottom = 90 if hud_shown else 0
+
+        btn = getattr(self, "btn_ip_visibility", None)
+        btn_bottom = 14
+        show_btn = False
+        if btn is not None:
+            btn.adjustSize()
+            bw = min(210, max(108, btn.sizeHint().width()))
+            if w >= 398:
+                # Keep top-right IP filter button strictly right of Telemetry HUD
+                bw = min(bw, max(108, w - (hud_right + 26)))
+            bh = max(28, btn.sizeHint().height())
+            btn.resize(bw, bh)
+            show_btn = (w >= 290 and h >= 130)
+            btn.setVisible(show_btn)
+            if show_btn:
+                bx = max(16, w - bw - 16)
+                btn.move(bx, 14)
+                btn.raise_()
+                btn_bottom = 14 + bh
+
+        ov = getattr(self, "world_map_overlay", None)
+        if not ov:
+            return
+
+        # Use logical show_btn (not btn.isVisible(), which is False while parent page is hidden in QStackedWidget)
+        min_top_below_btn = (btn_bottom + 6) if show_btn else 16
+        minimap_shown = (self.show_minimap and w >= 520 and h >= 380)
+        minimap_reserved = 154 if minimap_shown else 24
+
+        should_show = bool(self.show_world_map and w >= 252 and h >= 180)
+        top_y = min_top_below_btn
+
         if should_show:
+            avail_beside_w = (w - (hud_right + 12) - 16) if hud_shown else (w - 32)
+            avail_beside_h = h - min_top_below_btn - minimap_reserved
+            below_top_y = max(min_top_below_btn, hud_bottom + 8)
+            avail_below_w = w - 32
+            avail_below_h = h - below_top_y - minimap_reserved
+
+            if ov._collapsed:
+                if avail_beside_w >= 228 and avail_beside_h >= 34:
+                    ov.fit_bounds(avail_beside_w, 34)
+                    top_y = min_top_below_btn
+                elif avail_below_w >= 180 and avail_below_h >= 34:
+                    ov.fit_bounds(avail_below_w, 34)
+                    top_y = below_top_y
+                else:
+                    should_show = False
+            else:
+                if avail_beside_w >= 244 and avail_beside_h >= 176:
+                    ov.fit_bounds(min(300, avail_beside_w), min(224, avail_beside_h))
+                    top_y = min_top_below_btn
+                elif avail_below_w >= 236 and avail_below_h >= 168:
+                    # Narrow/default canvas: place below Telemetry HUD & IP Filter button so neither is blocked
+                    ov.fit_bounds(min(284, avail_below_w), min(198, avail_below_h))
+                    top_y = below_top_y
+                elif avail_beside_w >= 236 and avail_beside_h >= 148:
+                    ov.fit_bounds(avail_beside_w, avail_beside_h)
+                    top_y = min_top_below_btn
+                elif avail_below_w >= 236 and avail_below_h >= 148:
+                    ov.fit_bounds(min(284, avail_below_w), avail_below_h)
+                    top_y = below_top_y
+                else:
+                    should_show = False
+
+        ov.setVisible(should_show)
+        if should_show:
+            ov_w = ov.width()
             x = max(16, w - ov_w - 16)
-            self.world_map_overlay.move(x, 16)
-            self.world_map_overlay.raise_()
+            ov.move(x, top_y)
+            ov.raise_()
+        if show_btn and btn is not None:
+            btn.raise_()
 
     def set_world_map_visible(self, visible: bool):
         self.show_world_map = bool(visible)
@@ -1173,6 +1414,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
     def showEvent(self, event):
         if HAS_PYQT6:
             super().showEvent(event)
+            self._layout_world_map_overlay()
             self.set_animation_active(True)
 
     def hideEvent(self, event):
@@ -1188,9 +1430,12 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self._edge_geom_cache = {}
             self._visible_edges = []
             self._connected_ids = set()
+            self._hidden_node_ids = set()
+            self._hidden_ip_count = 0
             self._edge_proj_cache = {}
             self._edge_proj_sig = None
             self._filter_dirty = False
+            self._sync_ip_visibility_ui()
             return
 
         node_map = {n.node_id: n for n in snap.nodes}
@@ -1277,6 +1522,21 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         if not self._filter_dirty or self.snapshot is None:
             return
         self._filter_dirty = False
+        ref_now = float(getattr(self.snapshot, "timestamp", 0.0) or time.time())
+        hidden_ids: Set[str] = set()
+        hidden_ip_cnt = 0
+        for n in self.snapshot.nodes:
+            if self._is_node_hidden_by_ip_filter(n, ref_now=ref_now):
+                hidden_ids.add(n.node_id)
+                if n.kind == "remote_host":
+                    hidden_ip_cnt += 1
+        self._hidden_node_ids = hidden_ids
+        if self._hidden_ip_count != hidden_ip_cnt:
+            self._hidden_ip_count = hidden_ip_cnt
+            self._sync_ip_visibility_ui()
+        else:
+            self._hidden_ip_count = hidden_ip_cnt
+
         visible_edges = [e for e in self.snapshot.edges if self._edge_visible(e)]
         connected_ids: Set[str] = set()
         for e in visible_edges:
@@ -1289,8 +1549,10 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self.snapshot = snapshot
         self._bw_history.append((float(snapshot.bandwidth_rx_kbps), float(snapshot.bandwidth_tx_kbps)))
         self._rebuild_snapshot_caches()
+        self._ensure_filter_cache()
         if self.blast_radius_active and (self.selected_node_id or self.selected_edge_id):
             self._recompute_blast()
+            self._ensure_filter_cache()
         if HAS_PYQT6:
             self.update()
 
@@ -1301,11 +1563,18 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         if HAS_PYQT6:
             self.update()
 
-    def reset_view_state(self, clear_completed_trace: bool = True):
+    def reset_view_state(self, clear_completed_trace: bool = True, reset_ip_filters: bool = True):
         """Resets canvas filters, selection, overlays, and camera back to default view."""
         self.traffic_lens = "ALL"
         self.zone_filter = "ALL"
         self.search_query = ""
+        if reset_ip_filters:
+            self.hide_blocked_ips = False
+            self.hide_ip_window = "none"
+            self._hidden_ip_count = 0
+            self._sync_ip_visibility_ui()
+        self._filter_dirty = True
+        self._ensure_filter_cache()
         self.selected_node_id = "core:citadel"
         self.selected_edge_id = None
         self._has_user_selection = False
@@ -1398,6 +1667,93 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self._filter_dirty = True
         if HAS_PYQT6:
             self.update()
+
+    def set_hide_blocked_ips(self, hide: bool, emit_signal: bool = True):
+        new_val = bool(hide)
+        if self.hide_blocked_ips == new_val:
+            return
+        self.hide_blocked_ips = new_val
+        self._filter_dirty = True
+        self._ensure_filter_cache()
+        self._sync_ip_visibility_ui()
+        if emit_signal and self.ip_filter_changed:
+            self.ip_filter_changed.emit(self.hide_blocked_ips, self.hide_ip_window)
+        if HAS_PYQT6:
+            self.update()
+
+    def set_hide_ip_window(self, window: str, emit_signal: bool = True):
+        norm_win = str(window or "none").strip().lower()
+        if norm_win not in IP_HIDE_WINDOW_SECONDS:
+            norm_win = "none"
+        if self.hide_ip_window == norm_win:
+            return
+        self.hide_ip_window = norm_win
+        self._filter_dirty = True
+        self._ensure_filter_cache()
+        self._sync_ip_visibility_ui()
+        if emit_signal and self.ip_filter_changed:
+            self.ip_filter_changed.emit(self.hide_blocked_ips, self.hide_ip_window)
+        if HAS_PYQT6:
+            self.update()
+
+    def set_ip_visibility_filters(self, hide_blocked: bool, window: str, emit_signal: bool = True):
+        norm_win = str(window or "none").strip().lower()
+        if norm_win not in IP_HIDE_WINDOW_SECONDS:
+            norm_win = "none"
+        new_blk = bool(hide_blocked)
+        changed = (self.hide_blocked_ips != new_blk) or (self.hide_ip_window != norm_win)
+        self.hide_blocked_ips = new_blk
+        self.hide_ip_window = norm_win
+        self._filter_dirty = True
+        self._ensure_filter_cache()
+        self._sync_ip_visibility_ui()
+        if changed and emit_signal and self.ip_filter_changed:
+            self.ip_filter_changed.emit(self.hide_blocked_ips, self.hide_ip_window)
+        if HAS_PYQT6:
+            self.update()
+
+    def get_hidden_ip_count(self) -> int:
+        self._ensure_filter_cache()
+        return int(self._hidden_ip_count)
+
+    def _is_node_hidden_by_ip_filter(self, node: CyberNode, ref_now: Optional[float] = None) -> bool:
+        if node.kind != "remote_host":
+            return False
+        md = node.metadata or {}
+        if self.hide_blocked_ips:
+            is_blk = bool(md.get("is_blocked") or md.get("fw_dropped_in") or node.color_role == "blocked")
+            if not is_blk:
+                rip = str(md.get("ip", "") or "")
+                if rip and self.ip_block_checker is not None:
+                    try:
+                        is_blk = bool(self.ip_block_checker(rip))
+                    except Exception:
+                        pass
+            if is_blk:
+                return True
+
+        win = self.hide_ip_window or "none"
+        if win == "beginning":
+            return True
+        win_sec = IP_HIDE_WINDOW_SECONDS.get(win)
+        if win_sec is not None and win_sec > 0.0:
+            now_ts = float(ref_now if ref_now is not None else (getattr(self.snapshot, "timestamp", 0.0) or time.time()))
+            last_seen = float(md.get("last_seen", 0.0) or 0.0)
+            if last_seen <= 0.0:
+                if int(md.get("hit_count", 0) or 0) > 0:
+                    last_seen = now_ts
+                elif float(md.get("blocked_at", 0.0) or 0.0) > 0.0:
+                    last_seen = float(md.get("blocked_at", 0.0) or 0.0)
+                else:
+                    recs = md.get("connection_history") or []
+                    if recs:
+                        last_seen = max(
+                            (float(r.get("last_seen") or 0.0) for r in recs if isinstance(r, dict)),
+                            default=0.0,
+                        )
+            if last_seen > 0.0 and (now_ts - last_seen) <= win_sec:
+                return True
+        return False
 
     def set_blast_radius(self, enabled: bool):
         self.blast_radius_active = bool(enabled)
@@ -1744,6 +2100,9 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
     def contextMenuEvent(self, event):
         if not HAS_PYQT6:
             return
+        # Always reset drag flags so popping a native QMenu never leaves camera stuck panning
+        self._dragging_pan = False
+        self._dragging_orbit = False
         # If user actually right-dragged to pan, suppress popup menu
         pos = event.pos()
         if self._press_pos is not None:
@@ -1803,7 +2162,14 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                         f"🟢 Unblock {ip}" if blk else f"🚫 Block {ip}",
                         lambda _c=False, t=ip, do_blk=(not blk): _emit("block_ip", {"ip": t, "block": do_blk}),
                     )
-                    menu.addAction("📋 Copy IP", lambda _c=False, t=ip: _emit("copy_text", {"text": t}))
+                    menu.addAction("🛡️ Open in Audit Enterprise", lambda _c=False, t=ip: _emit("audit_ip", {"ip": t}))
+                    menu.addAction(f"📋 Copy IP ({ip})", lambda _c=False, t=ip: _emit("copy_text", {"text": t}))
+                elif node.kind == "citadel":
+                    ifaces = md.get("interfaces") or []
+                    local_ip = next((str(i.get("ip", "") or "") for i in ifaces if i.get("is_up") and i.get("ip")), "")
+                    if local_ip:
+                        menu.addSeparator()
+                        menu.addAction(f"📋 Copy Local IP ({local_ip})", lambda _c=False, t=local_ip: _emit("copy_text", {"text": t}))
                 elif node.kind == "process":
                     pid = int(md.get("pid", 0) or 0)
                     prog = str(md.get("program", "") or node.label)
@@ -1819,6 +2185,19 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                     if pid > 4 and pid != os.getpid():
                         menu.addAction("⚡ GhostGate Stack Audit", lambda: _emit("ghostgate_pid", {"pid": pid, "program": prog}))
                         menu.addAction(f"💀 Kill PID {pid}", lambda: _emit("kill_pid", {"pid": pid}))
+                    if self.snapshot:
+                        conn_ips = []
+                        for e in self.snapshot.edges:
+                            if e.source_id == node.node_id or e.target_id == node.node_id:
+                                rip_e = str(e.metadata.get("remote_ip", "") or "").strip()
+                                if rip_e and classify_ip_scope(rip_e) != "LOOPBACK" and rip_e not in conn_ips:
+                                    conn_ips.append(rip_e)
+                        if len(conn_ips) == 1:
+                            menu.addAction(f"📋 Copy Connected IP ({conn_ips[0]})", lambda _c=False, t=conn_ips[0]: _emit("copy_text", {"text": t}))
+                        elif conn_ips:
+                            cp_sub = menu.addMenu("📋 Copy Connected IP")
+                            for cip in conn_ips[:10]:
+                                cp_sub.addAction(cip, lambda _c=False, t=cip: _emit("copy_text", {"text": t}))
                     menu.addAction("📋 Copy Process Info", lambda: _emit("copy_text", {"text": f"{prog} (PID {pid}) {exe_path}".strip()}))
                 elif node.kind == "decoy_tower":
                     port = int(md.get("port", 0) or 0)
@@ -1862,6 +2241,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                         f"🟢 Unblock {rip}" if ip_blk else f"🚫 Block {rip}",
                         lambda _c=False, t=rip, do_blk=(not ip_blk): _emit("block_ip", {"ip": t, "block": do_blk}),
                     )
+                    menu.addAction(f"🛡️ Open in Audit Enterprise ({rip})", lambda _c=False, t=rip: _emit("audit_ip", {"ip": t}))
+                    menu.addAction(f"📋 Copy IP ({rip})", lambda _c=False, t=rip: _emit("copy_text", {"text": t}))
                 menu.addSeparator()
 
         # Global map / viewport controls
@@ -1941,6 +2322,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
     # ── Filtering Helpers ───────────────────────────────────────────────
 
     def _edge_visible(self, edge: CyberEdge) -> bool:
+        if edge.source_id in self._hidden_node_ids or edge.target_id in self._hidden_node_ids:
+            return False
         if self.traffic_lens == "ALL":
             return True
         if self.traffic_lens == "OUTBOUND":
@@ -2155,8 +2538,11 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
         # 5. Depth-Sort All 3D Structures (Back-to-Front Painter's Algorithm)
         sorted_nodes: List[Tuple[float, CyberNode]] = []
+        hidden_ids = self._hidden_node_ids
         world_to_cam = self.camera.world_to_cam
         for n in snap.nodes:
+            if n.node_id in hidden_ids:
+                continue
             _, _, zc = world_to_cam(n.x, n.y + n.height * 0.5, n.z)
             # Keep nodes whose bounding volume may straddle the near plane
             if zc > -max(n.width, n.depth, n.height):
@@ -2313,6 +2699,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
     def _draw_pulses(self, painter: QPainter, w: float, h: float, snap: CyberCitySnapshot, node_map: Dict[str, CyberNode]):
         for p in snap.pulses:
+            if p.node_id in self._hidden_node_ids:
+                continue
             node = node_map.get(p.node_id)
             if not node:
                 continue
@@ -3261,6 +3649,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
         # Node dots
         for n in snap.nodes:
+            if n.node_id in self._hidden_node_ids:
+                continue
             nx = cx + (n.x / r_max) * rad
             nz = cy + (n.z / r_max) * rad
             if math.hypot(nx - cx, nz - cy) > rad - 4.0:
@@ -3649,6 +4039,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.canvas = GibsonCity3DWidget(self)
         self.canvas.ip_block_checker = self._is_ip_currently_blocked
         self.canvas.set_world_map_visible(self._world_map_visible)
+        self.canvas.set_ip_visibility_filters(
+            bool(self._get_map_setting("gibson_hide_blocked_ips", False)),
+            str(self._get_map_setting("gibson_hide_ip_window", "none") or "none"),
+            emit_signal=False,
+        )
+        self.canvas.ip_filter_changed.connect(self._on_ip_filter_changed)
         if self.canvas.world_map_overlay is not None:
             wm = self.canvas.world_map_overlay
             wm.set_manual_mode(self._world_map_manual_only)
@@ -3716,6 +4112,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         self.list_entities = QListWidget()
         self.list_entities.itemClicked.connect(self._on_entity_clicked)
+        self.list_entities.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list_entities.customContextMenuRequested.connect(self._on_directory_context_menu)
         tm_lay.addWidget(self.list_entities, stretch=1)
 
         lbl_ev = QLabel("⚡ Live Gibson Security Feed (click incident to locate):")
@@ -3726,6 +4124,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.list_events.setMaximumHeight(165)
         self.list_events.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10px;")
         self.list_events.itemClicked.connect(self._on_event_clicked)
+        self.list_events.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list_events.customContextMenuRequested.connect(self._on_feed_context_menu)
         tm_lay.addWidget(self.list_events)
 
         self.drawer_tabs.addTab(tab_matrix, "📡 Directory")
@@ -3884,6 +4284,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
             hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.trace_table.cellDoubleClicked.connect(self._on_trace_hop_double_clicked)
+        self.trace_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.trace_table.customContextMenuRequested.connect(self._on_trace_context_menu)
         lay.addWidget(self.trace_table, stretch=1)
 
         lbl_hint = QLabel("Tip: Double-click a hop to select it as Target IP (auto-scan skipped); click WHOIS or Scan Target manually.")
@@ -4073,6 +4475,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             ahdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.attack_table.itemSelectionChanged.connect(self._on_attack_row_selected)
         self.attack_table.cellDoubleClicked.connect(lambda r, _c: self._inspect_attack_row_in_world_map(r, allow_network=False))
+        self.attack_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.attack_table.customContextMenuRequested.connect(self._on_attack_context_menu)
         ak_lay.addWidget(self.attack_table, stretch=1)
 
         self.txt_attack_detail = QTextEdit()
@@ -4087,6 +4491,13 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.combo_atk_ip = QComboBox()
         self.combo_atk_ip.setToolTip("Select an individual offending IP from this geolocation to inspect or manually block")
         ip_pick_row.addWidget(self.combo_atk_ip, stretch=1)
+
+        self.btn_atk_copy_ip = QPushButton("📋 Copy")
+        self.btn_atk_copy_ip.setToolTip("Copy selected offending IP address to clipboard")
+        self.btn_atk_copy_ip.clicked.connect(
+            lambda: self._copy_text_to_clipboard(str(self.combo_atk_ip.currentData() or ""))
+        )
+        ip_pick_row.addWidget(self.btn_atk_copy_ip)
 
         self.btn_atk_block_one = QPushButton("🚫 Block Selected IP")
         self.btn_atk_block_one.setProperty("class", "destructive-action")
@@ -4247,9 +4658,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 self.drawer_tabs.setCurrentIndex(0)
 
         self._pending_focus_query = None
-        self.canvas.reset_view_state(clear_completed_trace=True)
+        self.canvas.reset_view_state(clear_completed_trace=True, reset_ip_filters=True)
+        self._set_map_setting("gibson_hide_blocked_ips", False)
+        self._set_map_setting("gibson_hide_ip_window", "none")
         self._sync_flyover_button(self.canvas.camera.flyover_enabled)
         if self._snapshot:
+            self._populate_directory(self._snapshot)
             self._on_node_selected("core:citadel")
 
     def _reset_camera(self):
@@ -4269,6 +4683,15 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
     def _on_blast_toggled(self, checked: bool):
         repolish_widget(self.btn_blast, "suggested-action" if checked else "")
         self.canvas.set_blast_radius(checked)
+
+    def _on_ip_filter_changed(self, hide_blocked: bool, window: str):
+        self._set_map_setting("gibson_hide_blocked_ips", bool(hide_blocked))
+        self._set_map_setting("gibson_hide_ip_window", str(window or "none"))
+        if self._snapshot is not None:
+            self._populate_directory(self._snapshot)
+            if self.canvas.selected_node_id and self.canvas.selected_node_id in self.canvas._hidden_node_ids:
+                self._on_node_selected("core:citadel", sync_target=False)
+            self._sync_world_map_hotspots()
 
     def _on_canvas_context_action(self, action: str, payload: Any):
         data = payload if isinstance(payload, dict) else {}
@@ -4322,14 +4745,141 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self._action_toggle_decoy(int(data["port"]), str(data.get("label", "Decoy")), bool(data.get("arm", True)))
         elif action == "revoke_lease" and data.get("lease_id"):
             self._action_revoke_lease(str(data["lease_id"]))
+        elif action == "audit_ip" and data.get("ip"):
+            self._open_ip_in_audit_enterprise(str(data["ip"]))
         elif action == "copy_text":
-            app_inst = QApplication.instance()
-            if app_inst and app_inst.clipboard():
-                app_inst.clipboard().setText(str(data.get("text", "")))
+            self._copy_text_to_clipboard(str(data.get("text", "")))
         elif action == "export_png":
             self._export_viewport_png()
         elif action == "export_json":
             self._export_snapshot_json()
+
+    def _copy_text_to_clipboard(self, text: str) -> bool:
+        val = str(text or "").strip()
+        if not val:
+            return False
+        copied = False
+        if HAS_PYQT6:
+            app_inst = QApplication.instance()
+            if app_inst and app_inst.clipboard():
+                app_inst.clipboard().setText(val)
+                copied = True
+        if not copied:
+            try:
+                from backend.browser_shield import copy_to_clipboard
+                copied = bool(copy_to_clipboard(val))
+            except Exception:
+                pass
+        if HAS_PYQT6 and hasattr(self, "lbl_whois_status"):
+            self.lbl_whois_status.setText(f"📋 Copied '{val}' to clipboard.")
+        return copied
+
+    def _open_ip_in_audit_enterprise(self, raw_ip: str):
+        ip_str = self._normalize_block_target(raw_ip) or str(raw_ip or "").strip()
+        if hasattr(self.main_win, "navigate_to"):
+            self.main_win.navigate_to("audit")
+            audit_pg = self.main_win.pages.get("audit") if isinstance(getattr(self.main_win, "pages", None), dict) else None
+            if audit_pg is not None and hasattr(audit_pg, "focus_ip"):
+                audit_pg.focus_ip(ip_str)
+
+    def _build_ip_right_click_menu(self, menu: QMenu, ip: str):
+        blk = self._is_ip_currently_blocked(ip)
+        menu.addAction(f"📋 Copy IP ({ip})", lambda _c=False, t=ip: self._copy_text_to_clipboard(t))
+        menu.addAction(f"🎯 Focus on 3D Map ({ip})", lambda _c=False, t=ip: self.canvas.focus_ip_target(t, dive=True))
+        menu.addAction(f"🔬 167 Forensics ({ip})", lambda _c=False, t=ip: self.analyze_packets_for_ip(t, switch_tab=True))
+        menu.addAction(f"🛡️ Open in Audit Enterprise ({ip})", lambda _c=False, t=ip: self._open_ip_in_audit_enterprise(t))
+        menu.addAction(f"🔍 Manual WHOIS ({ip})", lambda _c=False, t=ip: self.whois_for_ip(t, switch_tab=True))
+        menu.addAction(
+            f"🟢 Unblock {ip}" if blk else f"🚫 Block {ip}",
+            lambda _c=False, t=ip, do_blk=(not blk): self._action_block_ip(t, do_blk),
+        )
+
+    def _on_directory_context_menu(self, pos):
+        if not HAS_PYQT6 or not self._snapshot:
+            return
+        item = self.list_entities.itemAt(pos)
+        if not item:
+            return
+        nid = item.data(Qt.ItemDataRole.UserRole)
+        if not nid:
+            return
+        node = next((n for n in self._snapshot.nodes if n.node_id == nid), None)
+        if node is None:
+            return
+        menu = QMenu(self)
+        if node.kind == "remote_host":
+            ip = str(node.metadata.get("ip", "") or node.label)
+            self._build_ip_right_click_menu(menu, ip)
+        else:
+            menu.addAction(f"📋 Copy '{node.label}'", lambda _c=False, t=node.label: self._copy_text_to_clipboard(t))
+            menu.addAction("🎯 Focus on 3D Map", lambda _c=False, n_id=nid: self.canvas.focus_node(n_id, dive=True))
+        menu.exec(self.list_entities.mapToGlobal(pos))
+
+    def _on_feed_context_menu(self, pos):
+        if not HAS_PYQT6:
+            return
+        item = self.list_events.itemAt(pos)
+        if not item:
+            return
+        ev = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(ev, dict):
+            return
+        msg = str(ev.get("message", "") or "")
+        details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+        blob = f"{msg} {' '.join(str(v) for v in details.values())}"
+        ips = []
+        for tok in re.split(r"[\s,;()\[\]<>{}\"']+", blob):
+            cand = tok.strip().strip(".")
+            if "." not in cand and ":" not in cand:
+                continue
+            norm_tok = self._normalize_block_target(cand)
+            if norm_tok and norm_tok not in ips:
+                ips.append(norm_tok)
+        menu = QMenu(self)
+        for ip in ips[:6]:
+            self._build_ip_right_click_menu(menu, ip)
+            menu.addSeparator()
+        menu.addAction("📋 Copy Feed Message", lambda _c=False, t=msg: self._copy_text_to_clipboard(t))
+        menu.exec(self.list_events.mapToGlobal(pos))
+
+    def _on_trace_context_menu(self, pos):
+        if not HAS_PYQT6 or not hasattr(self, "trace_table"):
+            return
+        item = self.trace_table.itemAt(pos)
+        if not item:
+            return
+        row = item.row()
+        ip_item = self.trace_table.item(row, 1)
+        raw_ip = ip_item.text().strip() if ip_item else ""
+        norm_ip = self._normalize_block_target(raw_ip)
+        if not norm_ip:
+            return
+        menu = QMenu(self)
+        self._build_ip_right_click_menu(menu, norm_ip)
+        menu.exec(self.trace_table.mapToGlobal(pos))
+
+    def _on_attack_context_menu(self, pos):
+        if not HAS_PYQT6 or not self._last_attack_report or not hasattr(self, "attack_table"):
+            return
+        item = self.attack_table.itemAt(pos)
+        if not item:
+            return
+        row_idx = item.row()
+        it = self.attack_table.item(row_idx, 0)
+        cc = str(it.data(Qt.ItemDataRole.UserRole) or "") if it else ""
+        row = next((c for c in self._last_attack_report.countries if c.country_code == cc), None)
+        if row is None or not row.top_ips:
+            return
+        menu = QMenu(self)
+        top_ip = str(row.top_ips[0]["ip"])
+        self._build_ip_right_click_menu(menu, top_ip)
+        if len(row.top_ips) > 1:
+            sub = menu.addMenu(f"📋 Copy Other {cc} Offender IP")
+            for ip_rec in row.top_ips[:12]:
+                ip_v = str(ip_rec.get("ip") or "")
+                if ip_v:
+                    sub.addAction(f"{ip_v} ({ip_rec.get('attacks', 0)} hits)", lambda _c=False, t=ip_v: self._copy_text_to_clipboard(t))
+        menu.exec(self.attack_table.mapToGlobal(pos))
 
     # ── Manual Scan Mode, Target Helpers & Snapshot Export ──────────────
 
@@ -4787,8 +5337,14 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 self.lbl_attack_status.setText("⚠️ Global threat feed sync returned no new entries (check network access).")
 
     def _populate_directory(self, snap: CyberCitySnapshot):
+        hide_blk = bool(getattr(self.canvas, "hide_blocked_ips", False))
+        hide_win = str(getattr(self.canvas, "hide_ip_window", "none") or "none")
+        visible_nodes = [
+            n for n in snap.nodes
+            if not self.canvas._is_node_hidden_by_ip_filter(n, ref_now=snap.timestamp)
+        ]
         ranked = sorted(
-            snap.nodes,
+            visible_nodes,
             key=lambda n: (
                 0 if (n.risk_score >= 0.5 or n.metadata.get("inbound_count", 0) > 0) else 1,
                 0 if n.kind == "process" else (1 if n.kind == "remote_host" else 2),
@@ -4796,9 +5352,13 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 n.label,
             ),
         )[:90]
-        ent_sig = tuple(
-            (n.node_id, n.label, n.subtitle, round(n.risk_score, 2), int(n.metadata.get("inbound_count", 0) or 0))
-            for n in ranked
+        ent_sig = (
+            hide_blk,
+            hide_win,
+            tuple(
+                (n.node_id, n.label, n.subtitle, round(n.risk_score, 2), int(n.metadata.get("inbound_count", 0) or 0))
+                for n in ranked
+            ),
         )
         if self._render_sigs.get("entities") != ent_sig:
             self._render_sigs["entities"] = ent_sig
@@ -5125,6 +5685,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             if md.get("beacon"):
                 b = md["beacon"]
                 lines.append(f"C2 Beacon: ~{b.get('interval_sec')}s | Peak={b.get('spectral_peak')} | CV={b.get('cv')} | {b.get('action_taken')}")
+            tel_info = md.get("telemetry")
+            if isinstance(tel_info, dict) and tel_info.get("is_telemetry"):
+                lines.append(f"Telemetry: {tel_info.get('action', 'EXPOSED')} • {tel_info.get('vendor', '')} ({tel_info.get('category', '')})")
             for tev in md.get("trap_events", [])[:3]:
                 lines.append(f"TrapNet Hit: Port {tev.get('trap_port')} ({tev.get('attack_type')}) Creds={tev.get('captured_credentials') or '-'}")
             if md.get("canary_poison"):
@@ -5327,6 +5890,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         btns: List[Tuple[str, str, Any]] = []
         if rip and classify_ip_scope(rip) != "LOOPBACK":
+            btns.append((f"📋 Copy IP {rip}", "", lambda _=False, ip=rip: self._copy_text_to_clipboard(ip)))
+            btns.append(("🛡️ Audit Dossier", "suggested-action", lambda _=False, ip=rip: self._open_ip_in_audit_enterprise(ip)))
             if ip_is_blocked:
                 btns.append((f"🟢 Unblock {rip}", "suggested-action", lambda _=False, ip=rip: self._action_block_ip(ip, False)))
             else:
@@ -5386,6 +5951,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         elif node.kind == "remote_host":
             ip = str(md.get("ip", "") or node.label)
+            buttons.append((f"📋 Copy IP {ip}", "", lambda _=False, target=ip: self._copy_text_to_clipboard(target)))
+            buttons.append(("🛡️ Audit Dossier", "suggested-action", lambda _=False, target=ip: self._open_ip_in_audit_enterprise(target)))
             buttons.append(("🔬 167 Forensics", "suggested-action", lambda _=False, target=ip: self.analyze_packets_for_ip(target, switch_tab=True)))
             buttons.append(("🌍 Check in World Map", "suggested-action", lambda _=False, target=ip: self.check_ip_in_world_map(target, ensure_visible=True)))
             buttons.append(("🎯 Scan Target IP", "", lambda _=False, target=ip: self.scan_target_ip(target, include_whois=True, include_traceroute=True, switch_tab=True)))

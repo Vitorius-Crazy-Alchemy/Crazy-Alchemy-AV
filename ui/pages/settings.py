@@ -381,6 +381,15 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             self.chk_browser_miner
         ))
 
+        self.chk_telemetry_protection = QCheckBox()
+        self.chk_telemetry_protection.setProperty("class", "antivirus-switch")
+        self.chk_telemetry_protection.toggled.connect(lambda v: self._on_browser_setting_changed("telemetry_protection_enabled", v))
+        c_browser_lay.addWidget(create_antivirus_option_row(
+            "📡", "Telemetry Shield Protection & Audit Attribution",
+            "Blocks Windows diagnostic beacons, vendor telemetry SDKs, and tracking pixels while flagging exposed vs protected telemetry in Audit Enterprise",
+            self.chk_telemetry_protection
+        ))
+
         # Browser Deploy Table / List Header with Re-Scan Button
         b_table_hdr_frame = QFrame()
         b_table_hdr_lay = QHBoxLayout(b_table_hdr_frame)
@@ -511,6 +520,19 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             btn_offline
         ))
 
+        self.btn_factory_reset = QPushButton("↺ Reset Everything to Defaults")
+        self.btn_factory_reset.setProperty("class", "destructive-action")
+        self.btn_factory_reset.setToolTip(
+            "Restore factory default settings, Home profile, clean firewall posture, "
+            "default theme, Gibson 3D filters, and clear all Audit/Telemetry/Log history"
+        )
+        self.btn_factory_reset.clicked.connect(self._on_factory_reset_clicked)
+        c3_lay.addWidget(create_antivirus_option_row(
+            "↺", "Factory Reset Application to First-Launch Defaults",
+            "Wipes custom rules, blocked IPs, Audit Enterprise DB, Telemetry overrides, and restores initial setup",
+            self.btn_factory_reset
+        ))
+
         layout.addWidget(c3)
 
         layout.addStretch()
@@ -519,6 +541,10 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
     def _dialog_offline_scan(self):
         if "antivirus" in self.main_win.pages and hasattr(self.main_win.pages["antivirus"], "_dialog_offline_scan"):
             self.main_win.pages["antivirus"]._dialog_offline_scan()
+
+    def _on_factory_reset_clicked(self):
+        if hasattr(self.main_win, "factory_reset_to_defaults"):
+            self.main_win.factory_reset_to_defaults(confirm=True)
 
     def _on_theme_changed(self, index: int):
         theme_val = self.combo_theme.currentData()
@@ -1543,18 +1569,24 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             self.chk_browser_miner.blockSignals(True)
             if hasattr(self, 'chk_browser_abuse_ch'):
                 self.chk_browser_abuse_ch.blockSignals(True)
+            if hasattr(self, 'chk_telemetry_protection'):
+                self.chk_telemetry_protection.blockSignals(True)
 
             self.chk_browser_malware.setChecked(self.profiles.get_setting("browser_malware_protection", True))
             self.chk_browser_adblock.setChecked(self.profiles.get_setting("browser_adblock", True))
             self.chk_browser_miner.setChecked(self.profiles.get_setting("browser_miner_block", True))
             if hasattr(self, 'chk_browser_abuse_ch'):
                 self.chk_browser_abuse_ch.setChecked(self.profiles.get_setting("browser_abuse_ch_domain_block", True))
+            if hasattr(self, 'chk_telemetry_protection'):
+                self.chk_telemetry_protection.setChecked(self.profiles.get_setting("telemetry_protection_enabled", True))
 
             self.chk_browser_malware.blockSignals(False)
             self.chk_browser_adblock.blockSignals(False)
             self.chk_browser_miner.blockSignals(False)
             if hasattr(self, 'chk_browser_abuse_ch'):
                 self.chk_browser_abuse_ch.blockSignals(False)
+            if hasattr(self, 'chk_telemetry_protection'):
+                self.chk_telemetry_protection.blockSignals(False)
 
         if hasattr(self, 'lbl_browser_bridge_status') and hasattr(self.main_win, "browser_shield") and self.main_win.browser_shield:
             bs = self.main_win.browser_shield
@@ -1774,11 +1806,21 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         if hasattr(self.main_win, "browser_shield") and self.main_win.browser_shield:
             bs_cfg = {
                 "browser_protection": self.profiles.get_setting("browser_malware_protection", True),
+                "browser_malware_protection": self.profiles.get_setting("browser_malware_protection", True),
                 "browser_abuse_ch_domain_block": self.profiles.get_setting("browser_abuse_ch_domain_block", True),
                 "adblock_enabled": self.profiles.get_setting("browser_adblock", True),
-                "miner_protection": self.profiles.get_setting("browser_miner_block", True)
+                "miner_protection": self.profiles.get_setting("browser_miner_block", True),
+                "telemetry_protection": self.profiles.get_setting("telemetry_protection_enabled", True),
             }
             self.main_win.browser_shield.update_config(bs_cfg)
+        if key == "telemetry_protection_enabled" and hasattr(self.main_win, "pages"):
+            audit_pg = self.main_win.pages.get("audit")
+            if audit_pg and hasattr(audit_pg, "chk_tel_enabled"):
+                audit_pg.chk_tel_enabled.blockSignals(True)
+                audit_pg.chk_tel_enabled.setChecked(bool(val))
+                audit_pg.chk_tel_enabled.blockSignals(False)
+                if hasattr(audit_pg, "refresh"):
+                    audit_pg.refresh(force=True)
 
     def _open_extension_dir(self):
         if not self.main_win.authorize_admin_change("open browser extension directory"):

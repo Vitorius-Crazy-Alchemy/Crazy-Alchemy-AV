@@ -279,6 +279,8 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
             phdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
             phdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         self.pkt_table.itemSelectionChanged.connect(self._on_packet_selected)
+        self.pkt_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.pkt_table.customContextMenuRequested.connect(self._on_pkt_context_menu)
         self.splitter.addWidget(self.pkt_table)
 
         # Pane 2: Protocol Layers Tree
@@ -687,6 +689,38 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
             self._chip_buttons["ANOMALY"].setText(f"🧠 Alerts ({alerts_n})" if alerts_n else "🧠 Alerts")
         if self.summary_updated:
             self.summary_updated.emit(s)
+
+    def _on_pkt_context_menu(self, pos):
+        if not HAS_PYQT6 or self._session is None:
+            return
+        item = self.pkt_table.itemAt(pos)
+        if not item:
+            return
+        first_item = self.pkt_table.item(item.row(), 0)
+        if not first_item:
+            return
+        pkt_idx = first_item.data(Qt.ItemDataRole.UserRole)
+        pkt = self._session.get_packet_by_index(int(pkt_idx)) if pkt_idx is not None else None
+        if pkt is None:
+            return
+
+        from PyQt6.QtWidgets import QMenu
+        menu = QMenu(self)
+
+        def _copy(txt: str):
+            app_inst = QApplication.instance()
+            if app_inst and app_inst.clipboard():
+                app_inst.clipboard().setText(txt)
+
+        if pkt.src_ip:
+            menu.addAction(f"📋 Copy Source IP ({pkt.src_ip})", lambda _c=False, t=pkt.src_ip: _copy(t))
+        if pkt.dst_ip:
+            menu.addAction(f"📋 Copy Destination IP ({pkt.dst_ip})", lambda _c=False, t=pkt.dst_ip: _copy(t))
+        remote_ep = pkt.dst_ip if pkt.direction == "OUT" else pkt.src_ip
+        if remote_ep:
+            menu.addSeparator()
+            menu.addAction(f"🔍 Filter ip == {remote_ep}", lambda _c=False, t=remote_ep: self.filter_input.setText(f"ip == {t}"))
+        menu.exec(self.pkt_table.mapToGlobal(pos))
 
     def _on_packet_selected(self):
         if not HAS_PYQT6 or self._session is None:

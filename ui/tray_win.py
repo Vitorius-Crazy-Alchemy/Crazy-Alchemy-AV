@@ -91,6 +91,11 @@ class WindowsTrayIndicator(QObject if HAS_PYQT6 else object):
         act_reload.triggered.connect(self._on_reload_clicked)
         menu.addAction(act_reload)
 
+        # Factory Reset
+        self.act_factory_reset = QAction("↺ Factory Reset to Defaults...", menu)
+        self.act_factory_reset.triggered.connect(self._on_factory_reset_clicked)
+        menu.addAction(self.act_factory_reset)
+
         menu.addSeparator()
 
         # Exit
@@ -132,6 +137,13 @@ class WindowsTrayIndicator(QObject if HAS_PYQT6 else object):
     def _on_reload_clicked(self):
         if self.app_win and hasattr(self.app_win, 'reload_firewall'):
             self.app_win.reload_firewall()
+
+    def _on_factory_reset_clicked(self):
+        if self.app_win:
+            self.app_win.showNormal()
+            self.app_win.activateWindow()
+            if hasattr(self.app_win, 'factory_reset_to_defaults'):
+                self.app_win.factory_reset_to_defaults(confirm=True)
 
     def _on_exit_clicked(self):
         logger.info("Tray context menu exit clicked.")

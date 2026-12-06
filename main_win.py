@@ -12,12 +12,12 @@ import subprocess
 from pathlib import Path
 import logging
 
-__version__ = '3.4.6'
+__version__ = '3.4.7'
 __codename__ = 'LadyZi'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.4.6 LadyZi'
+__full_title__ = 'Crazy Alchemy v3.4.7 LadyZi'
 
 # Ensure project root is in sys.path
 from backend.paths import get_resource_dir, ensure_seeded_data
@@ -422,6 +422,12 @@ def main():
         fw_logger=fw_logger
     )
 
+    # Telemetry Shield & Enterprise Audit shared singleton initialization
+    from backend.telemetry_shield import get_telemetry_shield
+    from backend.enterprise_audit import get_enterprise_audit
+    telemetry_shield = get_telemetry_shield(fw_core=fw_core, profiles=profiles, fw_logger=fw_logger)
+    get_enterprise_audit(fw_core=fw_core, profiles=profiles, fw_logger=fw_logger, telemetry_shield=telemetry_shield)
+
     # Browser Web Shield & Crazy-Style AdBlock Companion
     from backend.browser_shield import BrowserCompanionServer, ExtensionDeployer
     try:
@@ -431,7 +437,8 @@ def main():
     browser_shield = BrowserCompanionServer(
         port=49211,
         fw_logger=fw_logger,
-        profiles=profiles
+        profiles=profiles,
+        telemetry_shield=telemetry_shield,
     )
     mb_api_key = profiles.get_threat_feed_api_key()
     if mb_api_key:

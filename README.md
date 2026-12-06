@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.4.6 LadyZi
+# ⚡ Crazy Alchemy v3.4.7 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,29 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.4.6 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.4.7 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station requiring ultra-low latency, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without degrading system performance.
 
 ---
 
-## 🚀 What's New in Version 3.4.6 LadyZi
+## 🚀 What's New in Version 3.4.7 LadyZi
+
+- 🛡️ **Audit Enterprise — Full IP, Process, Sensitive File & Exfil-DNA Correlation ([`backend/enterprise_audit.py`](backend/enterprise_audit.py), [`ui/pages/audit_enterprise.py`](ui/pages/audit_enterprise.py))**:
+  - Added the left-panel **🛡️ Audit Enterprise** view backed by a persistent WAL-mode SQLite ledger tracking every remote IP (active + historical), bound local processes/PIDs/command lines, open sensitive files (`~/.ssh`, cloud/AWS/Azure/GCP/Kubernetes configs, `.env`, browser credential stores, wallets, custom watchlists), and severity-scored incidents.
+  - Built **Exfil-DNA Toxic-Combo Correlation** (flagging processes holding sensitive file handles while communicating with external WAN/telemetry IPs), **Baseline Drift Diffing** (capturing clean posture snapshots and scoring newly introduced IPs, processes, sensitive files, and telemetry vendors), 1-click **Contain & Seal**, and SHA-256 signed JSON/CSV forensic dossier exports.
+- 🕵️ **Telemetry Shield Upgrade & Recognizability ([`backend/telemetry_shield.py`](backend/telemetry_shield.py), [`backend/browser_shield.py`](backend/browser_shield.py), [`ui/pages/settings.py`](ui/pages/settings.py))**:
+  - Upgraded `TelemetryShieldEngine` to recognize Windows OS diagnostics/telemetry, GPU/OEM hardware telemetry, dev/IDE beacons, browser tracker endpoints, and telemetry-heavy executables on both socket flows and DNS/SNI/Browser Companion signals, feeding unified events directly into Audit Enterprise, Gibson 3D inspector cards, and reversible Windows OS privacy registry hardening.
+- 🏙️ **Gibson 3D Map Top-Right IP Filter Dropdown & Right-Click Copy IP ([`ui/pages/cyber_map.py`](ui/pages/cyber_map.py), [`backend/cyber_map_engine.py`](backend/cyber_map_engine.py), [`ui/pages/packet_inspector.py`](ui/pages/packet_inspector.py))**:
+  - Added a top-right corner **`👁️ IP Filter`** dropdown menu inside the 3D Gibson viewport with toggles to **Hide Blocked IPs** and monotonically hide IPs from **Last 1 Hour**, **Last 6 Hours**, **Last 12 Hours**, **Last Week**, or **Beginning of Time** (plus **Reset IP Filter Defaults**), synchronized across 3D nodes, conduits, radar minimap, and the Entity Directory.
+  - Added **`📋 Copy IP (<ip>)`** right-click context menu actions across 3D Gibson nodes/conduits, the Entity Directory, Live Security Feed, Origin World Map, WHOIS/Traceroute tables, Attack Checker, Audit Enterprise tables, and 167 Forensics packet rows.
+- ↺ **Complete Factory Reset to First-Launch Defaults ([`backend/factory_reset.py`](backend/factory_reset.py), [`backend/profiles_win.py`](backend/profiles_win.py), [`ui/app_win.py`](ui/app_win.py), [`ui/pages/settings.py`](ui/pages/settings.py), [`ui/tray_win.py`](ui/tray_win.py))**:
+  - Added **`↺ Reset Everything to Defaults`** in **Settings → Policy Management & Diagnostics** and the **System Tray** menu to cleanly restore factory profiles (`Home`), settings, visual theme (`system`), Gibson 3D overlays/filters, firewall customization (`VitoriusFW_*`), Audit Enterprise SQLite ledger, Telemetry Shield overrides/OS posture, IP history, behavioral engines, and event logs.
+- 🔧 **Reliability, Subprocess & UI Fixes ([`backend/core_win.py`](backend/core_win.py), [`backend/browser_shield.py`](backend/browser_shield.py), [`backend/miragenet.py`](backend/miragenet.py), [`ui/app_win.py`](ui/app_win.py))**:
+  - Standardized UTF-8 safe decoding on Windows subprocess outputs, closed SQLite handles cleanly on all paths, fixed navigation shortcut registration (`Ctrl+0`–`Ctrl+9`), prevented stuck right-drag pan states after context menus, and ensured unique UUID MirageNet canary tokens with proper URL encoding.
+
+<details>
+<summary>📋 Earlier Highlights from v3.4.6 LadyZi</summary>
 
 - 🎮 **Multiplayer Gaming Stability & Anti-Crash Safeguards ([`backend/exploit_shield.py`](backend/exploit_shield.py), [`backend/core_win.py`](backend/core_win.py), [`backend/network_safeguards.py`](backend/network_safeguards.py), [`backend/profiles_win.py`](backend/profiles_win.py), [`ui/app_win.py`](ui/app_win.py))**:
   - Removed system-wide `StrictHandleCheck` and `SEHOP` enforcement from the default `Recommended` Exploit Protection profile (reserving them for `Strict` mode only) to prevent `STATUS_INVALID_HANDLE` crashes in multiplayer games, DirectX overlays, and anti-cheats, and updated `Audit`/`Gaming` mode to explicitly revert intrusive system mitigations instead of leaving them active.
@@ -28,6 +44,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
 - 🌍 **Gibson 3D Map Global Threat Propagation & Manual Blocking Controls ([`backend/geo_intel.py`](backend/geo_intel.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py))**:
   - Updated `sync_geo_attack_feed_db()` to batch-geolocate feed IPs lacking country codes (such as Blocklist.de lists) and fused `get_known_geo_attack_ips()` into `build_ranked_geolocations()` and `build_attack_report_from_cache()` so synced/cached global threats propagate immediately to **Geo Blocker**, **World Map hotspots**, and **Attack Checker**.
   - Added an **`⚔️ Sync Global Feeds`** button and per-IP selector (`combo_atk_ip`) with **`🚫 Block Selected IP`** / **`🟢 Unblock IP`** buttons and confirmation prompts on bulk-block actions so all global threat blocking remains strictly manual.
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v3.4.5 LadyZi</summary>
@@ -372,8 +390,9 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 
 | Component | Technical Implementation |
 | :--- | :--- |
-| **GUI Framework** | PyQt6 with custom dynamic QSS stylesheet engine (9 desktop views) |
-| **3D Telemetry Map** | OpenGL-free software 3D `QPainter` canvas & World Map HUD (`cyber_map.py`, `cyber_map_engine.py`) |
+| **GUI Framework** | PyQt6 with custom dynamic QSS stylesheet engine (10 desktop views including Audit Enterprise) |
+| **3D Telemetry Map** | OpenGL-free software 3D `QPainter` canvas, IP Visibility Filter HUD & World Map (`cyber_map.py`, `cyber_map_engine.py`) |
+| **Audit & Telemetry** | SQLite3 WAL Audit Enterprise ledger, Exfil-DNA correlation, Drift Diff & Telemetry Shield (`enterprise_audit.py`, `telemetry_shield.py`) |
 | **167 Forensics Engine** | Tiered Npcap (`wpcap.dll`) / Raw Socket (`SIO_RCVALL`) capture, L3–L7 dissector, JA3 & Wire Sonar (`packet_analyzer.py`, `packet_inspector.py`) |
 | **IP, Geo & Route Intel** | Pure-stdlib TCP:43 WHOIS, HTTPS RDAP, PTR, streaming `tracert`, GeoJS/ipwho.is, RIPEstat CIDR & SANS/Feodo/Blocklist.de checkers (`net_intel.py`, `geo_intel.py`) |
 | **Target OS** | Windows 11 (21H2, 22H2, 23H2, 24H2) / Windows 10 (64-bit) |
@@ -393,7 +412,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_3_4_6/
+CrazyAlchemy_3_4_7/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -402,10 +421,10 @@ CrazyAlchemy_3_4_6/
 ├── build_setup_exe.bat          # Native standalone setup.exe builder
 ├── requirements.txt             # Runtime Python dependencies (+ Npcap guide)
 ├── requirements-build.txt       # PyInstaller build dependency
-├── backend/                     # AV engine, signature updater, cyber map, IP history, 167 Forensics & shields
+├── backend/                     # AV engine, Audit Enterprise, Telemetry Shield, Factory Reset, cyber map & shields
 ├── data/                        # Default config, browser extension, icons, YARA rules & clean seed DBs
 ├── service/                     # LocalSystem Windows service & named pipe IPC daemon
-├── ui/                          # PyQt6 main window, tray, taskbar progress, Gibson 3D Map & 167 Forensics UI
+├── ui/                          # PyQt6 main window, tray, Audit Enterprise, Gibson 3D Map & 167 Forensics UI
 └── build/                       # PyInstaller specs, Inno Setup script & installer engine
 ```
 
@@ -414,14 +433,14 @@ CrazyAlchemy_3_4_6/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_4_6`).
+1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_4_7`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd G:\Vitorius\CrazyAlchemy_3_4_6
+cd G:\Vitorius\CrazyAlchemy_3_4_7
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -429,7 +448,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.4.6 LadyZi
+# 4. Launch Crazy Alchemy v3.4.7 LadyZi
 python main_win.py
 ```
 
@@ -457,5 +476,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.4.6
+- **Edition:** Crazy Alchemy v3.4.7
 - **License:** Released under the [MIT License](LICENSE).
