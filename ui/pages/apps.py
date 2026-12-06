@@ -77,11 +77,16 @@ class AppsPage(QScrollArea if HAS_PYQT6 else object):
 
         self.apps_table = QTableWidget(0, 4)
         self.apps_table.setHorizontalHeaderLabels(["Name", "Category", "State", "Network Permission"])
-        self.apps_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.apps_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.apps_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.apps_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.apps_table.horizontalHeader().setMinimumSectionSize(95)
+        hdr = self.apps_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        hdr.resizeSection(1, 115)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        hdr.resizeSection(2, 96)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        hdr.resizeSection(3, 136)
+        hdr.setMinimumSectionSize(95)
+        self.apps_table.verticalHeader().setDefaultSectionSize(36)
         cc_lay.addWidget(self.apps_table)
         layout.addWidget(c_card)
 
@@ -211,20 +216,23 @@ class AppsPage(QScrollArea if HAS_PYQT6 else object):
         vbar = self.apps_table.verticalScrollBar()
         scroll_pos = vbar.value() if vbar else 0
 
-        self.apps_table.setRowCount(len(filtered))
-        for row, itm in enumerate(filtered):
-            self.apps_table.setItem(row, 0, QTableWidgetItem(itm.name))
-            self.apps_table.setItem(row, 1, QTableWidgetItem(itm.category.capitalize()))
-            self.apps_table.setItem(row, 2, QTableWidgetItem("Active" if itm.is_running else "Inactive"))
-            self.apps_table.setRowHeight(row, 36)
+        self.apps_table.setUpdatesEnabled(False)
+        try:
+            self.apps_table.setRowCount(len(filtered))
+            for row, itm in enumerate(filtered):
+                self.apps_table.setItem(row, 0, QTableWidgetItem(itm.name))
+                self.apps_table.setItem(row, 1, QTableWidgetItem(itm.category.capitalize()))
+                self.apps_table.setItem(row, 2, QTableWidgetItem("Active" if itm.is_running else "Inactive"))
 
-            btn_toggle = QPushButton("Allowed" if itm.is_enabled else "Blocked")
-            if not itm.is_enabled:
-                btn_toggle.setProperty("class", "destructive-action table-action")
-            else:
-                btn_toggle.setProperty("class", "table-action")
-            btn_toggle.clicked.connect(lambda _, item=itm, b=btn_toggle: self._toggle_app_permission(item, b))
-            self.apps_table.setCellWidget(row, 3, btn_toggle)
+                btn_toggle = QPushButton("Allowed" if itm.is_enabled else "Blocked")
+                if not itm.is_enabled:
+                    btn_toggle.setProperty("class", "destructive-action table-action")
+                else:
+                    btn_toggle.setProperty("class", "table-action")
+                btn_toggle.clicked.connect(lambda _, item=itm, b=btn_toggle: self._toggle_app_permission(item, b))
+                self.apps_table.setCellWidget(row, 3, btn_toggle)
+        finally:
+            self.apps_table.setUpdatesEnabled(True)
 
         if vbar:
             vbar.setValue(scroll_pos)

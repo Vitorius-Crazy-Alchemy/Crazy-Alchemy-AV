@@ -95,15 +95,22 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
 
         self.rules_table = QTableWidget(0, 7)
         self.rules_table.setHorizontalHeaderLabels(["Rule Name", "Direction", "Action", "Protocol", "Port / Program", "Enabled", "Actions"])
-        self.rules_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.rules_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.rules_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.rules_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.rules_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        self.rules_table.horizontalHeader().resizeSection(4, 180)
-        self.rules_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        self.rules_table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
-        self.rules_table.horizontalHeader().setMinimumSectionSize(80)
+        hdr = self.rules_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        hdr.resizeSection(1, 86)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        hdr.resizeSection(2, 82)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        hdr.resizeSection(3, 84)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        hdr.resizeSection(4, 180)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        hdr.resizeSection(5, 102)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        hdr.resizeSection(6, 94)
+        hdr.setMinimumSectionSize(76)
+        self.rules_table.verticalHeader().setDefaultSectionSize(36)
         self.rules_table.setMinimumHeight(450)
         cr_lay.addWidget(self.rules_table)
         layout.addWidget(card_rules)
@@ -299,7 +306,7 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
 
         rules = self.app_core.list_all_rules(vitorius_only=vitorius_only)
         if hasattr(self, "btn_block_icmp") and self.btn_block_icmp:
-            icmp_blocked = self._is_icmp_blocked(rules if vitorius_only else None)
+            icmp_blocked = self._is_icmp_blocked(rules)
             self.btn_block_icmp.setText("Allow Ping (ICMP)" if icmp_blocked else "Block Ping (ICMP)")
             repolish_widget(self.btn_block_icmp, "suggested-action" if icmp_blocked else "")
 
@@ -380,7 +387,6 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
                 if len(remote_val) > 96 and target_display.endswith("..."):
                     tgt_item.setToolTip(remote_val[:1024])
                 self.rules_table.setItem(row, 4, tgt_item)
-                self.rules_table.setRowHeight(row, 36)
 
                 # Column 5: Enabled toggle button
                 btn_toggle = QPushButton("Active" if is_enabled else "Disabled")

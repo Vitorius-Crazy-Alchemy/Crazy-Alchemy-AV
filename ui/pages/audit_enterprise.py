@@ -1067,13 +1067,377 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
             QMessageBox.warning(self, "OS Telemetry Policy", msg)
 
     def _on_enforce_fw_telemetry(self):
-        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change(
-            "apply firewall blocks for known telemetry endpoints"
-        ):
+        self._dialog_block_known_telemetry_ips()
+
+    def _create_block_known_telemetry_ips_dialog(self):
+        """Builds the interactive selection dialog for blocking known telemetry IPs in Windows Firewall."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Block Known Telemetry IPs in Firewall")
+        dlg.setMinimumSize(860, 560)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(10)
+
+        lbl_intro = QLabel(
+            "Select known telemetry IP endpoints below or check 'Select All', "
+            "then click 'Apply' to block all selected IPs in Windows Firewall."
+        )
+        lbl_intro.setWordWrap(True)
+        lay.addWidget(lbl_intro)
+
+        # Filter bar
+        filter_row = QHBoxLayout()
+        txt_filter = QLineEdit()
+        txt_filter.setObjectName("txt_tel_ip_filter")
+        txt_filter.setPlaceholderText("Filter by IP, vendor, category, source, or description...")
+        filter_row.addWidget(txt_filter, stretch=1)
+
+        chk_unblocked_only = QCheckBox("Unblocked Only")
+        chk_unblocked_only.setObjectName("chk_tel_ip_unblocked_only")
+        filter_row.addWidget(chk_unblocked_only)
+        lay.addLayout(filter_row)
+
+        # Select All + summary row
+        sel_row = QHBoxLayout()
+        chk_select_all = QCheckBox("Select All")
+        chk_select_all.setObjectName("chk_tel_ip_select_all")
+        sel_row.addWidget(chk_select_all)
+
+        lbl_summary = QLabel("")
+        lbl_summary.setObjectName("lbl_tel_ip_summary")
+        lbl_summary.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px; color: #38bdf8;")
+        sel_row.addWidget(lbl_summary, stretch=1)
+        lay.addLayout(sel_row)
+
+        # Table of known telemetry IPs
+        tbl = QTableWidget(0, 6)
+        tbl.setObjectName("tbl_tel_ips")
+        tbl.setHorizontalHeaderLabels(["Select", "IP Address", "Status", "Vendor", "Source", "Description"])
+        tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        tbl.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
+        if tbl.horizontalHeader():
+            for idx in (0, 1, 2, 3, 4):
+                tbl.horizontalHeader().setSectionResizeMode(idx, QHeaderView.ResizeMode.ResizeToContents)
+            tbl.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(tbl, stretch=1)
+
+        lbl_apply_status = QLabel("")
+        lbl_apply_status.setObjectName("lbl_tel_ip_apply_status")
+        lbl_apply_status.setWordWrap(True)
+        lbl_apply_status.setStyleSheet("font-size: 11px;")
+        lay.addWidget(lbl_apply_status)
+
+        btn_row = QHBoxLayout()
+        btn_apply = QPushButton("Apply")
+        btn_apply.setObjectName("btn_tel_ip_apply")
+        btn_apply.setProperty("class", "suggested-action")
+        btn_apply.setToolTip("Block all selected telemetry IPs in Windows Firewall")
+        btn_row.addWidget(btn_apply)
+        btn_row.addStretch(1)
+
+        btn_close = QPushButton("Close")
+        btn_close.setObjectName("btn_tel_ip_close")
+        btn_close.clicked.connect(dlg.accept)
+        btn_row.addWidget(btn_close)
+        lay.addLayout(btn_row)
+
+        state: Dict[str, Any] = {
+            "catalog": [],
+            "visible_ips": [],
+            "selected_ips": set(),
+            "populating": False,
+            "applying": False,
+            "done": False,
+            "blocked_cnt": 0,
+            "requested_cnt": 0,
+            "already_cnt": 0,
+            "error": "",
+        }
+
+        def _load_catalog() -> List[Dict[str, Any]]:
+            raw_items = self.telemetry_shield.search_telemetry_indicators(query="", kind="ip")
+            deduped: List[Dict[str, Any]] = []
+            seen: set[str] = set()
+            for item in raw_items:
+                ip_str = str(item.get("indicator") or "").strip()
+                if not ip_str or ip_str in seen:
+                    continue
+                seen.add(ip_str)
+                deduped.append(item)
+            state["catalog"] = deduped
+            return deduped
+
+        def _update_selection_ui():
+            vis_ips = state["visible_ips"]
+            sel_set = state["selected_ips"]
+            all_vis_selected = bool(vis_ips) and all(ip in sel_set for ip in vis_ips)
+            chk_select_all.blockSignals(True)
+            chk_select_all.setChecked(all_vis_selected)
+            chk_select_all.blockSignals(False)
+
+            total_cnt = len(state["catalog"])
+            already_cnt = sum(1 for row in state["catalog"] if row.get("blocked"))
+            lbl_summary.setText(
+                f"Selected: {len(sel_set)} | Showing: {len(vis_ips)} / {total_cnt} IP(s) | "
+                f"Already Blocked: {already_cnt}"
+            )
+
+        def _matches_filter(row: Dict[str, Any], tokens: List[str]) -> bool:
+            if not tokens:
+                return True
+            status_tok = "blocked" if row.get("blocked") else "unblocked"
+            haystack = " ".join(
+                str(x or "").lower()
+                for x in (
+                    row.get("indicator"),
+                    status_tok,
+                    row.get("vendor"),
+                    row.get("category"),
+                    row.get("source"),
+                    row.get("description"),
+                )
+            )
+            return all(tok in haystack for tok in tokens)
+
+        def _populate_table(refresh_catalog: bool = False):
+            if refresh_catalog or not state["catalog"]:
+                _load_catalog()
+            tokens = [tok for tok in txt_filter.text().strip().lower().split() if tok]
+            unblocked_only = chk_unblocked_only.isChecked()
+            filtered = [
+                row
+                for row in state["catalog"]
+                if (not unblocked_only or not row.get("blocked")) and _matches_filter(row, tokens)
+            ]
+
+            state["populating"] = True
+            state["visible_ips"] = [str(row["indicator"]) for row in filtered]
+            tbl.setUpdatesEnabled(False)
+            tbl.setRowCount(len(filtered))
+            for r_idx, row in enumerate(filtered):
+                ip_val = str(row["indicator"])
+                is_blk = bool(row.get("blocked"))
+
+                chk_item = QTableWidgetItem("")
+                chk_item.setFlags(
+                    Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                )
+                chk_item.setCheckState(
+                    Qt.CheckState.Checked if ip_val in state["selected_ips"] else Qt.CheckState.Unchecked
+                )
+                chk_item.setData(Qt.ItemDataRole.UserRole, ip_val)
+                tbl.setItem(r_idx, 0, chk_item)
+
+                vals = [
+                    ip_val,
+                    "Blocked" if is_blk else "Unblocked",
+                    row.get("vendor", ""),
+                    row.get("source", ""),
+                    row.get("description", ""),
+                ]
+                for offset, txt_v in enumerate(vals, start=1):
+                    cell = QTableWidgetItem(str(txt_v))
+                    if offset == 2:
+                        cell.setForeground(QColor("#3fb950" if is_blk else "#fbbf24"))
+                    elif offset == 4:
+                        if row.get("source") == "Online Synced":
+                            cell.setForeground(QColor("#38bdf8"))
+                        elif row.get("source") == "Custom":
+                            cell.setForeground(QColor("#fbbf24"))
+                    tbl.setItem(r_idx, offset, cell)
+            tbl.setUpdatesEnabled(True)
+            state["populating"] = False
+            _update_selection_ui()
+
+        def _on_item_changed(item: QTableWidgetItem):
+            if state["populating"] or item.column() != 0:
+                return
+            ip_val = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
+            if not ip_val:
+                return
+            if item.checkState() == Qt.CheckState.Checked:
+                state["selected_ips"].add(ip_val)
+            else:
+                state["selected_ips"].discard(ip_val)
+            _update_selection_ui()
+
+        def _on_cell_clicked(row_idx: int, col_idx: int):
+            if state["applying"] or col_idx == 0:
+                return
+            chk_item = tbl.item(row_idx, 0)
+            if chk_item:
+                next_state = (
+                    Qt.CheckState.Unchecked
+                    if chk_item.checkState() == Qt.CheckState.Checked
+                    else Qt.CheckState.Checked
+                )
+                chk_item.setCheckState(next_state)
+
+        def _on_select_all_toggled(checked: bool):
+            if state["populating"] or state["applying"]:
+                return
+            state["populating"] = True
+            target_state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+            for r_idx in range(tbl.rowCount()):
+                chk_item = tbl.item(r_idx, 0)
+                if not chk_item:
+                    continue
+                ip_val = str(chk_item.data(Qt.ItemDataRole.UserRole) or "").strip()
+                if ip_val:
+                    if checked:
+                        state["selected_ips"].add(ip_val)
+                    else:
+                        state["selected_ips"].discard(ip_val)
+                chk_item.setCheckState(target_state)
+            state["populating"] = False
+            _update_selection_ui()
+
+        tbl.itemChanged.connect(_on_item_changed)
+        tbl.cellClicked.connect(_on_cell_clicked)
+        chk_select_all.toggled.connect(_on_select_all_toggled)
+        txt_filter.textChanged.connect(lambda _t: _populate_table(False))
+        chk_unblocked_only.toggled.connect(lambda _c: _populate_table(False))
+
+        _populate_table(refresh_catalog=True)
+
+        poll_timer = QTimer(dlg)
+        poll_timer.setInterval(120)
+
+        def _set_controls_enabled(enabled: bool):
+            for w in (btn_apply, btn_close, chk_select_all, txt_filter, chk_unblocked_only, tbl):
+                w.setEnabled(enabled)
+            btn_apply.setText("Apply" if enabled else "⏳ Applying...")
+
+        def _finish_apply():
+            poll_timer.stop()
+            state["applying"] = False
+            _set_controls_enabled(True)
+            _populate_table(refresh_catalog=True)
+            self.refresh(force=True)
+
+            if state["error"]:
+                msg = f"❌ Failed to apply firewall blocks: {state['error']}"
+            else:
+                blocked_cnt = int(state["blocked_cnt"])
+                requested_cnt = int(state["requested_cnt"])
+                already_cnt = int(state["already_cnt"])
+                extra = f" ({already_cnt} already blocked)" if already_cnt else ""
+                if blocked_cnt == 0 and requested_cnt > 0:
+                    msg = (
+                        f"⚠ Blocked 0 of {requested_cnt} selected telemetry IP(s) "
+                        f"(verify Administrator privileges or protected IP safeguards){extra}."
+                    )
+                else:
+                    msg = (
+                        f"🧱 Blocked {blocked_cnt} of {requested_cnt} selected telemetry IP(s) "
+                        f"in Windows Firewall{extra}."
+                    )
+                if self.fw_logger and hasattr(self.fw_logger, "log_event") and blocked_cnt > 0:
+                    self.fw_logger.log_event(
+                        "telemetry_fw_bulk_block",
+                        "warning",
+                        f"Telemetry Shield blocked {blocked_cnt} selected telemetry IP(s) in Windows Firewall",
+                        {"blocked_count": blocked_cnt, "requested_count": requested_cnt},
+                    )
+            lbl_apply_status.setText(msg)
+            self.lbl_status_bar.setText(msg)
+
+        def _poll_apply_tick():
+            if state["done"]:
+                _finish_apply()
+
+        poll_timer.timeout.connect(_poll_apply_tick)
+        dlg.finished.connect(lambda _r: poll_timer.stop())
+
+        def _apply_selected():
+            if state["applying"]:
+                return
+            chosen_ips = [str(row["indicator"]) for row in state["catalog"] if str(row["indicator"]) in state["selected_ips"]]
+            if not chosen_ips:
+                QMessageBox.information(
+                    dlg,
+                    "No Telemetry IPs Selected",
+                    "Select at least one telemetry IP or check 'Select All' before clicking Apply.",
+                )
+                return
+            if not self.fw_core or not hasattr(self.fw_core, "block_ip"):
+                QMessageBox.warning(
+                    dlg,
+                    "Firewall Unavailable",
+                    "Windows Firewall core is not available to block selected telemetry IPs.",
+                )
+                return
+            try:
+                from backend.network_safeguards import is_gaming_profile_active
+                if is_gaming_profile_active(self.profiles):
+                    QMessageBox.warning(
+                        dlg,
+                        "Gaming Profile Active",
+                        "Bulk Telemetry Shield IP blocking is paused while the Gaming profile is active.\n"
+                        "Switch to Home, Public, Corporate, or Maximum Security to apply bulk telemetry IP blocks.",
+                    )
+                    return
+            except Exception:
+                pass
+            if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change(
+                f"block {len(chosen_ips)} known telemetry IP(s) in Windows Firewall"
+            ):
+                return
+
+            has_chk = hasattr(self.fw_core, "is_ip_blocked")
+            already_blocked = [ip for ip in chosen_ips if has_chk and self.fw_core.is_ip_blocked(ip)]
+            already_set = set(already_blocked)
+            to_block = [ip for ip in chosen_ips if ip not in already_set]
+
+            if not to_block:
+                msg = f"✅ All {len(already_blocked)} selected telemetry IP(s) are already blocked in Windows Firewall."
+                lbl_apply_status.setText(msg)
+                self.lbl_status_bar.setText(msg)
+                _populate_table(refresh_catalog=True)
+                self.refresh(force=True)
+                return
+
+            state["applying"] = True
+            state["done"] = False
+            state["blocked_cnt"] = 0
+            state["requested_cnt"] = len(to_block)
+            state["already_cnt"] = len(already_blocked)
+            state["error"] = ""
+            _set_controls_enabled(False)
+            lbl_apply_status.setText(f"⏳ Blocking {len(to_block)} selected telemetry IP(s) in Windows Firewall...")
+
+            def _worker():
+                try:
+                    state["blocked_cnt"] = int(self.telemetry_shield.apply_known_telemetry_blocks(only_ips=to_block))
+                except Exception as exc:
+                    state["error"] = str(exc)
+                finally:
+                    state["done"] = True
+
+            poll_timer.start()
+            threading.Thread(target=_worker, daemon=True, name="telemetry-fw-apply").start()
+
+        btn_apply.clicked.connect(_apply_selected)
+        controls = {
+            "txt_filter": txt_filter,
+            "chk_unblocked_only": chk_unblocked_only,
+            "chk_select_all": chk_select_all,
+            "lbl_summary": lbl_summary,
+            "tbl": tbl,
+            "lbl_apply_status": lbl_apply_status,
+            "btn_apply": btn_apply,
+            "btn_close": btn_close,
+            "state": state,
+        }
+        return dlg, controls
+
+    def _dialog_block_known_telemetry_ips(self):
+        """Opens the interactive dialog to select and block known telemetry IPs in Windows Firewall."""
+        if not HAS_PYQT6:
             return
-        cnt = self.telemetry_shield.apply_known_telemetry_blocks()
-        self.lbl_status_bar.setText(f"🧱 Applied firewall Telemetry Shield rules on {cnt} endpoint(s).")
-        self.refresh(force=True)
+        dlg, _ = self._create_block_known_telemetry_ips_dialog()
+        dlg.exec()
 
     def _dialog_add_custom_telemetry(self):
         kinds = ["domain", "ip", "process", "allow_domain"]

@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.4.8 LadyZi
+# ⚡ Crazy Alchemy v3.5.0 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,26 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.4.8 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.5.0 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
-Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station requiring ultra-low latency, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without degrading system performance.
+Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station or older dual-core workstation requiring responsive low-overhead protection, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without stalling the desktop UI.
 
 ---
 
-## 🚀 What's New in Version 3.4.8 LadyZi
+## 🚀 What's New in Version 3.5.0 LadyZi
+
+- ⚡ **"Lightspeed" Performance Architecture for Older & Lower-Spec Systems ([`backend/core_win.py`](backend/core_win.py), [`backend/exploit_shield.py`](backend/exploit_shield.py), [`backend/network_safeguards.py`](backend/network_safeguards.py), [`backend/enterprise_audit.py`](backend/enterprise_audit.py), [`backend/appprint.py`](backend/appprint.py), [`backend/honeypot.py`](backend/honeypot.py), [`ui/app_win.py`](ui/app_win.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py), [`ui/pages/rules.py`](ui/pages/rules.py), [`ui/pages/apps.py`](ui/pages/apps.py), [`ui/pages/antivirus.py`](ui/pages/antivirus.py))**:
+  - **Unified Firewall COM & Parallel `netsh` Fallback:** Consolidated `is_running`, `panic_mode`, and `outbound_blocked` inspection into a single `HNetCfg.FwPolicy2` COM session (`_probe_com_fw_state`) with temporary access-denied backoff (`15 s`), clean `IUnknown` release prior to `CoUninitialize()`, cached rule-list panic verification, parallel `netsh` fallback checks, and aligned 6–20 s read TTLs—eliminating redundant UI-thread `netsh.exe` storms during startup and 4-second refresh ticks.
+  - **Zero-Redundancy Background Daemons & Batched SQLite:** Added `ExploitShield` PID `create_time` memoization so `proc.cmdline()` (`PROCESS_VM_READ`) inspects only newly spawned processes, shared `get_shared_inet_connections()` snapshot coalescing across monitoring daemons, an expanded 2,048-entry Authenticode signature cache, batched single-transaction open-handle commits in `EnterpriseAuditEngine`, WAL-mode throttled `AppPrintEngine` fingerprint saves, invalidated `HoneypotManager` stats caching, and debounced blocked-IP history flushes.
+  - **Gibson 3D Static-Scene Pixmap Cache & Drag LOD:** Split `GibsonCity3DWidget.paintEvent()` so the cyber-grid, perimeter shield ring, edge Bezier conduits, static skyscrapers/pyramids, labels, HUD corners, and minimap cache into `_scene_pixmap` while live animation ticks blit the cached scene and draw only animated packets, halos, orbitals, traceroute overlays, and hover cards—with fast solid-line LOD during active mouse drag, adaptive frame pacing, and non-blocking background pre-warming in `VitoriusFirewallMainWindow`.
+  - **Responsive Tables & Startup Fix:** Replaced per-row `ResizeToContents` widget sizing in `RulesPage`/`AppsPage` with fixed-width action columns, removed duplicate ICMP/Quarantine/QSS repolish work, guarded `RealtimeShield._get_watch_directories()` against `OSError`, and fixed the `main_win.py` startup `fw` → `fw_core` `NameError`.
+- 📡 **Audit Enterprise — Selectable Telemetry IP Blocker ([`ui/pages/audit_enterprise.py`](ui/pages/audit_enterprise.py), [`backend/enterprise_audit.py`](backend/enterprise_audit.py))**:
+  - Added an interactive telemetry IP selector dialog under **Audit Enterprise → Block Known Telemetry IPs in Firewall** with individual checkboxes, search/status visibility, **Select All**, and **Apply** to block all chosen built-in, custom, and online-synced telemetry endpoints in Windows Firewall in one step.
+- 👁️ **Gibson 3D Map — Hide Synced Telemetry IPs Filter ([`ui/pages/cyber_map.py`](ui/pages/cyber_map.py), [`backend/telemetry_shield.py`](backend/telemetry_shield.py), [`backend/cyber_map_engine.py`](backend/cyber_map_engine.py), [`data/default_config_win.json`](data/default_config_win.json))**:
+  - Added **`📡 Hide Synced Telemetry IPs`** inside the top-right **`👁️ IP Filter`** dropdown menu (`gibson_hide_telemetry_ips`), filtering synced/custom/known telemetry IP monoliths, conduits, radar dots, and directory rows cleanly without hiding unrelated hosts or processes.
+
+<details>
+<summary>📋 Earlier Highlights from v3.4.8 LadyZi</summary>
 
 - 🎮 **Gaming Profile Stability & Anti-Crash Safeguards ([`backend/network_safeguards.py`](backend/network_safeguards.py), [`backend/exploit_shield.py`](backend/exploit_shield.py), [`backend/chronovault.py`](backend/chronovault.py), [`backend/ghostgate.py`](backend/ghostgate.py), [`backend/lineage_guard.py`](backend/lineage_guard.py), [`backend/core_win.py`](backend/core_win.py), [`backend/profiles_win.py`](backend/profiles_win.py))**:
   - Added centralized gaming/anti-cheat process identification (`is_gaming_or_anticheat_process`) and protected loopback/LAN/CGNAT/Teredo/NAT64/public-DNS IP guards (`is_protected_gaming_ip`) with live synchronized profile tracking (`set_global_active_profile`).
@@ -29,6 +42,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
 - 🕵️ **Expanded Multi-Vendor Telemetry Shield & Online Search/Update ([`backend/telemetry_shield.py`](backend/telemetry_shield.py), [`ui/pages/audit_enterprise.py`](ui/pages/audit_enterprise.py))**:
   - Expanded built-in `KNOWN_TELEMETRY_IPS` beyond 180+ multi-vendor endpoints—covering Microsoft (`WindowsSpyBlocker`), NVIDIA, Adobe, Mozilla, Apple, Dropbox, Datadog, and TikTok collectors—alongside `TELEMETRY_DOMAIN_CATALOG` and 5 curated online feeds (`TELEMETRY_ONLINE_FEEDS`).
   - Added local/online telemetry indicator search (`search_telemetry_indicators`, `search_and_update_online`) and the **`🌐 Search Online & Update Telemetry`** dialog inside **Audit Enterprise**, filtering out protected/gaming IPs, persisting synced indicators across restarts, and skipping firewall IP blocks while in `Gaming` mode.
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v3.4.7 LadyZi</summary>
@@ -428,7 +443,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_3_4_8/
+CrazyAlchemy_3_5_0/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -450,7 +465,7 @@ CrazyAlchemy_3_4_8/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_4_8`).
+1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_5_0`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 4. To upgrade an older installation in-place without losing settings, profiles, quarantine vaults, or signature databases, double-click `update.bat` or run `python main_win.py --update`.
@@ -458,7 +473,7 @@ CrazyAlchemy_3_4_8/
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd G:\Vitorius\CrazyAlchemy_3_4_8
+cd G:\Vitorius\CrazyAlchemy_3_5_0
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -466,7 +481,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.4.8 LadyZi
+# 4. Launch Crazy Alchemy v3.5.0 LadyZi
 python main_win.py
 ```
 
@@ -495,5 +510,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.4.8
+- **Edition:** Crazy Alchemy v3.5.0
 - **License:** Released under the [MIT License](LICENSE).

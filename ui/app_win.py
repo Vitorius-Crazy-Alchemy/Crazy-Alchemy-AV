@@ -46,6 +46,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
     if HAS_PYQT6:
         gui_ipc_requested = pyqtSignal(str, str)
         signature_sync_completed = pyqtSignal(bool, str, int)
+        _timer_prewarm_ready = pyqtSignal(int)
 
     def __init__(self, fw_core, av_engine, av_updater, monitor, scanner, profiles, fw_logger, project_dir: Path,
                  honeypot_mgr=None, chainguard_engine=None, appprint_engine=None, realtime_shield=None,
@@ -149,6 +150,9 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self._profile_switch_lock = threading.Lock()
         self._profile_gen_lock = threading.Lock()
         self._profile_switch_gen = 0
+        self._prewarm_lock = threading.Lock()
+        self._prewarm_in_flight = False
+        self._prewarm_seq = 0
         self._init_ui()
 
         # Initialize System Tray
@@ -159,10 +163,12 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         if HAS_PYQT6:
             self.gui_ipc_requested.connect(self._handle_gui_ipc_command)
             self.signature_sync_completed.connect(self._on_signature_sync_completed)
+            self._timer_prewarm_ready.connect(self._on_timer_prewarm_ready)
             self.refresh_timer = QTimer(self)
-            self.refresh_timer.timeout.connect(self._on_timer_tick)
+            self.refresh_timer.timeout.connect(self._on_scheduled_timer_tick)
             if self.profiles.get_setting("auto_refresh", True):
                 self.refresh_timer.start(4000)
+            QTimer.singleShot(0, self._on_scheduled_timer_tick)
 
         # Single-instance local IPC endpoint for Explorer right-click --scan & window activation
         self.gui_ipc = None
@@ -359,7 +365,13 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         main_layout.addWidget(content_box, stretch=1)
 
         self.setCentralWidget(central)
+        self.nav_list.blockSignals(True)
         self.nav_list.setCurrentRow(0)
+        self.nav_list.blockSignals(False)
+        cmap = self.pages.get("cybermap")
+        if cmap and hasattr(cmap, "set_animation_active"):
+            cmap.set_animation_active(False)
+        self.stack.setCurrentWidget(self.pages.get("dashboard"))
 
     def _on_nav_changed(self, row: int):
         if not HAS_PYQT6 or row < 0:
@@ -611,10 +623,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v3.4.8 LadyZi</h2>"
+            "<h2>Crazy Alchemy v3.5.0 LadyZi</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
             "<p>Featuring ALCHEMAP™ Gibson 3D Map, 167 Forensics, Audit Enterprise, Telemetry Shield, TrapNet Deception, ChainGuard Ancestry, and AppPrint DNA.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.4.8 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.5.0 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
@@ -852,6 +864,45 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                     self.refresh_timer.start(4000)
                 else:
                     self.refresh_timer.stop()
+
+    def _on_scheduled_timer_tick(self):
+        """Pre-warms firewall and subsystem caches in a daemon thread before GUI refresh."""
+        with self._prewarm_lock:
+            if self._prewarm_in_flight:
+                return
+            self._prewarm_in_flight = True
+            self._prewarm_seq += 1
+            seq = self._prewarm_seq
+
+        cur_widget = self.stack.currentWidget() if HAS_PYQT6 and hasattr(self, "stack") else None
+        is_vis = bool(self.isVisible() and not self.isMinimized()) if HAS_PYQT6 else False
+
+        def _prewarm_worker():
+            try:
+                if self.fw_core is not None:
+                    if hasattr(self.fw_core, "get_panic_mode"):
+                        self.fw_core.get_panic_mode()
+                    if is_vis and cur_widget is self.pages.get("dashboard"):
+                        if hasattr(self.fw_core, "get_summary"):
+                            self.fw_core.get_summary()
+                        if hasattr(self, "honeypot_mgr") and self.honeypot_mgr:
+                            self.honeypot_mgr.get_trap_stats()
+                    elif is_vis and cur_widget is self.pages.get("rules"):
+                        self.fw_core.list_all_rules(vitorius_only=False)
+            except Exception:
+                pass
+            finally:
+                with self._prewarm_lock:
+                    self._prewarm_in_flight = False
+                try:
+                    self._timer_prewarm_ready.emit(seq)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_prewarm_worker, daemon=True, name="ui-cache-prewarm").start()
+
+    def _on_timer_prewarm_ready(self, _seq: int):
+        self._on_timer_tick()
 
     def _on_timer_tick(self):
         self._update_status_ui()

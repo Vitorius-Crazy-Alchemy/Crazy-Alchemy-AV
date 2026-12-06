@@ -1133,6 +1133,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
     camera_flyover_changed = pyqtSignal(bool) if HAS_PYQT6 else None
     context_action_requested = pyqtSignal(str, object) if HAS_PYQT6 else None
     ip_filter_changed = pyqtSignal(bool, str) if HAS_PYQT6 else None
+    telemetry_filter_changed = pyqtSignal(bool) if HAS_PYQT6 else None
 
     def __init__(self, parent=None):
         if HAS_PYQT6:
@@ -1147,6 +1148,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self.zone_filter: str = "ALL"   # ALL | INSIDE | PERIMETER | OUTSIDE
         self.search_query: str = ""
         self.hide_blocked_ips: bool = False
+        self.hide_telemetry_ips: bool = False
         self.hide_ip_window: str = "none"  # none | 1h | 6h | 12h | 1w | beginning
         self.selected_node_id: Optional[str] = "core:citadel"
         self.selected_edge_id: Optional[str] = None
@@ -1172,6 +1174,9 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self._dragging_minimap = False
         self._last_mouse_pos = None
         self.ip_block_checker: Optional[Any] = None
+        self.telemetry_ip_checker: Optional[Any] = None
+        self.telemetry_ip_set_provider: Optional[Any] = None
+        self._telemetry_ip_cache: Set[str] = set()
         self._press_pos = None
         self._mouse_pos = None
         self._anim_phase = 0.0
@@ -1185,6 +1190,14 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         # Precomputed snapshot & frame render caches
         self._bg_pixmap: Optional[QPixmap] = None
         self._bg_sig: Any = None
+        self._scene_pixmap: Optional[QPixmap] = None
+        self._scene_sig: Any = None
+        self._cached_hit_nodes: List[Tuple[float, List[QPolygonF], QRectF, str]] = []
+        self._cached_hit_edges: List[Tuple[List[Tuple[float, float]], str]] = []
+        self._cached_minimap_rect: Optional[QRectF] = None
+        self._dynamic_effects: List[Tuple[Any, ...]] = []
+        self._dynamic_orbitals: List[Tuple[float, CyberNode, float, bool, bool]] = []
+        self._last_paint_ms: float = 0.0
         self._node_map: Dict[str, CyberNode] = {}
         self._node_seeds: Dict[str, int] = {}
         self._edge_geom_cache: Dict[str, Tuple[Any, ...]] = {}
@@ -1215,7 +1228,6 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
             self._anim_timer = QTimer(self)
             self._anim_timer.timeout.connect(self._on_anim_frame)
-            self._anim_timer.start(40)
 
     def _build_ip_visibility_dropdown(self):
         if not HAS_PYQT6:
@@ -1224,7 +1236,10 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         btn.setObjectName("gibsonIpFilterButton")
         btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setToolTip("Filter visible external IPs on the 3D Gibson Map (Blocked IPs / Time Windows / Beginning of Time)")
+        btn.setToolTip(
+            "Filter visible external IPs on the 3D Gibson Map "
+            "(Blocked IPs / Synced Telemetry IPs / Time Windows / Beginning of Time)"
+        )
 
         menu = QMenu(btn)
         menu.setStyleSheet(
@@ -1238,6 +1253,11 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self.act_hide_blocked.setCheckable(True)
         self.act_hide_blocked.setChecked(self.hide_blocked_ips)
         self.act_hide_blocked.toggled.connect(lambda checked: self.set_hide_blocked_ips(checked))
+
+        self.act_hide_telemetry = menu.addAction("📡 Hide Synced Telemetry IPs")
+        self.act_hide_telemetry.setCheckable(True)
+        self.act_hide_telemetry.setChecked(self.hide_telemetry_ips)
+        self.act_hide_telemetry.toggled.connect(lambda checked: self.set_hide_telemetry_ips(checked))
 
         menu.addSeparator()
 
@@ -1254,7 +1274,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
         menu.addSeparator()
         act_reset_ip = menu.addAction("↺ Reset IP Filter Defaults")
-        act_reset_ip.triggered.connect(lambda _c=False: self.set_ip_visibility_filters(False, "none"))
+        act_reset_ip.triggered.connect(lambda _c=False: self.set_ip_visibility_filters(False, "none", hide_telemetry=False))
 
         btn.setMenu(menu)
         self.ip_filter_menu = menu
@@ -1268,6 +1288,10 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self.act_hide_blocked.blockSignals(True)
             self.act_hide_blocked.setChecked(bool(self.hide_blocked_ips))
             self.act_hide_blocked.blockSignals(False)
+        if hasattr(self, "act_hide_telemetry") and self.act_hide_telemetry is not None:
+            self.act_hide_telemetry.blockSignals(True)
+            self.act_hide_telemetry.setChecked(bool(self.hide_telemetry_ips))
+            self.act_hide_telemetry.blockSignals(False)
         for win_id, act in getattr(self, "_ip_window_actions", {}).items():
             act.blockSignals(True)
             act.setChecked(self.hide_ip_window == win_id)
@@ -1276,6 +1300,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         tags: List[str] = []
         if self.hide_blocked_ips:
             tags.append("-Blk")
+        if self.hide_telemetry_ips:
+            tags.append("-Tel")
         win_short = next((s for wid, s, _t in IP_HIDE_WINDOW_OPTIONS if wid == self.hide_ip_window), "All IPs")
         if self.hide_ip_window != "none":
             tags.append(win_short)
@@ -1407,7 +1433,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             return
         if active and not self._anim_timer.isActive():
             self._last_tick = time.time()
-            self._anim_timer.start(40)
+            target_ms = 40 if self._last_paint_ms <= 18.0 else min(95, max(45, int(self._last_paint_ms * 2.2)))
+            self._anim_timer.start(target_ms)
         elif not active and self._anim_timer.isActive():
             self._anim_timer.stop()
 
@@ -1434,6 +1461,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self._hidden_ip_count = 0
             self._edge_proj_cache = {}
             self._edge_proj_sig = None
+            self._scene_pixmap = None
+            self._scene_sig = None
             self._filter_dirty = False
             self._sync_ip_visibility_ui()
             return
@@ -1518,10 +1547,23 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self._edge_proj_sig = None
         self._filter_dirty = True
 
+    def _refresh_telemetry_ip_cache(self) -> None:
+        if not self.hide_telemetry_ips:
+            self._telemetry_ip_cache = set()
+            return
+        if callable(self.telemetry_ip_set_provider):
+            try:
+                self._telemetry_ip_cache = set(self.telemetry_ip_set_provider() or ())
+                return
+            except Exception:
+                pass
+        self._telemetry_ip_cache = set()
+
     def _ensure_filter_cache(self) -> None:
         if not self._filter_dirty or self.snapshot is None:
             return
         self._filter_dirty = False
+        self._refresh_telemetry_ip_cache()
         ref_now = float(getattr(self.snapshot, "timestamp", 0.0) or time.time())
         hidden_ids: Set[str] = set()
         hidden_ip_cnt = 0
@@ -1547,6 +1589,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
     def set_snapshot(self, snapshot: CyberCitySnapshot):
         self.snapshot = snapshot
+        self._scene_pixmap = None
+        self._scene_sig = None
         self._bw_history.append((float(snapshot.bandwidth_rx_kbps), float(snapshot.bandwidth_tx_kbps)))
         self._rebuild_snapshot_caches()
         self._ensure_filter_cache()
@@ -1570,6 +1614,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self.search_query = ""
         if reset_ip_filters:
             self.hide_blocked_ips = False
+            self.hide_telemetry_ips = False
+            self._telemetry_ip_cache = set()
             self.hide_ip_window = "none"
             self._hidden_ip_count = 0
             self._sync_ip_visibility_ui()
@@ -1681,6 +1727,19 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         if HAS_PYQT6:
             self.update()
 
+    def set_hide_telemetry_ips(self, hide: bool, emit_signal: bool = True):
+        new_val = bool(hide)
+        if self.hide_telemetry_ips == new_val:
+            return
+        self.hide_telemetry_ips = new_val
+        self._filter_dirty = True
+        self._ensure_filter_cache()
+        self._sync_ip_visibility_ui()
+        if emit_signal and self.telemetry_filter_changed:
+            self.telemetry_filter_changed.emit(self.hide_telemetry_ips)
+        if HAS_PYQT6:
+            self.update()
+
     def set_hide_ip_window(self, window: str, emit_signal: bool = True):
         norm_win = str(window or "none").strip().lower()
         if norm_win not in IP_HIDE_WINDOW_SECONDS:
@@ -1696,7 +1755,13 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         if HAS_PYQT6:
             self.update()
 
-    def set_ip_visibility_filters(self, hide_blocked: bool, window: str, emit_signal: bool = True):
+    def set_ip_visibility_filters(
+        self,
+        hide_blocked: bool,
+        window: str,
+        emit_signal: bool = True,
+        hide_telemetry: Optional[bool] = None,
+    ):
         norm_win = str(window or "none").strip().lower()
         if norm_win not in IP_HIDE_WINDOW_SECONDS:
             norm_win = "none"
@@ -1704,17 +1769,44 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         changed = (self.hide_blocked_ips != new_blk) or (self.hide_ip_window != norm_win)
         self.hide_blocked_ips = new_blk
         self.hide_ip_window = norm_win
+        tel_changed = False
+        if hide_telemetry is not None:
+            new_tel = bool(hide_telemetry)
+            tel_changed = (self.hide_telemetry_ips != new_tel)
+            self.hide_telemetry_ips = new_tel
         self._filter_dirty = True
         self._ensure_filter_cache()
         self._sync_ip_visibility_ui()
         if changed and emit_signal and self.ip_filter_changed:
             self.ip_filter_changed.emit(self.hide_blocked_ips, self.hide_ip_window)
+        if tel_changed and emit_signal and self.telemetry_filter_changed:
+            self.telemetry_filter_changed.emit(self.hide_telemetry_ips)
         if HAS_PYQT6:
             self.update()
 
     def get_hidden_ip_count(self) -> int:
         self._ensure_filter_cache()
         return int(self._hidden_ip_count)
+
+    def _is_node_telemetry_ip(self, node: CyberNode) -> bool:
+        md = node.metadata or {}
+        tel = md.get("telemetry")
+        if isinstance(tel, dict) and tel.get("is_telemetry"):
+            return True
+        block_reason = str(md.get("block_reason") or "").lower()
+        if "telemetry" in block_reason:
+            return True
+        rip = str(md.get("ip", "") or "").strip().strip("[]")
+        if not rip:
+            return False
+        if rip in self._telemetry_ip_cache:
+            return True
+        if callable(self.telemetry_ip_checker):
+            try:
+                return bool(self.telemetry_ip_checker(rip))
+            except Exception:
+                pass
+        return False
 
     def _is_node_hidden_by_ip_filter(self, node: CyberNode, ref_now: Optional[float] = None) -> bool:
         if node.kind != "remote_host":
@@ -1731,6 +1823,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                         pass
             if is_blk:
                 return True
+        if self.hide_telemetry_ips and self._is_node_telemetry_ip(node):
+            return True
 
         win = self.hide_ip_window or "none"
         if win == "beginning":
@@ -1804,8 +1898,13 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self._last_tick = now
         self._anim_phase += dt
         self.camera.step(dt)
-        if self.world_map_overlay is not None:
+        if self.world_map_overlay is not None and self.show_world_map and self.world_map_overlay.isVisible():
             self.world_map_overlay.map_canvas.set_anim_phase(self._anim_phase)
+        if HAS_PYQT6 and hasattr(self, "_anim_timer") and self._anim_timer.isActive():
+            # Adaptive frame pacing keeps low-spec CPUs responsive instead of starving Qt input events
+            desired_ms = 40 if self._last_paint_ms <= 16.0 else min(95, max(45, int(self._last_paint_ms * 2.2)))
+            if abs(self._anim_timer.interval() - desired_ms) >= 8:
+                self._anim_timer.setInterval(desired_ms)
         self.update()
 
     # ── Mouse, Radar Minimap, Keyboard & Context Controls ───────────────
@@ -2495,9 +2594,93 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self._bg_pixmap = pix
         return pix
 
+    def _compute_static_scene_sig(self, w: float, h: float, snap: CyberCitySnapshot, panic: bool, eapm: float) -> Tuple[Any, ...]:
+        cam = self.camera
+        return (
+            int(w),
+            int(h),
+            id(snap),
+            round(float(snap.timestamp), 4),
+            bool(panic),
+            int(round(eapm * 100.0)),
+            round(cam.cam_x, 3),
+            round(cam.cam_y, 3),
+            round(cam.cam_z, 3),
+            round(cam._fx, 5),
+            round(cam._fy, 5),
+            round(cam._fz, 5),
+            cam.fov_factor,
+            self.traffic_lens,
+            self.zone_filter,
+            self.search_query,
+            bool(self.hide_blocked_ips),
+            bool(self.hide_telemetry_ips),
+            self.hide_ip_window,
+            bool(self.blast_radius_active),
+            len(self.blast_nodes),
+            len(self.blast_edges),
+            bool(self.show_grid),
+            bool(self.show_labels),
+            bool(self.show_minimap),
+            self.selected_node_id,
+            self.selected_edge_id,
+            self.hovered_node_id,
+            self.hovered_edge_id,
+            self.active_capture_ip,
+            bool(self._dragging_orbit or self._dragging_pan),
+        )
+
+    def _draw_dynamic_node_effects(self, painter: QPainter, w: float, h: float):
+        """Renders time-varying node halos, beacon pulses, target reticles, and bobbing orbitals."""
+        for eff in self._dynamic_effects:
+            kind = eff[0]
+            if kind == "citadel_halo":
+                _, nx, y1, nz, eapm_val, pri_r, pri_g, pri_b = eff
+                rot = self._anim_phase * (1.2 + eapm_val * 3.0)
+                halo_r = 25.0 + 4.0 * math.sin(rot * 1.5)
+                halo_pts = [
+                    (nx + halo_r * math.cos(a), y1 + 14.0 + 4.0 * math.sin(a * 2.0 + rot), nz + halo_r * math.sin(a))
+                    for a in (i * (2.0 * math.pi / 24.0) for i in range(25))
+                ]
+                painter.setPen(QPen(QColor(pri_r, pri_g, pri_b, int(145 + 70 * eapm_val)), 1.3))
+                self._draw_clipped_world_polyline(painter, halo_pts, w, h)
+            elif kind == "beacon":
+                _, tx, ty = eff
+                pulse = (self._anim_phase * 1.4) % 1.0
+                ring_r = 6.0 + pulse * 16.0
+                painter.setPen(QPen(QColor(251, 113, 133, int(220 * (1.0 - pulse))), 1.6))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(tx, ty), ring_r, ring_r * 0.55)
+            elif kind == "threat_ring":
+                _, role, rx, ry, opacity = eff
+                atk_pulse = (self._anim_phase * (2.1 if role == "geo_attack" else 1.5)) % 1.0
+                atk_r = 9.0 + atk_pulse * (20.0 if role == "geo_attack" else 15.0)
+                atk_rgb = (153, 27, 27) if role == "geo_attack" else (255, 59, 59)
+                painter.setPen(QPen(QColor(*atk_rgb, int(235 * (1.0 - atk_pulse) * opacity)), 2.2 if role == "geo_attack" else 1.8))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(rx, ry), atk_r, atk_r * 0.55)
+            elif kind == "capture_tap":
+                _, cx, cy = eff
+                tap_pulse = (self._anim_phase * 1.6) % 1.0
+                tap_r = 8.0 + tap_pulse * 18.0
+                painter.setPen(QPen(QColor(52, 211, 153, int(235 * (1.0 - tap_pulse))), 2.0))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(cx, cy), tap_r, tap_r * 0.55)
+            elif kind == "decoy_spin":
+                _, ax, ay, opacity = eff
+                spin = self._anim_phase * 2.4
+                rx = 11.0 + 2.5 * math.sin(spin)
+                painter.setPen(QPen(QColor(251, 191, 36, int(190 * opacity)), 1.4))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(ax, ay), rx, rx * 0.55)
+
+        for z_cam, orb_node, opacity, is_sel, is_hov in self._dynamic_orbitals:
+            self._draw_orbital_node(painter, w, h, orb_node, opacity, is_sel, is_hov, z_cam)
+
     def paintEvent(self, event):
         if not HAS_PYQT6:
             return
+        t_paint0 = time.perf_counter()
         painter = QPainter(self)
         w = float(self.width())
         h = float(self.height())
@@ -2509,20 +2692,17 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         panic = snap.panic_mode if snap else False
         eapm = float(snap.eapm.get("eapm_score", 0.05)) if snap else 0.05
 
-        # 1. Deep Gibson Cyber-Void Backdrop (cached per size/panic/tier)
-        bg_pix = self._ensure_backdrop_pixmap(w, h, bool(panic), eapm >= 0.60)
-        painter.drawPixmap(0, 0, bg_pix)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-
-        # 2. Infinite Perspective Cyber-Grid & Zone Rings
-        if self.show_grid:
-            self._draw_cyber_grid(painter, w, h, panic, eapm)
-
         if not snap:
+            bg_pix = self._ensure_backdrop_pixmap(w, h, bool(panic), eapm >= 0.60)
+            painter.drawPixmap(0, 0, bg_pix)
+            if self.show_grid:
+                self._draw_cyber_grid(painter, w, h, panic, eapm)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setPen(QColor("#38bdf8"))
             painter.setFont(self._font_init)
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "INITIALIZING GIBSON TELEMETRY MATRIX...")
             painter.end()
+            self._last_paint_ms = (time.perf_counter() - t_paint0) * 1000.0
             return
 
         self._ensure_filter_cache()
@@ -2530,66 +2710,103 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         visible_edges = self._visible_edges
         connected_ids = self._connected_ids
 
-        # 3. Perimeter Wall, Financial Bastion Halo & Firewall Shield Ring (radius ~250)
-        self._draw_perimeter_ring(painter, w, h, snap)
+        iw, ih = max(1, int(w)), max(1, int(h))
+        scene_sig = self._compute_static_scene_sig(w, h, snap, bool(panic), eapm)
+        is_interactive_drag = bool(self._dragging_orbit or self._dragging_pan)
 
-        # 4. Draw Threat Shockwaves on Floor
+        if (
+            self._scene_pixmap is not None
+            and self._scene_sig == scene_sig
+            and self._scene_pixmap.width() == iw
+            and self._scene_pixmap.height() == ih
+        ):
+            painter.drawPixmap(0, 0, self._scene_pixmap)
+            self._hit_nodes = list(self._cached_hit_nodes)
+            self._hit_edges = list(self._cached_hit_edges)
+            self._minimap_rect = self._cached_minimap_rect
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        else:
+            scene_pix = QPixmap(iw, ih)
+            sp = QPainter(scene_pix)
+            bg_pix = self._ensure_backdrop_pixmap(w, h, bool(panic), eapm >= 0.60)
+            sp.drawPixmap(0, 0, bg_pix)
+
+            if self.show_grid:
+                self._draw_cyber_grid(sp, w, h, panic, eapm)
+
+            sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            self._draw_perimeter_ring(sp, w, h, snap)
+
+            self._dynamic_effects = []
+            self._dynamic_orbitals = []
+
+            sorted_nodes: List[Tuple[float, CyberNode]] = []
+            hidden_ids = self._hidden_node_ids
+            world_to_cam = self.camera.world_to_cam
+            for n in snap.nodes:
+                if n.node_id in hidden_ids:
+                    continue
+                _, _, zc = world_to_cam(n.x, n.y + n.height * 0.5, n.z)
+                if zc > -max(n.width, n.depth, n.height):
+                    sorted_nodes.append((zc, n))
+            sorted_nodes.sort(key=lambda item: -item[0])
+            dense_scene = len(sorted_nodes) > 70
+
+            self._draw_edges(sp, w, h, visible_edges, node_map, snap.panic_mode, draw_curves=True, draw_packets=False, fast_drag=is_interactive_drag)
+
+            label_candidates: List[Tuple[float, float, float, CyberNode, float]] = []
+            for z_cam, node in sorted_nodes:
+                opacity = self._node_opacity(node, connected_ids)
+                is_sel = (node.node_id == self.selected_node_id)
+                is_hov = (node.node_id == self.hovered_node_id)
+                if node.kind == "decoy_tower":
+                    top_pt = self._draw_pyramid_tower(sp, w, h, node, opacity, is_sel, is_hov, z_cam, defer_anim=True)
+                elif node.kind == "orbital_intel":
+                    self._dynamic_orbitals.append((z_cam, node, opacity, is_sel, is_hov))
+                    orb_p = self.camera.project(node.x, node.y + 14.0, node.z, w, h)
+                    top_pt = (orb_p[0], orb_p[1]) if orb_p is not None else None
+                elif node.kind == "port_gate":
+                    top_pt = self._draw_skyscraper(sp, w, h, node, opacity, is_sel, is_hov, z_cam, is_gate=True, defer_anim=True, skip_floors=is_interactive_drag)
+                else:
+                    skip_fl = is_interactive_drag or (dense_scene and z_cam > 480.0 and not is_sel and not is_hov)
+                    top_pt = self._draw_skyscraper(sp, w, h, node, opacity, is_sel, is_hov, z_cam, is_gate=False, defer_anim=True, skip_floors=skip_fl)
+
+                if top_pt is not None and opacity >= 0.45:
+                    label_candidates.append((z_cam, top_pt[0], top_pt[1], node, opacity))
+
+            if snap.panic_mode:
+                self._draw_panic_dome(sp, w, h)
+
+            if self.show_labels:
+                self._draw_labels(sp, w, h, label_candidates)
+
+            self._draw_hud_corners(sp, w, h, snap)
+            if self.show_minimap and w >= 520.0 and h >= 380.0:
+                self._draw_minimap(sp, w, h, snap)
+            sp.end()
+
+            self._scene_pixmap = scene_pix
+            self._scene_sig = scene_sig
+            self._cached_hit_nodes = list(self._hit_nodes)
+            self._cached_hit_edges = list(self._hit_edges)
+            self._cached_minimap_rect = self._minimap_rect
+
+            painter.drawPixmap(0, 0, scene_pix)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        # Dynamic animation overlay pass (floor pulses, packet dots, halo/beacon pulse rings, orbitals, HUD sparkline)
         self._draw_pulses(painter, w, h, snap, node_map)
+        self._draw_edges(painter, w, h, visible_edges, node_map, snap.panic_mode, draw_curves=False, draw_packets=True)
+        self._draw_dynamic_node_effects(painter, w, h)
 
-        # 5. Depth-Sort All 3D Structures (Back-to-Front Painter's Algorithm)
-        sorted_nodes: List[Tuple[float, CyberNode]] = []
-        hidden_ids = self._hidden_node_ids
-        world_to_cam = self.camera.world_to_cam
-        for n in snap.nodes:
-            if n.node_id in hidden_ids:
-                continue
-            _, _, zc = world_to_cam(n.x, n.y + n.height * 0.5, n.z)
-            # Keep nodes whose bounding volume may straddle the near plane
-            if zc > -max(n.width, n.depth, n.height):
-                sorted_nodes.append((zc, n))
-        sorted_nodes.sort(key=lambda item: -item[0])
-
-        # Draw edges underneath or interwoven with mid-city depth
-        self._draw_edges(painter, w, h, visible_edges, node_map, snap.panic_mode)
-
-        # Draw 3D Gibson Buildings, Decoy Pyramids, Port Gates, Orbital Satellites
-        label_candidates: List[Tuple[float, float, float, CyberNode, float]] = []
-        for z_cam, node in sorted_nodes:
-            opacity = self._node_opacity(node, connected_ids)
-            is_sel = (node.node_id == self.selected_node_id)
-            is_hov = (node.node_id == self.hovered_node_id)
-            if node.kind == "decoy_tower":
-                top_pt = self._draw_pyramid_tower(painter, w, h, node, opacity, is_sel, is_hov, z_cam)
-            elif node.kind == "orbital_intel":
-                top_pt = self._draw_orbital_node(painter, w, h, node, opacity, is_sel, is_hov, z_cam)
-            elif node.kind == "port_gate":
-                top_pt = self._draw_skyscraper(painter, w, h, node, opacity, is_sel, is_hov, z_cam, is_gate=True)
-            else:
-                top_pt = self._draw_skyscraper(painter, w, h, node, opacity, is_sel, is_hov, z_cam, is_gate=False)
-
-            if top_pt is not None and opacity >= 0.45:
-                label_candidates.append((z_cam, top_pt[0], top_pt[1], node, opacity))
-
-        # 6. Panic Containment Faraday Dome (if active)
-        if snap.panic_mode:
-            self._draw_panic_dome(painter, w, h)
-
-        # 6b. Active IP Traceroute 3D Hop Overlay
         if self._traceroute_overlay:
             self._draw_traceroute_overlay(painter, w, h, node_map)
 
-        # 7. Crisp Zoom-Aware & Priority-Ordered Gibson Labels
-        if self.show_labels:
-            self._draw_labels(painter, w, h, label_candidates)
-
-        # 8. Corner Cyber-HUD Framing, Telemetry Sparkline Card, Tactical Radar & Hover Card
-        self._draw_hud_corners(painter, w, h, snap)
         self._draw_telemetry_hud(painter, w, h, snap)
-        if self.show_minimap and w >= 520.0 and h >= 380.0:
-            self._draw_minimap(painter, w, h, snap)
         if (self.hovered_node_id or self.hovered_edge_id) and not (self._dragging_orbit or self._dragging_pan or self._dragging_minimap):
             self._draw_hover_card(painter, w, h, node_map, visible_edges)
         painter.end()
+        self._last_paint_ms = (time.perf_counter() - t_paint0) * 1000.0
 
     def _draw_cyber_grid(self, painter: QPainter, w: float, h: float, panic: bool, eapm: float):
         extent = 630.0
@@ -2617,11 +2834,14 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             idx += 1
 
         if minor_lines:
-            painter.setPen(QPen(QColor(base_rgb[0], base_rgb[1], base_rgb[2], 18), 0.7))
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.setPen(QPen(QColor(base_rgb[0], base_rgb[1], base_rgb[2], 18), 1.0))
             painter.drawLines(minor_lines)
         if major_lines:
-            painter.setPen(QPen(QColor(base_rgb[0], base_rgb[1], base_rgb[2], 46), 1.1))
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.setPen(QPen(QColor(base_rgb[0], base_rgb[1], base_rgb[2], 46), 1.0))
             painter.drawLines(major_lines)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         # Concentric Cyber-Zone Rings (Core, Inner City, Perimeter Wall, LAN, Outer WAN)
         ring_specs = (
@@ -2726,6 +2946,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         is_hovered: bool,
         z_cam: float,
         is_gate: bool = False,
+        defer_anim: bool = False,
+        skip_floors: bool = False,
     ) -> Optional[Tuple[float, float]]:
         """Renders a 3D Gibson glass skyscraper with single-pass corner projection & near-plane fallback."""
         hw = node.width * 0.5
@@ -2792,7 +3014,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         g_r, g_g, g_b = glow_c.red(), glow_c.green(), glow_c.blue()
         border_w = 2.4 if node.color_role == "geo_attack" else (2.2 if (is_selected or is_hovered or node.color_role == "infected") else (1.5 if node.kind == "citadel" else 1.1))
         border_pen = QPen(QColor(p_r, p_g, p_b, edge_alpha), border_w)
-        phase_tick = int(self._anim_phase * 2.0)
+        phase_tick = 0 if defer_anim else int(self._anim_phase * 2.0)
 
         half_w = w * 0.5
         half_h = h * 0.5
@@ -2812,11 +3034,11 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 return None
             scr_pts = [QPointF(px, py) for px, py in scr_xy]
             approx_h = max_sy - min_sy
-            draw_floors = (node.height >= 34.0 and opacity >= 0.45 and approx_h >= 22.0 and z_cam <= 680.0)
+            draw_floors = (not skip_floors) and (node.height >= 34.0 and opacity >= 0.45 and approx_h >= 22.0 and z_cam <= 680.0)
         else:
             scr_xy = []
             scr_pts = []
-            draw_floors = (node.height >= 34.0 and opacity >= 0.45)
+            draw_floors = (not skip_floors) and (node.height >= 34.0 and opacity >= 0.45)
 
         for (i0, i1, i2, i3), shade, is_roof in faces:
             if all_in_front:
@@ -2925,22 +3147,28 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                     # Citadel rotating EAPM reactor halo
                     if node.kind == "citadel":
                         eapm_val = float(node.risk_score or 0.05)
-                        rot = self._anim_phase * (1.2 + eapm_val * 3.0)
-                        halo_r = 25.0 + 4.0 * math.sin(rot * 1.5)
-                        halo_pts = [
-                            (node.x + halo_r * math.cos(a), y1 + 14.0 + 4.0 * math.sin(a * 2.0 + rot), node.z + halo_r * math.sin(a))
-                            for a in (i * (2.0 * math.pi / 24.0) for i in range(25))
-                        ]
-                        painter.setPen(QPen(QColor(primary.red(), primary.green(), primary.blue(), int(145 + 70 * eapm_val)), 1.3))
-                        self._draw_clipped_world_polyline(painter, halo_pts, w, h)
+                        if defer_anim:
+                            self._dynamic_effects.append(("citadel_halo", node.x, y1, node.z, eapm_val, primary.red(), primary.green(), primary.blue()))
+                        else:
+                            rot = self._anim_phase * (1.2 + eapm_val * 3.0)
+                            halo_r = 25.0 + 4.0 * math.sin(rot * 1.5)
+                            halo_pts = [
+                                (node.x + halo_r * math.cos(a), y1 + 14.0 + 4.0 * math.sin(a * 2.0 + rot), node.z + halo_r * math.sin(a))
+                                for a in (i * (2.0 * math.pi / 24.0) for i in range(25))
+                            ]
+                            painter.setPen(QPen(QColor(primary.red(), primary.green(), primary.blue(), int(145 + 70 * eapm_val)), 1.3))
+                            self._draw_clipped_world_polyline(painter, halo_pts, w, h)
 
                     # Rotating BeaconEntropyShaper C2 ring on rooftop!
                     if node.metadata.get("beacon"):
-                        pulse = (self._anim_phase * 1.4) % 1.0
-                        ring_r = 6.0 + pulse * 16.0
-                        painter.setPen(QPen(QColor(251, 113, 133, int(220 * (1.0 - pulse))), 1.6))
-                        painter.setBrush(Qt.BrushStyle.NoBrush)
-                        painter.drawEllipse(QPointF(tip[0], tip[1]), ring_r, ring_r * 0.55)
+                        if defer_anim:
+                            self._dynamic_effects.append(("beacon", tip[0], tip[1]))
+                        else:
+                            pulse = (self._anim_phase * 1.4) % 1.0
+                            ring_r = 6.0 + pulse * 16.0
+                            painter.setPen(QPen(QColor(251, 113, 133, int(220 * (1.0 - pulse))), 1.6))
+                            painter.setBrush(Qt.BrushStyle.NoBrush)
+                            painter.drawEllipse(QPointF(tip[0], tip[1]), ring_r, ring_r * 0.55)
 
         if full_xs:
             bbox = QRectF(
@@ -2962,18 +3190,24 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                     ret_col = primary
                 self._draw_target_reticle(painter, bbox.left() - 6, bbox.top() - 6, bbox.right() + 6, bbox.bottom() + 6, ret_col, is_selected)
             if node.color_role in ("geo_attack", "infected") and roof_center is not None and opacity >= 0.4:
-                atk_pulse = (self._anim_phase * (2.1 if node.color_role == "geo_attack" else 1.5)) % 1.0
-                atk_r = 9.0 + atk_pulse * (20.0 if node.color_role == "geo_attack" else 15.0)
-                atk_rgb = (153, 27, 27) if node.color_role == "geo_attack" else (255, 59, 59)
-                painter.setPen(QPen(QColor(*atk_rgb, int(235 * (1.0 - atk_pulse) * opacity)), 2.2 if node.color_role == "geo_attack" else 1.8))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawEllipse(QPointF(roof_center[0], roof_center[1]), atk_r, atk_r * 0.55)
+                if defer_anim:
+                    self._dynamic_effects.append(("threat_ring", node.color_role, roof_center[0], roof_center[1], opacity))
+                else:
+                    atk_pulse = (self._anim_phase * (2.1 if node.color_role == "geo_attack" else 1.5)) % 1.0
+                    atk_r = 9.0 + atk_pulse * (20.0 if node.color_role == "geo_attack" else 15.0)
+                    atk_rgb = (153, 27, 27) if node.color_role == "geo_attack" else (255, 59, 59)
+                    painter.setPen(QPen(QColor(*atk_rgb, int(235 * (1.0 - atk_pulse) * opacity)), 2.2 if node.color_role == "geo_attack" else 1.8))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(QPointF(roof_center[0], roof_center[1]), atk_r, atk_r * 0.55)
             if node.kind == "remote_host" and self.active_capture_ip and node.metadata.get("ip") == self.active_capture_ip and roof_center is not None:
-                tap_pulse = (self._anim_phase * 1.6) % 1.0
-                tap_r = 8.0 + tap_pulse * 18.0
-                painter.setPen(QPen(QColor(52, 211, 153, int(235 * (1.0 - tap_pulse))), 2.0))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawEllipse(QPointF(roof_center[0], roof_center[1]), tap_r, tap_r * 0.55)
+                if defer_anim:
+                    self._dynamic_effects.append(("capture_tap", roof_center[0], roof_center[1]))
+                else:
+                    tap_pulse = (self._anim_phase * 1.6) % 1.0
+                    tap_r = 8.0 + tap_pulse * 18.0
+                    painter.setPen(QPen(QColor(52, 211, 153, int(235 * (1.0 - tap_pulse))), 2.0))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(QPointF(roof_center[0], roof_center[1]), tap_r, tap_r * 0.55)
             if roof_center is None:
                 return (bbox.center().x(), bbox.top())
 
@@ -2989,6 +3223,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         is_selected: bool,
         is_hovered: bool,
         z_cam: float,
+        defer_anim: bool = False,
     ) -> Optional[Tuple[float, float]]:
         """Renders TrapNet™ / MirageNet™ active deception honey-pyramids."""
         hw = node.width * 0.55
@@ -3023,11 +3258,14 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
         apex = self.camera.project(*apex_w, w, h)
         if node.metadata.get("is_active") and apex is not None:
-            spin = self._anim_phase * 2.4
-            rx = 11.0 + 2.5 * math.sin(spin)
-            painter.setPen(QPen(QColor(251, 191, 36, int(190 * opacity)), 1.4))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(QPointF(apex[0], apex[1]), rx, rx * 0.55)
+            if defer_anim:
+                self._dynamic_effects.append(("decoy_spin", apex[0], apex[1], opacity))
+            else:
+                spin = self._anim_phase * 2.4
+                rx = 11.0 + 2.5 * math.sin(spin)
+                painter.setPen(QPen(QColor(251, 191, 36, int(190 * opacity)), 1.4))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(apex[0], apex[1]), rx, rx * 0.55)
 
         xs = [p.x() for p in all_pts]
         ys = [p.y() for p in all_pts]
@@ -3161,6 +3399,9 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         edges: List[CyberEdge],
         node_map: Dict[str, CyberNode],
         panic_mode: bool,
+        draw_curves: bool = True,
+        draw_packets: bool = True,
+        fast_drag: bool = False,
     ):
         """Renders 3D Bezier cyber-conduits and animated directional telemetry packets."""
         cam = self.camera
@@ -3222,30 +3463,39 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             if poly is None or len(pts_2d) < 2:
                 continue
 
-            self._hit_edges.append((pts_2d, edge.edge_id))
+            if draw_curves:
+                self._hit_edges.append((pts_2d, edge.edge_id))
 
             is_sel = self._edge_is_selected_highlight(edge)
             is_hov = (edge.edge_id == self.hovered_edge_id)
             draw_col, edge_tag = self._resolve_edge_color(edge, src, dst)
-            hi_alpha = (
-                245 if (is_sel or is_hov or edge_tag in ("geo_attack", "infected"))
-                else (175 if edge.severity in ("critical", "blocked", "elevated") else 115)
-            )
-            line_alpha = int(hi_alpha * opacity)
             b_r, b_g, b_b = draw_col.red(), draw_col.green(), draw_col.blue()
-            pen_style = Qt.PenStyle.DashLine if edge.is_blocked else Qt.PenStyle.SolidLine
-            if is_sel or is_hov:
-                line_w = 3.1 if edge_tag in ("geo_attack", "infected") else 2.8
-            elif edge_tag in ("geo_attack", "infected"):
-                line_w = 2.4
-            else:
-                line_w = 1.9 if edge.conn_count > 2 or edge.is_beacon else 1.2
-            painter.setPen(QPen(QColor(b_r, b_g, b_b, line_alpha), line_w, pen_style))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPolyline(poly)
+
+            if draw_curves:
+                hi_alpha = (
+                    245 if (is_sel or is_hov or edge_tag in ("geo_attack", "infected"))
+                    else (175 if edge.severity in ("critical", "blocked", "elevated") else 115)
+                )
+                line_alpha = int(hi_alpha * opacity)
+                # Qt software DashLine rasterization is expensive during interactive drag; use fast solid tint while dragging
+                use_dash = bool(edge.is_blocked and (not fast_drag or is_sel or is_hov))
+                pen_style = Qt.PenStyle.DashLine if use_dash else Qt.PenStyle.SolidLine
+                if is_sel or is_hov:
+                    line_w = 3.0 if edge_tag in ("geo_attack", "infected") else 2.6
+                elif edge_tag in ("geo_attack", "infected"):
+                    line_w = 2.2
+                else:
+                    line_w = 1.8 if edge.conn_count > 2 or edge.is_beacon else 1.1
+                if fast_drag and not (is_sel or is_hov):
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                painter.setPen(QPen(QColor(b_r, b_g, b_b, line_alpha), line_w, pen_style))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPolyline(poly)
+                if fast_drag and not (is_sel or is_hov):
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
             # Animated directional telemetry packets!
-            if opacity >= 0.35:
+            if draw_packets and opacity >= 0.35:
                 num_pkts = 1 if edge.conn_count <= 2 else 2
                 halo_col = QColor(b_r, b_g, b_b, int((155 if (is_sel or edge_tag in ("geo_attack", "infected")) else 120) * opacity))
                 if edge_tag == "geo_attack":
@@ -3257,7 +3507,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 else:
                     base_pkt = blk_pkt if edge.is_blocked else white_pkt
                 pkt_col = QColor(base_pkt.red(), base_pkt.green(), base_pkt.blue(), int(240 * opacity))
-                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setPen(QPen(halo_col, 2.6))
+                painter.setBrush(pkt_col)
                 phase_rate = self._anim_phase * (0.45 * edge.packet_rate) + seed
                 inv_pkts = 1.0 / float(num_pkts)
                 for pk_i in range(num_pkts):
@@ -3272,10 +3523,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                     xc, yc, zc = world_to_cam(px, py, pz)
                     if zc > near:
                         pt_s = QPointF(half_w + (xc / zc) * focal, half_h - (yc / zc) * focal)
-                        painter.setBrush(halo_col)
-                        painter.drawEllipse(pt_s, 5.2, 5.2)
-                        painter.setBrush(pkt_col)
-                        painter.drawEllipse(pt_s, 2.5, 2.5)
+                        painter.drawEllipse(pt_s, 3.2, 3.2)
                 if deflected and spark_2d is not None:
                     spark_r = 4.5 + 2.5 * abs(math.sin(self._anim_phase * 5.0 + seed * 6.0))
                     painter.setPen(QPen(QColor(248, 113, 113, int(210 * opacity)), 1.5))
@@ -4038,13 +4286,17 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         self.canvas = GibsonCity3DWidget(self)
         self.canvas.ip_block_checker = self._is_ip_currently_blocked
+        self.canvas.telemetry_ip_checker = self._is_ip_synced_telemetry
+        self.canvas.telemetry_ip_set_provider = self._get_synced_telemetry_ip_set
         self.canvas.set_world_map_visible(self._world_map_visible)
         self.canvas.set_ip_visibility_filters(
             bool(self._get_map_setting("gibson_hide_blocked_ips", False)),
             str(self._get_map_setting("gibson_hide_ip_window", "none") or "none"),
             emit_signal=False,
+            hide_telemetry=bool(self._get_map_setting("gibson_hide_telemetry_ips", False)),
         )
         self.canvas.ip_filter_changed.connect(self._on_ip_filter_changed)
+        self.canvas.telemetry_filter_changed.connect(self._on_telemetry_filter_changed)
         if self.canvas.world_map_overlay is not None:
             wm = self.canvas.world_map_overlay
             wm.set_manual_mode(self._world_map_manual_only)
@@ -4660,6 +4912,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self._pending_focus_query = None
         self.canvas.reset_view_state(clear_completed_trace=True, reset_ip_filters=True)
         self._set_map_setting("gibson_hide_blocked_ips", False)
+        self._set_map_setting("gibson_hide_telemetry_ips", False)
         self._set_map_setting("gibson_hide_ip_window", "none")
         self._sync_flyover_button(self.canvas.camera.flyover_enabled)
         if self._snapshot:
@@ -4684,14 +4937,82 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         repolish_widget(self.btn_blast, "suggested-action" if checked else "")
         self.canvas.set_blast_radius(checked)
 
-    def _on_ip_filter_changed(self, hide_blocked: bool, window: str):
-        self._set_map_setting("gibson_hide_blocked_ips", bool(hide_blocked))
-        self._set_map_setting("gibson_hide_ip_window", str(window or "none"))
+    def _get_telemetry_shield_instance(self):
+        tel_shield = getattr(self.main_win, "telemetry_shield", None)
+        if tel_shield is not None:
+            return tel_shield
+        try:
+            from backend.telemetry_shield import get_telemetry_shield
+            return get_telemetry_shield(
+                fw_core=getattr(self.main_win, "fw_core", None),
+                profiles=getattr(self.main_win, "profiles", None),
+                fw_logger=getattr(self.main_win, "fw_logger", None),
+            )
+        except Exception:
+            return None
+
+    def _get_synced_telemetry_ip_set(self) -> Set[str]:
+        ips: Set[str] = set()
+        tel_shield = self._get_telemetry_shield_instance()
+        if tel_shield is not None:
+            if hasattr(tel_shield, "get_telemetry_ip_set"):
+                try:
+                    ips.update(tel_shield.get_telemetry_ip_set(include_builtin=True))
+                except Exception:
+                    pass
+            elif hasattr(tel_shield, "search_telemetry_indicators"):
+                try:
+                    for item in tel_shield.search_telemetry_indicators(kind="ip"):
+                        ip_s = str(item.get("indicator") or "").strip()
+                        if ip_s:
+                            ips.add(ip_s)
+                except Exception:
+                    pass
+        audit_eng = getattr(self.main_win, "enterprise_audit", None)
+        if audit_eng is not None and hasattr(audit_eng, "get_telemetry_ips"):
+            try:
+                ips.update(audit_eng.get_telemetry_ips())
+            except Exception:
+                pass
+        return ips
+
+    def _is_ip_synced_telemetry(self, ip_str: str) -> bool:
+        norm_ip = str(ip_str or "").strip().strip("[]")
+        if not norm_ip:
+            return False
+        tel_shield = self._get_telemetry_shield_instance()
+        if tel_shield is not None:
+            if hasattr(tel_shield, "is_known_telemetry_ip") and tel_shield.is_known_telemetry_ip(norm_ip):
+                return True
+            try:
+                obs_host = tel_shield.get_observed_hostname(norm_ip)
+                if obs_host and tel_shield.classify_domain_or_url(obs_host).is_telemetry:
+                    return True
+            except Exception:
+                pass
+        audit_eng = getattr(self.main_win, "enterprise_audit", None)
+        if audit_eng is not None and hasattr(audit_eng, "get_telemetry_ips"):
+            try:
+                return norm_ip in audit_eng.get_telemetry_ips()
+            except Exception:
+                pass
+        return False
+
+    def _refresh_after_ip_filter_change(self) -> None:
         if self._snapshot is not None:
             self._populate_directory(self._snapshot)
             if self.canvas.selected_node_id and self.canvas.selected_node_id in self.canvas._hidden_node_ids:
                 self._on_node_selected("core:citadel", sync_target=False)
             self._sync_world_map_hotspots()
+
+    def _on_telemetry_filter_changed(self, hide_tel: bool):
+        self._set_map_setting("gibson_hide_telemetry_ips", bool(hide_tel))
+        self._refresh_after_ip_filter_change()
+
+    def _on_ip_filter_changed(self, hide_blocked: bool, window: str):
+        self._set_map_setting("gibson_hide_blocked_ips", bool(hide_blocked))
+        self._set_map_setting("gibson_hide_ip_window", str(window or "none"))
+        self._refresh_after_ip_filter_change()
 
     def _on_canvas_context_action(self, action: str, payload: Any):
         data = payload if isinstance(payload, dict) else {}
@@ -5338,6 +5659,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
     def _populate_directory(self, snap: CyberCitySnapshot):
         hide_blk = bool(getattr(self.canvas, "hide_blocked_ips", False))
+        hide_tel = bool(getattr(self.canvas, "hide_telemetry_ips", False))
         hide_win = str(getattr(self.canvas, "hide_ip_window", "none") or "none")
         visible_nodes = [
             n for n in snap.nodes
@@ -5354,6 +5676,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         )[:90]
         ent_sig = (
             hide_blk,
+            hide_tel,
             hide_win,
             tuple(
                 (n.node_id, n.label, n.subtitle, round(n.risk_score, 2), int(n.metadata.get("inbound_count", 0) or 0))
@@ -6939,6 +7262,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         if self._snapshot:
             for n in self._snapshot.nodes:
                 if n.kind != "remote_host":
+                    continue
+                if self.canvas._is_node_hidden_by_ip_filter(n, ref_now=self._snapshot.timestamp):
                     continue
                 md = n.metadata
                 lat = md.get("geo_lat")

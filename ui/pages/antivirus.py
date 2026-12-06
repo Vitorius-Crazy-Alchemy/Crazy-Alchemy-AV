@@ -1304,13 +1304,13 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         if hasattr(self.main_win, 'taskbar') and self.main_win.taskbar:
             self.main_win.taskbar.clear()
 
-    def refresh_quarantine(self, force: bool = False):
+    def refresh_quarantine(self, force: bool = False) -> List[Dict]:
         if not HAS_PYQT6:
-            return
+            return []
         items = self.av_engine.quarantine.list_quarantined()
         current_ids = [itm.get('id') for itm in items]
         if not force and getattr(self, '_last_quarantine_ids', None) == current_ids and self.table_q.rowCount() == len(items):
-            return
+            return items
 
         # Preserve checkbox selections across refreshes
         checked_ids = set()
@@ -1778,13 +1778,12 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             self.btn_update.setEnabled(True)
             if hasattr(self, 'btn_full_update') and self.btn_full_update:
                 self.btn_full_update.setEnabled(True)
-        self.refresh_quarantine()
+        q_items = self.refresh_quarantine() or []
         stats = self.updater.get_stats()
         total_sigs = stats.get('total_signatures', 0)
         raw_sync = stats.get('last_sync') or 'Never'
         last_sync = format_timestamp_local(raw_sync, fmt="%Y-%m-%d %H:%M", assume_utc_for_naive=True, default="Never")
         cur_int = stats.get('interval_hours', 12)
-        q_items = self.av_engine.quarantine.list_quarantined()
 
         # Synchronize auto-update controls without triggering recursive signals
         is_auto = self.main_win.profiles.get_setting("signature_auto_update", True)
@@ -1794,17 +1793,16 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
 
         # Windows Defender dynamic hero banner status
         if len(q_items) > 0:
-            self.lbl_av_title.setText(f"⚠️ Action Required — {len(q_items)} Threat(s) Isolated")
-            self.lbl_av_icon.setText("⚠️")
-            repolish_widget(self.banner, "hero-warning")
+            banner_state = ("warn", f"⚠️ Action Required — {len(q_items)} Threat(s) Isolated", "⚠️", "hero-warning")
         elif not self.main_win.profiles.get_setting("realtime_antivirus", True):
-            self.lbl_av_title.setText("⚠️ Real-Time Protection is Turned Off")
-            self.lbl_av_icon.setText("⚠️")
-            repolish_widget(self.banner, "hero-warning")
+            banner_state = ("off", "⚠️ Real-Time Protection is Turned Off", "⚠️", "hero-warning")
         else:
-            self.lbl_av_title.setText("Your Device is Protected")
-            self.lbl_av_icon.setText("🛡️")
-            repolish_widget(self.banner, "hero-protected")
+            banner_state = ("ok", "Your Device is Protected", "🛡️", "hero-protected")
+        if getattr(self, "_last_banner_state", None) != banner_state:
+            self._last_banner_state = banner_state
+            self.lbl_av_title.setText(banner_state[1])
+            self.lbl_av_icon.setText(banner_state[2])
+            repolish_widget(self.banner, banner_state[3])
 
         if not is_updating:
             if stats.get("sync_in_progress"):
