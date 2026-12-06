@@ -408,6 +408,11 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         self.btn_enforce_fw_tel.clicked.connect(self._on_enforce_fw_telemetry)
         act_r.addWidget(self.btn_enforce_fw_tel)
 
+        self.btn_online_tel_update = QPushButton("🌐 Search Online & Update Telemetry")
+        self.btn_online_tel_update.setProperty("class", "suggested-action")
+        self.btn_online_tel_update.clicked.connect(self._dialog_search_update_telemetry_online)
+        act_r.addWidget(self.btn_online_tel_update)
+
         btn_custom_tel = QPushButton("+ Add Custom Telemetry Rule")
         btn_custom_tel.clicked.connect(self._dialog_add_custom_telemetry)
         act_r.addWidget(btn_custom_tel)
@@ -745,12 +750,13 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
             f"Blocked={posture['total_blocked']} | Exposed={posture['total_exposed']}"
         )
         os_p = posture.get("os_posture") or {}
+        sync_note = f" | Last Online Sync: {posture['last_online_sync_summary']}" if posture.get("last_online_sync_summary") else ""
         self.lbl_os_tel_status.setText(
             f"Windows OS Audit: AllowTelemetry={os_p.get('allow_telemetry_policy')} | "
             f"AdvertisingID Disabled={os_p.get('advertising_id_disabled')} | "
             f"DiagTrack Service={os_p.get('diagtrack_status')} | "
-            f"Catalog={posture['catalog_domains_count']} domains / {posture['catalog_processes_count']} procs / "
-            f"{posture['custom_rules_count']} custom"
+            f"Catalog={posture['catalog_domains_count']} domains / {posture.get('catalog_ips_count', 0)} IPs / "
+            f"{posture['catalog_processes_count']} procs / {posture['custom_rules_count']} custom{sync_note}"
         )
 
         evs = self.audit_engine.query_telemetry_events(limit=250)
@@ -1081,6 +1087,229 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
                 f"{'✅ Added' if added else '❌ Invalid'} telemetry {kind}: {val.strip()}"
             )
             self.refresh(force=True)
+
+    def _dialog_search_update_telemetry_online(self):
+        """Interactive dialog to search known telemetry IPs/domains and pull online updates."""
+        if not HAS_PYQT6:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Search Online & Update Telemetry Intelligence")
+        dlg.setMinimumSize(860, 560)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(10)
+
+        lbl_intro = QLabel(
+            "Search Microsoft, NVIDIA, Adobe, Mozilla, Apple, Dropbox, and Tracker telemetry indicators, "
+            "or query online threat feeds & live DNS collectors to update Telemetry Shield."
+        )
+        lbl_intro.setWordWrap(True)
+        lay.addWidget(lbl_intro)
+
+        # Search bar + Kind filter
+        search_row = QHBoxLayout()
+        txt_query = QLineEdit()
+        txt_query.setPlaceholderText("Filter or search online (e.g. Microsoft, NVIDIA, Adobe, Mozilla, Apple, 20.42.)...")
+        search_row.addWidget(txt_query, stretch=1)
+
+        combo_kind = QComboBox()
+        combo_kind.addItem("All Indicators", "all")
+        combo_kind.addItem("IP Addresses Only", "ip")
+        combo_kind.addItem("Domains Only", "domain")
+        combo_kind.addItem("Processes Only", "process")
+        search_row.addWidget(combo_kind)
+
+        btn_sync = QPushButton("🔍 Search Online && Update")
+        btn_sync.setProperty("class", "suggested-action")
+        search_row.addWidget(btn_sync)
+        lay.addLayout(search_row)
+
+        # Online update options
+        opt_row = QHBoxLayout()
+        chk_feeds = QCheckBox("Pull Community Feeds (WindowsSpyBlocker + Hagezi)")
+        chk_feeds.setChecked(True)
+        chk_ext = QCheckBox("Include Microsoft Extended Feed (Store/Bing)")
+        chk_ext.setChecked(False)
+        chk_dns = QCheckBox("Resolve Live Telemetry DNS IPs")
+        chk_dns.setChecked(True)
+        chk_fw = QCheckBox("Block New IPs in Firewall")
+        chk_fw.setChecked(False)
+        for ck in (chk_feeds, chk_ext, chk_dns, chk_fw):
+            opt_row.addWidget(ck)
+        opt_row.addStretch(1)
+        lay.addLayout(opt_row)
+
+        lbl_stats = QLabel("")
+        lbl_stats.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px; color: #38bdf8;")
+        lbl_stats.setWordWrap(True)
+        lay.addWidget(lbl_stats)
+
+        tbl = QTableWidget(0, 5)
+        tbl.setHorizontalHeaderLabels(["Indicator", "Type", "Vendor", "Source", "Description"])
+        tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        tbl.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
+        if tbl.horizontalHeader():
+            for idx in (0, 1, 2, 3):
+                tbl.horizontalHeader().setSectionResizeMode(idx, QHeaderView.ResizeMode.ResizeToContents)
+            tbl.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(tbl, stretch=1)
+
+        def _populate_results():
+            q = txt_query.text().strip()
+            k = str(combo_kind.currentData() or "all")
+            items = self.telemetry_shield.search_telemetry_indicators(query=q, kind=k)
+            shown = items[:600]
+            tbl.setUpdatesEnabled(False)
+            tbl.setRowCount(len(shown))
+            for r_idx, row in enumerate(shown):
+                vals = [
+                    row["indicator"],
+                    row["kind"].upper(),
+                    row["vendor"],
+                    row["source"],
+                    row["description"],
+                ]
+                for c_idx, txt_v in enumerate(vals):
+                    cell = QTableWidgetItem(str(txt_v))
+                    if c_idx == 0:
+                        cell.setData(Qt.ItemDataRole.UserRole, row)
+                    if row["source"] == "Online Synced":
+                        cell.setForeground(QColor("#38bdf8"))
+                    elif row["source"] == "Custom":
+                        cell.setForeground(QColor("#fbbf24"))
+                    tbl.setItem(r_idx, c_idx, cell)
+            tbl.setUpdatesEnabled(True)
+            posture = self.telemetry_shield.get_privacy_posture(include_os_audit=False)
+            sync_txt = posture.get("last_online_sync_summary") or "Never"
+            lbl_stats.setText(
+                f"Showing {len(shown)} of {len(items)} matches | "
+                f"Catalog: {posture.get('catalog_ips_count', 0)} IPs, "
+                f"{posture.get('catalog_domains_count', 0)} Domains, "
+                f"{posture.get('synced_ips_count', 0)} Online-Synced IPs | Last Sync: {sync_txt}"
+            )
+
+        txt_query.textChanged.connect(lambda _t: _populate_results())
+        combo_kind.currentIndexChanged.connect(lambda _i: _populate_results())
+        _populate_results()
+
+        sync_state: Dict[str, Any] = {"done": False, "res": None, "status_msg": ""}
+        poll_timer = QTimer(dlg)
+        poll_timer.setInterval(120)
+
+        def _finish_sync():
+            poll_timer.stop()
+            btn_sync.setEnabled(True)
+            btn_sync.setText("🔍 Search Online && Update")
+            res = sync_state.get("res")
+            if isinstance(res, dict):
+                _populate_results()
+                ok_cnt = len(res.get("sources_succeeded") or [])
+                fail_cnt = len(res.get("sources_failed") or [])
+                msg = (
+                    f"Online update complete: +{res.get('new_ips_added', 0)} IPs, "
+                    f"+{res.get('new_domains_added', 0)} domains "
+                    f"(Total Catalog: {res.get('total_ips_catalog', 0)} IPs | "
+                    f"Sources OK={ok_cnt}, Failed={fail_cnt}, Firewall Blocked={res.get('firewall_blocked_count', 0)})."
+                )
+                lbl_stats.setText(msg)
+                self.lbl_status_bar.setText(f"🌐 {msg}")
+                self.refresh(force=True)
+                if not res.get("ok") and fail_cnt > 0:
+                    QMessageBox.warning(
+                        dlg,
+                        "Online Telemetry Update Notice",
+                        "Could not reach all online telemetry sources:\n\n"
+                        + "\n".join((res.get("sources_failed") or [])[:6]),
+                    )
+
+        def _poll_timer_tick():
+            if sync_state.get("done"):
+                _finish_sync()
+            elif sync_state.get("status_msg"):
+                lbl_stats.setText(sync_state["status_msg"])
+
+        poll_timer.timeout.connect(_poll_timer_tick)
+        dlg.finished.connect(lambda _r: poll_timer.stop())
+
+        def _start_online_update():
+            if chk_fw.isChecked() and hasattr(self.main_win, "authorize_admin_change"):
+                if not self.main_win.authorize_admin_change("block online-discovered telemetry IPs in Windows Firewall"):
+                    return
+            btn_sync.setEnabled(False)
+            btn_sync.setText("⏳ Searching Online...")
+            sync_state["done"] = False
+            sync_state["res"] = None
+            sync_state["status_msg"] = "Connecting to online telemetry feeds & resolving DNS collectors..."
+
+            q_val = txt_query.text().strip()
+            use_feeds = chk_feeds.isChecked()
+            use_ext = chk_ext.isChecked()
+            use_dns = chk_dns.isChecked()
+            use_fw = chk_fw.isChecked()
+
+            def _worker():
+                try:
+                    out = self.telemetry_shield.search_and_update_online(
+                        query=q_val,
+                        include_community_feeds=use_feeds,
+                        include_extended_ms=use_ext,
+                        resolve_vendor_dns=use_dns,
+                        apply_to_firewall=use_fw,
+                        progress_cb=lambda m: sync_state.__setitem__("status_msg", f"⏳ {m}"),
+                    )
+                except Exception as exc:
+                    out = {
+                        "ok": False,
+                        "new_ips_added": 0,
+                        "new_domains_added": 0,
+                        "sources_succeeded": [],
+                        "sources_failed": [str(exc)],
+                    }
+                sync_state["res"] = out
+                sync_state["done"] = True
+
+            poll_timer.start()
+            threading.Thread(target=_worker, daemon=True, name="telemetry-online-sync").start()
+
+        btn_sync.clicked.connect(_start_online_update)
+
+        btn_row = QHBoxLayout()
+        btn_block_sel = QPushButton("🧱 Block Selected IP in Firewall")
+        btn_block_sel.setProperty("class", "destructive-action")
+
+        def _block_selected_row():
+            sel = tbl.selectedItems()
+            if not sel:
+                QMessageBox.information(dlg, "Select Indicator", "Select an IP row first.")
+                return
+            item0 = tbl.item(sel[0].row(), 0)
+            row_data = item0.data(Qt.ItemDataRole.UserRole) if item0 else None
+            if not isinstance(row_data, dict) or row_data.get("kind") != "ip":
+                QMessageBox.information(dlg, "IP Required", "Please select an IP row to create a firewall IP block.")
+                return
+            if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change(
+                f"block telemetry IP {row_data['indicator']}"
+            ):
+                return
+            ok_blk = self.telemetry_shield.block_telemetry_ip(
+                row_data["indicator"], vendor=row_data.get("vendor", "Telemetry")
+            )
+            lbl_stats.setText(
+                f"{'🧱 Blocked' if ok_blk else '⚠ Skipped/Protected'} IP {row_data['indicator']} ({row_data.get('vendor')})."
+            )
+            self.refresh(force=True)
+
+        btn_block_sel.clicked.connect(_block_selected_row)
+        btn_row.addWidget(btn_block_sel)
+        btn_row.addStretch(1)
+
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(dlg.accept)
+        btn_row.addWidget(btn_close)
+        lay.addLayout(btn_row)
+
+        dlg.exec()
 
     def _on_contain_selected_incident(self, kill_pid: bool = True):
         sel = self.inc_table.selectedItems()

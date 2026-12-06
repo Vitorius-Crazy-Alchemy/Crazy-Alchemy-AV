@@ -66,6 +66,16 @@ class CoreServiceDaemon:
         self.running = False
         self.fw_core = WindowsFirewallCore()
         self.fw_core._running_in_service = True
+        try:
+            from backend.profiles_win import WindowsProfileManager
+            from backend.network_safeguards import set_global_active_profile
+            _prof_mgr = WindowsProfileManager()
+            _active_prof = _prof_mgr.get_active_profile()
+            if _active_prof:
+                set_global_active_profile(_active_prof)
+                self.fw_core.set_active_profile_context(_active_prof)
+        except Exception as _prof_exc:
+            logger.debug(f"Service active profile load notice: {_prof_exc}")
         self.av_engine = AntivirusEngine(data_dir=ensure_seeded_data())
         self.shield = RealtimeShield(self.av_engine, on_threat_cb=self._on_threat)
         self._pipe_thread = None

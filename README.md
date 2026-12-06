@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.4.7 LadyZi
+# ⚡ Crazy Alchemy v3.4.8 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,27 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.4.7 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.4.8 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station requiring ultra-low latency, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without degrading system performance.
 
 ---
 
-## 🚀 What's New in Version 3.4.7 LadyZi
+## 🚀 What's New in Version 3.4.8 LadyZi
+
+- 🎮 **Gaming Profile Stability & Anti-Crash Safeguards ([`backend/network_safeguards.py`](backend/network_safeguards.py), [`backend/exploit_shield.py`](backend/exploit_shield.py), [`backend/chronovault.py`](backend/chronovault.py), [`backend/ghostgate.py`](backend/ghostgate.py), [`backend/lineage_guard.py`](backend/lineage_guard.py), [`backend/core_win.py`](backend/core_win.py), [`backend/profiles_win.py`](backend/profiles_win.py))**:
+  - Added centralized gaming/anti-cheat process identification (`is_gaming_or_anticheat_process`) and protected loopback/LAN/CGNAT/Teredo/NAT64/public-DNS IP guards (`is_protected_gaming_ip`) with live synchronized profile tracking (`set_global_active_profile`).
+  - Exempts active **Gaming** sessions and verified game/anti-cheat executables from invasive thread suspension, open-file/cmdline polling, ransomware write suspension (`ChronoVaultEngine`), quarantine lock termination (`QuarantineManager`), aggressive `ExploitShield` hardening overrides, `AegisChameleonEngine` profile auto-switching, and autonomous IP bans (`HoneypotManager`, `BeaconEntropyShaper`, `LineageGuardEngine`, `TelemetryShieldEngine`, C2 tarpit).
+  - Automatically migrates legacy `Gaming` profiles to cover `All` Windows network profiles, expands deduplicated `GamingPlatforms` / `UPnP` / Teredo (`3544 UDP`) / console relay port rules, and cleanly restores protection boundaries outside Gaming mode.
+- 🔄 **Zero-Data-Loss In-Place Updater ([`update.bat`](update.bat), [`backend/updater.py`](backend/updater.py), [`main_win.py`](main_win.py), [`build/setup_win.py`](build/setup_win.py), [`build/installer.iss`](build/installer.iss))**:
+  - Added one-click [`update.bat`](update.bat) and `python main_win.py --update` in-place upgrade workflows to upgrade an existing installation from a downloaded release while preserving `config.json`, custom profiles, API keys, quarantine vaults and encryption keys, logs, firewall backups, HoneyTokens, telemetry shield state, custom YARA rules, and SQLite databases (merging bundled updates non-destructively and adopting legacy `VitoriusFirewallWin` data).
+  - Hardened [`build/setup_win.py`](build/setup_win.py) and [`build/installer.iss`](build/installer.iss) so upgrades retain existing user configuration and databases seamlessly.
+- 🕵️ **Expanded Multi-Vendor Telemetry Shield & Online Search/Update ([`backend/telemetry_shield.py`](backend/telemetry_shield.py), [`ui/pages/audit_enterprise.py`](ui/pages/audit_enterprise.py))**:
+  - Expanded built-in `KNOWN_TELEMETRY_IPS` beyond 180+ multi-vendor endpoints—covering Microsoft (`WindowsSpyBlocker`), NVIDIA, Adobe, Mozilla, Apple, Dropbox, Datadog, and TikTok collectors—alongside `TELEMETRY_DOMAIN_CATALOG` and 5 curated online feeds (`TELEMETRY_ONLINE_FEEDS`).
+  - Added local/online telemetry indicator search (`search_telemetry_indicators`, `search_and_update_online`) and the **`🌐 Search Online & Update Telemetry`** dialog inside **Audit Enterprise**, filtering out protected/gaming IPs, persisting synced indicators across restarts, and skipping firewall IP blocks while in `Gaming` mode.
+
+<details>
+<summary>📋 Earlier Highlights from v3.4.7 LadyZi</summary>
 
 - 🛡️ **Audit Enterprise — Full IP, Process, Sensitive File & Exfil-DNA Correlation ([`backend/enterprise_audit.py`](backend/enterprise_audit.py), [`ui/pages/audit_enterprise.py`](ui/pages/audit_enterprise.py))**:
   - Added the left-panel **🛡️ Audit Enterprise** view backed by a persistent WAL-mode SQLite ledger tracking every remote IP (active + historical), bound local processes/PIDs/command lines, open sensitive files (`~/.ssh`, cloud/AWS/Azure/GCP/Kubernetes configs, `.env`, browser credential stores, wallets, custom watchlists), and severity-scored incidents.
@@ -31,6 +45,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
   - Added **`↺ Reset Everything to Defaults`** in **Settings → Policy Management & Diagnostics** and the **System Tray** menu to cleanly restore factory profiles (`Home`), settings, visual theme (`system`), Gibson 3D overlays/filters, firewall customization (`VitoriusFW_*`), Audit Enterprise SQLite ledger, Telemetry Shield overrides/OS posture, IP history, behavioral engines, and event logs.
 - 🔧 **Reliability, Subprocess & UI Fixes ([`backend/core_win.py`](backend/core_win.py), [`backend/browser_shield.py`](backend/browser_shield.py), [`backend/miragenet.py`](backend/miragenet.py), [`ui/app_win.py`](ui/app_win.py))**:
   - Standardized UTF-8 safe decoding on Windows subprocess outputs, closed SQLite handles cleanly on all paths, fixed navigation shortcut registration (`Ctrl+0`–`Ctrl+9`), prevented stuck right-drag pan states after context menus, and ensured unique UUID MirageNet canary tokens with proper URL encoding.
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v3.4.6 LadyZi</summary>
@@ -412,11 +428,12 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_3_4_7/
+CrazyAlchemy_3_4_8/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
 ├── setup.bat / uninstall.bat    # Windows installer & uninstaller wrappers
+├── update.bat                   # Zero-data-loss in-place updater for existing installs
 ├── download_prerequisites.bat   # Offline wheel, Python 3.12 & Npcap downloader
 ├── build_setup_exe.bat          # Native standalone setup.exe builder
 ├── requirements.txt             # Runtime Python dependencies (+ Npcap guide)
@@ -433,14 +450,15 @@ CrazyAlchemy_3_4_7/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_4_7`).
+1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_4_8`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
+4. To upgrade an older installation in-place without losing settings, profiles, quarantine vaults, or signature databases, double-click `update.bat` or run `python main_win.py --update`.
 
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd G:\Vitorius\CrazyAlchemy_3_4_7
+cd G:\Vitorius\CrazyAlchemy_3_4_8
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -448,7 +466,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.4.7 LadyZi
+# 4. Launch Crazy Alchemy v3.4.8 LadyZi
 python main_win.py
 ```
 
@@ -458,6 +476,7 @@ python main_win.py
 - `--offline-scan` (`--init-only` to seed runtime data without scanning) — Run the isolated pre-boot offline scanner.
 - `--panic` / `--unpanic` — Toggle Windows Panic Lockdown traffic isolation directly from the CLI.
 - `--service install|start|stop|remove` — Manage the `VitoriusFirewallService` background service.
+- `--update` — Launch the zero-data-loss in-place updater to upgrade an existing installation.
 - `--uninstall` / `-u` — Run the standalone Windows uninstaller engine.
 
 ### Packaging & Uninstallation
@@ -476,5 +495,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.4.7
+- **Edition:** Crazy Alchemy v3.4.8
 - **License:** Released under the [MIT License](LICENSE).

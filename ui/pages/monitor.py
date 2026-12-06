@@ -2726,7 +2726,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         if not hasattr(self.main_win, 'exploit_shield') or not self.main_win.exploit_shield:
             return
         shield = self.main_win.exploit_shield
-        ok = shield.apply_hardening_profile(profile_name)
+        ok = shield.apply_hardening_profile(profile_name, allow_during_gaming=True)
         details = shield.get_last_profile_result() if hasattr(shield, "get_last_profile_result") else {}
         self._invalidate_render("exploit_events", "exploit_asr", "exploit_sys")
         self._refresh_exploit_shield()

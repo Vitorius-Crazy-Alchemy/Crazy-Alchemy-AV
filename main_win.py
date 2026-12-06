@@ -12,12 +12,12 @@ import subprocess
 from pathlib import Path
 import logging
 
-__version__ = '3.4.7'
+__version__ = '3.4.8'
 __codename__ = 'LadyZi'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.4.7 LadyZi'
+__full_title__ = 'Crazy Alchemy v3.4.8 LadyZi'
 
 # Ensure project root is in sys.path
 from backend.paths import get_resource_dir, ensure_seeded_data
@@ -69,8 +69,8 @@ def check_and_request_elevation() -> bool:
         if not is_elevated():
             if "--no-elevate" in sys.argv or os.environ.get("VFW_NO_ELEVATE") == "1":
                 return False
-            # Do not auto-elevate during help, version, uninstallation, or CLI panic
-            if any(arg in sys.argv for arg in ["-h", "--help", "-v", "--version", "--uninstall", "-u", "--panic", "--unpanic"]):
+            # Do not auto-elevate during help, version, uninstallation, update, or CLI panic
+            if any(arg in sys.argv for arg in ["-h", "--help", "-v", "--version", "--uninstall", "-u", "--update", "--panic", "--unpanic"]):
                 return False
 
             # Under Guest / Standard accounts when installed for All-Users Guest Lock:
@@ -154,6 +154,12 @@ def main():
     if '--version' in sys.argv or '-v' in sys.argv:
         print(__full_title__)
         return 0
+
+    # Handle in-place Update CLI request independently of GUI mutex
+    if '--update' in sys.argv:
+        from backend.updater import main as run_updater_cli
+        upd_argv = [a for a in sys.argv[1:] if a != '--update']
+        return int(run_updater_cli(upd_argv))
 
     # Handle Uninstallation CLI request (must run independently of GUI mutex and terminate running app)
     if '--uninstall' in sys.argv or '-u' in sys.argv or '--unpin-taskbar' in sys.argv or '--traces-only' in sys.argv:
@@ -396,11 +402,16 @@ def main():
         ),
         auto_kill_exploits=profiles.get_setting("anti_exploit_auto_kill", True)
     )
+    from backend.network_safeguards import set_global_active_profile
+    set_global_active_profile(startup_prof_name)
+    fw_core.set_active_profile_context(startup_prof_name)
     if profiles.get_setting("anti_exploit_enabled", True):
         startup_exploit_prof = (
             "Audit" if startup_prof_name == "Gaming"
             else profiles.get_setting("anti_exploit_profile", "Recommended")
         )
+        if hasattr(exploit_shield, "prepare_startup_profile"):
+            exploit_shield.prepare_startup_profile(startup_exploit_prof)
         exploit_shield.start()
         def _apply_exploit_hardening_bg():
             try:
