@@ -139,8 +139,13 @@ class LineageGuardEngine:
         if not self._is_enabled or pid <= 4:
             return False, "Allowed (System or Disabled)"
 
-        if is_non_routable_or_critical_ip(remote_ip, include_private=True):
-            return False, "Allowed (Local/DNS/Protected Network)"
+        from backend.network_safeguards import (
+            is_gaming_or_anticheat_process,
+            is_gaming_profile_active,
+            is_protected_gaming_ip,
+        )
+        if is_protected_gaming_ip(remote_ip):
+            return False, "Allowed (Local/DNS/Teredo/Protected Network)"
 
         with self._lock:
             self._inspected_connections_count += 1
@@ -150,11 +155,18 @@ class LineageGuardEngine:
         parent_name = "Unknown"
         parent_pid = 0
         proc_name = (process_name_override or "").lower()
+        proc_exe = ""
 
         try:
             p = psutil.Process(pid)
             if not proc_name:
                 proc_name = (p.name() or "").lower()
+            try:
+                proc_exe = p.exe() or ""
+            except Exception:
+                proc_exe = ""
+            if is_gaming_or_anticheat_process(proc_name, proc_exe):
+                return False, "Allowed (Trusted Gaming/Anti-Cheat Process)"
             ancestry.append(proc_name)
 
             # Traverse process tree upward to boot parent (with cycle protection)
@@ -189,7 +201,9 @@ class LineageGuardEngine:
             return True, reason
 
         # ── Check 2: Legitimate Process Injected Socket Verification ──
-        if proc_name in LEGIT_IMAGE_ONLY_PROCESSES:
+        if proc_name in LEGIT_IMAGE_ONLY_PROCESSES and not is_gaming_profile_active():
+            if any(is_gaming_or_anticheat_process(a) for a in ancestry):
+                return False, "Allowed (Gaming Ancestry)"
             if self._is_recent_violation(pid, remote_ip, "injected_thread"):
                 return False, f"Process Injection Telemetry Already Recorded: '{proc_name}' -> {formatted_target}"
             is_injected, mem_info = self._check_unbacked_socket_threads(pid)
@@ -342,7 +356,20 @@ class LineageGuardEngine:
         # Only apply system-wide IP firewall blocks for high-confidence macro->LOLBin chains when auto_block is enabled;
         # otherwise record alert telemetry without blackholing remote IPs.
         action_taken = "DETECTED (Monitor Only)"
-        if kind == "macro_lolbin" and self._auto_block and self.firewall_block_cb:
+        from backend.network_safeguards import (
+            is_gaming_or_anticheat_process,
+            is_gaming_profile_active,
+            is_protected_gaming_ip,
+        )
+        _allow_block = (
+            kind == "macro_lolbin"
+            and self._auto_block
+            and self.firewall_block_cb
+            and not is_protected_gaming_ip(remote_ip)
+            and not is_gaming_profile_active()
+            and not is_gaming_or_anticheat_process(proc_name)
+        )
+        if _allow_block:
             try:
                 cb_res = self.firewall_block_cb(remote_ip)
                 if cb_res is False:

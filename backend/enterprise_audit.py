@@ -888,6 +888,14 @@ class EnterpriseAuditEngine:
             if not self.profiles.get_setting("audit_sample_open_files", True):
                 return 0
 
+        from backend.network_safeguards import (
+            is_gaming_or_anticheat_process,
+            is_gaming_profile_active,
+        )
+
+        if is_gaming_profile_active(getattr(self, "_profiles", None)):
+            return 0
+
         now = time.time()
         self_pid = os.getpid()
         with self._lock:
@@ -897,6 +905,11 @@ class EnterpriseAuditEngine:
                 if pid > 4 and pid != self_pid and (now - self._pid_sample_ts.get(pid, 0.0)) >= 8.0
             ]
 
+        candidates = [
+            (pid, (prog, exe), ips)
+            for pid, (prog, exe), ips in candidates
+            if not is_gaming_or_anticheat_process(prog, exe)
+        ]
         candidates.sort(key=lambda item: -len(item[2]))
         sampled_events = 0
         for pid, (prog, exe), ips in candidates[:max_pids]:
@@ -1383,7 +1396,7 @@ class EnterpriseAuditEngine:
 
         dossier = {
             "generated_at": local_now_iso(timespec="seconds"),
-            "app": "Crazy Alchemy Audit Enterprise v3.4.7 LadyZi",
+            "app": "Crazy Alchemy Audit Enterprise v3.4.8 LadyZi",
             "summary": summary,
             "telemetry_posture": self.telemetry_shield.get_privacy_posture(include_os_audit=False),
             "baseline_drift": drift,

@@ -727,8 +727,11 @@ KNOWN_SECURITY_SERVICES: Dict[str, List[Dict[str, str]]] = {
         {"port": "3389", "protocol": "UDP", "dir": "in", "desc": "RDP_UDP_In"},
     ],
     "SteamClient": [
-        {"port": "27015-27030", "protocol": "TCP", "dir": "in", "desc": "Steam_Game_TCP_In"},
-        {"port": "27015-27030", "protocol": "TCP", "dir": "out", "desc": "Steam_Game_TCP_Out"},
+        {"port": "27014-27050", "protocol": "TCP", "dir": "in", "desc": "Steam_Game_TCP_In"},
+        {"port": "27014-27050", "protocol": "TCP", "dir": "out", "desc": "Steam_Game_TCP_Out"},
+        {"port": "27031-27036", "protocol": "UDP", "dir": "in", "desc": "Steam_RemotePlay_UDP_In"},
+        {"port": "27031-27036", "protocol": "UDP", "dir": "out", "desc": "Steam_RemotePlay_UDP_Out"},
+        {"port": "27036", "protocol": "TCP", "dir": "in", "desc": "Steam_RemotePlay_TCP_In"},
         {"port": "27015-27030", "protocol": "UDP", "dir": "in", "desc": "Steam_Game_UDP_In"},
         {"port": "27015-27030", "protocol": "UDP", "dir": "out", "desc": "Steam_Game_UDP_Out"},
         {"port": "3478-3480", "protocol": "UDP", "dir": "in", "desc": "Steam_Voice_UDP_In"},
@@ -748,7 +751,6 @@ KNOWN_SECURITY_SERVICES: Dict[str, List[Dict[str, str]]] = {
         {"port": "3478-3481", "protocol": "UDP", "dir": "in", "desc": "Gaming_STUN_NAT_In"},
         {"port": "1119", "protocol": "TCP", "dir": "out", "desc": "BattleNet_TCP_Out"},
         {"port": "3724", "protocol": "TCP", "dir": "out", "desc": "BattleNet_Auth_Out"},
-        {"port": "6112", "protocol": "TCP", "dir": "out", "desc": "BattleNet_Game_Out"},
         {"port": "5000-5500", "protocol": "UDP", "dir": "in", "desc": "Riot_Game_UDP_In"},
         {"port": "5000-5500", "protocol": "UDP", "dir": "out", "desc": "Riot_Game_UDP_Out"},
         {"port": "8393-8400", "protocol": "TCP", "dir": "out", "desc": "Riot_PVP_TCP_Out"},
@@ -757,8 +759,19 @@ KNOWN_SECURITY_SERVICES: Dict[str, List[Dict[str, str]]] = {
         {"port": "25565", "protocol": "TCP", "dir": "out", "desc": "Minecraft_Client_Out"},
         {"port": "19132-19133", "protocol": "UDP", "dir": "in", "desc": "Minecraft_Bedrock_In"},
         {"port": "19132-19133", "protocol": "UDP", "dir": "out", "desc": "Minecraft_Bedrock_Out"},
-        {"port": "3074", "protocol": "UDP", "dir": "in", "desc": "XboxLive_Multiplayer_In"},
-        {"port": "3074", "protocol": "UDP", "dir": "out", "desc": "XboxLive_Multiplayer_Out"},
+        {"port": "3074-3076", "protocol": "UDP", "dir": "in", "desc": "XboxLive_CoD_UDP_In"},
+        {"port": "3074-3076", "protocol": "UDP", "dir": "out", "desc": "XboxLive_CoD_UDP_Out"},
+        {"port": "3544", "protocol": "UDP", "dir": "in", "desc": "XboxLive_Teredo_UDP_In"},
+        {"port": "3544", "protocol": "UDP", "dir": "out", "desc": "XboxLive_Teredo_UDP_Out"},
+        {"port": "500", "protocol": "UDP", "dir": "out", "desc": "XboxLive_IPsec_Out"},
+        {"port": "4500", "protocol": "UDP", "dir": "out", "desc": "XboxLive_NAT_T_Out"},
+        {"port": "9305-9308", "protocol": "UDP", "dir": "in", "desc": "Crossplay_PSN_UDP_In"},
+        {"port": "9305-9308", "protocol": "UDP", "dir": "out", "desc": "Crossplay_PSN_UDP_Out"},
+        {"port": "7000-8000", "protocol": "UDP", "dir": "in", "desc": "Riot_Valorant_UDP_In"},
+        {"port": "7000-8000", "protocol": "UDP", "dir": "out", "desc": "Riot_Valorant_UDP_Out"},
+        {"port": "6112-6119", "protocol": "TCP", "dir": "out", "desc": "BattleNet_Game_Out"},
+        {"port": "6112-6119", "protocol": "UDP", "dir": "in", "desc": "BattleNet_Game_UDP_In"},
+        {"port": "6112-6119", "protocol": "UDP", "dir": "out", "desc": "BattleNet_Game_UDP_Out"},
         {"port": "88", "protocol": "UDP", "dir": "out", "desc": "XboxLive_Kerberos_Out"},
         {"port": "7777-7784", "protocol": "UDP", "dir": "in", "desc": "Unreal_Game_UDP_In"},
         {"port": "7777-7784", "protocol": "UDP", "dir": "out", "desc": "Unreal_Game_UDP_Out"},
@@ -784,6 +797,9 @@ KNOWN_SECURITY_SERVICES: Dict[str, List[Dict[str, str]]] = {
     ],
     "UPnP": [
         {"port": "1900", "protocol": "UDP", "dir": "in", "desc": "UPnP_In"},
+        {"port": "1900", "protocol": "UDP", "dir": "out", "desc": "UPnP_Out"},
+        {"port": "2869", "protocol": "TCP", "dir": "in", "desc": "UPnP_HTTP_In"},
+        {"port": "2869", "protocol": "TCP", "dir": "out", "desc": "UPnP_HTTP_Out"},
     ]
 }
 
@@ -1089,6 +1105,8 @@ class WindowsFirewallCore:
         with self._lock:
             if profile_name:
                 self._active_profile = str(profile_name)
+                from backend.network_safeguards import set_global_active_profile
+                set_global_active_profile(self._active_profile)
 
     def _tarpit_c2_endpoint(
         self,
@@ -1106,7 +1124,8 @@ class WindowsFirewallCore:
                 )
                 return False
 
-            if is_protected_ip(remote_ip) or is_non_routable_or_critical_ip(remote_ip, include_private=True):
+            from backend.network_safeguards import is_gaming_profile_active, is_protected_gaming_ip
+            if is_protected_ip(remote_ip) or is_protected_gaming_ip(remote_ip):
                 logger.debug(f"Skipping tarpit on protected/critical IP {remote_ip}")
                 return False
 
@@ -1122,7 +1141,7 @@ class WindowsFirewallCore:
 
             with self._lock:
                 active_prof = str(self._active_profile or "")
-            if active_prof == "Gaming":
+            if is_gaming_profile_active(active_profile_name=active_prof):
                 logger.info(
                     f"[Phantom Tarpit] Alert-only in Gaming posture for {remote_ip}:{remote_port} ({process_name}); skipping auto-ban."
                 )

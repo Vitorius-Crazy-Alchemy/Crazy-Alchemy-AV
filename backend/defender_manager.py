@@ -968,7 +968,11 @@ class WindowsDefenderManager:
         elif key == "anti_exploit_enabled":
             if exploit_shield:
                 if val:
-                    prof_name = profiles.get_setting("anti_exploit_profile", "Recommended") if profiles else "Recommended"
+                    from backend.network_safeguards import is_gaming_profile_active
+                    if is_gaming_profile_active(profiles):
+                        prof_name = "Audit"
+                    else:
+                        prof_name = profiles.get_setting("anti_exploit_profile", "Recommended") if profiles else "Recommended"
                     exploit_shield.apply_hardening_profile(prof_name)
                     exploit_shield.start()
                 else:
@@ -977,7 +981,9 @@ class WindowsDefenderManager:
 
         elif key == "anti_exploit_profile":
             if exploit_shield:
-                exploit_shield.apply_hardening_profile(str(val))
+                from backend.network_safeguards import is_gaming_profile_active
+                eff_prof = "Audit" if is_gaming_profile_active(profiles) else str(val)
+                exploit_shield.apply_hardening_profile(eff_prof)
             return True
 
         # 4. Stealth Mode (Block ICMP Echo Pings)

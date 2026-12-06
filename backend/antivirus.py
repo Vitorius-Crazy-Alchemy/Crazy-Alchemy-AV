@@ -1532,9 +1532,15 @@ class QuarantineManager:
         candidate_pids.update(self._find_locking_pids_restart_manager(file_path))
 
         # 2. psutil inspection for matching exe, mapped DLLs, open file handles, or script cmdline
+        from backend.network_safeguards import is_gaming_or_anticheat_process
         for proc in psutil.process_iter(['pid', 'name', 'exe']):
             if is_antivirus_process(proc):
                 continue
+            try:
+                if is_gaming_or_anticheat_process(proc.info.get('name') or '', proc.info.get('exe') or ''):
+                    continue
+            except Exception:
+                pass
             try:
                 pid = int(proc.info.get('pid') or 0)
                 if pid <= 4:
@@ -1581,15 +1587,32 @@ class QuarantineManager:
             except Exception:
                 continue
 
+        from backend.network_safeguards import is_gaming_or_anticheat_process
         for pid in list(candidate_pids):
             try:
                 p = psutil.Process(pid)
                 if is_antivirus_process(p):
                     continue
-                if (p.name() or "").lower() in protected_os_names:
+                p_name = p.name() or ""
+                if p_name.lower() in protected_os_names:
+                    continue
+                try:
+                    p_exe = p.exe() or ""
+                except Exception:
+                    p_exe = ""
+                if is_gaming_or_anticheat_process(p_name, p_exe):
                     continue
                 for child in p.children(recursive=True):
-                    if not is_antivirus_process(child) and (child.name() or "").lower() not in protected_os_names:
+                    c_name = child.name() or ""
+                    try:
+                        c_exe = child.exe() or ""
+                    except Exception:
+                        c_exe = ""
+                    if (
+                        not is_antivirus_process(child)
+                        and not is_gaming_or_anticheat_process(c_name, c_exe)
+                        and c_name.lower() not in protected_os_names
+                    ):
                         try:
                             child.kill()
                         except Exception:
@@ -3018,7 +3041,7 @@ class AntivirusEngine:
         try:
             mb_data = f"query=get_info&hash={clean}".encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.4.7 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.4.8 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -3051,7 +3074,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.4.7 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.4.8 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -3085,7 +3108,7 @@ class AntivirusEngine:
         try:
             uh_payload = f"sha256_hash={clean}".encode('utf-8') if len(clean) == 64 else f"md5_hash={clean}".encode('utf-8')
             uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.4.7 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.4.8 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:

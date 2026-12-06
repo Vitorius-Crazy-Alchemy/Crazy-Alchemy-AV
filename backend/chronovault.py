@@ -367,6 +367,31 @@ class ChronoVaultEngine:
                 trigger_reason = f"Burst Encryption Pattern: {burst_count} docs/3s, H={new_entropy:.2f}"
 
             if is_threat:
+                skip_freeze = False
+                if pid > 4:
+                    try:
+                        from backend.network_safeguards import (
+                            is_gaming_or_anticheat_process,
+                            is_gaming_profile_active,
+                            is_trusted_signed_binary_cached,
+                        )
+                        pname = process_name or ""
+                        pexe = ""
+                        try:
+                            import psutil
+                            p = psutil.Process(pid)
+                            pname = p.name() or pname
+                            pexe = p.exe() or ""
+                        except Exception:
+                            pass
+                        if is_gaming_or_anticheat_process(pname, pexe):
+                            skip_freeze = True
+                        elif is_gaming_profile_active() and pexe and is_trusted_signed_binary_cached(pexe):
+                            skip_freeze = True
+                    except Exception:
+                        pass
+                if skip_freeze:
+                    return False, None
                 frozen = self._suspend_process(pid) if pid > 4 else False
                 restored_files = self._rollback_process_files(pid) if pid > 4 else []
                 if not restored_files and orig_snapshot is not None:

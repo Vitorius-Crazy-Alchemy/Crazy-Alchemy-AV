@@ -19,7 +19,8 @@ from dataclasses import dataclass, field
 from backend.network_safeguards import (
     TRUSTED_GAMING_AND_VOICE_PROCESSES,
     is_gaming_or_anticheat_process,
-    is_non_routable_or_critical_ip,
+    is_gaming_profile_active,
+    is_protected_gaming_ip,
     is_trusted_signed_binary_cached,
 )
 
@@ -165,7 +166,10 @@ class BeaconEntropyShaper:
         if (protocol or "TCP").strip().upper() != "TCP":
             return False, None
 
-        if is_non_routable_or_critical_ip(remote_ip, include_private=True):
+        if is_gaming_profile_active():
+            return False, None
+
+        if is_protected_gaming_ip(remote_ip):
             return False, None
 
         proc_clean = (process_name or "").lower()

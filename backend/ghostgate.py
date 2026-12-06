@@ -150,6 +150,10 @@ class GhostGateEngine:
         if not self._is_enabled or sys.platform != "win32":
             return []
 
+        from backend.network_safeguards import is_gaming_profile_active
+        if target_pids is None and is_gaming_profile_active():
+            return []
+
         import ctypes
         from ctypes import wintypes
 
@@ -217,7 +221,10 @@ class GhostGateEngine:
             import psutil
             p = psutil.Process(pid)
             resolved_exe = exe_path or (p.exe() or "")
-            if is_jit_or_dynamic_runtime_process(process_name, resolved_exe):
+            if (
+                is_jit_or_dynamic_runtime_process(process_name, resolved_exe)
+                or is_gaming_or_anticheat_process(process_name, resolved_exe)
+            ):
                 return []
             # Skip processes hosting .NET CLR, WebView2, CEF, JVM, or QML JIT DLLs
             try:

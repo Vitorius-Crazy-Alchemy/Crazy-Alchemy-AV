@@ -6,19 +6,22 @@ integration for Windows telemetry, vendor diagnostics, analytics SDKs, and track
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
 import logging
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from backend.time_utils import local_now_iso
 
@@ -34,7 +37,9 @@ TELEMETRY_DOMAIN_CATALOG: Dict[str, Tuple[str, str, str, str]] = {
     "vortex-win.data.microsoft.com": ("os_telemetry", "Microsoft Telemetry", "Windows 10/11 telemetry upload stream", "high"),
     "vortex-cy2.data.microsoft.com": ("os_telemetry", "Microsoft Telemetry", "Microsoft Connected User Experiences endpoint", "high"),
     "settings-win.data.microsoft.com": ("os_telemetry", "Microsoft Telemetry", "Windows settings & telemetry config sync", "medium"),
+    "asimov-win.settings.data.microsoft.com": ("os_telemetry", "Microsoft Telemetry", "Asimov telemetry settings endpoint", "high"),
     "watson.telemetry.microsoft.com": ("os_telemetry", "Microsoft Telemetry", "Windows Error Reporting telemetry upload", "medium"),
+    "watson.events.data.microsoft.com": ("os_telemetry", "Microsoft Telemetry", "Watson crash & telemetry collector", "high"),
     "telemetry.microsoft.com": ("os_telemetry", "Microsoft Telemetry", "Microsoft core telemetry service", "high"),
     "oca.telemetry.microsoft.com": ("os_telemetry", "Microsoft Telemetry", "Online Crash Analysis telemetry", "medium"),
     "sqm.telemetry.microsoft.com": ("os_telemetry", "Microsoft Telemetry", "Software Quality Metrics beacon", "medium"),
@@ -42,27 +47,59 @@ TELEMETRY_DOMAIN_CATALOG: Dict[str, Tuple[str, str, str, str]] = {
     "telemetry.appex.bing.net": ("os_telemetry", "Microsoft Bing Telemetry", "AppEx / MSN / Search telemetry endpoint", "medium"),
     "pipe.aria.microsoft.com": ("os_telemetry", "Microsoft Aria", "Office / OneDrive Aria telemetry collector", "high"),
     "self.events.data.microsoft.com": ("os_telemetry", "Microsoft Events", "Microsoft 1DS client telemetry pipeline", "high"),
+    "v10.events.data.microsoft.com": ("os_telemetry", "Microsoft Events", "Windows 10/11 1DS telemetry event stream", "high"),
+    "v20.events.data.microsoft.com": ("os_telemetry", "Microsoft Events", "Windows 11 1DS telemetry event collector", "high"),
+    "v10c.events.data.microsoft.com": ("os_telemetry", "Microsoft Events", "Microsoft commercial diagnostic event stream", "high"),
+    "eu-v10.events.data.microsoft.com": ("os_telemetry", "Microsoft Events", "Microsoft EU regional diagnostic telemetry collector", "high"),
+    "us-v10.events.data.microsoft.com": ("os_telemetry", "Microsoft Events", "Microsoft US regional diagnostic telemetry collector", "high"),
     "mobile.events.data.microsoft.com": ("os_telemetry", "Microsoft Events", "Windows mobile/laptop client event telemetry", "high"),
     "browser.events.data.microsoft.com": ("os_telemetry", "Microsoft Edge", "Microsoft Edge browser telemetry stream", "high"),
     "in.appcenter.ms": ("os_telemetry", "Microsoft AppCenter", "AppCenter analytics & crash telemetry", "medium"),
     "dc.services.visualstudio.com": ("os_telemetry", "Microsoft AppInsights", "Visual Studio / .NET Application Insights telemetry", "medium"),
     "ris.api.iris.microsoft.com": ("os_telemetry", "Microsoft Iris", "Windows Spotlight & recommendation telemetry", "medium"),
+    "telemetry.remoteapp.windowsazure.com": ("os_telemetry", "Microsoft Telemetry", "Azure RemoteApp client telemetry", "medium"),
+    "diagnostics.support.microsoft.com": ("os_telemetry", "Microsoft Telemetry", "Microsoft support diagnostic telemetry", "medium"),
+    "ceuswatcab01.blob.core.windows.net": ("os_telemetry", "Microsoft Telemetry", "Windows error-report CAB upload sink", "medium"),
+    "ceuswatcab02.blob.core.windows.net": ("os_telemetry", "Microsoft Telemetry", "Windows error-report CAB upload sink", "medium"),
+    "eaus2watcab01.blob.core.windows.net": ("os_telemetry", "Microsoft Telemetry", "Windows error-report CAB upload sink", "medium"),
+    "eaus2watcab02.blob.core.windows.net": ("os_telemetry", "Microsoft Telemetry", "Windows error-report CAB upload sink", "medium"),
+    "weus2watcab01.blob.core.windows.net": ("os_telemetry", "Microsoft Telemetry", "Windows error-report CAB upload sink", "medium"),
+    "weus2watcab02.blob.core.windows.net": ("os_telemetry", "Microsoft Telemetry", "Windows error-report CAB upload sink", "medium"),
     "nav.smartscreen.microsoft.com": ("os_telemetry", "Microsoft SmartScreen", "SmartScreen URL telemetry probe", "low"),
 
     # 2. Hardware, GPU, OEM & Vendor App Telemetry
     "gfe.nvidia.com": ("vendor_telemetry", "NVIDIA GeForce", "GeForce Experience telemetry & analytics", "medium"),
     "events.gfe.nvidia.com": ("vendor_telemetry", "NVIDIA GeForce", "NVIDIA client telemetry event ingestion", "high"),
     "telemetry.gfe.nvidia.com": ("vendor_telemetry", "NVIDIA GeForce", "NVIDIA GeForce telemetry stream", "high"),
+    "telemetry.nvidia.com": ("vendor_telemetry", "NVIDIA Telemetry", "NVIDIA desktop/driver telemetry collector", "high"),
+    "services.gfe.nvidia.com": ("vendor_telemetry", "NVIDIA GeForce", "NVIDIA GeForce client telemetry & services", "medium"),
+    "loggertsa.nvidia.com": ("vendor_telemetry", "NVIDIA Telemetry", "NVIDIA telemetry log ingestion", "medium"),
     "ls.dtrace.nvidia.com": ("vendor_telemetry", "NVIDIA Telemetry", "NVIDIA DTrace / driver crash telemetry", "medium"),
     "cc-api-data.adobe.io": ("vendor_telemetry", "Adobe Creative Cloud", "Adobe CC usage telemetry & analytics", "high"),
     "sstats.adobe.com": ("vendor_telemetry", "Adobe Analytics", "Adobe Omniture / SiteCatalyst beacon", "high"),
+    "telemetry.adobe.com": ("vendor_telemetry", "Adobe Telemetry", "Adobe desktop telemetry service", "high"),
+    "lcs-cops.adobe.io": ("vendor_telemetry", "Adobe Telemetry", "Adobe Creative Cloud entitlement/telemetry beacon", "medium"),
+    "lcs-ro.adobe.io": ("vendor_telemetry", "Adobe Telemetry", "Adobe license & telemetry collector", "medium"),
+    "2o7.net": ("vendor_telemetry", "Adobe Analytics", "Adobe Omniture analytics tracking domain", "high"),
+    "omtrdc.net": ("vendor_telemetry", "Adobe Analytics", "Adobe Experience Cloud telemetry beacon", "high"),
     "incoming.telemetry.mozilla.org": ("vendor_telemetry", "Mozilla Telemetry", "Firefox diagnostic telemetry pipeline", "medium"),
+    "telemetry.mozilla.org": ("vendor_telemetry", "Mozilla Telemetry", "Mozilla Firefox telemetry hub", "medium"),
+    "telemetry.mozilla.com": ("vendor_telemetry", "Mozilla Telemetry", "Mozilla telemetry endpoint", "medium"),
     "telemetry-incoming.r53.services.mozilla.com": ("vendor_telemetry", "Mozilla Telemetry", "Mozilla telemetry ingest edge", "medium"),
     "crash-stats.mozilla.com": ("vendor_telemetry", "Mozilla CrashStats", "Mozilla crash report telemetry", "low"),
+    "crash-reports.mozilla.com": ("vendor_telemetry", "Mozilla CrashStats", "Firefox crash report uploader", "low"),
+    "tracking.services.mozilla.com": ("vendor_telemetry", "Mozilla Telemetry", "Mozilla service telemetry tracker", "medium"),
     "metrics.icloud.com": ("vendor_telemetry", "Apple Metrics", "Apple iCloud / iTunes telemetry metrics", "medium"),
+    "metrics.apple.com": ("vendor_telemetry", "Apple Metrics", "Apple desktop telemetry & diagnostics", "medium"),
+    "analytics.apple.com": ("vendor_telemetry", "Apple Metrics", "Apple analytics telemetry collector", "medium"),
+    "diagnostics.apple.com": ("vendor_telemetry", "Apple Metrics", "Apple device diagnostic upload endpoint", "medium"),
     "metrics.mzstatic.com": ("vendor_telemetry", "Apple Metrics", "Apple media services analytics endpoint", "medium"),
+    "analytics.mzstatic.com": ("vendor_telemetry", "Apple Metrics", "Apple App/Media analytics beacon", "medium"),
     "telemetry.dropbox.com": ("vendor_telemetry", "Dropbox Telemetry", "Dropbox desktop client telemetry", "medium"),
     "telemetry.jetbrains.com": ("vendor_telemetry", "JetBrains Telemetry", "IDE usage telemetry collector", "low"),
+    "firebaselogging.googleapis.com": ("vendor_telemetry", "Google Firebase", "Google Firebase client logging & telemetry", "medium"),
+    "log.tiktokv.com": ("vendor_telemetry", "ByteDance TikTok", "TikTok event logging telemetry", "high"),
+    "mcs.tiktokv.com": ("vendor_telemetry", "ByteDance TikTok", "TikTok mobile/desktop metrics collector", "high"),
     "telemetry.sdk.xboxlive.com": ("vendor_telemetry", "Xbox Live SDK", "Gaming & Xbox Live diagnostic telemetry", "medium"),
     "prod.telemetry.ros.rockstargames.com": ("vendor_telemetry", "Rockstar Telemetry", "Game launcher telemetry collector", "medium"),
 
@@ -165,15 +202,334 @@ TELEMETRY_URL_PATHS: Tuple[str, ...] = (
     "/api/v1/track",
 )
 
-# Dedicated telemetry sinkhole IPs when unambiguously known (never overload generic shared CDNs)
+# Dedicated telemetry IPs from Microsoft (WindowsSpyBlocker + verified telemetry collectors) and major vendors.
+# Avoid generic shared Search/Gaming/CDN edge Anycast IPs unless scoped carefully.
 KNOWN_TELEMETRY_IPS: Dict[str, Tuple[str, str, str]] = {
-    # Microsoft Diagnostics / legacy telemetry fixed collectors often queried in enterprise tests
+    # Microsoft Diagnostics / Telemetry Fixed & WindowsSpyBlocker Verified Collectors
+    "4.153.25.230": ("os_telemetry", "Microsoft AppCenter", "in.appcenter.ms analytics collector"),
+    "13.64.90.137": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.66.56.243": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.68.31.193": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.68.82.8": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.68.92.143": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.68.233.9": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.69.109.130": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.69.109.131": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.69.131.175": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.73.26.107": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.74.169.109": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.78.130.220": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.78.232.226": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.78.233.133": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.88.21.125": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.92.194.212": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.104.215.69": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.105.28.32": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "13.105.28.48": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
     "13.107.5.88": ("os_telemetry", "Microsoft Telemetry", "Known Microsoft telemetry collector"),
     "20.42.65.88": ("os_telemetry", "Microsoft Events", "Known Microsoft 1DS events endpoint"),
     "20.42.73.28": ("os_telemetry", "Microsoft Telemetry", "Known Microsoft diagnostic collector"),
+    "20.44.86.43": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "20.49.150.241": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "20.50.88.238": ("os_telemetry", "Microsoft AppInsights", "dc.services.visualstudio.com telemetry endpoint"),
+    "20.54.232.160": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "20.60.20.4": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "20.67.186.184": ("os_telemetry", "Microsoft Iris", "ris.api.iris.microsoft.com telemetry endpoint"),
+    "20.69.137.228": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "20.76.201.171": ("os_telemetry", "Microsoft Telemetry", "telemetry.microsoft.com telemetry endpoint"),
+    "20.184.175.5": ("os_telemetry", "Microsoft Events", "self.events.data.microsoft.com telemetry endpoint"),
+    "20.190.169.24": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "20.190.169.25": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "23.99.49.121": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "23.102.4.253": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "23.102.5.5": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "23.102.21.4": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "23.103.182.126": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.68.222.212": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.69.153.67": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.70.184.83": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.70.220.248": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.77.228.47": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.77.228.87": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.77.228.92": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.77.232.101": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.78.128.150": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.79.85.125": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.79.150.125": ("os_telemetry", "Microsoft Vortex", "vortex-win.data.microsoft.com telemetry endpoint"),
+    "40.79.163.154": ("os_telemetry", "Microsoft Edge", "browser.events.data.microsoft.com telemetry endpoint"),
+    "40.88.32.150": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.112.209.200": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.115.3.210": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.115.119.185": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.119.211.203": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.124.34.70": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.126.41.96": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "40.126.41.160": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "51.11.192.54": ("os_telemetry", "Microsoft Events", "v20.events.data.microsoft.com telemetry endpoint"),
+    "51.104.136.2": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "51.105.218.222": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "51.140.40.236": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "51.140.157.153": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "51.143.53.152": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "51.143.111.7": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "51.143.111.81": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "51.144.227.73": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.138.204.217": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.147.198.201": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.155.94.78": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.157.234.37": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.158.208.111": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.164.241.205": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.169.189.83": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.170.83.19": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.174.22.246": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.178.147.240": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.178.151.212": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.178.223.23": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.182.141.63": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
     "52.182.143.210": ("os_telemetry", "Microsoft Vortex", "Known Microsoft Vortex telemetry endpoint"),
+    "52.183.114.173": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.184.221.185": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.229.39.152": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.230.85.180": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.230.222.68": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.236.42.239": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.236.43.202": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "52.255.188.83": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "57.153.246.3": ("os_telemetry", "Microsoft Telemetry", "settings-win.data.microsoft.com telemetry endpoint"),
+    "65.52.100.7": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.52.100.9": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker & telemetry.microsoft.com IP"),
+    "65.52.100.11": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.52.100.91": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.52.100.92": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.52.100.93": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.52.100.94": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.52.161.64": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.55.29.238": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.55.83.120": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.55.113.11": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.55.113.12": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.55.113.13": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.55.176.90": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.55.252.43": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.55.252.63": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.55.252.70": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.55.252.71": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.55.252.72": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.55.252.93": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.55.252.190": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "65.55.252.202": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "66.119.147.131": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "74.144.159.200": ("os_telemetry", "Microsoft Events", "v20.events.data.microsoft.com telemetry endpoint"),
+    "74.151.238.97": ("os_telemetry", "Microsoft Events", "v10.events.data.microsoft.com telemetry endpoint"),
+    "74.151.238.139": ("os_telemetry", "Microsoft Vortex", "vortex.data.microsoft.com telemetry endpoint"),
+    "104.41.207.73": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.42.151.234": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.43.137.66": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.43.139.21": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.43.139.144": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.43.140.223": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.43.193.48": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.43.228.53": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.43.228.202": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.43.237.169": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.45.11.195": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.45.214.112": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.46.1.211": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.46.38.64": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.46.162.224": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.46.162.226": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.210.4.77": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.210.40.87": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.210.212.243": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.214.35.244": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "104.214.78.152": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "131.253.6.87": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "131.253.6.103": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "131.253.34.230": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "131.253.34.234": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "131.253.34.237": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "131.253.34.243": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "131.253.34.246": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "131.253.34.247": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "131.253.34.249": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "131.253.34.252": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "131.253.34.255": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "131.253.40.37": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "134.170.30.202": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "134.170.30.203": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "134.170.30.204": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "134.170.30.221": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "134.170.52.151": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "134.170.235.16": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "135.233.45.223": ("os_telemetry", "Microsoft Telemetry", "oca.telemetry.microsoft.com collector IP"),
+    "135.234.160.244": ("os_telemetry", "Microsoft Telemetry", "watson.telemetry.microsoft.com collector IP"),
+    "157.56.74.250": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "157.56.91.77": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "157.56.106.184": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "157.56.106.185": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "157.56.106.189": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "157.56.113.217": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "157.56.121.89": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "157.56.124.87": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "157.56.149.250": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "157.56.194.72": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "157.56.194.73": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "157.56.194.74": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "168.61.24.141": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "168.61.146.25": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "168.61.149.17": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "168.61.161.212": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "168.61.172.71": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "168.62.187.13": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "168.63.100.61": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "168.63.108.233": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "191.236.155.80": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "191.237.218.239": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "191.239.50.18": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "191.239.50.77": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "191.239.52.100": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "191.239.54.52": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+    "207.68.166.254": ("os_telemetry", "Microsoft Telemetry", "WindowsSpyBlocker verified MS telemetry IP"),
+
+    # NVIDIA Telemetry
+    "18.195.56.114": ("vendor_telemetry", "NVIDIA GeForce", "events.gfe.nvidia.com telemetry endpoint"),
+    "54.70.130.254": ("vendor_telemetry", "NVIDIA Telemetry", "telemetry.nvidia.com telemetry endpoint"),
+    "72.25.64.8": ("vendor_telemetry", "NVIDIA GeForce", "gfe.nvidia.com telemetry endpoint"),
+    "72.25.64.38": ("vendor_telemetry", "NVIDIA GeForce", "gfe.nvidia.com telemetry endpoint"),
+
+    # Adobe Creative Cloud & Analytics Telemetry
+    "52.31.167.175": ("vendor_telemetry", "Adobe Creative Cloud", "cc-api-data.adobe.io telemetry endpoint"),
+    "52.48.202.212": ("vendor_telemetry", "Adobe Creative Cloud", "cc-api-data.adobe.io telemetry endpoint"),
+    "52.212.178.60": ("vendor_telemetry", "Adobe Creative Cloud", "cc-api-data.adobe.io telemetry endpoint"),
+    "63.140.62.34": ("vendor_telemetry", "Adobe Analytics", "sstats.adobe.com analytics beacon"),
+    "63.140.62.120": ("vendor_telemetry", "Adobe Analytics", "sstats.adobe.com analytics beacon"),
+    "63.140.62.128": ("vendor_telemetry", "Adobe Analytics", "sstats.adobe.com analytics beacon"),
+    "63.140.62.139": ("vendor_telemetry", "Adobe Analytics", "sstats.adobe.com analytics beacon"),
+    "63.140.62.166": ("vendor_telemetry", "Adobe Analytics", "sstats.adobe.com analytics beacon"),
+    "63.140.62.172": ("vendor_telemetry", "Adobe Analytics", "sstats.adobe.com analytics beacon"),
+    "63.140.62.200": ("vendor_telemetry", "Adobe Analytics", "sstats.adobe.com analytics beacon"),
+    "63.140.62.210": ("vendor_telemetry", "Adobe Analytics", "sstats.adobe.com analytics beacon"),
+    "63.140.62.236": ("vendor_telemetry", "Adobe Analytics", "sstats.adobe.com analytics beacon"),
+
+    # Mozilla Telemetry
+    "34.54.185.247": ("vendor_telemetry", "Mozilla Telemetry", "incoming.telemetry.mozilla.org telemetry endpoint"),
+
+    # Apple iCloud / Media Telemetry Metrics
+    "17.248.211.23": ("vendor_telemetry", "Apple Metrics", "metrics.icloud.com telemetry endpoint"),
+    "17.248.211.129": ("vendor_telemetry", "Apple Metrics", "metrics.icloud.com telemetry endpoint"),
+    "17.248.211.130": ("vendor_telemetry", "Apple Metrics", "metrics.icloud.com telemetry endpoint"),
+    "17.248.211.132": ("vendor_telemetry", "Apple Metrics", "metrics.icloud.com telemetry endpoint"),
+    "17.248.211.133": ("vendor_telemetry", "Apple Metrics", "metrics.icloud.com telemetry endpoint"),
+    "92.122.16.24": ("vendor_telemetry", "Apple Metrics", "metrics.mzstatic.com analytics endpoint"),
+
+    # Dropbox Telemetry
+    "162.125.21.2": ("vendor_telemetry", "Dropbox Telemetry", "telemetry.dropbox.com telemetry endpoint"),
+
+    # Datadog RUM Telemetry
+    "3.233.158.24": ("crash_analytics", "Datadog RUM", "browser-intake-datadoghq.com collector"),
+    "3.233.158.25": ("crash_analytics", "Datadog RUM", "browser-intake-datadoghq.com collector"),
+    "3.233.158.26": ("crash_analytics", "Datadog RUM", "browser-intake-datadoghq.com collector"),
+
+    # ByteDance / TikTok Analytics & Event Telemetry
+    "104.117.76.19": ("browser_tracker", "TikTok Analytics", "analytics.tiktok.com collector"),
+    "104.117.76.33": ("browser_tracker", "TikTok Analytics", "analytics.tiktok.com collector"),
+    "104.117.76.57": ("browser_tracker", "TikTok Analytics", "analytics.tiktok.com collector"),
+    "104.117.76.88": ("browser_tracker", "TikTok Analytics", "analytics.tiktok.com collector"),
+    "104.117.76.89": ("browser_tracker", "TikTok Analytics", "analytics.tiktok.com collector"),
+    "104.117.76.91": ("browser_tracker", "TikTok Analytics", "analytics.tiktok.com collector"),
+    "104.117.76.99": ("browser_tracker", "TikTok Analytics", "analytics.tiktok.com collector"),
+    "104.117.76.107": ("browser_tracker", "TikTok Analytics", "analytics.tiktok.com collector"),
+    "104.117.76.120": ("browser_tracker", "TikTok Analytics", "analytics.tiktok.com collector"),
+    "104.76.220.131": ("vendor_telemetry", "ByteDance TikTok", "log.tiktokv.com telemetry endpoint"),
+    "104.76.220.137": ("vendor_telemetry", "ByteDance TikTok", "log.tiktokv.com telemetry endpoint"),
+    "104.76.220.139": ("vendor_telemetry", "ByteDance TikTok", "log.tiktokv.com telemetry endpoint"),
+    "104.76.220.147": ("vendor_telemetry", "ByteDance TikTok", "log.tiktokv.com telemetry endpoint"),
+    "104.76.220.153": ("vendor_telemetry", "ByteDance TikTok", "log.tiktokv.com telemetry endpoint"),
+    "104.76.220.171": ("vendor_telemetry", "ByteDance TikTok", "log.tiktokv.com telemetry endpoint"),
+    "104.76.220.178": ("vendor_telemetry", "ByteDance TikTok", "log.tiktokv.com telemetry endpoint"),
+    "104.76.220.185": ("vendor_telemetry", "ByteDance TikTok", "log.tiktokv.com telemetry endpoint"),
+    "104.76.220.225": ("vendor_telemetry", "ByteDance TikTok", "log.tiktokv.com telemetry endpoint"),
+
+    # RFC 5737 TEST-NET simulation endpoint
     "198.51.100.42": ("browser_tracker", "Tracker Simulation", "RFC 5737 TEST-NET telemetry test endpoint"),
 }
+
+# Verified online telemetry feeds used by "Search Online & Update"
+TELEMETRY_ONLINE_FEEDS: Tuple[Dict[str, Any], ...] = (
+    {
+        "id": "ms_spyblocker_ips",
+        "name": "Microsoft Telemetry IPs (WindowsSpyBlocker)",
+        "url": "https://raw.githubusercontent.com/crazy-max/WindowsSpyBlocker/master/data/firewall/spy.txt",
+        "kind": "ip_list",
+        "category": "os_telemetry",
+        "vendor": "Microsoft Telemetry (WindowsSpyBlocker)",
+        "opt_in": False,
+    },
+    {
+        "id": "ms_spyblocker_extra",
+        "name": "Microsoft Extended Telemetry IPs (WindowsSpyBlocker Extra)",
+        "url": "https://raw.githubusercontent.com/crazy-max/WindowsSpyBlocker/master/data/firewall/extra.txt",
+        "kind": "ip_list",
+        "category": "os_telemetry",
+        "vendor": "Microsoft Extended Telemetry",
+        "opt_in": True,
+    },
+    {
+        "id": "ms_spyblocker_hosts",
+        "name": "Microsoft Telemetry Domains (WindowsSpyBlocker Hosts)",
+        "url": "https://raw.githubusercontent.com/crazy-max/WindowsSpyBlocker/master/data/hosts/spy.txt",
+        "kind": "hosts_list",
+        "category": "os_telemetry",
+        "vendor": "Microsoft Telemetry",
+        "opt_in": False,
+    },
+    {
+        "id": "hagezi_winoffice",
+        "name": "Windows & Office Native Telemetry (Hagezi)",
+        "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/native.winoffice.txt",
+        "kind": "domain_list",
+        "category": "os_telemetry",
+        "vendor": "Microsoft Windows/Office Telemetry",
+        "opt_in": False,
+    },
+    {
+        "id": "hagezi_apple",
+        "name": "Apple Native Telemetry & Metrics (Hagezi)",
+        "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/native.apple.txt",
+        "kind": "domain_list",
+        "category": "vendor_telemetry",
+        "vendor": "Apple Telemetry",
+        "opt_in": False,
+    },
+)
+
+# Domains safe to resolve directly into IP telemetry watchlists (skips generic Google/Cloudflare/gaming CDN edges)
+_SAFE_DNS_RESOLVE_PREFIXES: Tuple[str, ...] = (
+    "data.microsoft.com",
+    "telemetry.microsoft.com",
+    "iris.microsoft.com",
+    "pipe.aria.microsoft.com",
+    "services.visualstudio.com",
+    "appcenter.ms",
+    "gfe.nvidia.com",
+    "telemetry.nvidia.com",
+    "nvidia.com",
+    "adobe.io",
+    "sstats.adobe.com",
+    "telemetry.adobe.com",
+    "telemetry.mozilla.org",
+    "telemetry.mozilla.com",
+    "metrics.icloud.com",
+    "metrics.apple.com",
+    "analytics.apple.com",
+    "metrics.mzstatic.com",
+    "telemetry.dropbox.com",
+    "telemetry.jetbrains.com",
+    "browser-intake-datadoghq.com",
+    "analytics.tiktok.com",
+    "tiktokv.com",
+)
 
 VALID_TELEMETRY_MODES: Tuple[str, ...] = ("monitor", "strict", "paranoid")
 
@@ -265,11 +621,15 @@ class TelemetryShieldEngine:
         self._ip_hosts: Dict[str, Tuple[str, str, float]] = {}
         self._host_ips: Dict[str, Set[str]] = {}
 
-        # User-defined custom telemetry rules
+        # User-defined custom telemetry rules & online-synced threat intelligence
         self._custom_domains: Set[str] = set()
         self._custom_ips: Set[str] = set()
         self._custom_processes: Set[str] = set()
         self._allowlisted_domains: Set[str] = set()
+        self._synced_ips: Dict[str, Tuple[str, str, str]] = {}
+        self._synced_domains: Dict[str, Tuple[str, str, str, str]] = {}
+        self._last_online_sync_ts: float = 0.0
+        self._last_online_sync_summary: str = ""
 
         # Live telemetry event ledger + counters
         self._events: List[TelemetryEventRecord] = []
@@ -305,6 +665,30 @@ class TelemetryShieldEngine:
                 self._allowlisted_domains = {
                     _extract_host(x) for x in raw.get("allowlisted_domains", []) if _extract_host(x)
                 }
+                raw_s_ips = raw.get("synced_ips")
+                if isinstance(raw_s_ips, dict):
+                    loaded_s_ips: Dict[str, Tuple[str, str, str]] = {}
+                    for ip_k, meta_v in raw_s_ips.items():
+                        if isinstance(meta_v, (list, tuple)) and len(meta_v) >= 3:
+                            loaded_s_ips[str(ip_k).strip()] = (
+                                str(meta_v[0]), str(meta_v[1]), str(meta_v[2])
+                            )
+                    self._synced_ips = loaded_s_ips
+                raw_s_doms = raw.get("synced_domains")
+                if isinstance(raw_s_doms, dict):
+                    loaded_s_doms: Dict[str, Tuple[str, str, str, str]] = {}
+                    for d_k, meta_v in raw_s_doms.items():
+                        hk = _extract_host(d_k)
+                        if hk and isinstance(meta_v, (list, tuple)) and len(meta_v) >= 4:
+                            loaded_s_doms[hk] = (
+                                str(meta_v[0]), str(meta_v[1]), str(meta_v[2]), str(meta_v[3])
+                            )
+                    self._synced_domains = loaded_s_doms
+                try:
+                    self._last_online_sync_ts = float(raw.get("last_online_sync_ts") or 0.0)
+                except (TypeError, ValueError):
+                    self._last_online_sync_ts = 0.0
+                self._last_online_sync_summary = str(raw.get("last_online_sync_summary") or "")
                 if isinstance(raw.get("os_backup"), dict):
                     self._os_backup = dict(raw["os_backup"])
         except Exception as exc:
@@ -319,6 +703,10 @@ class TelemetryShieldEngine:
                     "custom_ips": sorted(self._custom_ips),
                     "custom_processes": sorted(self._custom_processes),
                     "allowlisted_domains": sorted(self._allowlisted_domains),
+                    "synced_ips": {k: list(v) for k, v in self._synced_ips.items()},
+                    "synced_domains": {k: list(v) for k, v in self._synced_domains.items()},
+                    "last_online_sync_ts": self._last_online_sync_ts,
+                    "last_online_sync_summary": self._last_online_sync_summary,
                     "os_backup": self._os_backup,
                     "updated_at": local_now_iso(timespec="seconds"),
                 }
@@ -380,6 +768,10 @@ class TelemetryShieldEngine:
             self._custom_ips.clear()
             self._custom_processes.clear()
             self._allowlisted_domains.clear()
+            self._synced_ips.clear()
+            self._synced_domains.clear()
+            self._last_online_sync_ts = 0.0
+            self._last_online_sync_summary = ""
             self._events.clear()
             self._dedup_last_seen.clear()
             self._detected_counts = {"blocked": 0, "exposed": 0, "total": 0}
@@ -406,9 +798,13 @@ class TelemetryShieldEngine:
         return True
 
     def get_all_tracker_domains(self) -> Set[str]:
-        """Exports combined built-in + user-defined tracker/telemetry domains (excluding allowlist)."""
+        """Exports combined built-in, online-synced, and user-defined tracker/telemetry domains."""
         with self._lock:
-            combined = set(TELEMETRY_DOMAIN_CATALOG.keys()) | set(self._custom_domains)
+            combined = (
+                set(TELEMETRY_DOMAIN_CATALOG.keys())
+                | set(self._synced_domains.keys())
+                | set(self._custom_domains)
+            )
             combined -= self._allowlisted_domains
         return combined
 
@@ -537,8 +933,12 @@ class TelemetryShieldEngine:
                 risk_score=78,
             )
 
-        # Exact or suffix catalog lookup
+        # Exact or suffix catalog lookup (built-in + online-synced)
         cat_match = self._lookup_domain_catalog(host)
+        if cat_match is None:
+            with self._lock:
+                synced_doms_snap = dict(self._synced_domains)
+            cat_match = self._lookup_domain_map(host, synced_doms_snap)
         if cat_match is not None:
             cat, vendor, desc, sev = cat_match
             return TelemetryVerdict(
@@ -647,10 +1047,11 @@ class TelemetryShieldEngine:
                     risk_score=82 if sev == "high" else (62 if sev == "medium" else 42),
                 )
 
-        # 3. Direct telemetry IP / custom IP / previously telemetry-reasoned block
+        # 3. Direct telemetry IP / custom IP / synced IP / previously telemetry-reasoned block
         if not verdict.is_telemetry and norm_ip:
             with self._lock:
                 is_custom_ip = norm_ip in self._custom_ips
+                synced_hit = self._synced_ips.get(norm_ip)
             if is_custom_ip:
                 verdict = TelemetryVerdict(
                     is_telemetry=True,
@@ -670,6 +1071,18 @@ class TelemetryShieldEngine:
                     vendor=vendor,
                     matched_indicator=norm_ip,
                     matched_by="ip",
+                    severity="high",
+                    description=desc,
+                    risk_score=80,
+                )
+            elif synced_hit is not None:
+                cat, vendor, desc = synced_hit
+                verdict = TelemetryVerdict(
+                    is_telemetry=True,
+                    category=cat,
+                    vendor=vendor,
+                    matched_indicator=norm_ip,
+                    matched_by="online_feed",
                     severity="high",
                     description=desc,
                     risk_score=80,
@@ -813,6 +1226,16 @@ class TelemetryShieldEngine:
         """Blocks a specific telemetry IP via WindowsFirewallCore with an auditable Telemetry reason."""
         if not self.fw_core or not hasattr(self.fw_core, "block_ip"):
             return False
+        from backend.network_safeguards import is_gaming_profile_active, is_protected_gaming_ip
+        if is_protected_gaming_ip(ip):
+            logger.info(f"Skipping Telemetry Shield firewall IP block on protected address {ip} ({vendor})")
+            return False
+        vendor_low = str(vendor or "").lower()
+        if is_gaming_profile_active(getattr(self, "profiles", None)) and any(
+            tok in vendor_low for tok in ("xbox", "rockstar", "sentry", "crashlytics", "bugsnag", "nvidia", "discord", "steam", "epic")
+        ):
+            logger.info(f"Skipping Telemetry Shield firewall IP block during Gaming profile for {ip} ({vendor})")
+            return False
         ok = bool(self.fw_core.block_ip(ip, reason=f"Telemetry Shield Block: {vendor}"))
         if ok:
             v = self.classify_connection(ip=ip, is_blocked=True, block_reason=f"Telemetry Shield Block: {vendor}")
@@ -844,6 +1267,10 @@ class TelemetryShieldEngine:
         """Blocks a telemetry process binary from making network connections."""
         if not self.fw_core or not hasattr(self.fw_core, "block_app") or not exe_path:
             return False
+        from backend.network_safeguards import is_gaming_or_anticheat_process
+        if is_gaming_or_anticheat_process(program or Path(exe_path).name, exe_path):
+            logger.info(f"Skipping Telemetry Shield process block for gaming/companion binary: {program} ({exe_path})")
+            return False
         ok = bool(self.fw_core.block_app(program or Path(exe_path).name, exe_path))
         if ok and self.fw_logger and hasattr(self.fw_logger, "log_event"):
             self.fw_logger.log_event(
@@ -854,18 +1281,32 @@ class TelemetryShieldEngine:
             )
         return ok
 
-    def apply_known_telemetry_blocks(self) -> int:
-        """Blocks known standalone telemetry IPs & user custom telemetry IPs via firewall."""
+    def apply_known_telemetry_blocks(self, only_ips: Optional[Iterable[str]] = None) -> int:
+        """Blocks known standalone telemetry IPs, online-synced telemetry IPs, and custom IPs via firewall."""
         if not self.fw_core or not hasattr(self.fw_core, "block_ip"):
             return 0
+        from backend.network_safeguards import is_gaming_profile_active, is_protected_gaming_ip
+        if is_gaming_profile_active(getattr(self, "profiles", None)):
+            logger.info("Skipping bulk Telemetry Shield IP blocks while Gaming profile is active.")
+            return 0
+
+        only_set: Optional[Set[str]] = {str(x).strip() for x in only_ips if str(x).strip()} if only_ips is not None else None
         count = 0
-        targets: List[Tuple[str, str]] = [(ip, meta[1]) for ip, meta in KNOWN_TELEMETRY_IPS.items()]
+        merged_targets: Dict[str, str] = {ip: meta[1] for ip, meta in KNOWN_TELEMETRY_IPS.items()}
         with self._lock:
-            for cip in self._custom_ips:
-                targets.append((cip, "Custom Telemetry Watchlist"))
-        for ip, vendor in targets:
+            for sip, meta in self._synced_ips.items():
+                merged_targets.setdefault(sip, meta[1])
+            custom_snapshot = set(self._custom_ips)
+            for cip in custom_snapshot:
+                merged_targets[cip] = "Custom Telemetry Watchlist"
+
+        for ip, vendor in merged_targets.items():
+            if only_set is not None and ip not in only_set:
+                continue
             # Skip RFC 5737 test IP in live firewall apply unless added by user
-            if ip == "198.51.100.42" and ip not in self._custom_ips:
+            if ip == "198.51.100.42" and ip not in custom_snapshot:
+                continue
+            if is_protected_gaming_ip(ip):
                 continue
             try:
                 if self.fw_core.block_ip(ip, reason=f"Telemetry Shield: {vendor}"):
@@ -873,6 +1314,372 @@ class TelemetryShieldEngine:
             except Exception:
                 pass
         return count
+
+    # ── Online Telemetry Intelligence Search & Feed Update ────────────
+
+    @staticmethod
+    def _is_safe_dns_resolve_domain(domain: str) -> bool:
+        dom = _extract_host(domain)
+        if not dom or "." not in dom:
+            return False
+        return any(dom == pfx or dom.endswith("." + pfx) for pfx in _SAFE_DNS_RESOLVE_PREFIXES)
+
+    @staticmethod
+    def _fetch_telemetry_feed_text(url: str, timeout: int = 12, max_bytes: int = 2 * 1024 * 1024) -> str:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            raise ValueError(f"Unsupported feed URL scheme: {url}")
+        try:
+            from backend.antivirus_updater import urlopen_with_windows_ca as _urlopen_tls
+        except Exception:
+            _urlopen_tls = urllib.request.urlopen
+
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "CrazyAlchemy-TelemetryShield/3.4.8 (Windows 11 x64)",
+                "Accept": "text/plain, */*",
+            },
+        )
+        with _urlopen_tls(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) not in (200, 206):
+                raise RuntimeError(f"HTTP {getattr(resp, 'status', '?')} from {url}")
+            raw = resp.read(max_bytes)
+        return raw.decode("utf-8", errors="ignore")
+
+    @staticmethod
+    def _parse_feed_entries(raw_text: str, kind: str) -> List[str]:
+        results: List[str] = []
+        seen: Set[str] = set()
+        for raw_line in raw_text.splitlines():
+            line = raw_line.split("#", 1)[0].split("!", 1)[0].strip()
+            if not line:
+                continue
+            if kind == "ip_list":
+                tok = line.split()[0].strip()
+                try:
+                    if "/" in tok:
+                        net = ipaddress.ip_network(tok, strict=False)
+                        norm = str(net)
+                    else:
+                        norm = str(ipaddress.ip_address(tok.strip("[]")))
+                except ValueError:
+                    continue
+                if norm not in seen:
+                    seen.add(norm)
+                    results.append(norm)
+            elif kind in ("hosts_list", "domain_list"):
+                parts = line.split()
+                raw_dom = parts[1] if (kind == "hosts_list" and len(parts) >= 2) else parts[0]
+                if raw_dom.startswith("||") and "^" in raw_dom:
+                    raw_dom = raw_dom[2:].split("^", 1)[0]
+                dom = _extract_host(raw_dom)
+                if not dom or "." not in dom or dom in ("localhost", "localhost.localdomain", "broadcasthost"):
+                    continue
+                if dom.startswith(("0.", "127.")) or len(dom) > 253:
+                    continue
+                try:
+                    ipaddress.ip_address(dom)
+                    continue
+                except ValueError:
+                    pass
+                if dom not in seen:
+                    seen.add(dom)
+                    results.append(dom)
+        return results
+
+    def search_telemetry_indicators(
+        self,
+        query: str = "",
+        *,
+        include_builtin: bool = True,
+        include_synced: bool = True,
+        include_custom: bool = True,
+        kind: str = "all",
+    ) -> List[Dict[str, Any]]:
+        """Searches built-in, online-synced, and custom telemetry IPs, domains, and processes."""
+        q_tokens = [tok for tok in str(query or "").strip().lower().split() if tok]
+        results: List[Dict[str, Any]] = []
+
+        def _matches(*fields: str) -> bool:
+            if not q_tokens:
+                return True
+            haystack = " ".join(str(f or "").lower() for f in fields)
+            return all(tok in haystack for tok in q_tokens)
+
+        with self._lock:
+            synced_ips = dict(self._synced_ips)
+            synced_doms = dict(self._synced_domains)
+            custom_ips = set(self._custom_ips)
+            custom_doms = set(self._custom_domains)
+            custom_procs = set(self._custom_processes)
+
+        if kind in ("all", "ip"):
+            if include_builtin:
+                for ip, (cat, vendor, desc) in KNOWN_TELEMETRY_IPS.items():
+                    if ip == "198.51.100.42" and ip not in custom_ips:
+                        continue
+                    if _matches(ip, cat, vendor, desc, "built-in"):
+                        is_blk = bool(self.fw_core and hasattr(self.fw_core, "is_ip_blocked") and self.fw_core.is_ip_blocked(ip))
+                        results.append({
+                            "indicator": ip, "kind": "ip", "category": cat, "vendor": vendor,
+                            "description": desc, "source": "Built-in", "blocked": is_blk,
+                        })
+            if include_synced:
+                for ip, (cat, vendor, desc) in synced_ips.items():
+                    if ip in KNOWN_TELEMETRY_IPS:
+                        continue
+                    if _matches(ip, cat, vendor, desc, "online"):
+                        is_blk = bool(self.fw_core and hasattr(self.fw_core, "is_ip_blocked") and self.fw_core.is_ip_blocked(ip))
+                        results.append({
+                            "indicator": ip, "kind": "ip", "category": cat, "vendor": vendor,
+                            "description": desc, "source": "Online Synced", "blocked": is_blk,
+                        })
+            if include_custom:
+                for ip in sorted(custom_ips):
+                    if _matches(ip, "custom", "user"):
+                        is_blk = bool(self.fw_core and hasattr(self.fw_core, "is_ip_blocked") and self.fw_core.is_ip_blocked(ip))
+                        results.append({
+                            "indicator": ip, "kind": "ip", "category": "custom_telemetry", "vendor": "Custom Rule",
+                            "description": f"User custom telemetry IP {ip}", "source": "Custom", "blocked": is_blk,
+                        })
+
+        if kind in ("all", "domain"):
+            if include_builtin:
+                for dom, (cat, vendor, desc, _sev) in TELEMETRY_DOMAIN_CATALOG.items():
+                    if _matches(dom, cat, vendor, desc, "built-in"):
+                        results.append({
+                            "indicator": dom, "kind": "domain", "category": cat, "vendor": vendor,
+                            "description": desc, "source": "Built-in", "blocked": self.should_block_category(cat),
+                        })
+            if include_synced:
+                for dom, (cat, vendor, desc, _sev) in synced_doms.items():
+                    if dom in TELEMETRY_DOMAIN_CATALOG:
+                        continue
+                    if _matches(dom, cat, vendor, desc, "online"):
+                        results.append({
+                            "indicator": dom, "kind": "domain", "category": cat, "vendor": vendor,
+                            "description": desc, "source": "Online Synced", "blocked": self.should_block_category(cat),
+                        })
+            if include_custom:
+                for dom in sorted(custom_doms):
+                    if _matches(dom, "custom", "user"):
+                        results.append({
+                            "indicator": dom, "kind": "domain", "category": "custom_telemetry", "vendor": "Custom Rule",
+                            "description": f"User custom telemetry domain {dom}", "source": "Custom", "blocked": True,
+                        })
+
+        if kind in ("all", "process"):
+            if include_builtin:
+                for pname, (cat, vendor, desc, _sev) in TELEMETRY_PROCESS_CATALOG.items():
+                    if _matches(pname, cat, vendor, desc, "built-in"):
+                        results.append({
+                            "indicator": pname, "kind": "process", "category": cat, "vendor": vendor,
+                            "description": desc, "source": "Built-in", "blocked": False,
+                        })
+            if include_custom:
+                for pname in sorted(custom_procs):
+                    if _matches(pname, "custom", "user"):
+                        results.append({
+                            "indicator": pname, "kind": "process", "category": "custom_telemetry", "vendor": "Custom Rule",
+                            "description": f"User custom telemetry process {pname}", "source": "Custom", "blocked": False,
+                        })
+
+        results.sort(key=lambda r: (0 if r["kind"] == "ip" else (1 if r["kind"] == "domain" else 2), r["vendor"], r["indicator"]))
+        return results
+
+    def search_and_update_online(
+        self,
+        *,
+        query: str = "",
+        include_community_feeds: bool = True,
+        include_extended_ms: bool = False,
+        resolve_vendor_dns: bool = True,
+        apply_to_firewall: bool = False,
+        timeout: int = 12,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Searches verified online telemetry feeds (Microsoft WindowsSpyBlocker, Hagezi Native)
+        and resolves live DNS IPs for Microsoft & vendor telemetry collectors, safely merging
+        new indicators into the local Telemetry Shield catalog without duplicating or blocking
+        protected gaming/LAN/DNS infrastructure.
+        """
+        from backend.network_safeguards import is_gaming_profile_active, is_protected_gaming_ip
+
+        def _notify(msg: str) -> None:
+            if progress_cb:
+                try:
+                    progress_cb(msg)
+                except Exception:
+                    pass
+
+        q_clean = str(query or "").strip()
+        q_low = q_clean.lower()
+        new_ips_map: Dict[str, Tuple[str, str, str]] = {}
+        new_doms_map: Dict[str, Tuple[str, str, str, str]] = {}
+        sources_ok: List[str] = []
+        sources_failed: List[str] = []
+
+        # 1. Fetch community telemetry feeds
+        if include_community_feeds:
+            for feed in TELEMETRY_ONLINE_FEEDS:
+                if feed.get("opt_in") and not include_extended_ms:
+                    continue
+                # If user entered a specific vendor/domain filter (e.g. "nvidia"), still fetch matching feeds
+                feed_hay = f"{feed['name']} {feed['vendor']} {feed['category']}".lower()
+                if q_low and q_low not in feed_hay:
+                    # Also allow Microsoft queries like "windows", "telemetry", "ms", "1ds", "vortex"
+                    if not ("microsoft" in feed["vendor"].lower() and any(k in q_low for k in ("ms", "win", "microsoft", "vortex", "telemetry", "diag", "office"))):
+                        continue
+
+                _notify(f"Fetching {feed['name']}...")
+                try:
+                    txt = self._fetch_telemetry_feed_text(feed["url"], timeout=timeout)
+                    parsed = self._parse_feed_entries(txt, feed["kind"])
+                    if feed["kind"] == "ip_list":
+                        added_here = 0
+                        for ip_str in parsed:
+                            if is_protected_gaming_ip(ip_str):
+                                continue
+                            if ip_str not in KNOWN_TELEMETRY_IPS:
+                                new_ips_map[ip_str] = (
+                                    feed["category"],
+                                    feed["vendor"],
+                                    f"Synced from {feed['name']}",
+                                )
+                                added_here += 1
+                        sources_ok.append(f"{feed['name']} ({added_here} new / {len(parsed)} total IPs)")
+                    else:
+                        # Limit massive domain feeds cleanly to prevent bloated state JSON while capturing relevant telemetry
+                        added_d = 0
+                        for dom in parsed[:2500]:
+                            if q_low and "." not in q_low and q_low not in dom and q_low not in feed["vendor"].lower():
+                                continue
+                            if dom not in TELEMETRY_DOMAIN_CATALOG:
+                                new_doms_map[dom] = (
+                                    feed["category"],
+                                    feed["vendor"],
+                                    f"Synced from {feed['name']}",
+                                    "medium",
+                                )
+                                added_d += 1
+                        sources_ok.append(f"{feed['name']} ({added_d} new domains)")
+                except Exception as exc:
+                    sources_failed.append(f"{feed['name']}: {exc}")
+                    logger.debug(f"Online telemetry feed notice ({feed['id']}): {exc}")
+
+        # 2. Resolve live DNS IPs for Microsoft and multi-vendor telemetry collectors
+        if resolve_vendor_dns:
+            with self._lock:
+                allowlisted = set(self._allowlisted_domains)
+                all_doms: Dict[str, Tuple[str, str, str, str]] = dict(TELEMETRY_DOMAIN_CATALOG)
+                all_doms.update(self._synced_domains)
+                all_doms.update(new_doms_map)
+
+            dns_targets: List[Tuple[str, str, str]] = []
+            for dom, meta in all_doms.items():
+                if self._matches_suffix(dom, allowlisted):
+                    continue
+                if not self._is_safe_dns_resolve_domain(dom):
+                    continue
+                hay = f"{dom} {meta[0]} {meta[1]} {meta[2]}".lower()
+                if q_low and q_low not in hay:
+                    continue
+                dns_targets.append((dom, meta[0], meta[1]))
+
+            # If user directly entered an explicit telemetry-like hostname in query, also resolve it
+            if q_low and "." in q_low and " " not in q_low:
+                direct_host = _extract_host(q_low)
+                if direct_host and not self._matches_suffix(direct_host, allowlisted) and self._is_safe_dns_resolve_domain(direct_host):
+                    if not any(d == direct_host for d, _, _ in dns_targets):
+                        dns_targets.insert(0, (direct_host, "vendor_telemetry", f"DNS Lookup ({direct_host})"))
+
+            dns_targets = dns_targets[:60]
+            if dns_targets:
+                _notify(f"Resolving live IPs for {len(dns_targets)} telemetry endpoints...")
+
+                def _resolve_one(item: Tuple[str, str, str]) -> Tuple[str, str, str, List[str]]:
+                    dom, cat, vendor = item
+                    found: List[str] = []
+                    try:
+                        infos = socket.getaddrinfo(dom, 443, type=socket.SOCK_STREAM)
+                        for res_tup in infos:
+                            ip_raw = str(res_tup[4][0]).split("%", 1)[0]
+                            try:
+                                norm_ip = str(ipaddress.ip_address(ip_raw))
+                            except ValueError:
+                                continue
+                            if not is_protected_gaming_ip(norm_ip):
+                                found.append(norm_ip)
+                    except Exception:
+                        pass
+                    return dom, cat, vendor, sorted(set(found))
+
+                resolved_ip_count = 0
+                with ThreadPoolExecutor(max_workers=8, thread_name_prefix="tel_dns_sync") as pool:
+                    for dom, cat, vendor, ips in pool.map(_resolve_one, dns_targets):
+                        for ip_str in ips:
+                            self.observe_hostname(ip_str, dom, source="telemetry_online_sync")
+                            if ip_str not in KNOWN_TELEMETRY_IPS:
+                                new_ips_map.setdefault(
+                                    ip_str,
+                                    (cat, vendor, f"Live DNS resolved collector for {dom}"),
+                                )
+                            resolved_ip_count += 1
+                if resolved_ip_count > 0:
+                    sources_ok.append(f"Live Telemetry DNS ({resolved_ip_count} endpoint IPs across {len(dns_targets)} hosts)")
+
+        # 3. Merge into persisted state cleanly
+        newly_added_ips = 0
+        newly_added_doms = 0
+        new_ip_keys: List[str] = []
+        now_ts = time.time()
+        with self._lock:
+            for ip_k, meta in new_ips_map.items():
+                if ip_k not in self._synced_ips and ip_k not in KNOWN_TELEMETRY_IPS:
+                    newly_added_ips += 1
+                    new_ip_keys.append(ip_k)
+                self._synced_ips[ip_k] = meta
+            for dom_k, meta in new_doms_map.items():
+                if dom_k not in self._synced_domains and dom_k not in TELEMETRY_DOMAIN_CATALOG:
+                    newly_added_doms += 1
+                self._synced_domains[dom_k] = meta
+            if sources_ok:
+                self._last_online_sync_ts = now_ts
+                self._last_online_sync_summary = (
+                    f"+{newly_added_ips} new IPs, +{newly_added_doms} new domains "
+                    f"({local_now_iso(timespec='seconds')})"
+                )
+            total_ips_catalog = len(KNOWN_TELEMETRY_IPS) + len(self._synced_ips)
+            total_doms_catalog = len(TELEMETRY_DOMAIN_CATALOG) + len(self._synced_domains)
+        self._save_state()
+
+        fw_blocked = 0
+        if apply_to_firewall and new_ip_keys and not is_gaming_profile_active(getattr(self, "profiles", None)):
+            fw_blocked = self.apply_known_telemetry_blocks(only_ips=new_ip_keys)
+
+        if self.fw_logger and hasattr(self.fw_logger, "log_event"):
+            self.fw_logger.log_event(
+                "telemetry_online_update",
+                "info",
+                f"Telemetry Shield online update: +{newly_added_ips} IPs, +{newly_added_doms} domains (Total IPs: {total_ips_catalog})",
+                {"query": q_clean, "sources_ok": sources_ok, "sources_failed": sources_failed, "fw_blocked": fw_blocked},
+            )
+
+        matched = self.search_telemetry_indicators(query=q_clean, kind="all")
+        return {
+            "ok": bool(sources_ok) or (not include_community_feeds and not resolve_vendor_dns),
+            "query": q_clean,
+            "new_ips_added": newly_added_ips,
+            "new_domains_added": newly_added_doms,
+            "total_ips_catalog": total_ips_catalog,
+            "total_domains_catalog": total_doms_catalog,
+            "sources_succeeded": sources_ok,
+            "sources_failed": sources_failed,
+            "firewall_blocked_count": fw_blocked,
+            "matched_results": matched[:500],
+        }
 
     def audit_os_telemetry_posture(self) -> Dict[str, Any]:
         """Reads Windows OS telemetry & advertising privacy registry/service settings (read-only)."""
@@ -1070,6 +1877,12 @@ class TelemetryShieldEngine:
                 for k, v in sorted(self._vendor_hits.items(), key=lambda kv: -kv[1]["total"])[:20]
             }
             custom_cnt = len(self._custom_domains) + len(self._custom_ips) + len(self._custom_processes)
+            total_ips_cnt = len(KNOWN_TELEMETRY_IPS) + len(self._synced_ips)
+            total_doms_cnt = len(TELEMETRY_DOMAIN_CATALOG) + len(self._synced_domains)
+            synced_ips_cnt = len(self._synced_ips)
+            synced_doms_cnt = len(self._synced_domains)
+            last_sync_ts = self._last_online_sync_ts
+            last_sync_summary = self._last_online_sync_summary
 
         enabled = self.is_enabled()
         mode = self.get_mode()
@@ -1108,8 +1921,13 @@ class TelemetryShieldEngine:
             "block_vendor_trackers": block_vendor,
             "block_browser_beacons": block_browser,
             "harden_windows_os": harden_os,
-            "catalog_domains_count": len(TELEMETRY_DOMAIN_CATALOG),
+            "catalog_domains_count": total_doms_cnt,
+            "catalog_ips_count": total_ips_cnt,
             "catalog_processes_count": len(TELEMETRY_PROCESS_CATALOG),
+            "synced_ips_count": synced_ips_cnt,
+            "synced_domains_count": synced_doms_cnt,
+            "last_online_sync_ts": last_sync_ts,
+            "last_online_sync_summary": last_sync_summary,
             "custom_rules_count": custom_cnt,
             "total_detected": total,
             "total_blocked": blocked,
@@ -1135,15 +1953,19 @@ class TelemetryShieldEngine:
         return False
 
     @staticmethod
-    def _lookup_domain_catalog(domain: str) -> Optional[Tuple[str, str, str, str]]:
-        if domain in TELEMETRY_DOMAIN_CATALOG:
-            return TELEMETRY_DOMAIN_CATALOG[domain]
+    def _lookup_domain_map(domain: str, mapping: Dict[str, Tuple[str, str, str, str]]) -> Optional[Tuple[str, str, str, str]]:
+        if domain in mapping:
+            return mapping[domain]
         parts = domain.split(".")
         for i in range(1, len(parts) - 1):
             parent = ".".join(parts[i:])
-            if parent in TELEMETRY_DOMAIN_CATALOG:
-                return TELEMETRY_DOMAIN_CATALOG[parent]
+            if parent in mapping:
+                return mapping[parent]
         return None
+
+    @staticmethod
+    def _lookup_domain_catalog(domain: str) -> Optional[Tuple[str, str, str, str]]:
+        return TelemetryShieldEngine._lookup_domain_map(domain, TELEMETRY_DOMAIN_CATALOG)
 
 
 _SHIELD_LOCK = threading.Lock()

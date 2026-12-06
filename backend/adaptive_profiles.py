@@ -299,6 +299,9 @@ class AegisChameleonEngine:
         if self.profile_mgr and hasattr(self.profile_mgr, "get_setting"):
             if not self.profile_mgr.get_setting("auto_financial_bastion_enabled", False):
                 return
+        from backend.network_safeguards import is_gaming_profile_active
+        if is_gaming_profile_active(self.profile_mgr):
+            return
 
         try:
             import psutil

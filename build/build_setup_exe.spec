@@ -10,6 +10,7 @@ _datas = [
     ('../data/icons/*.ico', 'data/icons'),
     ('../data/icons/*.png', 'data/icons'),
     ('../requirements.txt', '.'),
+    ('../update.bat', '.'),
 ]
 if (_root_dir / 'CrazyAlchemy.exe').exists():
     _datas.append(('../CrazyAlchemy.exe', '.'))
@@ -32,6 +33,7 @@ a = Analysis(
         'shutil',
         'subprocess',
         'backend.uninstaller',
+        'backend.updater',
         'backend.elevation_win',
         'backend.admin_auth',
         'backend.paths',

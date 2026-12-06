@@ -62,6 +62,7 @@ a = Analysis(
         'backend.realtime_shield',
         'backend.elevation_win',
         'backend.uninstaller',
+        'backend.updater',
         'backend.honeypot',
         'backend.chainguard',
         'backend.appprint',

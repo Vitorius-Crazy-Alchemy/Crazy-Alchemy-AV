@@ -1804,10 +1804,13 @@ class HoneypotManager:
             return
 
         # Auto-whitelist local subnet / gateway if requested: skip firewall ban, but still log lateral-movement telemetry
+        from backend.network_safeguards import is_gaming_profile_active, is_protected_gaming_ip
         is_lan_peer = bool(self.auto_whitelist_lan and self._is_lan_gateway(client_ip))
         auto_blocked = False
-        if is_lan_peer:
-            logger.info(f"Skipping firewall auto-ban for LAN peer/gateway: {client_ip} (telemetry logged)")
+        if is_lan_peer or is_protected_gaming_ip(client_ip):
+            logger.info(f"Skipping firewall auto-ban for LAN/protected peer: {client_ip} (telemetry logged)")
+        elif is_gaming_profile_active():
+            logger.info(f"Skipping TrapNet firewall auto-ban during Gaming profile for: {client_ip}")
         elif self.block_callback and self.ban_mode != "alert_only":
             try:
                 auto_blocked = self.block_callback(client_ip)

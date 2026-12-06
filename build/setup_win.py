@@ -62,11 +62,11 @@ except (ImportError, AttributeError):
     wintypes = None
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.4.7"
+APP_VERSION = "3.4.8"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.4.7"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.4.8"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 
 REQUIRED_PREREQUISITES = {
@@ -329,7 +329,7 @@ def ensure_npcap_installed(prereq_dir: Optional[Path] = None, silent: bool = Fal
             target_dl.parent.mkdir(parents=True, exist_ok=True)
             print(f"  [→] Downloading Npcap installer from {NPCAP_DOWNLOAD_URL} ...")
             import urllib.request
-            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy-Setup/3.4.7"})
+            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy-Setup/3.4.8"})
             with urllib.request.urlopen(req, timeout=45) as resp, open(target_dl, "wb") as fh:
                 shutil.copyfileobj(resp, fh)
             if target_dl.is_file() and target_dl.stat().st_size > 100_000:
@@ -1601,14 +1601,33 @@ def run_installation(
 
     # Phase 3: Copy Program Files and Data Assets
     print("[*] [3/5] Deploying Application Files, Assets, and Signatures...")
+    existing_install = (not (source_dir.resolve() == target_dir.resolve())) and (
+        (target_dir / EXE_NAME).exists() or (target_dir / "main_win.py").exists()
+    )
+    if existing_install:
+        print("[*] Existing installation detected at target — preserving user data and stopping active instances...")
+        terminate_running_instances()
+        if sys.platform == "win32":
+            for svc_name in ("VitoriusFirewallService", "CrazyAlchemyService"):
+                try:
+                    subprocess.run(["net.exe", "stop", svc_name], capture_output=True, creationflags=_CREATE_NO_WINDOW, timeout=15)
+                except Exception:
+                    pass
+
     ignore_patterns = shutil.ignore_patterns(
         "*.pyc", "__pycache__", ".git*", "dist", "dist_installer", "build", "*.spec"
+    )
+    data_preserve_ignore = shutil.ignore_patterns(
+        "*.pyc", "__pycache__", "config", "quarantine", "logs", "backups",
+        "HoneyTokens", "*.db", "*.db-wal", "*.db-shm",
+        "telemetry_shield_state.json", "blocked_ip_history.json",
+        "offline_scan_pending.json", "offline_scan_results.json",
     )
 
     items_to_copy = [
         "backend", "ui", "data", "service", "prerequisites",
         "main_win.py", "requirements.txt", "crazy_alchemy.jpg",
-        "CrazyAlchemy.exe", "uninstall.bat", "setup.bat",
+        "CrazyAlchemy.exe", "uninstall.bat", "setup.bat", "update.bat",
         "CrazyAlchemy.bat"
     ]
 
@@ -1624,9 +1643,20 @@ def run_installation(
             dest_item = target_dir / item_name
             if src_item.exists():
                 if src_item.is_dir():
-                    shutil.copytree(src_item, dest_item, dirs_exist_ok=True, ignore=ignore_patterns)
+                    cur_ignore = data_preserve_ignore if (item_name == "data" and existing_install) else ignore_patterns
+                    shutil.copytree(src_item, dest_item, dirs_exist_ok=True, ignore=cur_ignore)
                 else:
                     shutil.copy2(src_item, dest_item)
+        if existing_install:
+            try:
+                from backend.updater import merge_sqlite_database
+                for db_name in ("malware_hashes.db", "malware_domains.db"):
+                    src_sig_db = source_dir / "data" / "signatures" / db_name
+                    dst_sig_db = target_dir / "data" / "signatures" / db_name
+                    if src_sig_db.is_file():
+                        merge_sqlite_database(src_sig_db, dst_sig_db)
+            except Exception as merge_exc:
+                logger.debug(f"Signature DB merge notice during setup: {merge_exc}")
 
     # Ensure uninstall.bat exists in target_dir even if source_dir lacked it
     uninst_target = target_dir / "uninstall.bat"

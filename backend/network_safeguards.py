@@ -12,7 +12,7 @@ import os
 import sys
 import threading
 import time
-from typing import Dict, Set, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _RFC1918_NETS = (
@@ -21,6 +21,11 @@ _RFC1918_NETS = (
     ipaddress.ip_network("192.168.0.0/16"),
 )
 _IPV6_ULA_NET = ipaddress.ip_network("fc00::/7")
+_TEREDO_NET = ipaddress.ip_network("2001::/32")
+_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+
+_active_profile_lock = threading.Lock()
+_global_active_profile: str = ""
 
 PUBLIC_DNS_RESOLVERS: Set[str] = {
     "1.1.1.1", "1.0.0.1",
@@ -31,40 +36,68 @@ PUBLIC_DNS_RESOLVERS: Set[str] = {
     "2001:4860:4860::8888", "2001:4860:4860::8844",
 }
 
+GAMING_PROCESS_SUFFIXES: Tuple[str, ...] = (
+    "-win64-shipping.exe",
+    "-win32-shipping.exe",
+    "-win64-test.exe",
+    "_be.exe",
+    "_eos.exe",
+)
+
 TRUSTED_GAMING_AND_VOICE_PROCESSES: Set[str] = {
-    # Game Platforms & Launchers
+    # Game Platforms, Launchers & Crash Reporters
     "steam.exe", "steamwebhelper.exe", "steamservice.exe", "gameoverlayui.exe",
+    "steamerrorreporter.exe", "steamerrorreporter64.exe", "streaming_client.exe",
+    "vrserver.exe", "vrcompositor.exe", "vrmonitor.exe", "gldriverquery64.exe",
     "epicgameslauncher.exe", "epicwebhelper.exe", "eosoverlayrenderer-win64-shipping.exe",
+    "eosoverlayrenderer-win32-shipping.exe",
     "battle.net.exe", "agent.exe",
     "riotclientservices.exe", "riotclientux.exe", "riotclientuxrender.exe",
     "eadesktop.exe", "eabackgroundservice.exe", "ealauncher.exe", "origin.exe",
     "ubisoftconnect.exe", "upc.exe", "upcwebcore.exe",
-    "gogalaxy.exe", "galaxyclient.exe",
-    "xboxpcapp.exe", "xboxgamebar.exe", "gamebar.exe", "gamebarftserver.exe",
+    "gogalaxy.exe", "galaxyclient.exe", "galaxyclientservice.exe",
+    "xboxapp.exe", "xboxpcapp.exe", "xboxgamebar.exe", "gamebar.exe", "gamebarft.exe", "gamebarftserver.exe",
     "gamingservices.exe", "gamingservicesnet.exe",
-    "playnite.desktopapp.exe", "heroic.exe", "itch.exe", "curseforge.exe",
-    "rockstarservice.exe", "socialclubhelper.exe", "hyp.exe",
+    "playnite.desktopapp.exe", "playnite.fullscreenapp.exe", "prismlauncher.exe", "modrinth app.exe",
+    "heroic.exe", "itch.exe", "curseforge.exe",
+    "rockstarlauncher.exe", "rockstarservice.exe", "socialclubhelper.exe", "hyp.exe",
+    "unitycrashhandler64.exe", "unitycrashhandler32.exe", "crashpad_handler.exe",
+    "unrealcefsubprocess.exe", "crashreportclient.exe", "crashreportclient-win64-shipping.exe",
     # Anti-Cheats & Protected Game Services
     "easyanticheat.exe", "easyanticheat_eos.exe", "easyanticheat_setup.exe",
-    "beservice.exe", "beservice_x64.exe", "battleye.exe",
+    "start_protected_game.exe",
+    "beservice.exe", "beservice_x64.exe", "bedaisy.sys", "battleye.exe",
     "eaanticheat.gameservice.exe", "eaanticheat.gameservicelauncher.exe",
-    "vgc.exe", "vgtray.exe",
+    "vgc.exe", "vgk.sys", "vgtray.exe",
+    "ricochet.exe", "atvi-randgrid_sr.sys",
     "faceit.exe", "faceitclient.exe", "faceitservice.exe",
     "esportal.exe", "eseaclient.exe",
     "punkbuster.exe", "pnkbstra.exe", "pnkbstrb.exe",
+    "xigncode3.exe", "wellbia.exe", "nprotect.exe",
     "sguard64.exe", "sguardsvc64.exe", "gamemon.des", "gamemon64.des",
     "javaw.exe", "java.exe", "minecraft.exe", "minecraftlauncher.exe",
-    "robloxplayerbeta.exe",
+    "robloxplayerbeta.exe", "robloxstudiobeta.exe",
+    # Popular Game Executables
+    "cod.exe", "cs2.exe", "dota2.exe", "hl2.exe", "valorant.exe", "valorant-win64-shipping.exe",
+    "leagueclient.exe", "leagueclientux.exe", "league of legends.exe",
+    "fortniteclient-win64-shipping.exe", "overwatch.exe", "wow.exe", "wowclassic.exe",
+    "diablo iv.exe", "destiny2.exe", "r5apex.exe", "r5apex_dx12.exe", "tslgame.exe",
+    "playgtav.exe", "gtav.exe", "gta5.exe", "gta5_enhanced.exe", "rdr2.exe",
+    "genshinimpact.exe", "yuanshen.exe", "starrail.exe", "zenlesszonezero.exe",
+    "helldivers2.exe", "eldenring.exe", "rustclient.exe", "escapefromtarkov.exe",
+    "palworld-win64-shipping.exe", "squadgame.exe", "warframe.x64.exe",
     # Voice, Capture, Overlays, Remote Play, GPU & Peripheral Helpers
     "discord.exe", "discordptb.exe", "discordcanary.exe",
-    "ts3client_win64.exe", "teamspeak.exe", "mumble.exe",
+    "ts3client_win64.exe", "ts5.exe", "teamspeak.exe", "mumble.exe",
     "obs64.exe", "obs32.exe", "streamlabs obs.exe",
     "parsec.exe", "parsecd.exe", "moonlight.exe", "sunshine.exe",
-    "nvcontainer.exe", "nvidia overlay.exe", "nvidia share.exe", "nvwebhelper64.exe",
-    "radeonsoftware.exe", "amdow.exe",
+    "nvcontainer.exe", "nvdisplay.container.exe", "nvidia overlay.exe", "nvidia share.exe",
+    "nvwebhelper64.exe", "nvtelemetrycontainer.exe", "nvbackend.exe", "geforceexperience.exe",
+    "radeonsoftware.exe", "amdrsserv.exe", "amdow.exe",
     "rtss.exe", "rtsshooksloader64.exe", "msiafterburner.exe",
-    "overwolf.exe", "overwolfbrowser.exe", "blitz.exe", "porofessor.exe", "medal.exe",
-    "steelseriesgg.exe", "lghub.exe", "lghub_agent.exe",
+    "overwolf.exe", "overwolfbrowser.exe", "blitz.exe", "porofessor.exe",
+    "medal.exe", "medalencoder.exe", "outplayed.exe",
+    "steelseriesgg.exe", "lghub.exe", "lghub_agent.exe", "razer synapse 3.exe", "icue.exe",
     "gameinputsvc.exe", "gamingtcui.exe", "xboxappservices.exe",
     # OS, Security, & Developer Tools
     "system", "svchost.exe", "services.exe", "lsass.exe",
@@ -77,8 +110,15 @@ GAMING_PROCESS_PREFIXES: Tuple[str, ...] = (
     "beservice",
     "battleye",
     "riotclient",
+    "vgtray",
+    "punkbuster",
+    "pnkbstr",
+    "unitycrashhandler",
+    "crashreportclient",
     "steam",
     "epicgames",
+    "ubisoft",
+    "battle.net",
     "discord",
     "xbox",
     "gamingservices",
@@ -86,6 +126,10 @@ GAMING_PROCESS_PREFIXES: Tuple[str, ...] = (
     "rtss",
     "sguard",
     "parsec",
+    "faceit",
+    "overwolf",
+    "curseforge",
+    "prismlauncher",
 )
 
 GAMING_INSTALL_PATH_MARKERS: Tuple[str, ...] = (
@@ -100,18 +144,29 @@ GAMING_INSTALL_PATH_MARKERS: Tuple[str, ...] = (
     "\\origin games\\",
     "\\electronic arts\\",
     "\\ubisoft\\",
+    "\\ubisoft game launcher\\",
     "\\rockstar games\\",
     "\\gog galaxy\\",
+    "\\gog games\\",
     "\\battle.net\\",
     "\\blizzard\\",
     "\\xboxgames\\",
     "\\windowsapps\\",
+    "\\modifiablewindowsapps\\",
     "\\easyanticheat\\",
     "\\battleye\\",
+    "\\faceit\\",
     "\\curseforge\\",
     "\\modrinth\\",
+    "\\prismlauncher\\",
+    "\\overwolf\\",
     "\\playnite\\",
     "\\heroic\\",
+    "\\wargaming",
+    "\\gaijin\\",
+    "\\hoyoverse\\",
+    "\\mihoyo\\",
+    "\\bethesda.net launcher\\",
     "\\games\\",
 )
 
@@ -137,6 +192,8 @@ UNTRUSTED_STAGING_MARKERS: Tuple[str, ...] = (
     "\\downloads\\",
     "\\users\\public\\",
     "\\appdata\\local\\temp\\",
+    "\\appdata\\local\\microsoft\\windows\\inetcache\\",
+    "\\$recycle.bin\\",
 )
 
 _dns_cache_lock = threading.Lock()
@@ -156,6 +213,37 @@ def is_jit_or_dynamic_runtime_process(process_name: str = "", exe_path: str = ""
     return pname in JIT_AND_DYNAMIC_CODE_PROCESSES
 
 
+def set_global_active_profile(profile_name: Optional[str]) -> None:
+    """Tracks the active firewall profile name for engines lacking a direct profiles reference."""
+    global _global_active_profile
+    clean = str(profile_name or "").strip()
+    with _active_profile_lock:
+        _global_active_profile = clean
+
+
+def get_global_active_profile() -> str:
+    """Returns the last globally synchronized firewall profile name."""
+    with _active_profile_lock:
+        return _global_active_profile
+
+
+def is_gaming_profile_active(profiles_mgr: Any = None, active_profile_name: Optional[str] = None) -> bool:
+    """Returns True when the effective firewall profile is Gaming."""
+    if active_profile_name is not None and str(active_profile_name).strip():
+        return str(active_profile_name).strip().lower() == "gaming"
+    if profiles_mgr is not None:
+        try:
+            if hasattr(profiles_mgr, "get_active_profile"):
+                prof = profiles_mgr.get_active_profile()
+            else:
+                prof = getattr(profiles_mgr, "active_profile", "")
+            if prof:
+                return str(prof).strip().lower() == "gaming"
+        except Exception:
+            pass
+    return get_global_active_profile().strip().lower() == "gaming"
+
+
 def is_gaming_or_anticheat_process(process_name: str = "", exe_path: str = "") -> bool:
     """Returns True when a process matches known gaming, launcher, overlay, or anti-cheat traits."""
     norm_path = (exe_path or "").strip().lower().replace("/", "\\")
@@ -170,7 +258,9 @@ def is_gaming_or_anticheat_process(process_name: str = "", exe_path: str = "") -
 
     if pname in TRUSTED_GAMING_AND_VOICE_PROCESSES:
         return True
-    if any(pname.startswith(prefix) for prefix in GAMING_PROCESS_PREFIXES):
+    if pname and any(pname.startswith(prefix) for prefix in GAMING_PROCESS_PREFIXES):
+        return True
+    if pname and any(pname.endswith(suffix) for suffix in GAMING_PROCESS_SUFFIXES):
         return True
 
     if norm_path and any(marker in norm_path for marker in GAMING_INSTALL_PATH_MARKERS):
@@ -229,15 +319,28 @@ def get_active_dns_server_ips() -> Set[str]:
         return set(_cached_dns_ips)
 
 
+def _normalize_ip_token(ip_str: str) -> str:
+    clean = (ip_str or "").strip().lower()
+    if clean.startswith("[") and "]" in clean:
+        clean = clean[1:clean.index("]")]
+    if "%" in clean:
+        clean = clean.split("%", 1)[0]
+    return clean
+
+
 def is_non_routable_or_critical_ip(ip_str: str, include_private: bool = True) -> bool:
     """Returns True for loopback, LAN, CGNAT, multicast, broadcast, unspecified, or active DNS IPs."""
-    clean = (ip_str or "").strip().lower()
+    clean = _normalize_ip_token(ip_str)
     if not clean or clean in ("localhost", "0.0.0.0", "::", "255.255.255.255"):
         return True
     if clean in PUBLIC_DNS_RESOLVERS or clean in get_active_dns_server_ips():
         return True
     try:
         net = ipaddress.ip_network(clean, strict=False)
+        if isinstance(net, ipaddress.IPv6Network):
+            addr = net.network_address
+            if getattr(addr, "ipv4_mapped", None) is not None and net.prefixlen == 128:
+                return is_non_routable_or_critical_ip(str(addr.ipv4_mapped), include_private=include_private)
         if net.is_loopback or net.is_link_local or net.is_multicast or net.is_unspecified:
             return True
         if isinstance(net, ipaddress.IPv4Network):
@@ -251,6 +354,23 @@ def is_non_routable_or_critical_ip(ip_str: str, include_private: bool = True) ->
         return False
     except ValueError:
         return clean.startswith("127.") or clean in ("localhost", "::1")
+
+
+def is_protected_gaming_ip(ip_str: str) -> bool:
+    """Returns True for non-routable/DNS IPs plus Teredo/NAT64 relay tunnels needed by Xbox Live and games."""
+    if is_non_routable_or_critical_ip(ip_str, include_private=True):
+        return True
+    clean = _normalize_ip_token(ip_str)
+    if not clean:
+        return True
+    try:
+        net = ipaddress.ip_network(clean, strict=False)
+        if isinstance(net, ipaddress.IPv6Network):
+            if net.subnet_of(_TEREDO_NET) or net.subnet_of(_NAT64_NET):
+                return True
+    except ValueError:
+        pass
+    return False
 
 
 def is_trusted_signed_binary_cached(exe_path: str) -> bool:

@@ -321,13 +321,15 @@ class WindowsProfileManager:
                         gaming_prof["windows_profile"] = "All"
                         changed_gaming = True
                     svcs = list(gaming_prof.get("allowed_services") or [])
-                    for req_svc in ("mDNS", "GamingPlatforms", "DiscordVoice", "UPnP"):
+                    for req_svc in ("CoreNetworking", "mDNS", "SteamClient", "GamingPlatforms", "DiscordVoice", "UPnP"):
                         if req_svc not in svcs:
                             svcs.append(req_svc)
                             changed_gaming = True
                     if changed_gaming:
                         gaming_prof["allowed_services"] = svcs
                         self.save_config()
+                from backend.network_safeguards import set_global_active_profile
+                set_global_active_profile(self._active_profile)
                 return
             except Exception as e:
                 logger.warning(f"Error loading config, falling back to defaults: {e}")
@@ -377,21 +379,34 @@ class WindowsProfileManager:
         """Sets the active security profile if it exists."""
         if name in self.get_profiles():
             self._active_profile = name
+            from backend.network_safeguards import set_global_active_profile
+            set_global_active_profile(name)
             self.save_config()
             return True
         return False
 
-    def apply_profile(self, name: str) -> bool:
+    def apply_profile(self, name: str, exploit_shield=None) -> bool:
         """Enforces profile activation and propagates rules to Windows Firewall Core."""
         if not self.set_active_profile(name):
             return False
+        ok = True
         if hasattr(self, 'adaptive') and hasattr(self.adaptive, 'fw_core') and self.adaptive.fw_core:
             if hasattr(self.adaptive.fw_core, "set_active_profile_context"):
                 self.adaptive.fw_core.set_active_profile_context(name)
             prof_data = self.get_profile(name) or {}
             disabled_rules = self.get_setting("disabled_firewall_rules", [])
-            return self.adaptive.fw_core.apply_profile_rules(name, prof_data, disabled_rules=disabled_rules)
-        return True
+            ok = bool(self.adaptive.fw_core.apply_profile_rules(name, prof_data, disabled_rules=disabled_rules))
+        if exploit_shield is not None and hasattr(exploit_shield, "apply_hardening_profile"):
+            try:
+                if name == "Gaming":
+                    exploit_shield.apply_hardening_profile("Audit")
+                elif name in ("Maximum Security", "Corporate"):
+                    exploit_shield.apply_hardening_profile("Strict")
+                else:
+                    exploit_shield.apply_hardening_profile(self.get_setting("anti_exploit_profile", "Recommended"))
+            except Exception as exc:
+                logger.debug(f"Exploit shield profile propagation notice: {exc}")
+        return ok
 
     @staticmethod
     def _is_valid_port_spec(entry: Any) -> bool:
@@ -540,8 +555,8 @@ class WindowsProfileManager:
     @staticmethod
     def _build_fallback_factory_config() -> Dict[str, Any]:
         return {
-            "version": "3.4.7 LadyZi",
-            "app_name": "Crazy Alchemy v3.4.7 LadyZi",
+            "version": "3.4.8 LadyZi",
+            "app_name": "Crazy Alchemy v3.4.8 LadyZi",
             "active_profile": "Home",
             "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
             "settings": {
@@ -638,7 +653,7 @@ class WindowsProfileManager:
             return False
         payload = {
             "format": "crazy_alchemy_profile",
-            "version": "3.4.7",
+            "version": "3.4.8",
             "exported_at": local_now_iso(),
             "profile_name": name,
             "profile_data": prof
