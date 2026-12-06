@@ -1035,6 +1035,21 @@ class HoneypotManager:
             attack_type="Infostealer / Ransomware Canary Breach"
         )
         self._record_event(event)
+        try:
+            from backend.enterprise_audit import get_enterprise_audit
+            fpath = str(canary_dict.get("file_path", "") or "")
+            if fpath:
+                get_enterprise_audit().record_file_access(
+                    pid=int(canary_dict.get("pid") or 0),
+                    process_name=str(canary_dict.get("process_name") or "Unknown Process"),
+                    file_path=fpath,
+                    access_source="honeytoken",
+                    details=str(canary_dict.get("details", "HoneyToken Canary tripped") or ""),
+                    force_sensitivity="CRITICAL",
+                    force_category="HoneyToken Canary Bait",
+                )
+        except Exception:
+            pass
 
     def is_running(self) -> bool:
         return self._running

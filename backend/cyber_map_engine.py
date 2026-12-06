@@ -341,7 +341,7 @@ class CyberMapTelemetryEngine:
         self._browser_detect_cache: Tuple[float, Dict[str, Any]] = (0.0, {})
         self._last_snapshot: Optional[CyberCitySnapshot] = None
         self.packet_tap_provider: Optional[Any] = None
-        self.ip_history = get_ip_history_store()
+        self.ip_history = subsystems.get("ip_history") or get_ip_history_store()
         self._pinned_recent_ips: Dict[str, float] = {}
         self._recorded_threat_keys: Set[str] = set()
 
@@ -688,6 +688,18 @@ class CyberMapTelemetryEngine:
         if rt_active:
             citadel_flags.append("REALTIME AV")
 
+        citadel_local_ip = next(
+            (i.get("ip") for i in interfaces if i.get("is_up") and i.get("ip")),
+            "",
+        )
+        if not citadel_local_ip:
+            try:
+                import socket
+                cand_ip = socket.gethostbyname(socket.gethostname())
+                if cand_ip and not cand_ip.startswith("127."):
+                    citadel_local_ip = cand_ip
+            except Exception:
+                pass
         nodes["core:citadel"] = CyberNode(
             node_id="core:citadel",
             kind="citadel",
@@ -700,6 +712,7 @@ class CyberMapTelemetryEngine:
             risk_score=eapm_score,
             status_flags=citadel_flags,
             metadata={
+                "local_ip": citadel_local_ip,
                 "active_profile": active_profile,
                 "panic_mode": panic_mode,
                 "fw_running": fw_running,
@@ -1331,6 +1344,8 @@ class CyberMapTelemetryEngine:
                     "canary_poison": None,
                     "mirage_sessions": [],
                     "connected_to_infected_proc": False,
+                    "first_seen": 0.0,
+                    "last_seen": 0.0,
                 }
                 remote_ip_info[clean] = info
             return info
@@ -1361,6 +1376,7 @@ class CyberMapTelemetryEngine:
                     r_info["inbound_count"] += 1
                     r_info["ports"].add(lport)
                     r_info["trap_active"] = True
+                    r_info["last_seen"] = max(r_info["last_seen"], now)
                     target_decoy = f"decoy:{lport}" if f"decoy:{lport}" in nodes else "core:citadel"
                     agg_k = (f"ext:{rip}", target_decoy, "INBOUND", proto, lport, rport)
                     rec = edge_agg.setdefault(agg_k, {"count": 0, "state": state or "TRAPPED", "category": "trapnet", "rip": rip})
@@ -1416,6 +1432,7 @@ class CyberMapTelemetryEngine:
             )
             r_info = _ensure_remote_info(rip)
             r_info["hit_count"] += 1
+            r_info["last_seen"] = max(r_info["last_seen"], now)
             if p_key in infected_proc_keys:
                 r_info["connected_to_infected_proc"] = True
             if is_inbound:
@@ -1495,6 +1512,7 @@ class CyberMapTelemetryEngine:
             r_info = _ensure_remote_info(sip)
             r_info["hit_count"] += hits
             r_info["inbound_count"] += hits
+            r_info["last_seen"] = max(r_info["last_seen"], iev_last_seen or now)
             if dst_id in infected_proc_keys:
                 r_info["connected_to_infected_proc"] = True
             if lport:
@@ -1532,6 +1550,7 @@ class CyberMapTelemetryEngine:
             r_info["trap_events"].append(tev)
             r_info["inbound_count"] += 1
             r_info["hit_count"] += 1
+            r_info["last_seen"] = max(r_info["last_seen"], float(tev.get("timestamp", 0.0) or 0.0) or now)
             target_decoy = f"decoy:{tport}" if f"decoy:{tport}" in nodes else "core:citadel"
             tproto = str(tev.get("protocol", "TCP") or "TCP").upper()
             tsport = int(tev.get("source_port", 0) or 0)
@@ -1572,6 +1591,7 @@ class CyberMapTelemetryEngine:
             r_info = _ensure_remote_info(aip)
             r_info["canary_poison"] = ma
             r_info["inbound_count"] += 1
+            r_info["last_seen"] = max(r_info["last_seen"], float(ma.get("timestamp", 0.0) or 0.0) or now)
             agg_k = (f"ext:{aip}", "core:citadel", "INBOUND", "CANARY", 0, 0)
             rec = edge_agg.setdefault(agg_k, {
                 "count": 1,
@@ -1604,6 +1624,8 @@ class CyberMapTelemetryEngine:
             r_info["mirage_sessions"].append(ms)
             r_info["inbound_count"] += 1
             r_info["hit_count"] += 1
+            ms_ts_raw = float(ms.get("started_at", ms.get("timestamp", 0.0)) or 0.0)
+            r_info["last_seen"] = max(r_info["last_seen"], ms_ts_raw or now)
             ms_port = int(ms.get("remote_port", 0) or 0)
             target_decoy = f"decoy:{ms_port}" if f"decoy:{ms_port}" in nodes else "core:citadel"
             agg_k = (f"ext:{ms_ip}", target_decoy, "INBOUND", "SSH/TEL", ms_port, ms_port)
@@ -1637,10 +1659,11 @@ class CyberMapTelemetryEngine:
         # Ensure active C2 Beacon destinations appear even between polling bursts
         for b_ip, b_data in list(beacon_by_ip.items())[:20]:
             if b_ip and not _is_loopback_or_unspecified(b_ip):
-                _ensure_remote_info(b_ip)
+                br_info = _ensure_remote_info(b_ip)
                 b_port = int((b_data or {}).get("remote_port", 0) or 0)
                 b_prog = str((b_data or {}).get("process_name", "") or "Unknown")
                 b_ts = float((b_data or {}).get("last_seen", 0.0) or 0.0)
+                br_info["last_seen"] = max(br_info["last_seen"], b_ts or now)
                 self._record_threat_history_once(
                     f"beacon:{b_ip}:{b_port}:{b_prog}:{int(b_ts // 60)}",
                     b_ip,
@@ -1806,6 +1829,25 @@ class CyberMapTelemetryEngine:
                 cc_atk = str((geo_atk_info or {}).get("country_code") or "").strip()
                 flags.insert(0, f"GEO-ATTACK DB ({cc_atk})" if cc_atk else "GEO-ATTACK DB")
 
+            tel_verdict = None
+            try:
+                from backend.telemetry_shield import get_telemetry_shield
+                tel_verdict = get_telemetry_shield(fw_core=fw_core).classify_connection(
+                    ip=rip,
+                    program=", ".join(r_info.get("programs", ())) if r_info.get("programs") else "",
+                    is_blocked=bool(r_info["is_blocked"]),
+                    block_reason=str(hist_info.get("block_reason", "") or ""),
+                )
+                if tel_verdict.is_telemetry:
+                    flags.append(
+                        f"TELEMETRY {tel_verdict.action}: {tel_verdict.vendor}"
+                    )
+                    if not r_info["is_blocked"] and crole not in ("infected", "blocked", "geo_attack"):
+                        crole = "warning"
+                        risk = max(risk, 0.55)
+            except Exception:
+                tel_verdict = None
+
             cached_whois = get_cached_whois(rip) if get_cached_whois else None
             cached_geo = get_cached_geo(rip) if get_cached_geo else None
             cached_ptr = (cached_whois.ptr_hostname if cached_whois and cached_whois.ptr_hostname else "") or (
@@ -1836,6 +1878,22 @@ class CyberMapTelemetryEngine:
 
             hist_info = self.ip_history.get_ip_history(rip, limit=20)
             hist_records = list(hist_info.get("records") or [])
+            blocked_at_ts = float(hist_info.get("blocked_at", 0.0) or 0.0)
+            hist_last_seens = [float(hr.get("last_seen") or 0.0) for hr in hist_records if hr.get("last_seen")]
+            hist_first_seens = [
+                float(hr.get("first_seen") or hr.get("last_seen") or 0.0)
+                for hr in hist_records
+                if (hr.get("first_seen") or hr.get("last_seen"))
+            ]
+            last_seen_ts = float(r_info.get("last_seen", 0.0) or 0.0)
+            if r_info["hit_count"] > 0 and last_seen_ts <= 0.0:
+                last_seen_ts = now
+            if hist_last_seens or blocked_at_ts:
+                last_seen_ts = max([last_seen_ts, blocked_at_ts] + hist_last_seens)
+            first_seen_ts = min(
+                [ts for ts in ([r_info.get("first_seen", 0.0), blocked_at_ts, last_seen_ts] + hist_first_seens) if ts and ts > 0.0],
+                default=last_seen_ts,
+            )
             hist_services: List[str] = []
             hist_programs: List[str] = []
             for hrec in hist_records:
@@ -1906,11 +1964,14 @@ class CyberMapTelemetryEngine:
                     "geo_lat": geo_lat,
                     "geo_lon": geo_lon,
                     "connection_history": hist_records,
-                    "blocked_at": float(hist_info.get("blocked_at", 0.0) or 0.0),
+                    "blocked_at": blocked_at_ts,
                     "unblocked_at": float(hist_info.get("unblocked_at", 0.0) or 0.0),
+                    "first_seen": first_seen_ts,
+                    "last_seen": last_seen_ts,
                     "block_reason": str(hist_info.get("block_reason", "") or ""),
                     "services": hist_services,
                     "programs": hist_programs,
+                    "telemetry": tel_verdict.to_dict() if tel_verdict and tel_verdict.is_telemetry else None,
                 },
             )
             if geo_atk_active:

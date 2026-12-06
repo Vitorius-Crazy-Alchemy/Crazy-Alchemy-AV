@@ -329,7 +329,8 @@ def is_current_user_admin_member() -> bool:
         import subprocess
         res = subprocess.run(
             ["whoami.exe", "/groups", "/fo", "csv", "/nh"],
-            capture_output=True, text=True, creationflags=0x08000000, timeout=4
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=0x08000000, timeout=4
         )
         if res.returncode == 0 and "S-1-5-32-544" in res.stdout:
             return True

@@ -478,6 +478,26 @@ class AppPrintEngine:
             logger.error(f"Error clearing anomalies: {e}")
             return False
 
+    def reset_all_fingerprints(self) -> bool:
+        """Clears all learned AppPrint behavioral fingerprints from memory and SQLite."""
+        with self._lock:
+            self._fingerprints.clear()
+        conn = None
+        try:
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+            conn.execute("DELETE FROM fingerprints")
+            conn.commit()
+            return True
+        except Exception as e:
+            logger.error(f"Error resetting AppPrint fingerprints: {e}")
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     def get_anomalies(self, limit: int = 50) -> List[Dict]:
         try:
             conn = sqlite3.connect(str(self.db_path), timeout=15.0)

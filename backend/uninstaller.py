@@ -1,5 +1,5 @@
 """
-Crazy Alchemy v3.4.6 LadyZi - Standalone Windows Uninstaller Engine
+Crazy Alchemy v3.4.7 LadyZi - Standalone Windows Uninstaller Engine
 Enterprise-Grade Windows 11 Endpoint Security Suite Uninstaller
 
 Handles comprehensive, clean, and complete uninstallation:
@@ -40,11 +40,11 @@ if not logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.4.6"
+APP_VERSION = "3.4.7"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.4.6"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.4.7"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -57,6 +57,7 @@ _APP_NAME_TOKENS = (
 
 _LNK_TARGET_MARKERS = (
     "crazyalchemy.securitysuite.",
+    "crazyalchemy.securitysuite.3.4.7",
     "crazyalchemy.securitysuite.3.4.6",
     "crazyalchemy.securitysuite.3.4.5",
     "crazyalchemy.securitysuite.3.4.0",
@@ -848,7 +849,7 @@ def _remove_scheduled_tasks():
     try:
         res = subprocess.run(
             ["schtasks.exe", "/query", "/fo", "CSV", "/nh"],
-            capture_output=True, text=True, timeout=8, creationflags=CREATE_NO_WINDOW
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8, creationflags=CREATE_NO_WINDOW
         )
         if res.returncode == 0 and res.stdout:
             for line in res.stdout.splitlines():

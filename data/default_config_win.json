@@ -1,6 +1,6 @@
 {
-  "version": "3.4.6 LadyZi",
-  "app_name": "Crazy Alchemy v3.4.6 LadyZi",
+  "version": "3.4.7 LadyZi",
+  "app_name": "Crazy Alchemy v3.4.7 LadyZi",
   "developer": "Crazy Alchemy",
   "license": "MIT",
   "profiles": {
@@ -143,6 +143,18 @@
     "gibson_world_map_visible": true,
     "gibson_packet_max_buffer": 5000,
     "gibson_packet_snaplen": 2048,
-    "gibson_packet_prefer_npcap": true
+    "gibson_packet_prefer_npcap": true,
+    "gibson_hide_blocked_ips": false,
+    "gibson_hide_ip_window": "none",
+    "telemetry_protection_enabled": true,
+    "telemetry_protection_mode": "strict",
+    "telemetry_block_os_domains": true,
+    "telemetry_block_vendor_trackers": true,
+    "telemetry_block_browser_beacons": true,
+    "telemetry_harden_windows_os": false,
+    "audit_enterprise_enabled": true,
+    "audit_sample_open_files": true,
+    "audit_retention_days": 90,
+    "audit_sensitive_watch_paths": []
   }
 }

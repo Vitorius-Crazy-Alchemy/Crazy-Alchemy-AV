@@ -196,9 +196,9 @@ BUILTIN_FACTORY_PROFILES = {
 class FirewallLogger:
     """Thread-safe event auditor logging security and threat events."""
 
-    def __init__(self):
+    def __init__(self, log_file: Optional[Path] = None):
         self._lock = threading.Lock()
-        self.log_file = LOG_DIR / "security_events.jsonl"
+        self.log_file = Path(log_file) if log_file is not None else (LOG_DIR / "security_events.jsonl")
         self._events_cache_stat: Optional[tuple] = None
         self._events_cache_list: List[Dict[str, Any]] = []
 
@@ -344,21 +344,7 @@ class WindowsProfileManager:
                 logger.warning(f"Failed to parse default config file {self.default_config_path}: {e}")
 
         if not loaded_from_default:
-            self._config = {
-                "version": "3.4.6 LadyZi",
-                "app_name": "Crazy Alchemy v3.4.6 LadyZi",
-                "active_profile": "Home",
-                "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
-                "settings": {
-                    "start_with_system": True,
-                    "autostart": True,
-                    "close_to_tray": True,
-                    "backup_on_profile_change": True,
-                    "theme": "dark",
-                    "honeypot_enabled": False,
-                    "honeypot_autostart": False
-                }
-            }
+            self._config = self._build_fallback_factory_config()
             self._active_profile = "Home"
 
         self.save_config()
@@ -551,25 +537,98 @@ class WindowsProfileManager:
         logger.info(f"Deleted security profile: {name}")
         return True, f"Profile '{name}' deleted successfully."
 
-    def reset_profiles_to_default(self) -> bool:
-        """Restores all profiles back to factory defaults."""
-        defaults = None
+    @staticmethod
+    def _build_fallback_factory_config() -> Dict[str, Any]:
+        return {
+            "version": "3.4.7 LadyZi",
+            "app_name": "Crazy Alchemy v3.4.7 LadyZi",
+            "active_profile": "Home",
+            "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
+            "settings": {
+                "start_with_system": True,
+                "autostart": True,
+                "start_minimized": False,
+                "close_to_tray": True,
+                "backup_on_profile_change": True,
+                "theme": "system",
+                "honeypot_enabled": False,
+                "honeypot_autostart": False,
+                "browser_protection": True,
+                "browser_malware_protection": True,
+                "browser_abuse_ch_domain_block": True,
+                "browser_adblock": True,
+                "browser_miner_block": True,
+                "gibson_manual_ip_scan_only": True,
+                "gibson_trace_resolve_ptr": False,
+                "gibson_whois_include_ptr": False,
+                "gibson_auto_enrich_wan": False,
+                "gibson_world_map_manual_only": True,
+                "gibson_world_map_visible": True,
+                "gibson_packet_max_buffer": 5000,
+                "gibson_packet_snaplen": 2048,
+                "gibson_packet_prefer_npcap": True,
+                "gibson_hide_blocked_ips": False,
+                "gibson_hide_ip_window": "none",
+                "telemetry_protection_enabled": True,
+                "telemetry_protection_mode": "strict",
+                "telemetry_block_os_domains": True,
+                "telemetry_block_vendor_trackers": True,
+                "telemetry_block_browser_beacons": True,
+                "telemetry_harden_windows_os": False,
+                "audit_enterprise_enabled": True,
+                "audit_sample_open_files": True,
+                "audit_retention_days": 90,
+                "audit_sensitive_watch_paths": [],
+            },
+        }
+
+    def get_factory_default_config(self) -> Dict[str, Any]:
+        """Returns a clean deep copy of the complete factory default configuration."""
         if self.default_config_path and os.path.exists(self.default_config_path):
             try:
                 with open(self.default_config_path, 'r', encoding='utf-8') as f:
                     cfg = json.load(f)
-                    defaults = cfg.get("profiles")
+                    if isinstance(cfg, dict) and isinstance(cfg.get("profiles"), dict):
+                        return cfg
             except Exception as e:
                 logger.warning(f"Error loading factory defaults from {self.default_config_path}: {e}")
+        return self._build_fallback_factory_config()
 
-        if not defaults:
-            defaults = json.loads(json.dumps(BUILTIN_FACTORY_PROFILES))
+    def reset_profiles_to_default(self) -> bool:
+        """Restores all profiles back to factory defaults."""
+        cfg = self.get_factory_default_config()
+        defaults = cfg.get("profiles") or json.loads(json.dumps(BUILTIN_FACTORY_PROFILES))
 
         self._config["profiles"] = defaults
         if self._active_profile not in defaults:
             self._active_profile = "Home"
         self.save_config()
         logger.info("Restored security profiles to factory default configuration.")
+        return True
+
+    def reset_all_to_factory_defaults(self, *, sync_autostart_registry: bool = True) -> bool:
+        """Restores profiles, active profile, disabled rule overrides, and all settings to first-launch defaults."""
+        cfg = self.get_factory_default_config()
+        self._config = cfg
+        profiles_dict = cfg.get("profiles") or {}
+        default_prof = str(cfg.get("active_profile") or "Home")
+        if default_prof not in profiles_dict:
+            default_prof = "Home" if "Home" in profiles_dict else next(iter(profiles_dict), "Home")
+        self._active_profile = default_prof
+        self._config["active_profile"] = self._active_profile
+        self._config["disabled_rules"] = []
+        self.save_config()
+
+        if sync_autostart_registry:
+            try:
+                s = self._config.get("settings") or {}
+                enable_auto = bool(s.get("start_with_system", s.get("autostart", True)))
+                start_min = bool(s.get("start_minimized", False))
+                set_autostart_registry(enable_auto, start_minimized=start_min)
+            except Exception as exc:
+                logger.warning(f"Failed syncing autostart registry on factory reset: {exc}")
+
+        logger.info("Restored complete configuration (profiles, active profile, and settings) to factory defaults.")
         return True
 
     def export_profile(self, name: str, file_path: str) -> bool:
@@ -579,7 +638,7 @@ class WindowsProfileManager:
             return False
         payload = {
             "format": "crazy_alchemy_profile",
-            "version": "3.4.6",
+            "version": "3.4.7",
             "exported_at": local_now_iso(),
             "profile_name": name,
             "profile_data": prof
@@ -825,6 +884,10 @@ class WindowsProfileManager:
             self._config["settings"] = {}
         self._config["settings"].update(updates)
         self.save_config()
+
+    def set_setting(self, key: str, value: Any) -> None:
+        """Updates a single persisted application setting."""
+        self.update_settings({key: value})
 
     def set_autostart(self, enable: bool) -> bool:
         """Updates autostart setting and synchronizes Windows Startup / Run registry."""

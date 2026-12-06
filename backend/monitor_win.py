@@ -331,7 +331,8 @@ def _parse_netstat_fallback() -> List[Tuple[str, str, int, str, int, str, int]]:
     try:
         res = subprocess.run(
             ["netstat", "-ano"],
-            capture_output=True, text=True, timeout=5, creationflags=_CREATE_NO_WINDOW
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5, creationflags=_CREATE_NO_WINDOW
         )
         if res.returncode != 0 or not res.stdout:
             return []
@@ -916,6 +917,14 @@ class WindowsNetworkMonitor:
                 state=fw_ev["state"],
                 source="fw_log",
             )
+
+        # Feed live socket telemetry into Audit Enterprise ledger cleanly
+        if results:
+            try:
+                from backend.enterprise_audit import get_enterprise_audit
+                get_enterprise_audit(fw_core=self.fw_core).record_connection_batch(results)
+            except Exception:
+                pass
 
         return results
 

@@ -347,8 +347,6 @@ class IPConnectionHistoryStore:
         for field_name in ("app_name", "exe_path", "service", "state", "source", "details"):
             new_val = rec.get(field_name)
             if new_val:
-                if field_name == "program" and new_val == "System":
-                    continue
                 if not existing.get(field_name) or field_name in ("state", "service", "app_name", "exe_path"):
                     existing[field_name] = new_val
         if rec.get("pid"):

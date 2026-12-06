@@ -121,7 +121,10 @@ def _find_system_python_exe() -> str:
         ["python3.exe", "-c", "import sys; print(sys.executable)"],
     ):
         try:
-            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=5, creationflags=CREATE_NO_WINDOW).strip()
+            out = subprocess.check_output(
+                cmd, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                timeout=5, creationflags=CREATE_NO_WINDOW
+            ).strip()
             if out and os.path.exists(out) and "\\windowsapps\\" not in out.lower() and not out.lower().endswith("setup.exe"):
                 chk = subprocess.run([out, "--version"], capture_output=True, timeout=5, creationflags=CREATE_NO_WINDOW)
                 if chk.returncode == 0:
@@ -323,7 +326,7 @@ def register_elevation_bypass_task(
         try:
             res_demand = subprocess.run(
                 ["schtasks", "/create", "/tn", task_on_demand, "/xml", str(xml_file_demand), "/f"],
-                capture_output=True, text=True, creationflags=CREATE_NO_WINDOW
+                capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW
             )
         finally:
             xml_file_demand.unlink(missing_ok=True)
@@ -352,7 +355,7 @@ def register_elevation_bypass_task(
         try:
             res_auto = subprocess.run(
                 ["schtasks", "/create", "/tn", task_autostart, "/xml", str(xml_file_auto), "/f"],
-                capture_output=True, text=True, creationflags=CREATE_NO_WINDOW
+                capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW
             )
         finally:
             xml_file_auto.unlink(missing_ok=True)
@@ -431,14 +434,14 @@ def dispatch_elevated_bypass_task(
 
         # Fallback: verify task via schtasks /xml when COM Dispatch unavailable
         query_cmd = ["schtasks", "/query", "/tn", task_name, "/xml"] if norm_expected else ["schtasks", "/query", "/tn", task_name]
-        q_res = subprocess.run(query_cmd, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
+        q_res = subprocess.run(query_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
         if q_res.returncode != 0:
             return False
         if norm_expected and norm_expected.lower() not in (q_res.stdout or "").lower():
             return False
 
         run_cmd = ["schtasks", "/run", "/tn", task_name]
-        r_res = subprocess.run(run_cmd, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
+        r_res = subprocess.run(run_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
         if r_res.returncode == 0:
             logger.info(f"Successfully launched elevated instance via Task Scheduler task '{task_name}'.")
             return True
@@ -514,7 +517,7 @@ def remove_elevation_bypass_tasks(app_name: str = "CrazyAlchemy") -> bool:
         try:
             res = subprocess.run(
                 ["schtasks", "/delete", "/tn", tn, "/f"],
-                capture_output=True, text=True, creationflags=CREATE_NO_WINDOW
+                capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW
             )
             if res.returncode == 0:
                 logger.info(f"Removed Task Scheduler entry: {tn}")

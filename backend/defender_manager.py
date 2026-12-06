@@ -93,6 +93,8 @@ def _run_ps_command(cmd: str, timeout: int = 8) -> subprocess.CompletedProcess:
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", cmd],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             **flags
         )

@@ -17,11 +17,13 @@ import urllib.parse
 import urllib.request
 import urllib.error
 import sqlite3
+from contextlib import closing
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple, Set
 from backend.time_utils import local_now_iso
+from backend.telemetry_shield import TELEMETRY_DOMAIN_CATALOG, TELEMETRY_URL_PATHS, get_telemetry_shield
 
 logger = logging.getLogger('vitorius.win.browser_shield')
 
@@ -49,19 +51,27 @@ KNOWN_AD_DOMAINS: Set[str] = {
     "media.net", "contextweb.com", "yieldmo.com", "sovrn.com"
 }
 
-KNOWN_TRACKER_DOMAINS: Set[str] = {
-    # Analytics and user tracking beacons
-    "google-analytics.com", "hotjar.com", "scorecardresearch.com",
-    "mc.yandex.ru", "metrika.yandex.ru", "mouseflow.com", "statcounter.com", "branch.io",
-    "mixpanel.com", "segment.io", "connect.facebook.net", "pixel.facebook.com", "analytics.twitter.com",
-    "clarity.ms", "crazyegg.com", "fullstory.com", "logentries.com",
-    "amplitude.com", "onesignal.com", "smartlook.com", "inspectlet.com"
-}
+KNOWN_TRACKER_DOMAINS: Set[str] = (
+    {
+        # Core analytics and user tracking beacons
+        "google-analytics.com", "hotjar.com", "scorecardresearch.com",
+        "mc.yandex.ru", "metrika.yandex.ru", "mouseflow.com", "statcounter.com", "branch.io",
+        "mixpanel.com", "segment.io", "connect.facebook.net", "pixel.facebook.com", "analytics.twitter.com",
+        "clarity.ms", "crazyegg.com", "fullstory.com", "logentries.com",
+        "amplitude.com", "onesignal.com", "smartlook.com", "inspectlet.com",
+    }
+    | {
+        dom
+        for dom, meta in TELEMETRY_DOMAIN_CATALOG.items()
+        if meta[0] in ("browser_tracker", "adtech_beacon", "crash_analytics", "os_telemetry", "vendor_telemetry")
+    }
+)
 
-KNOWN_TRACKER_URL_PATHS: Tuple[str, ...] = (
+KNOWN_TRACKER_URL_PATHS: Tuple[str, ...] = tuple(dict.fromkeys((
     "yandex.ru/metrika",
     "facebook.com/tr",
-)
+    *TELEMETRY_URL_PATHS,
+)))
 
 KNOWN_MINER_DOMAINS: Set[str] = {
     # Cryptojacking in-browser miners
@@ -185,38 +195,39 @@ class AbuseCHDomainManager:
     def _init_db(self):
         try:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            with sqlite3.connect(self.db_path) as conn:
-                cur = conn.cursor()
-                cur.execute('''
-                    CREATE TABLE IF NOT EXISTS malware_domains (
-                        domain TEXT PRIMARY KEY,
-                        threat_type TEXT,
-                        malware_family TEXT,
-                        source TEXT,
-                        confidence INTEGER DEFAULT 100,
-                        first_seen TEXT,
-                        last_updated TEXT
-                    )
-                ''')
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_domain_threat ON malware_domains(threat_type)")
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_domain_source ON malware_domains(source)")
-                cur.execute('''
-                    CREATE TABLE IF NOT EXISTS sync_meta (
-                        key TEXT PRIMARY KEY,
-                        value TEXT
-                    )
-                ''')
-                cur.execute("SELECT COUNT(*) FROM malware_domains")
-                count = cur.fetchone()[0]
-                if count == 0:
-                    now_iso = local_now_iso(timespec="seconds")
-                    for dom, ttype, fam, src, conf in CORE_ABUSE_CH_MALWARE_DOMAINS:
-                        cur.execute('''
-                            INSERT OR IGNORE INTO malware_domains
-                            (domain, threat_type, malware_family, source, confidence, first_seen, last_updated)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
-                        ''', (dom, ttype, fam, src, conf, now_iso, now_iso))
-                    conn.commit()
+            with closing(sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)) as conn:
+                with conn:
+                    cur = conn.cursor()
+                    cur.execute('''
+                        CREATE TABLE IF NOT EXISTS malware_domains (
+                            domain TEXT PRIMARY KEY,
+                            threat_type TEXT,
+                            malware_family TEXT,
+                            source TEXT,
+                            confidence INTEGER DEFAULT 100,
+                            first_seen TEXT,
+                            last_updated TEXT
+                        )
+                    ''')
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_domain_threat ON malware_domains(threat_type)")
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_domain_source ON malware_domains(source)")
+                    cur.execute('''
+                        CREATE TABLE IF NOT EXISTS sync_meta (
+                            key TEXT PRIMARY KEY,
+                            value TEXT
+                        )
+                    ''')
+                    cur.execute("SELECT COUNT(*) FROM malware_domains")
+                    count = cur.fetchone()[0]
+                    if count == 0:
+                        now_iso = local_now_iso(timespec="seconds")
+                        for dom, ttype, fam, src, conf in CORE_ABUSE_CH_MALWARE_DOMAINS:
+                            cur.execute('''
+                                INSERT OR IGNORE INTO malware_domains
+                                (domain, threat_type, malware_family, source, confidence, first_seen, last_updated)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                            ''', (dom, ttype, fam, src, conf, now_iso, now_iso))
+                        conn.commit()
         except Exception as e:
             logger.warning(f"Error initializing Abuse.ch malware domain database: {e}")
 
@@ -225,7 +236,7 @@ class AbuseCHDomainManager:
             try:
                 if not self.db_path.exists():
                     self._init_db()
-                with sqlite3.connect(self.db_path) as conn:
+                with closing(sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)) as conn:
                     cur = conn.cursor()
                     cur.execute("SELECT domain, threat_type, malware_family, source, confidence FROM malware_domains")
                     rows = cur.fetchall()
@@ -299,7 +310,7 @@ class AbuseCHDomainManager:
         try:
             req_data = json.dumps({"query": "get_iocs", "days": 7 if api_key else 3}).encode("utf-8")
             headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.4.6 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.4.7 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if api_key:
@@ -331,7 +342,7 @@ class AbuseCHDomainManager:
         if api_key:
             try:
                 headers = {
-                    "User-Agent": "CrazyAlchemy-AV/3.4.6 (Windows 11 x64)",
+                    "User-Agent": "CrazyAlchemy-AV/3.4.7 (Windows 11 x64)",
                     "Auth-Key": api_key
                 }
                 req = urllib.request.Request(URLHAUS_RECENT_API, headers=headers)
@@ -359,7 +370,7 @@ class AbuseCHDomainManager:
                     req = urllib.request.Request(
                         mirror_url,
                         headers={
-                            "User-Agent": "CrazyAlchemy-AV/3.4.6 (Windows 11 x64)",
+                            "User-Agent": "CrazyAlchemy-AV/3.4.7 (Windows 11 x64)",
                             "Range": "bytes=0-1048576"
                         }
                     )
@@ -387,17 +398,18 @@ class AbuseCHDomainManager:
         # 4. Save new entries to SQLite if any fetched
         if new_entries:
             try:
-                with sqlite3.connect(self.db_path) as conn:
-                    cur = conn.cursor()
-                    cur.executemany('''
-                        INSERT OR REPLACE INTO malware_domains
-                        (domain, threat_type, malware_family, source, confidence, first_seen, last_updated)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ''', new_entries)
-                    cur.execute("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('last_sync', ?)", (now_iso,))
-                    cur.execute("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('last_source', ?)", (source_used,))
-                    cur.execute("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('last_count', ?)", (str(len(new_entries)),))
-                    conn.commit()
+                with closing(sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)) as conn:
+                    with conn:
+                        cur = conn.cursor()
+                        cur.executemany('''
+                            INSERT OR REPLACE INTO malware_domains
+                            (domain, threat_type, malware_family, source, confidence, first_seen, last_updated)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ''', new_entries)
+                        cur.execute("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('last_sync', ?)", (now_iso,))
+                        cur.execute("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('last_source', ?)", (source_used,))
+                        cur.execute("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('last_count', ?)", (str(len(new_entries)),))
+                        conn.commit()
                 self.load_domains()
                 total = len(self._domains)
                 if self.fw_logger and hasattr(self.fw_logger, "log_event"):
@@ -424,7 +436,7 @@ class AbuseCHDomainManager:
         last_sync = "Never"
         last_source = "None"
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)) as conn:
                 cur = conn.cursor()
                 cur.execute("SELECT value FROM sync_meta WHERE key = 'last_sync'")
                 r = cur.fetchone()
@@ -806,7 +818,7 @@ class ExtensionDeployer:
         manifest_data = {
             "manifest_version": 3,
             "name": "Crazy Alchemy Web Shield & Crazy AdBlock",
-            "version": "3.4.6",
+            "version": "3.4.7",
             "description": "Real-time malware, phishing, and crypto-drainer defense powered by Crazy Alchemy Desktop Antivirus, with Crazy-style ultra-fast Ad & Tracker blocking.",
             "permissions": [
                 "declarativeNetRequest",
@@ -1399,7 +1411,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         </label>
     </div>
     <div class="footer">
-        Crazy Alchemy v3.4.6 LadyZi Desktop Suite
+        Crazy Alchemy v3.4.7 LadyZi Desktop Suite
     </div>
     <script src="popup.js"></script>
 </body>
@@ -1630,8 +1642,8 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
             if self._is_authorized():
                 data = {
                     "status": "online",
-                    "version": "3.4.6 LadyZi",
-                    "app": "Crazy Alchemy v3.4.6 LadyZi",
+                    "version": "3.4.7 LadyZi",
+                    "app": "Crazy Alchemy v3.4.7 LadyZi",
                     "threats_blocked": server.threats_blocked if server else 0,
                     "ads_blocked": server.ads_blocked if server else 0,
                     "abuse_ch_domains": server.get_domain_count() if server else 0,
@@ -1639,7 +1651,7 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
                     "active_profile": server.get_active_profile() if server else "Home"
                 }
             else:
-                data = {"status": "online", "version": "3.4.6 LadyZi", "authenticated": False}
+                data = {"status": "online", "version": "3.4.7 LadyZi", "authenticated": False}
             self._send_json(200, data)
         elif not self._is_authorized():
             self._send_json(403, {"error": "Forbidden: missing or invalid companion token"})
@@ -1756,12 +1768,15 @@ class BrowserCompanionServer:
         "browser_adblock": "browser_adblock",
         "miner_protection": "browser_miner_block",
         "browser_miner_block": "browser_miner_block",
+        "telemetry_protection": "telemetry_protection_enabled",
+        "telemetry_protection_enabled": "telemetry_protection_enabled",
     }
 
-    def __init__(self, port: int = DEFAULT_COMPANION_PORT, fw_logger=None, profiles=None, auth_token: Optional[str] = None):
+    def __init__(self, port: int = DEFAULT_COMPANION_PORT, fw_logger=None, profiles=None, auth_token: Optional[str] = None, telemetry_shield=None):
         self.port = port
         self.fw_logger = fw_logger
         self.profiles = profiles
+        self.telemetry_shield = telemetry_shield
         self.auth_token = auth_token or ExtensionDeployer.get_companion_token()
         self.threats_blocked = 0
         self.ads_blocked = 0
@@ -1817,7 +1832,8 @@ class BrowserCompanionServer:
             "browser_malware_protection": True,
             "browser_abuse_ch_domain_block": True,
             "adblock_enabled": True,
-            "miner_protection": True
+            "miner_protection": True,
+            "telemetry_protection": True,
         }
         if self.profiles and hasattr(self.profiles, "get_setting"):
             cfg["browser_protection"] = self.profiles.get_setting("browser_protection", True)
@@ -1825,7 +1841,9 @@ class BrowserCompanionServer:
             cfg["browser_abuse_ch_domain_block"] = self.profiles.get_setting("browser_abuse_ch_domain_block", True)
             cfg["adblock_enabled"] = self.profiles.get_setting("browser_adblock", True)
             cfg["miner_protection"] = self.profiles.get_setting("browser_miner_block", True)
-        cfg.update(self._runtime_config)
+            cfg["telemetry_protection"] = self.profiles.get_setting("telemetry_protection_enabled", True)
+        with self._lock:
+            cfg.update(self._runtime_config)
         return cfg
 
     def update_config(self, updates: Dict[str, Any]):
@@ -1836,12 +1854,20 @@ class BrowserCompanionServer:
         for k, v in updates.items():
             if k in self._ALLOWED_CONFIG_MAP and isinstance(v, (bool, int)):
                 bool_val = bool(v)
-                sanitized_runtime[k] = bool_val
                 mapped_key = self._ALLOWED_CONFIG_MAP[k]
                 profile_updates[mapped_key] = bool_val
-                if k == "malware_protection":
+                if k in ("malware_protection", "browser_malware_protection"):
+                    sanitized_runtime["browser_malware_protection"] = bool_val
                     sanitized_runtime["browser_protection"] = bool_val
                     profile_updates["browser_protection"] = bool_val
+                elif k in ("adblock_enabled", "browser_adblock"):
+                    sanitized_runtime["adblock_enabled"] = bool_val
+                elif k in ("miner_protection", "browser_miner_block"):
+                    sanitized_runtime["miner_protection"] = bool_val
+                elif k in ("telemetry_protection", "telemetry_protection_enabled"):
+                    sanitized_runtime["telemetry_protection"] = bool_val
+                else:
+                    sanitized_runtime[k] = bool_val
 
         with self._lock:
             self._runtime_config.update(sanitized_runtime)
@@ -1915,16 +1941,24 @@ class BrowserCompanionServer:
                     "action": "block"
                 }
 
-        # 3. Check Ads & Trackers
+        # 3. Check Ads & Trackers + Telemetry Shield recognition
         url_lower = (url or "").lower()
-        if cfg.get("adblock_enabled", True):
-            if match_domain_suffix(domain, KNOWN_AD_DOMAINS):
-                return {
-                    "blocked": True,
-                    "category": "ad",
-                    "reason": "Crazy-style ad serving network neutralized.",
-                    "action": "block"
-                }
+        t_shield = self.telemetry_shield or get_telemetry_shield(profiles=self.profiles, fw_logger=self.fw_logger)
+        if cfg.get("adblock_enabled", True) and match_domain_suffix(domain, KNOWN_AD_DOMAINS):
+            if t_shield is not None:
+                t_shield.evaluate_browser_request(url, domain)
+            return {
+                "blocked": True,
+                "category": "ad",
+                "reason": "Crazy-style ad serving network neutralized.",
+                "action": "block"
+            }
+
+        tel_res = t_shield.evaluate_browser_request(url, domain) if t_shield is not None else None
+        if cfg.get("telemetry_protection", True) and tel_res is not None:
+            return tel_res
+
+        if cfg.get("adblock_enabled", True) or cfg.get("telemetry_protection", True):
             if match_domain_suffix(domain, KNOWN_TRACKER_DOMAINS) or any(p in url_lower for p in KNOWN_TRACKER_URL_PATHS):
                 return {
                     "blocked": True,

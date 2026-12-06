@@ -2253,6 +2253,14 @@ class PacketCaptureSession:
 
         with self._lock:
             self._record_packet_locked(rec)
+        if rec.domain:
+            try:
+                from backend.telemetry_shield import get_telemetry_shield
+                remote_ep = rec.dst_ip if rec.direction == "OUT" else rec.src_ip
+                if remote_ep:
+                    get_telemetry_shield().observe_hostname(remote_ep, rec.domain, source=rec.protocol or "wire")
+            except Exception:
+                pass
         return rec
 
     def load_pcap_file(self, path: str | Path) -> Tuple[int, str]:

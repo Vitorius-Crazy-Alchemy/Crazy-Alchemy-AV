@@ -199,6 +199,8 @@ def _run_cmd_elevated(cmd_str: str, timeout: int = 30) -> bool:
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             creationflags=0x08000000
         )
@@ -999,6 +1001,11 @@ class WindowsFirewallCore:
 
         try:
             self.ip_history.mark_ip_unblocked(clean_ip)
+        except Exception:
+            pass
+        try:
+            from backend.enterprise_audit import get_enterprise_audit
+            get_enterprise_audit(fw_core=self).mark_ip_blocked(clean_ip, False)
         except Exception:
             pass
 
@@ -1968,6 +1975,11 @@ class WindowsFirewallCore:
         def _record_blocked():
             try:
                 self.ip_history.mark_ip_blocked(clean_ip, reason=reason, extra_observations=pre_obs)
+            except Exception:
+                pass
+            try:
+                from backend.enterprise_audit import get_enterprise_audit
+                get_enterprise_audit(fw_core=self).mark_ip_blocked(clean_ip, True, reason=reason)
             except Exception:
                 pass
 

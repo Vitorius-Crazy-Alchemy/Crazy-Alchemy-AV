@@ -13,6 +13,7 @@ Provides advanced deceptive counter-intelligence:
 
 import time
 import html
+import secrets
 import socket
 import logging
 import threading
@@ -234,7 +235,7 @@ lo: flags=73<UP,LOOPBACK,RUNNING>  mtu 65536
         Generates polymorphic tracking credentials with unique canary IDs.
         When accessed by an exfiltrator, the webhook returns the attacker's public IP.
         """
-        canary_uuid = f"trk_{int(time.time())}"
+        canary_uuid = f"trk_{int(time.time())}_{secrets.token_hex(4)}"
         return {
             "aws_credentials": f"""[default]
 aws_access_key_id = AKIA_{canary_uuid.upper()}_PROD
@@ -299,8 +300,8 @@ CANARY_TRIPWIRE_ENDPOINT=https://canary.vitorius.io/api/v1/ping/{canary_uuid}
 <ul>
   <li><a href="/{safe_parent_href}">Parent Directory</a></li>
   <li><a href="/{safe_next_href}">[DIR] auth_vault_v2/</a></li>
-  <li><a href="/{safe_display}/config_backup.tar.gz">[BIN] config_backup.tar.gz (5.4 GB)</a></li>
-  <li><a href="/{safe_display}/database.sql">[TXT] database.sql (1.2 GB)</a></li>
+  <li><a href="/{html.escape(encoded_path, quote=True)}/config_backup.tar.gz">[BIN] config_backup.tar.gz (5.4 GB)</a></li>
+  <li><a href="/{html.escape(encoded_path, quote=True)}/database.sql">[TXT] database.sql (1.2 GB)</a></li>
 </ul>
 <p>Notice: Secure Administrative Node. Audit active.</p>
 </body>

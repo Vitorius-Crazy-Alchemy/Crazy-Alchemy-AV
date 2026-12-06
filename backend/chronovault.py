@@ -419,6 +419,21 @@ class ChronoVaultEngine:
                     f"triggered {trigger_reason}. Action={action_taken}, restored={len(restored_files)} file(s)."
                 )
 
+                try:
+                    from backend.enterprise_audit import get_enterprise_audit
+                    get_enterprise_audit().record_file_access(
+                        pid=pid,
+                        process_name=process_name,
+                        file_path=file_path,
+                        access_source="chronovault",
+                        details=trigger_reason,
+                        force_sensitivity="CRITICAL",
+                        force_category="ChronoVault Pre-Encryption Target",
+                        now=now,
+                    )
+                except Exception:
+                    pass
+
                 if self.alert_callback:
                     try:
                         self.alert_callback(alert)
