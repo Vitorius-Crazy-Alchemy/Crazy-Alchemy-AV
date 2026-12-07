@@ -12,12 +12,12 @@ import subprocess
 from pathlib import Path
 import logging
 
-__version__ = '3.5.0'
+__version__ = '3.5.1'
 __codename__ = 'LadyZi'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.5.0 LadyZi'
+__full_title__ = 'Crazy Alchemy v3.5.1 LadyZi'
 
 # Ensure project root is in sys.path
 from backend.paths import get_resource_dir, ensure_seeded_data
@@ -293,6 +293,10 @@ def main():
         try:
             fw_core.is_running(force_refresh=True)
             fw_core.apply_profile_rules(startup_prof_name, startup_prof_data, disabled_rules=list(startup_disabled_rules))
+            try:
+                tel_shield.consolidate_bloated_telemetry_rules(threshold=60)
+            except Exception as _tel_exc:
+                logger.debug(f"Background telemetry rule consolidation notice: {_tel_exc}")
         except Exception as exc:
             logger.debug(f"Startup firewall posture notice: {exc}")
         if sys.platform == "win32" and is_elevated():

@@ -4024,6 +4024,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
     attack_check_progress = pyqtSignal(int, str) if HAS_PYQT6 else None
     attack_check_finished = pyqtSignal(int, object) if HAS_PYQT6 else None
     geo_db_synced = pyqtSignal(int, object) if HAS_PYQT6 else None
+    bastion_toggle_finished = pyqtSignal(bool, bool) if HAS_PYQT6 else None
 
     def __init__(self, main_win):
         if HAS_PYQT6:
@@ -4078,6 +4079,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self._geo_alarm_flash_state: bool = False
         self._geo_alarm_cycle_idx: int = 0
         self._geo_db_sync_inflight: bool = False
+        self._bastion_toggle_busy: bool = False
         self._geo_alarm_timer = QTimer(self) if HAS_PYQT6 else None
         if self._geo_alarm_timer is not None:
             self._geo_alarm_timer.setInterval(480)
@@ -4088,6 +4090,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.snapshot_ready.connect(self._on_snapshot_ready)
             self.whois_finished.connect(self._on_whois_finished)
             self.trace_hop_received.connect(self._on_trace_hop_received)
+            self.bastion_toggle_finished.connect(self._on_bastion_toggle_finished)
             self.trace_ptr_updated.connect(self._on_trace_ptr_updated)
             self.trace_finished.connect(self._on_trace_finished)
             self.wan_enriched.connect(self._on_wan_enriched)
@@ -6786,17 +6789,33 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
     def _toggle_financial_bastion(self):
         profiles = getattr(self.main_win, "profiles", None)
         adaptive = getattr(profiles, "adaptive", None) if profiles else None
-        if not adaptive:
+        if not adaptive or getattr(self, "_bastion_toggle_busy", False):
             return
         cur = bool(adaptive.get_stats().get("financial_bastion_active", False))
         action = "disengage" if cur else "engage"
         if not self.main_win.authorize_admin_change(f"{action} Financial Bastion Mode"):
             return
-        adaptive.set_financial_bastion(not cur, reason="Gibson 3D Cyber Map Toggle")
-        self.main_win.fw_logger.log_event(
-            "financial_bastion", "warning" if not cur else "info",
-            f"Financial Bastion Mode {'ENGAGED' if not cur else 'DISENGAGED'} via Gibson 3D Map"
-        )
+        target_state = not cur
+        self._bastion_toggle_busy = True
+
+        def _worker():
+            ok = False
+            try:
+                ok = bool(adaptive.set_financial_bastion(target_state, reason="Gibson 3D Cyber Map Toggle"))
+            except Exception:
+                ok = False
+            if HAS_PYQT6 and self.bastion_toggle_finished is not None:
+                self.bastion_toggle_finished.emit(bool(target_state), bool(ok))
+
+        threading.Thread(target=_worker, daemon=True, name="vitorius-bastion-map").start()
+
+    def _on_bastion_toggle_finished(self, target_state: bool, ok: bool):
+        self._bastion_toggle_busy = False
+        if ok:
+            self.main_win.fw_logger.log_event(
+                "financial_bastion", "warning" if target_state else "info",
+                f"Financial Bastion Mode {'ENGAGED' if target_state else 'DISENGAGED'} via Gibson 3D Map"
+            )
         self.refresh()
 
     def _collect_snapshot_observations_for_ip(self, ip: str) -> List[Dict[str, Any]]:

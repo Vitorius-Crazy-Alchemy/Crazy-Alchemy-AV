@@ -5,12 +5,17 @@ from ui.pages.common import *
 # ── 6. Security Profiles Page ────────────────────────────────────────
 
 class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
+    bastion_toggled = pyqtSignal(bool) if HAS_PYQT6 else None
+
     def __init__(self, main_win):
         if HAS_PYQT6:
             super().__init__()
         self.main_win = main_win
         self.profiles = main_win.profiles
+        self._bastion_busy = False
         self._init_ui()
+        if HAS_PYQT6 and self.bastion_toggled is not None:
+            self.bastion_toggled.connect(self._on_bastion_toggled)
 
     def _init_ui(self):
         if not HAS_PYQT6:
@@ -676,8 +681,24 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
             return
         if not hasattr(self.profiles, "adaptive"):
             return
+        if self._bastion_busy:
+            return
+        self._bastion_busy = True
         is_active = self.profiles.adaptive._financial_bastion_active
-        self.profiles.adaptive.set_financial_bastion(not is_active, reason="Manual User Toggle")
+
+        def _worker():
+            ok = False
+            try:
+                ok = bool(self.profiles.adaptive.set_financial_bastion(not is_active, reason="Manual User Toggle"))
+            except Exception:
+                ok = False
+            if HAS_PYQT6 and self.bastion_toggled is not None:
+                self.bastion_toggled.emit(ok)
+
+        threading.Thread(target=_worker, daemon=True, name="vitorius-bastion-profiles").start()
+
+    def _on_bastion_toggled(self, _ok: bool):
+        self._bastion_busy = False
         self.refresh()
 
     def _dialog_grant_dev_lease(self):

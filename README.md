@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.5.0 LadyZi
+# ⚡ Crazy Alchemy v3.5.1 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,27 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.5.0 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.5.1 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station or older dual-core workstation requiring responsive low-overhead protection, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without stalling the desktop UI.
 
 ---
 
-## 🚀 What's New in Version 3.5.0 LadyZi
+## 🚀 What's New in Version 3.5.1 LadyZi
+
+- 🛡️ **Windows Firewall COM/RPC Serialization & BSOD Prevention ([`backend/core_win.py`](backend/core_win.py), [`backend/monitor_win.py`](backend/monitor_win.py))**:
+  - Added a dedicated single-thread COM dispatcher (`_FirewallComExecutor` / `vitorius-fw-com`) that initializes COM once (`RPC_E_CHANGED_MODE`-safe) and serializes all `HNetCfg.FwPolicy2` and mutating `netsh` calls—eliminating concurrent RPC enumeration/mutation races against `svchost.exe_mpssvc` (`RPCRT4.dll` access violations / `0x000000EF`) and avoiding Qt GUI STA COM thrashing.
+  - Added single-flight condition coalescing in `list_all_rules()`, non-blocking `allow_stale=True` fast-path lookups (`is_ip_blocked`) for passive inbound raw-socket probes, exact duplicate-count deletion in `_apply_profile_rules_com`/`_apply_geo_rules_com`, and no-op skipping in `toggle_rule_enabled`/`block_icmp` to eliminate spurious Event `2099` (Error 2) and Event `2084` churn.
+- 📡 **Chunked Telemetry Blocking & Legacy Rule Consolidation ([`backend/core_win.py`](backend/core_win.py), [`backend/telemetry_shield.py`](backend/telemetry_shield.py), [`main_win.py`](main_win.py))**:
+  - Added `WindowsFirewallCore.block_ips_bulk()` / `block_telemetry_ips()` to pack Telemetry Shield IPs into compact `VitoriusFW_Block_Tel_*` multi-IP firewall rules (max 80 entries / 1,650 chars per rule pair) instead of thousands of individual rules, with automatic startup consolidation (`consolidate_bloated_telemetry_rules`) and single-IP unblock carving.
+- 🔒 **Safe `ExploitShield` Profile Defaults & Automatic Revert ([`backend/exploit_shield.py`](backend/exploit_shield.py))**:
+  - Gated system-wide `MandatoryASLR` (`ForceRelocateImages`), `SEHOP`, `StrictHandleCheck`, and `HKLM` Core Isolation mutations (`HVCI_MemoryIntegrity`, `LSA_Protection_PPL`, `Kernel_CET_ShadowStacks`, `CredentialGuard`) behind explicit opt-in flags on `apply_hardening_profile()`, keeping automatic `"Strict"`/`"Recommended"` profile transitions crash-safe while reverting leftover system-wide `ForceRelocateImages`, `SEHOP`, and `StrictHandle` flags.
+- ⚡ **Non-Blocking Financial Bastion & Native Resource Teardown Fixes ([`backend/adaptive_profiles.py`](backend/adaptive_profiles.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py), [`ui/pages/profiles.py`](ui/pages/profiles.py), [`backend/packet_analyzer.py`](backend/packet_analyzer.py), [`backend/monitor_win.py`](backend/monitor_win.py))**:
+  - Moved Financial Bastion toggles off the Qt GUI thread into background workers with queued signal refresh and skipped redundant `apply_profile()` runs when already on the target profile.
+  - Guarded `PacketCaptureSession` Npcap `pcap_breakloop()` vs. `pcap_close()` with per-handle locks to prevent teardown use-after-free, and ensured `WindowsNetworkMonitor.stop()` disables `SIO_RCVALL` and closes all passive probe sockets cleanly.
+
+<details>
+<summary>📋 Earlier Highlights from v3.5.0 LadyZi</summary>
 
 - ⚡ **"Lightspeed" Performance Architecture for Older & Lower-Spec Systems ([`backend/core_win.py`](backend/core_win.py), [`backend/exploit_shield.py`](backend/exploit_shield.py), [`backend/network_safeguards.py`](backend/network_safeguards.py), [`backend/enterprise_audit.py`](backend/enterprise_audit.py), [`backend/appprint.py`](backend/appprint.py), [`backend/honeypot.py`](backend/honeypot.py), [`ui/app_win.py`](ui/app_win.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py), [`ui/pages/rules.py`](ui/pages/rules.py), [`ui/pages/apps.py`](ui/pages/apps.py), [`ui/pages/antivirus.py`](ui/pages/antivirus.py))**:
   - **Unified Firewall COM & Parallel `netsh` Fallback:** Consolidated `is_running`, `panic_mode`, and `outbound_blocked` inspection into a single `HNetCfg.FwPolicy2` COM session (`_probe_com_fw_state`) with temporary access-denied backoff (`15 s`), clean `IUnknown` release prior to `CoUninitialize()`, cached rule-list panic verification, parallel `netsh` fallback checks, and aligned 6–20 s read TTLs—eliminating redundant UI-thread `netsh.exe` storms during startup and 4-second refresh ticks.
@@ -28,6 +42,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
   - Added an interactive telemetry IP selector dialog under **Audit Enterprise → Block Known Telemetry IPs in Firewall** with individual checkboxes, search/status visibility, **Select All**, and **Apply** to block all chosen built-in, custom, and online-synced telemetry endpoints in Windows Firewall in one step.
 - 👁️ **Gibson 3D Map — Hide Synced Telemetry IPs Filter ([`ui/pages/cyber_map.py`](ui/pages/cyber_map.py), [`backend/telemetry_shield.py`](backend/telemetry_shield.py), [`backend/cyber_map_engine.py`](backend/cyber_map_engine.py), [`data/default_config_win.json`](data/default_config_win.json))**:
   - Added **`📡 Hide Synced Telemetry IPs`** inside the top-right **`👁️ IP Filter`** dropdown menu (`gibson_hide_telemetry_ips`), filtering synced/custom/known telemetry IP monoliths, conduits, radar dots, and directory rows cleanly without hiding unrelated hosts or processes.
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v3.4.8 LadyZi</summary>
@@ -443,7 +459,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_3_5_0/
+CrazyAlchemy_3_5_1/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -465,7 +481,7 @@ CrazyAlchemy_3_5_0/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_5_0`).
+1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_5_1`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 4. To upgrade an older installation in-place without losing settings, profiles, quarantine vaults, or signature databases, double-click `update.bat` or run `python main_win.py --update`.
@@ -473,7 +489,7 @@ CrazyAlchemy_3_5_0/
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd G:\Vitorius\CrazyAlchemy_3_5_0
+cd G:\Vitorius\CrazyAlchemy_3_5_1
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -481,7 +497,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.5.0 LadyZi
+# 4. Launch Crazy Alchemy v3.5.1 LadyZi
 python main_win.py
 ```
 
@@ -510,5 +526,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.5.0
+- **Edition:** Crazy Alchemy v3.5.1
 - **License:** Released under the [MIT License](LICENSE).
