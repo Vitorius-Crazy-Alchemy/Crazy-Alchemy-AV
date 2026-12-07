@@ -1988,10 +1988,17 @@ class PacketCaptureSession:
                 return False, last_err or "pcap_open_live failed on all candidate adapters"
 
             self._threads = []
-            self._npcap_handles = [(wpcap.lib, h) for h, _, _ in opened]
+            self._npcap_lock = getattr(self, "_npcap_lock", None) or threading.Lock()
+            with self._npcap_lock:
+                self._npcap_entries = [
+                    {"lib": wpcap.lib, "handle": h, "lock": threading.Lock(), "closed": False}
+                    for h, _, _ in opened
+                ]
+                self._npcap_handles = [(wpcap.lib, h) for h, _, _ in opened]
 
-            for idx_d, (handle, link_type, dev_desc) in enumerate(opened):
-                def _loop(h=handle, lt=link_type):
+            for idx_d, (entry, (handle, link_type, dev_desc)) in enumerate(zip(self._npcap_entries, opened)):
+                def _loop(ent=entry, lt=link_type):
+                    h = ent["handle"]
                     hdr_ptr = ctypes.POINTER(wpcap._PcapPktHdr)()
                     data_ptr = ctypes.POINTER(ctypes.c_ubyte)()
                     try:
@@ -2008,10 +2015,17 @@ class PacketCaptureSession:
                             elif rc < 0:
                                 break
                     finally:
-                        try:
-                            wpcap.lib.pcap_close(h)
-                        except Exception:
-                            pass
+                        h_to_close = None
+                        with ent["lock"]:
+                            if ent["handle"] and not ent["closed"]:
+                                ent["closed"] = True
+                                h_to_close = ent["handle"]
+                                ent["handle"] = None
+                        if h_to_close:
+                            try:
+                                wpcap.lib.pcap_close(h_to_close)
+                            except Exception:
+                                pass
 
                 th = threading.Thread(target=_loop, daemon=True, name=f"npcap-tap-{idx_d}")
                 th.start()
@@ -2300,20 +2314,31 @@ class PacketCaptureSession:
     def stop(self):
         self._stop_event.set()
         self._running = False
-        for lib, handle in list(self._npcap_handles):
+        with getattr(self, "_npcap_lock", threading.Lock()):
+            entries = list(getattr(self, "_npcap_entries", ()) or ())
+            self._npcap_entries = []
+        for ent in entries:
             try:
-                if hasattr(lib, "pcap_breakloop") and handle:
-                    lib.pcap_breakloop(handle)
+                with ent["lock"]:
+                    lib = ent.get("lib")
+                    handle = ent.get("handle")
+                    if not ent.get("closed") and lib is not None and handle and hasattr(lib, "pcap_breakloop"):
+                        lib.pcap_breakloop(handle)
             except Exception:
                 pass
         for sock in list(self._raw_sockets):
+            try:
+                if hasattr(sock, "ioctl") and hasattr(socket, "SIO_RCVALL"):
+                    sock.ioctl(socket.SIO_RCVALL, _RCVALL_OFF)
+            except Exception:
+                pass
             try:
                 sock.close()
             except Exception:
                 pass
         for th in list(self._threads):
             if th.is_alive():
-                th.join(timeout=1.0)
+                th.join(timeout=1.5)
         self._threads = []
         self._npcap_handles = []
         self._raw_sockets = []

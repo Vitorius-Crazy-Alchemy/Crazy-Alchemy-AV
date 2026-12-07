@@ -17,7 +17,7 @@ import logging
 import time
 import base64
 import threading
-from typing import Optional, List, Dict, Any, Tuple, Set
+from typing import Optional, List, Dict, Any, Tuple, Set, Callable, Iterable
 
 import sys
 
@@ -831,17 +831,110 @@ def _parse_port_spec(p: Any, default_dir: str = "in") -> Optional[Tuple[str, str
     return port_num, proto, dir_val
 
 
+class _FirewallComExecutor:
+    """
+    Serializes Windows Firewall COM (HNetCfg.FwPolicy2) and OS rule mutations onto a
+    single dedicated COM worker thread so caller threads (including Qt's GUI STA thread
+    and raw-socket packet probe threads) never thrash CoInitialize/CoUninitialize or
+    stampede svchost.exe_mpssvc over RPCRT4.dll concurrently.
+    """
+
+    RPC_E_CHANGED_MODE = -2147417850  # 0x80010106
+
+    def __init__(self):
+        import queue
+        self._queue: "queue.Queue[Optional[Tuple[Callable[[], Any], Any]]]" = queue.Queue()
+        self._start_lock = threading.Lock()
+        self._worker: Optional[threading.Thread] = None
+        self._worker_ident: Optional[int] = None
+
+    def is_worker_thread(self) -> bool:
+        wid = self._worker_ident
+        return wid is not None and threading.get_ident() == wid
+
+    def _ensure_worker(self) -> None:
+        with self._start_lock:
+            if self._worker is not None and self._worker.is_alive():
+                return
+            t = threading.Thread(target=self._worker_loop, daemon=True, name="vitorius-fw-com")
+            self._worker = t
+            t.start()
+
+    def _worker_loop(self) -> None:
+        self._worker_ident = threading.get_ident()
+        com_initialized = False
+        try:
+            try:
+                import pythoncom
+                co_init_ex = getattr(pythoncom, "CoInitializeEx", None)
+                if callable(co_init_ex):
+                    co_init_ex(getattr(pythoncom, "COINIT_MULTITHREADED", 0))
+                else:
+                    pythoncom.CoInitialize()
+                com_initialized = True
+            except Exception as exc:
+                hr = getattr(exc, "hresult", None)
+                if hr is None and getattr(exc, "args", None):
+                    hr = exc.args[0]
+                if hr == self.RPC_E_CHANGED_MODE:
+                    com_initialized = False
+                else:
+                    logger.debug(f"FW COM worker init notice: {exc}")
+
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    break
+                fn, fut = item
+                try:
+                    res = fn()
+                    if not fut.done():
+                        fut.set_result(res)
+                except BaseException as exc:
+                    if not fut.done():
+                        fut.set_exception(exc)
+        finally:
+            self._worker_ident = None
+            if com_initialized:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+    def run(self, fn: Callable[[], Any], timeout: Optional[float] = 45.0) -> Any:
+        if self.is_worker_thread():
+            return fn()
+        from concurrent.futures import Future
+        self._ensure_worker()
+        fut: Future = Future()
+        self._queue.put((fn, fut))
+        return fut.result(timeout=timeout)
+
+
+_FW_COM_EXECUTOR = _FirewallComExecutor()
+
+
 class WindowsFirewallCore:
     """Core firewall interface wrapping Windows Advanced Firewall."""
 
     def __init__(self, disabled_rules: Optional[Set[str]] = None, defer_os_sync: bool = False):
         self._lock = threading.RLock()
+        self._rules_refresh_cv = threading.Condition(self._lock)
+        self._rules_refresh_inflight: Dict[bool, bool] = {False: False, True: False}
         self._panic_op_lock = threading.RLock()
         self._profile_apply_lock = threading.RLock()
         self._cache: Dict[str, Any] = {}
         self._cache_time: Dict[str, float] = {}
         self._cache_epoch: int = 0
         self._com_backoff_until: float = 0.0
+        self._fast_blocked_ips: Set[str] = set()
+        self._fast_unblocked_ips: Set[str] = set()
+        self._fast_blocked_loaded: bool = False
+        self._stale_fast_blocked_ips: Set[str] = set()
+        self._stale_fast_unblocked_ips: Set[str] = set()
+        self._stale_rule_index: Optional[Dict[str, Any]] = None
+        self._stale_rules: Dict[bool, List[Dict[str, Any]]] = {}
         self._panic_active: bool = False
         self._running_in_service: bool = False
         self._active_profile: str = "Private"
@@ -859,45 +952,39 @@ class WindowsFirewallCore:
             self.ensure_loopback_and_dev_rules(disabled_rules=disabled_rules)
             self._check_firewall_status()
 
+    def _run_fw_serialized(self, fn: Callable[[], Any], timeout: Optional[float] = 45.0) -> Any:
+        """Runs a firewall OS/COM transaction strictly serialized on the dedicated COM worker."""
+        return _FW_COM_EXECUTOR.run(fn, timeout=timeout)
+
     def _with_fw_policy(self, callback):
-        """Runs callback(policy, rules_col) under COM CoInitialize/CoUninitialize, returning None on error."""
+        """Runs callback(policy, rules_col) on the serialized COM worker thread, returning None on error."""
         if self._is_com_temporarily_blocked():
             return None
-        coinit = False
-        try:
-            import pythoncom
-            import win32com.client
-            pythoncom.CoInitialize()
-            coinit = True
 
-            def _invoke():
-                policy = None
-                rules_col = None
-                try:
-                    policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
-                    rules_col = policy.Rules
-                    return callback(policy, rules_col)
-                finally:
-                    rules_col = None
-                    policy = None
-
+        def _exec_on_com_thread():
+            if self._is_com_temporarily_blocked():
+                return None
+            policy = None
+            rules_col = None
             try:
-                return _invoke()
+                import win32com.client
+                policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
+                rules_col = policy.Rules
+                return callback(policy, rules_col)
             except Exception as exc:
                 self._handle_com_error(exc)
                 logger.debug(f"COM HNetCfg.FwPolicy2 operation notice: {exc}")
                 return None
+            finally:
+                rules_col = None
+                policy = None
+
+        try:
+            return self._run_fw_serialized(_exec_on_com_thread, timeout=45.0)
         except Exception as exc:
             self._handle_com_error(exc)
-            logger.debug(f"COM initialization notice: {exc}")
+            logger.debug(f"COM serialized execution notice: {exc}")
             return None
-        finally:
-            if coinit:
-                try:
-                    import pythoncom
-                    pythoncom.CoUninitialize()
-                except Exception:
-                    pass
 
     def _com_delete_rule(self, rule_name: str) -> bool:
         """Deletes all Windows Firewall rules matching rule_name via COM. Returns True if at least one was removed."""
@@ -1096,20 +1183,39 @@ class WindowsFirewallCore:
         """
         disabled_set = set(disabled_rules or ())
         try:
+            existing_rules: Dict[str, Dict[str, Any]] = {}
+            try:
+                for r in self.list_all_rules(vitorius_only=True):
+                    r_n = str(r.get("name", "") or "")
+                    if r_n in (f"{RULE_PREFIX}Loopback_In", f"{RULE_PREFIX}Loopback_Out"):
+                        existing_rules[r_n] = r
+            except Exception:
+                existing_rules = {}
+
             for r_name, direction in (
                 (f"{RULE_PREFIX}Loopback_In", "in"),
                 (f"{RULE_PREFIX}Loopback_Out", "out"),
             ):
-                if self._rule_exists(r_name):
-                    if r_name in disabled_set:
-                        self.toggle_rule_enabled(r_name, False)
+                want_enabled = r_name not in disabled_set
+                cached_r = existing_rules.get(r_name)
+                if cached_r is not None:
+                    if bool(cached_r.get("enabled", True)) != want_enabled:
+                        self.toggle_rule_enabled(r_name, want_enabled)
                     continue
-                enable_val = "no" if r_name in disabled_set else "yes"
-                _run_cmd([
-                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                    f'name={r_name}', f'dir={direction}', 'action=allow',
-                    'remoteip=127.0.0.1,::1', 'profile=any', f'enable={enable_val}'
-                ])
+
+                def _ensure_single(rn=r_name, dir_s=direction, en_want=want_enabled):
+                    if self._rule_exists(rn):
+                        if not en_want:
+                            self.toggle_rule_enabled(rn, False)
+                        return
+                    enable_val = "yes" if en_want else "no"
+                    _run_cmd([
+                        'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+                        f'name={rn}', f'dir={dir_s}', 'action=allow',
+                        'remoteip=127.0.0.1,::1', 'profile=any', f'enable={enable_val}'
+                    ])
+
+                self._run_fw_serialized(_ensure_single)
             logger.info("Loopback communication rules verified (127.0.0.1 / ::1).")
         except Exception as e:
             logger.debug(f"Loopback rules verification notice: {e}")
@@ -1181,6 +1287,9 @@ class WindowsFirewallCore:
             self._cache_epoch += 1
             self._cache.clear()
             self._cache_time.clear()
+            self._fast_blocked_ips.clear()
+            self._fast_unblocked_ips.clear()
+            self._fast_blocked_loaded = False
             self._com_backoff_until = 0.0
 
     def _set_cached_panic_state(self, state: bool):
@@ -1189,6 +1298,9 @@ class WindowsFirewallCore:
             self._cache_epoch += 1
             self._cache.clear()
             self._cache_time.clear()
+            self._fast_blocked_ips.clear()
+            self._fast_unblocked_ips.clear()
+            self._fast_blocked_loaded = False
             self._com_backoff_until = 0.0
             self._panic_active = bool(state)
             self._cache['panic_mode'] = bool(state)
@@ -1442,16 +1554,11 @@ class WindowsFirewallCore:
         """Removes all panic block rules (including duplicates) via HNetCfg.FwPolicy2 COM."""
         if sys.platform != "win32":
             return False
-        coinit = False
-        try:
-            import pythoncom
-            import win32com.client
-            pythoncom.CoInitialize()
-            coinit = True
-            policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
-            panic_names = set(PANIC_RULE_NAMES)
+        panic_names = set(PANIC_RULE_NAMES)
+
+        def _op(_policy, rules_col):
             to_remove: List[str] = []
-            for r in policy.Rules:
+            for r in rules_col:
                 try:
                     name = str(r.Name or "")
                     if name in panic_names:
@@ -1459,24 +1566,17 @@ class WindowsFirewallCore:
                 except Exception:
                     continue
             for name in to_remove:
-                policy.Rules.Remove(name)
-            for r in policy.Rules:
+                rules_col.Remove(name)
+            for r in rules_col:
                 try:
                     if str(r.Name or "") in panic_names:
                         return False
                 except Exception:
                     continue
             return True
-        except Exception as e:
-            logger.debug(f"COM panic rule removal fallback to netsh: {e}")
-            return False
-        finally:
-            if coinit:
-                try:
-                    import pythoncom
-                    pythoncom.CoUninitialize()
-                except Exception:
-                    pass
+
+        res = self._with_fw_policy(_op)
+        return bool(res)
 
     def _restore_default_firewall_policy_netsh(self) -> bool:
         """Restores BlockInbound,AllowOutbound across profiles, falling back per-profile if needed."""
@@ -1719,48 +1819,50 @@ class WindowsFirewallCore:
         return self.add_port_rule(port, protocol=protocol, action="block", direction=direction)
 
     def toggle_rule_enabled(self, rule_name: str, enabled: bool) -> bool:
-        """Enables or disables an existing Windows Firewall rule by name."""
+        """Enables or disables an existing Windows Firewall rule by name, skipping redundant OS writes."""
         affected_ips = [] if enabled else self._extract_rule_ip_targets(rule_name)
+        target_state = bool(enabled)
         try:
-            # 1. Try locale-independent COM API first
+            # 1. Try serialized locale-independent COM API first
             if sys.platform == "win32":
-                coinit = False
-                try:
-                    import pythoncom
-                    import win32com.client
-                    pythoncom.CoInitialize()
-                    coinit = True
-                    policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
-                    toggled = False
-                    for r in policy.Rules:
+                def _op(_policy, rules_col):
+                    matches = []
+                    for r in rules_col:
                         try:
                             if str(r.Name or "") == rule_name:
-                                r.Enabled = bool(enabled)
-                                toggled = True
+                                matches.append(r)
                         except Exception:
                             continue
-                    if toggled:
+                    if not matches:
+                        return None
+                    changed = False
+                    for r in matches:
+                        try:
+                            if bool(getattr(r, "Enabled", not target_state)) != target_state:
+                                r.Enabled = target_state
+                                changed = True
+                        except Exception:
+                            continue
+                    return changed
+
+                com_res = self._with_fw_policy(_op)
+                if com_res is not None:
+                    if com_res:
                         self.invalidate_cache()
                         for ip_t in affected_ips:
                             if not self.is_ip_blocked(ip_t):
                                 self._sync_ip_unblocked_state(ip_t)
-                        return True
-                except Exception as com_err:
-                    logger.debug(f"COM toggle fallback to netsh for {rule_name}: {com_err}")
-                finally:
-                    if coinit:
-                        try:
-                            import pythoncom
-                            pythoncom.CoUninitialize()
-                        except Exception:
-                            pass
+                    return True
 
-            # 2. Try netsh CLI
+            # 2. Try serialized netsh CLI
             val = "yes" if enabled else "no"
-            res = _run_cmd([
-                'netsh', 'advfirewall', 'firewall', 'set', 'rule',
-                f'name={rule_name}', 'new', f'enable={val}'
-            ])
+            def _netsh_toggle():
+                return _run_cmd([
+                    'netsh', 'advfirewall', 'firewall', 'set', 'rule',
+                    f'name={rule_name}', 'new', f'enable={val}'
+                ])
+
+            res = self._run_fw_serialized(_netsh_toggle)
             if res.returncode == 0:
                 self.invalidate_cache()
                 for ip_t in affected_ips:
@@ -1806,6 +1908,7 @@ class WindowsFirewallCore:
         rules = self.list_vitorius_rules()
         geo_prefix = f"{RULE_PREFIX}Block_Geo_"
         ip_prefix = f"{RULE_PREFIX}Block_IP_"
+        tel_prefix = f"{RULE_PREFIX}Block_Tel_"
         app_prefix = f"{RULE_PREFIX}App_"
         icmp_prefix = f"{RULE_PREFIX}Block_ICMP"
         port_prefixes = (
@@ -1880,12 +1983,12 @@ class WindowsFirewallCore:
                                 v6_raw_ivs.append((start, end))
                 continue
 
-            if action == "block" and (rname.startswith(ip_prefix) or rname.startswith("VFW_Block_IP_") or (
+            if action == "block" and (rname.startswith(ip_prefix) or rname.startswith(tel_prefix) or rname.startswith("VFW_Block_IP_") or (
                 str(r.get("remote_ip", "any") or "any").strip().lower() not in ("any", "*", "")
                 and str(r.get("program", "any") or "any").strip().lower() in ("any", "*", "")
                 and str(r.get("port", "any") or "any").strip().lower() in ("any", "*", "")
             )):
-                if rname.startswith(ip_prefix) or rname.startswith("VFW_Block_IP_"):
+                if rname.startswith(ip_prefix) or rname.startswith(tel_prefix) or rname.startswith("VFW_Block_IP_"):
                     block_ip_names.add(rname)
                 rip_spec = str(r.get("remote_ip", "") or "").strip()
                 if rip_spec and rip_spec.lower() not in ("any", "*", "localsubnet", "dns", "dhcp", "wins", "defaultgateway"):
@@ -1950,6 +2053,7 @@ class WindowsFirewallCore:
             "port_rules": port_rules,
         }
         with self._lock:
+            self._stale_rule_index = index
             if self._cache_epoch == epoch:
                 self._cache["rule_index"] = index
                 self._cache_time["rule_index"] = time.time()
@@ -1980,9 +2084,29 @@ class WindowsFirewallCore:
             return True
         return _range_covered_by_intervals(start, end, index["v6_starts"], index["v6_ends"])
 
-    def is_ip_blocked(self, ip_or_cidr: str) -> bool:
+    def is_ip_blocked(self, ip_or_cidr: str, allow_stale: bool = False) -> bool:
         """Returns True if an active Vitorius IP/CIDR block rule currently covers ip_or_cidr."""
-        return self.is_ip_in_rule_index(ip_or_cidr, self._get_rule_index())
+        clean_ip = _normalize_ip_or_cidr(ip_or_cidr)
+        if not clean_ip:
+            return False
+        with self._lock:
+            if clean_ip in self._fast_blocked_ips:
+                return True
+            if clean_ip in self._fast_unblocked_ips:
+                return False
+            cached_idx = self._cache.get("rule_index")
+            if cached_idx is not None:
+                return self.is_ip_in_rule_index(clean_ip, cached_idx)
+            if allow_stale:
+                if clean_ip in self._stale_fast_blocked_ips:
+                    return True
+                if clean_ip in self._stale_fast_unblocked_ips:
+                    return False
+                if self._stale_rule_index is not None:
+                    return self.is_ip_in_rule_index(clean_ip, self._stale_rule_index)
+                if self._fast_blocked_loaded or self._stale_fast_blocked_ips:
+                    return False
+        return self.is_ip_in_rule_index(clean_ip, self._get_rule_index())
 
     def _find_matching_ip_block_rules(self, clean_ip: str) -> List[Dict[str, str]]:
         """
@@ -2040,9 +2164,11 @@ class WindowsFirewallCore:
         return [entry["name"] for entry in self._find_matching_ip_block_rules(clean_ip)]
 
     def _apply_ip_rule_removal_or_carve(self, rn: str, remaining: str) -> bool:
-        """Deletes rule rn when remaining is empty, or updates remoteip to remaining via netsh/COM."""
+        """Deletes rule rn when remaining is empty, or updates remoteip to remaining via serialized netsh/COM."""
         if not remaining:
-            res = _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rn}'])
+            res = self._run_fw_serialized(
+                lambda: _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rn}'])
+            )
             if res.returncode == 0:
                 return True
             if self._com_delete_rule(rn):
@@ -2050,10 +2176,12 @@ class WindowsFirewallCore:
             return False
 
         if len(remaining) <= 1800:
-            res = _run_cmd([
-                'netsh', 'advfirewall', 'firewall', 'set', 'rule',
-                f'name={rn}', 'new', f'remoteip={remaining}'
-            ])
+            res = self._run_fw_serialized(
+                lambda: _run_cmd([
+                    'netsh', 'advfirewall', 'firewall', 'set', 'rule',
+                    f'name={rn}', 'new', f'remoteip={remaining}'
+                ])
+            )
             if res.returncode == 0:
                 return True
         if self._com_update_rule_remote_ip(rn, remaining):
@@ -2086,44 +2214,115 @@ class WindowsFirewallCore:
             except Exception:
                 pass
 
+        def _mark_fast_blocked():
+            with self._lock:
+                self._fast_blocked_ips.add(clean_ip)
+                self._fast_unblocked_ips.discard(clean_ip)
+                self._stale_fast_blocked_ips.add(clean_ip)
+                self._stale_fast_unblocked_ips.discard(clean_ip)
+
         try:
-            _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={in_rule}'])
-            _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={out_rule}'])
-            res_in = _run_cmd([
-                'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                f'name={in_rule}', 'dir=in', 'action=block', f'remoteip={clean_ip}', 'profile=any'
-            ])
-            res_out = _run_cmd([
-                'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                f'name={out_rule}', 'dir=out', 'action=block', f'remoteip={clean_ip}', 'profile=any'
-            ])
-            self.invalidate_cache()
-            if res_in.returncode == 0 and res_out.returncode == 0:
+            # Prefer serialized COM HNetCfg.FwPolicy2 so we don't spawn 4 netsh processes or produce missing-delete warnings
+            com_ok = False
+            if sys.platform == "win32" and not self._is_com_temporarily_blocked():
+                def _op_block(_policy, rules_col):
+                    import win32com.client
+                    existing_map: Dict[str, List[Any]] = {}
+                    for r in rules_col:
+                        try:
+                            rn = str(getattr(r, "Name", "") or "")
+                            if rn in (in_rule, out_rule):
+                                existing_map.setdefault(rn, []).append(r)
+                        except Exception:
+                            continue
+                    for rn, d_val in ((in_rule, 1), (out_rule, 2)):
+                        matches = existing_map.get(rn, [])
+                        if len(matches) == 1:
+                            r_existing = matches[0]
+                            try:
+                                if int(getattr(r_existing, "Action", -1)) == 0 and int(getattr(r_existing, "Direction", -1)) == d_val:
+                                    cur_ra = _format_com_remote_addresses(getattr(r_existing, "RemoteAddresses", ""))
+                                    if cur_ra == clean_ip or _normalize_ip_or_cidr(cur_ra.split(",")[0].strip()) == clean_ip:
+                                        if not bool(getattr(r_existing, "Enabled", True)):
+                                            r_existing.Enabled = True
+                                        continue
+                            except Exception:
+                                pass
+                        for _ in matches:
+                            try:
+                                rules_col.Remove(rn)
+                            except Exception:
+                                break
+                        rule_obj = win32com.client.Dispatch("HNetCfg.FWRule")
+                        rule_obj.Name = rn
+                        rule_obj.Description = reason
+                        rule_obj.Direction = d_val
+                        rule_obj.Action = 0
+                        rule_obj.Protocol = 256
+                        rule_obj.RemoteAddresses = clean_ip
+                        rule_obj.Profiles = 0x7FFFFFFF
+                        rule_obj.Enabled = True
+                        rules_col.Add(rule_obj)
+                        rule_obj = None
+                    return True
+
+                com_ok = bool(self._with_fw_policy(_op_block))
+
+            if com_ok:
+                self.invalidate_cache()
+                _mark_fast_blocked()
                 _record_blocked()
                 logger.info(f"Blocked IP/Subnet on Windows 11: {clean_ip}")
                 return True
-            if res_in.returncode == 0:
-                _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={in_rule}'])
-            if res_out.returncode == 0:
-                _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={out_rule}'])
+
+            def _netsh_block_pair():
+                if self._rule_exists(in_rule):
+                    _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={in_rule}'])
+                if self._rule_exists(out_rule):
+                    _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={out_rule}'])
+                r_in = _run_cmd([
+                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+                    f'name={in_rule}', 'dir=in', 'action=block', f'remoteip={clean_ip}', 'profile=any'
+                ])
+                r_out = _run_cmd([
+                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+                    f'name={out_rule}', 'dir=out', 'action=block', f'remoteip={clean_ip}', 'profile=any'
+                ])
+                if r_in.returncode == 0 and r_out.returncode == 0:
+                    return True, r_in.returncode, r_out.returncode
+                if r_in.returncode == 0:
+                    _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={in_rule}'])
+                if r_out.returncode == 0:
+                    _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={out_rule}'])
+                return False, r_in.returncode, r_out.returncode
+
+            ns_ok, rc_in, rc_out = self._run_fw_serialized(_netsh_block_pair)
+            self.invalidate_cache()
+            if ns_ok:
+                _mark_fast_blocked()
+                _record_blocked()
+                logger.info(f"Blocked IP/Subnet on Windows 11: {clean_ip}")
+                return True
             if self._exec_fw_ipc({"action": "BLOCK_IP", "ip": clean_ip}):
+                _mark_fast_blocked()
                 _record_blocked()
                 logger.info(f"Blocked IP/Subnet via Service IPC: {clean_ip}")
                 return True
             if not self._is_elevated_or_service() and _safe_netsh_rule_token(clean_ip):
                 elev_cmd = (
-                    f'netsh advfirewall firewall delete rule name="{in_rule}" & '
-                    f'netsh advfirewall firewall delete rule name="{out_rule}" & '
+                    f'(netsh advfirewall firewall delete rule name="{in_rule}" >nul 2>&1 || ver>nul) & '
+                    f'(netsh advfirewall firewall delete rule name="{out_rule}" >nul 2>&1 || ver>nul) & '
                     f'netsh advfirewall firewall add rule name="{in_rule}" dir=in action=block remoteip={clean_ip} profile=any & '
                     f'netsh advfirewall firewall add rule name="{out_rule}" dir=out action=block remoteip={clean_ip} profile=any'
                 )
                 if _run_cmd_elevated(elev_cmd):
                     self.invalidate_cache()
                     if self._rule_exists(in_rule) and self._rule_exists(out_rule):
+                        _mark_fast_blocked()
                         _record_blocked()
                         logger.info(f"Blocked IP/Subnet via UAC elevation: {clean_ip}")
                         return True
-            logger.error(f"Failed to block IP {clean_ip}: rc_in={res_in.returncode}, rc_out={res_out.returncode}")
+            logger.error(f"Failed to block IP {clean_ip}: rc_in={rc_in}, rc_out={rc_out}")
             return False
         except Exception as e:
             logger.error(f"Failed to block IP {clean_ip}: {e}")
@@ -2155,6 +2354,11 @@ class WindowsFirewallCore:
 
             remaining_rules = self._find_matching_ip_block_rules(clean_ip)
             if not remaining_rules and not self.is_ip_blocked(clean_ip):
+                with self._lock:
+                    self._fast_blocked_ips.discard(clean_ip)
+                    self._fast_unblocked_ips.add(clean_ip)
+                    self._stale_fast_blocked_ips.discard(clean_ip)
+                    self._stale_fast_unblocked_ips.add(clean_ip)
                 self._sync_ip_unblocked_state(clean_ip)
                 logger.info(f"Unblocked IP/Subnet on Windows 11: {clean_ip}")
                 return True
@@ -2221,6 +2425,204 @@ class WindowsFirewallCore:
             logger.error(f"Failed to clear blocked IPs: {e}")
         return removed
 
+    def block_ips_bulk(
+        self,
+        ips: Iterable[str],
+        rule_prefix: str = f"{RULE_PREFIX}Block_Tel",
+        description: str = "Crazy Alchemy Telemetry Shield Block",
+        replace_existing: bool = True,
+        consolidate_single_ip_rules: bool = True,
+    ) -> Tuple[bool, int]:
+        """
+        Blocks many IP addresses/CIDRs using chunked multi-IP Windows Firewall rules
+        (<= 80 targets / <= 1650 chars per rule pair) instead of 2 rules per IP.
+        Optionally consolidates legacy per-IP VitoriusFW_Block_IP_* rules covered by the set.
+        Returns (success, number_of_unique_ips_configured).
+        """
+        prefix_clean = str(rule_prefix or f"{RULE_PREFIX}Block_Tel").rstrip("_")
+        seen_ips: Set[str] = set()
+        clean_ips: List[str] = []
+        for raw_ip in ips or ():
+            norm_ip = _normalize_ip_or_cidr(str(raw_ip or ""))
+            if not norm_ip or is_protected_ip(norm_ip):
+                continue
+            if norm_ip not in seen_ips:
+                seen_ips.add(norm_ip)
+                clean_ips.append(norm_ip)
+
+        if not clean_ips and not replace_existing:
+            return True, 0
+
+        com_res: Optional[Tuple[bool, int]] = None
+        if sys.platform == "win32" and not self._is_com_temporarily_blocked():
+            def _op_bulk(_policy, rules_col):
+                import win32com.client
+                chunk_prefix = f"{prefix_clean}_"
+                existing_chunk_objs: Dict[str, List[Any]] = {}
+                existing_chunk_ips: Set[str] = set()
+                stale_single_rules: List[Tuple[str, int]] = []
+                legacy_single_candidates: Dict[str, str] = {}
+                for target_ip in seen_ips:
+                    safe_n = target_ip.replace("/", "_").replace(":", "_")
+                    legacy_single_candidates[f"{RULE_PREFIX}Block_IP_{safe_n}_IN"] = target_ip
+                    legacy_single_candidates[f"{RULE_PREFIX}Block_IP_{safe_n}_OUT"] = target_ip
+                    legacy_single_candidates[f"VFW_Block_IP_{safe_n}_IN"] = target_ip
+                    legacy_single_candidates[f"VFW_Block_IP_{safe_n}_OUT"] = target_ip
+
+                legacy_counts: Dict[str, int] = {}
+                for r in rules_col:
+                    try:
+                        rn = str(getattr(r, "Name", "") or "")
+                        if rn.startswith(chunk_prefix):
+                            existing_chunk_objs.setdefault(rn, []).append(r)
+                            if not replace_existing:
+                                rip_fmt = _format_com_remote_addresses(getattr(r, "RemoteAddresses", ""))
+                                for tok in rip_fmt.split(","):
+                                    nt = _normalize_ip_or_cidr(tok.strip())
+                                    if nt and not is_protected_ip(nt):
+                                        existing_chunk_ips.add(nt)
+                        elif consolidate_single_ip_rules and rn in legacy_single_candidates:
+                            legacy_counts[rn] = legacy_counts.get(rn, 0) + 1
+                    except Exception:
+                        continue
+
+                merged_ips = list(clean_ips)
+                if not replace_existing and existing_chunk_ips:
+                    merged_set = set(clean_ips)
+                    for old_ip in existing_chunk_ips:
+                        if old_ip not in merged_set:
+                            merged_set.add(old_ip)
+                            merged_ips.append(old_ip)
+                merged_ips.sort()
+                chunks = self._chunk_cidrs_for_rules(merged_ips, max_per_chunk=80, max_chars=1650)
+                desired_names: Set[str] = set()
+
+                rule_obj = None
+                try:
+                    for idx, chunk in enumerate(chunks):
+                        addr_spec = ",".join(chunk)
+                        for direction_code, suffix in ((1, "IN"), (2, "OUT")):
+                            rname = f"{prefix_clean}_{idx:03d}_{suffix}"
+                            desired_names.add(rname)
+                            cur_objs = existing_chunk_objs.get(rname, [])
+                            if len(cur_objs) == 1:
+                                cur_r = cur_objs[0]
+                                try:
+                                    cur_ra = _format_com_remote_addresses(getattr(cur_r, "RemoteAddresses", ""))
+                                    cur_dir = int(getattr(cur_r, "Direction", -1))
+                                    cur_act = int(getattr(cur_r, "Action", -1))
+                                    if cur_dir == direction_code and cur_act == 0:
+                                        if cur_ra != addr_spec:
+                                            cur_r.RemoteAddresses = addr_spec
+                                        if not bool(getattr(cur_r, "Enabled", True)):
+                                            cur_r.Enabled = True
+                                        continue
+                                except Exception:
+                                    pass
+                            for _ in cur_objs:
+                                try:
+                                    rules_col.Remove(rname)
+                                except Exception:
+                                    break
+                            rule_obj = win32com.client.Dispatch("HNetCfg.FWRule")
+                            rule_obj.Name = rname
+                            rule_obj.Description = description
+                            rule_obj.Direction = direction_code
+                            rule_obj.Action = 0
+                            rule_obj.Protocol = 256
+                            rule_obj.RemoteAddresses = addr_spec
+                            rule_obj.Profiles = 0x7FFFFFFF
+                            rule_obj.Enabled = True
+                            rules_col.Add(rule_obj)
+                            rule_obj = None
+                finally:
+                    rule_obj = None
+
+                # Remove leftover obsolete chunk rules exact 'len' times
+                for old_rn, old_list in existing_chunk_objs.items():
+                    if old_rn not in desired_names:
+                        for _ in range(len(old_list)):
+                            try:
+                                rules_col.Remove(old_rn)
+                            except Exception:
+                                break
+
+                # Consolidate matching legacy per-IP Block_IP_* rules exact 'count' times
+                for leg_rn, leg_cnt in legacy_counts.items():
+                    for _ in range(leg_cnt):
+                        try:
+                            rules_col.Remove(leg_rn)
+                        except Exception:
+                            break
+
+                return True, len(clean_ips)
+
+            com_res = self._with_fw_policy(_op_bulk)
+
+        if isinstance(com_res, tuple) and com_res[0]:
+            self.invalidate_cache()
+            with self._lock:
+                self._fast_blocked_ips.update(seen_ips)
+                self._fast_unblocked_ips.difference_update(seen_ips)
+                self._stale_fast_blocked_ips.update(seen_ips)
+                self._stale_fast_unblocked_ips.difference_update(seen_ips)
+            logger.info(
+                f"Bulk-blocked {len(clean_ips)} IP(s) into "
+                f"{len(self._chunk_cidrs_for_rules(sorted(clean_ips), max_per_chunk=80, max_chars=1650)) * 2} chunked firewall rules ({prefix_clean}_*)."
+            )
+            return True, len(clean_ips)
+
+        # Fallback: serialized netsh chunked rules when COM is unavailable
+        chunks = self._chunk_cidrs_for_rules(sorted(clean_ips), max_per_chunk=80, max_chars=1650)
+        def _netsh_bulk():
+            existing_chunk_names = [
+                str(r.get("name", ""))
+                for r in self.list_vitorius_rules()
+                if str(r.get("name", "")).startswith(f"{prefix_clean}_")
+            ]
+            for rn in existing_chunk_names:
+                _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rn}'])
+            ok_all = True
+            for idx, chunk in enumerate(chunks):
+                addr_spec = ",".join(chunk)
+                for suffix, dir_val in (("IN", "in"), ("OUT", "out")):
+                    rname = f"{prefix_clean}_{idx:03d}_{suffix}"
+                    r = _run_cmd([
+                        'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+                        f'name={rname}', f'dir={dir_val}', 'action=block',
+                        f'remoteip={addr_spec}', 'profile=any'
+                    ])
+                    if r.returncode != 0:
+                        ok_all = False
+            return ok_all
+
+        ns_ok = bool(self._run_fw_serialized(_netsh_bulk))
+        self.invalidate_cache()
+        if ns_ok:
+            with self._lock:
+                self._fast_blocked_ips.update(seen_ips)
+                self._fast_unblocked_ips.difference_update(seen_ips)
+                self._stale_fast_blocked_ips.update(seen_ips)
+                self._stale_fast_unblocked_ips.difference_update(seen_ips)
+            return True, len(clean_ips)
+        return False, 0
+
+    def block_telemetry_ips(
+        self,
+        ips: Iterable[str],
+        *,
+        replace_existing: bool = True,
+        consolidate_legacy: bool = True,
+    ) -> Tuple[bool, int]:
+        """Blocks Telemetry Shield IP sets via chunked firewall rules (eliminates thousands of individual rules)."""
+        return self.block_ips_bulk(
+            ips,
+            rule_prefix=f"{RULE_PREFIX}Block_Tel",
+            description="Crazy Alchemy Telemetry Shield Block",
+            replace_existing=replace_existing,
+            consolidate_single_ip_rules=consolidate_legacy,
+        )
+
     # ── Geolocation IP/CIDR Blocking (VitoriusFW_Block_Geo_<CC>_*) ────
 
     def get_blocked_geos(self) -> Dict[str, Dict[str, Any]]:
@@ -2261,94 +2663,77 @@ class WindowsFirewallCore:
         return chunks
 
     def _apply_geo_rules_com(self, cc: str, chunks: List[List[str]], start_idx: int = 0) -> bool:
-        """Creates chunked Geo-block IN/OUT firewall rules quickly via HNetCfg.FwPolicy2 COM."""
+        """Creates chunked Geo-block IN/OUT firewall rules quickly via serialized HNetCfg.FwPolicy2 COM."""
         if sys.platform != "win32":
             return False
-        coinit = False
-        policy = None
-        rules_col = None
-        rule_obj = None
-        try:
-            import pythoncom
-            import win32com.client
-            pythoncom.CoInitialize()
-            coinit = True
-            policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
-            rules_col = policy.Rules
 
-            for offset, chunk in enumerate(chunks):
-                idx = start_idx + offset
-                addr_spec = ",".join(chunk)
-                for direction_code, suffix in ((1, "IN"), (2, "OUT")):
-                    rname = f"{RULE_PREFIX}Block_Geo_{cc}_{idx:03d}_{suffix}"
-                    try:
-                        rules_col.Remove(rname)
-                    except Exception:
-                        pass
-                    rule_obj = win32com.client.Dispatch("HNetCfg.FWRule")
-                    rule_obj.Name = rname
-                    rule_obj.Description = f"Crazy Alchemy Geo-IP Block ({cc})"
-                    rule_obj.Direction = direction_code
-                    rule_obj.Action = 0  # NET_FW_ACTION_BLOCK
-                    rule_obj.Protocol = 256  # NET_FW_IP_PROTOCOL_ANY
-                    rule_obj.RemoteAddresses = addr_spec
-                    rule_obj.Profiles = 0x7FFFFFFF  # NET_FW_PROFILE2_ALL
-                    rule_obj.Enabled = True
-                    rules_col.Add(rule_obj)
-                    rule_obj = None
-            return True
-        except Exception as exc:
-            logger.debug(f"COM geo-block creation notice for {cc}: {exc}")
-            return False
-        finally:
-            rule_obj = None
-            rules_col = None
-            policy = None
-            if coinit:
+        def _op(_policy, rules_col):
+            import win32com.client
+            target_names = {
+                f"{RULE_PREFIX}Block_Geo_{cc}_{start_idx + offset:03d}_{suffix}"
+                for offset in range(len(chunks))
+                for suffix in ("IN", "OUT")
+            }
+            existing_counts: Dict[str, int] = {}
+            for r in rules_col:
                 try:
-                    import pythoncom
-                    pythoncom.CoUninitialize()
+                    rn = str(getattr(r, "Name", "") or "")
+                    if rn in target_names:
+                        existing_counts[rn] = existing_counts.get(rn, 0) + 1
                 except Exception:
-                    pass
+                    continue
+
+            rule_obj = None
+            try:
+                for offset, chunk in enumerate(chunks):
+                    idx = start_idx + offset
+                    addr_spec = ",".join(chunk)
+                    for direction_code, suffix in ((1, "IN"), (2, "OUT")):
+                        rname = f"{RULE_PREFIX}Block_Geo_{cc}_{idx:03d}_{suffix}"
+                        for _ in range(existing_counts.get(rname, 0)):
+                            try:
+                                rules_col.Remove(rname)
+                            except Exception:
+                                break
+                        rule_obj = win32com.client.Dispatch("HNetCfg.FWRule")
+                        rule_obj.Name = rname
+                        rule_obj.Description = f"Crazy Alchemy Geo-IP Block ({cc})"
+                        rule_obj.Direction = direction_code
+                        rule_obj.Action = 0  # NET_FW_ACTION_BLOCK
+                        rule_obj.Protocol = 256  # NET_FW_IP_PROTOCOL_ANY
+                        rule_obj.RemoteAddresses = addr_spec
+                        rule_obj.Profiles = 0x7FFFFFFF  # NET_FW_PROFILE2_ALL
+                        rule_obj.Enabled = True
+                        rules_col.Add(rule_obj)
+                        rule_obj = None
+                return True
+            finally:
+                rule_obj = None
+
+        return bool(self._with_fw_policy(_op))
 
     def _remove_geo_rules_com(self, cc: str) -> Optional[int]:
-        """Removes all VitoriusFW_Block_Geo_<CC>_* rules via HNetCfg.FwPolicy2 COM."""
+        """Removes all VitoriusFW_Block_Geo_<CC>_* rules via serialized HNetCfg.FwPolicy2 COM."""
         if sys.platform != "win32":
             return None
-        coinit = False
-        policy = None
-        rules_col = None
-        r = None
-        try:
-            import pythoncom
-            import win32com.client
-            pythoncom.CoInitialize()
-            coinit = True
-            policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
-            rules_col = policy.Rules
-            prefix = f"{RULE_PREFIX}Block_Geo_{cc}_"
+        prefix = f"{RULE_PREFIX}Block_Geo_{cc}_"
+
+        def _op(_policy, rules_col):
             to_remove = []
-            for r in rules_col:
-                rn = str(getattr(r, "Name", "") or "")
-                if rn.startswith(prefix):
-                    to_remove.append(rn)
             r = None
-            for rn in to_remove:
-                rules_col.Remove(rn)
-            return len(to_remove)
-        except Exception as exc:
-            logger.debug(f"COM geo-block removal fallback for {cc}: {exc}")
-            return None
-        finally:
-            r = None
-            rules_col = None
-            policy = None
-            if coinit:
-                try:
-                    import pythoncom
-                    pythoncom.CoUninitialize()
-                except Exception:
-                    pass
+            try:
+                for r in rules_col:
+                    rn = str(getattr(r, "Name", "") or "")
+                    if rn.startswith(prefix):
+                        to_remove.append(rn)
+                r = None
+                for rn in to_remove:
+                    rules_col.Remove(rn)
+                return len(to_remove)
+            finally:
+                r = None
+
+        return self._with_fw_policy(_op)
 
     def block_geo_cidrs(
         self,
@@ -2829,115 +3214,185 @@ class WindowsFirewallCore:
 
         return self._with_fw_policy(_op)
 
+    def _update_fast_blocked_cache_locked(self, rules: List[Dict[str, Any]], vitorius_only: bool) -> None:
+        """Updates lightweight IP block cache in-memory from parsed rule list (caller holds self._lock)."""
+        if vitorius_only:
+            pass
+        fast_ips: Set[str] = set()
+        for r in rules:
+            if not r.get("enabled", True):
+                continue
+            if str(r.get("action", "")).lower() != "block":
+                continue
+            prog = str(r.get("program", "any") or "any").strip().lower()
+            port = str(r.get("port", "any") or "any").strip().lower()
+            if prog not in ("any", "*", "") or port not in ("any", "*", ""):
+                continue
+            rname = str(r.get("name", "") or "")
+            if rname.startswith(f"{RULE_PREFIX}Block_Geo_"):
+                continue
+            rip_raw = str(r.get("remote_ip", "any") or "any").strip()
+            if rip_raw.lower() in ("any", "*", ""):
+                continue
+            for tok in rip_raw.split(","):
+                t = tok.strip()
+                if not t or "/" in t or "-" in t:
+                    continue
+                try:
+                    fast_ips.add(_normalize_ip_or_cidr(t))
+                except Exception:
+                    fast_ips.add(t)
+        self._fast_blocked_ips = fast_ips
+        self._fast_unblocked_ips.clear()
+        self._fast_blocked_loaded = True
+        self._stale_fast_blocked_ips = set(fast_ips)
+        self._stale_fast_unblocked_ips.clear()
+
     def _store_rules_cache(self, vitorius_only: bool, epoch: int, rules: List[Dict[str, Any]]) -> None:
         ts = time.time()
         with self._lock:
+            self._stale_rules[bool(vitorius_only)] = list(rules)
+            if not vitorius_only:
+                self._stale_rules[True] = [r for r in rules if r.get("is_vitorius")]
             if self._cache_epoch != epoch:
                 return
             self._cache[f"rules_{vitorius_only}"] = rules
             self._cache_time[f"rules_{vitorius_only}"] = ts
             if not vitorius_only:
-                self._cache["rules_True"] = [r for r in rules if r.get("is_vitorius")]
+                derived_vit = [r for r in rules if r.get("is_vitorius")]
+                self._cache["rules_True"] = derived_vit
                 self._cache_time["rules_True"] = ts
+                self._update_fast_blocked_cache_locked(rules, vitorius_only=False)
+            elif not self._fast_blocked_loaded:
+                self._update_fast_blocked_cache_locked(rules, vitorius_only=True)
 
     def list_all_rules(self, vitorius_only: bool = False) -> List[Dict[str, Any]]:
         """
         Parses and returns rules from Windows Advanced Firewall.
-        Uses locale-independent COM HNetCfg.FwPolicy2 when available, with
-        locale-tolerant netsh output parsing as fallback.
+        Uses locale-independent COM HNetCfg.FwPolicy2 when available (with single-flight
+        coalescing so concurrent callers share one RPC enumeration), with locale-tolerant
+        netsh output parsing as fallback.
         """
-        now = time.time()
         cache_key = f"rules_{vitorius_only}"
         cache_ttl = 20.0
-        with self._lock:
-            if cache_key in self._cache and (now - self._cache_time.get(cache_key, 0)) < cache_ttl:
-                return self._cache[cache_key]
-            if vitorius_only and "rules_False" in self._cache and (now - self._cache_time.get("rules_False", 0)) < cache_ttl:
-                derived = [r for r in self._cache["rules_False"] if r.get("is_vitorius")]
-                self._cache["rules_True"] = derived
-                self._cache_time["rules_True"] = self._cache_time["rules_False"]
-                return derived
-            epoch = self._cache_epoch
+        v_flag = bool(vitorius_only)
+        acquired_inflight = False
+        epoch = 0
 
-        com_rules = self._list_rules_com(vitorius_only=vitorius_only)
-        if com_rules is not None:
-            self._store_rules_cache(vitorius_only, epoch, com_rules)
-            return com_rules
+        with self._rules_refresh_cv:
+            while True:
+                now = time.time()
+                if cache_key in self._cache and (now - self._cache_time.get(cache_key, 0)) < cache_ttl:
+                    return list(self._cache[cache_key])
+                if v_flag and "rules_False" in self._cache and (now - self._cache_time.get("rules_False", 0)) < cache_ttl:
+                    derived = [r for r in self._cache["rules_False"] if r.get("is_vitorius")]
+                    self._cache["rules_True"] = derived
+                    self._cache_time["rules_True"] = self._cache_time["rules_False"]
+                    return list(derived)
 
-        rules: List[Dict[str, Any]] = []
+                if (self._rules_refresh_inflight.get(v_flag) or (v_flag and self._rules_refresh_inflight.get(False))) and not _FW_COM_EXECUTOR.is_worker_thread():
+                    self._rules_refresh_cv.wait(timeout=10.0)
+                    now2 = time.time()
+                    if cache_key in self._cache and (now2 - self._cache_time.get(cache_key, 0)) < cache_ttl:
+                        return list(self._cache[cache_key])
+                    if v_flag and "rules_False" in self._cache and (now2 - self._cache_time.get("rules_False", 0)) < cache_ttl:
+                        derived = [r for r in self._cache["rules_False"] if r.get("is_vitorius")]
+                        return list(derived)
+                    stale = self._stale_rules.get(v_flag)
+                    if stale is not None:
+                        return list(stale)
+                    break
+
+                self._rules_refresh_inflight[v_flag] = True
+                acquired_inflight = True
+                epoch = self._cache_epoch
+                break
+
         try:
-            res = _run_cmd(['netsh', 'advfirewall', 'firewall', 'show', 'rule', 'name=all'])
-            if res.returncode != 0 or not res.stdout:
-                return []
+            com_rules = self._list_rules_com(vitorius_only=v_flag)
+            if com_rules is not None:
+                self._store_rules_cache(v_flag, epoch, com_rules)
+                return list(com_rules)
 
-            current_rule: Dict[str, Any] = {}
-            expect_rule_name = True
-            for line in res.stdout.splitlines():
-                line = line.strip()
-                if not line or line.startswith("Ok."):
-                    continue
-                if line.startswith("---"):
-                    # In localized netsh output, a rule's name appears immediately after '---'
-                    # or right before '---' depending on Windows version; reset block marker
-                    if current_rule and "name" in current_rule:
-                        expect_rule_name = False
-                    else:
-                        expect_rule_name = True
-                    continue
+            rules: List[Dict[str, Any]] = []
+            try:
+                res = self._run_fw_serialized(
+                    lambda: _run_cmd(['netsh', 'advfirewall', 'firewall', 'show', 'rule', 'name=all'])
+                )
+                if res.returncode != 0 or not res.stdout:
+                    return []
 
-                if ":" in line:
-                    key, val = line.split(":", 1)
-                    key = key.strip().lower().replace(" ", "_")
-                    val = val.strip()
-
-                    is_name_key = (key in RULE_NAME_KEYS or "rule_name" in key or "naziv_pravila" in key)
-                    if is_name_key or (expect_rule_name and not current_rule):
+                current_rule: Dict[str, Any] = {}
+                expect_rule_name = True
+                for line in res.stdout.splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("Ok."):
+                        continue
+                    if line.startswith("---"):
                         if current_rule and "name" in current_rule:
-                            is_vit = current_rule["name"].startswith(RULE_PREFIX)
-                            if not vitorius_only or is_vit:
-                                rules.append(current_rule)
-                        current_rule = {
-                            "name": val,
-                            "direction": "in",
-                            "action": "allow",
-                            "protocol": "any",
-                            "port": "any",
-                            "program": "any",
-                            "remote_ip": "any",
-                            "enabled": True,
-                            "is_vitorius": val.startswith(RULE_PREFIX)
-                        }
-                        expect_rule_name = False
-                    elif current_rule:
-                        if key in ("enabled", "aktiviert", "habilitado", "habilitada", "activé", "activado", "omogućeno", "włączone", "ativado", "включено", "abilitato", "ingeschakeld"):
-                            v_low = val.lower()
-                            if v_low in ("no", "nein", "non", "ne", "nie", "não", "nao", "false", "0", "off", "aus", "нет", "disabilitato"):
-                                current_rule["enabled"] = False
-                            else:
-                                current_rule["enabled"] = (v_low in ("yes", "ja", "sí", "si", "oui", "da", "tak", "sim", "true", "1", "on", "да", "sì"))
-                        elif key in ("direction", "richtung", "dirección", "smjer"):
-                            current_rule["direction"] = "out" if val.lower() in ("out", "aus", "saliente", "sortant", "odlazno") else "in"
-                        elif key in ("action", "aktion", "acción", "akcija"):
-                            current_rule["action"] = "block" if val.lower() in ("block", "blockieren", "bloquear", "bloquer", "blokiraj") else "allow"
-                        elif key in ("protocol", "protokoll", "protocolo", "protocole"):
-                            current_rule["protocol"] = val.upper()
-                        elif key in ("localport", "local_port", "lokaler_port", "puerto_local", "lokalni_priključak"):
-                            current_rule["port"] = val
-                        elif key in ("program", "service", "programm", "programa", "programme", "programma"):
-                            current_rule["program"] = val
-                        elif key in ("remoteip", "remote_ip", "remote_addresses", "remotenetzwerkadresse", "ip_remota", "adresse_ip_distante"):
-                            current_rule["remote_ip"] = _format_com_remote_addresses(val)
+                            expect_rule_name = False
+                        else:
+                            expect_rule_name = True
+                        continue
 
-            if current_rule and "name" in current_rule:
-                is_vit = current_rule["name"].startswith(RULE_PREFIX)
-                if not vitorius_only or is_vit:
-                    rules.append(current_rule)
+                    if ":" in line:
+                        key, val = line.split(":", 1)
+                        key = key.strip().lower().replace(" ", "_")
+                        val = val.strip()
 
-            self._store_rules_cache(vitorius_only, epoch, rules)
-            return rules
-        except Exception as e:
-            logger.error(f"Failed to enumerate Windows firewall rules: {e}")
-            return []
+                        is_name_key = (key in RULE_NAME_KEYS or "rule_name" in key or "naziv_pravila" in key)
+                        if is_name_key or (expect_rule_name and not current_rule):
+                            if current_rule and "name" in current_rule:
+                                is_vit = current_rule["name"].startswith(RULE_PREFIX)
+                                if not v_flag or is_vit:
+                                    rules.append(current_rule)
+                            current_rule = {
+                                "name": val,
+                                "direction": "in",
+                                "action": "allow",
+                                "protocol": "any",
+                                "port": "any",
+                                "program": "any",
+                                "remote_ip": "any",
+                                "enabled": True,
+                                "is_vitorius": val.startswith(RULE_PREFIX)
+                            }
+                            expect_rule_name = False
+                        elif current_rule:
+                            if key in ("enabled", "aktiviert", "habilitado", "habilitada", "activé", "activado", "omogućeno", "włączone", "ativado", "включено", "abilitato", "ingeschakeld"):
+                                v_low = val.lower()
+                                if v_low in ("no", "nein", "non", "ne", "nie", "não", "nao", "false", "0", "off", "aus", "нет", "disabilitato"):
+                                    current_rule["enabled"] = False
+                                else:
+                                    current_rule["enabled"] = (v_low in ("yes", "ja", "sí", "si", "oui", "da", "tak", "sim", "true", "1", "on", "да", "sì"))
+                            elif key in ("direction", "richtung", "dirección", "smjer"):
+                                current_rule["direction"] = "out" if val.lower() in ("out", "aus", "saliente", "sortant", "odlazno") else "in"
+                            elif key in ("action", "aktion", "acción", "akcija"):
+                                current_rule["action"] = "block" if val.lower() in ("block", "blockieren", "bloquear", "bloquer", "blokiraj") else "allow"
+                            elif key in ("protocol", "protokoll", "protocolo", "protocole"):
+                                current_rule["protocol"] = val.upper()
+                            elif key in ("localport", "local_port", "lokaler_port", "puerto_local", "lokalni_priključak"):
+                                current_rule["port"] = val
+                            elif key in ("program", "service", "programm", "programa", "programme", "programma"):
+                                current_rule["program"] = val
+                            elif key in ("remoteip", "remote_ip", "remote_addresses", "remotenetzwerkadresse", "ip_remota", "adresse_ip_distante"):
+                                current_rule["remote_ip"] = _format_com_remote_addresses(val)
+
+                if current_rule and "name" in current_rule:
+                    is_vit = current_rule["name"].startswith(RULE_PREFIX)
+                    if not v_flag or is_vit:
+                        rules.append(current_rule)
+
+                self._store_rules_cache(v_flag, epoch, rules)
+                return list(rules)
+            except Exception as e:
+                logger.error(f"Failed to enumerate Windows firewall rules: {e}")
+                return []
+        finally:
+            if acquired_inflight:
+                with self._rules_refresh_cv:
+                    self._rules_refresh_inflight[v_flag] = False
+                    self._rules_refresh_cv.notify_all()
 
     def list_vitorius_rules(self) -> List[Dict[str, Any]]:
         """Returns only rules created and managed by Vitorius Firewall."""
@@ -2994,41 +3449,65 @@ class WindowsFirewallCore:
             return False
 
     def block_icmp(self, block: bool = True) -> bool:
-        """Blocks or unblocks ICMP echo requests (ping) on Windows."""
+        """Blocks or unblocks ICMP echo requests (ping) on Windows without redundant COM/netsh writes."""
         rule_v4 = f"{RULE_PREFIX}Block_ICMPv4_Echo"
         rule_v6 = f"{RULE_PREFIX}Block_ICMPv6_Echo"
         try:
+            cached_icmp = {
+                str(r.get("name", "")): r
+                for r in self.list_vitorius_rules()
+                if str(r.get("name", "")) in (rule_v4, rule_v6)
+            }
             if block:
+                v4_r = cached_icmp.get(rule_v4)
+                v6_r = cached_icmp.get(rule_v6)
+                if (
+                    v4_r is not None and bool(v4_r.get("enabled", True))
+                    and v6_r is not None and bool(v6_r.get("enabled", True))
+                ):
+                    return True
+
                 ok_v4 = True
                 ok_v6 = True
-                if self._rule_exists(rule_v4):
-                    self.toggle_rule_enabled(rule_v4, True)
+                mutated = False
+
+                if v4_r is not None or self._rule_exists(rule_v4):
+                    if v4_r is None or not bool(v4_r.get("enabled", True)):
+                        ok_v4 = self.toggle_rule_enabled(rule_v4, True)
+                        mutated = True
                 else:
-                    r1 = _run_cmd([
+                    r1 = self._run_fw_serialized(lambda: _run_cmd([
                         'netsh', 'advfirewall', 'firewall', 'add', 'rule',
                         f'name={rule_v4}', 'dir=in', 'action=block', 'protocol=icmpv4:8,any'
-                    ])
+                    ]))
                     ok_v4 = (r1.returncode == 0)
-                if self._rule_exists(rule_v6):
-                    self.toggle_rule_enabled(rule_v6, True)
+                    mutated = True
+
+                if v6_r is not None or self._rule_exists(rule_v6):
+                    if v6_r is None or not bool(v6_r.get("enabled", True)):
+                        ok_v6 = self.toggle_rule_enabled(rule_v6, True)
+                        mutated = True
                 else:
-                    r2 = _run_cmd([
+                    r2 = self._run_fw_serialized(lambda: _run_cmd([
                         'netsh', 'advfirewall', 'firewall', 'add', 'rule',
                         f'name={rule_v6}', 'dir=in', 'action=block', 'protocol=icmpv6:128,any'
-                    ])
+                    ]))
                     ok_v6 = (r2.returncode == 0)
-                self.invalidate_cache()
+                    mutated = True
+
+                if mutated:
+                    self.invalidate_cache()
                 ok = ok_v4 and ok_v6
-                if ok:
+                if ok and mutated:
                     logger.info("ICMP Echo Requests (Ping) blocked on Windows 11.")
                 return ok
             else:
-                has_v4 = self._rule_exists(rule_v4)
-                has_v6 = self._rule_exists(rule_v6)
-                if not has_v4 and not has_v6:
+                v4_exists = (rule_v4 in cached_icmp) or self._rule_exists(rule_v4)
+                v6_exists = (rule_v6 in cached_icmp) or self._rule_exists(rule_v6)
+                if not v4_exists and not v6_exists:
                     return True
-                r1_ok = (not has_v4) or (_run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_v4}']).returncode == 0)
-                r2_ok = (not has_v6) or (_run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_v6}']).returncode == 0)
+                r1_ok = (not v4_exists) or (self._run_fw_serialized(lambda: _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_v4}'])).returncode == 0)
+                r2_ok = (not v6_exists) or (self._run_fw_serialized(lambda: _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_v6}'])).returncode == 0)
                 self.invalidate_cache()
                 ok = (r1_ok and r2_ok) or (
                     not self._rule_exists(rule_v4) and not self._rule_exists(rule_v6)
@@ -3063,25 +3542,17 @@ class WindowsFirewallCore:
 
     def _inspect_com_profile_state(self, desired_in_block: bool, desired_out_allow: bool) -> Optional[Tuple[Dict[str, Dict[str, Any]], bool]]:
         """
-        Inspects existing VitoriusFW_Prof_* rules and default inbound/outbound policy via COM.
+        Inspects existing VitoriusFW_Prof_* rules and default inbound/outbound policy via serialized COM.
         Returns (prof_rules_by_name, policy_already_matches) or None if COM is unavailable.
         """
         if sys.platform != "win32":
             return None
-        coinit = False
-        policy = None
-        r = None
-        try:
-            import pythoncom
-            import win32com.client
-            pythoncom.CoInitialize()
-            coinit = True
-            policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
 
+        def _op(policy, rules_col):
             proto_map = {6: "TCP", 17: "UDP", 1: "ICMPv4", 58: "ICMPv6", 256: "ANY"}
             existing: Dict[str, Dict[str, Any]] = {}
             prof_prefix = f"{RULE_PREFIX}Prof_"
-            for r in policy.Rules:
+            for r in rules_col:
                 try:
                     name = str(r.Name or "")
                     if not name.startswith(prof_prefix):
@@ -3090,6 +3561,7 @@ class WindowsFirewallCore:
                     action = "block" if int(r.Action) == 0 else "allow"
                     proto = proto_map.get(int(r.Protocol), str(r.Protocol)).upper()
                     port_raw = r.LocalPorts if direction == "in" else r.RemotePorts
+                    prev_count = int((existing.get(name) or {}).get("count", 0) or 0)
                     existing[name] = {
                         "direction": direction,
                         "action": action,
@@ -3097,11 +3569,11 @@ class WindowsFirewallCore:
                         "port": self._norm_port_spec(port_raw),
                         "profile_mask": int(r.Profiles) & 7,
                         "enabled": bool(r.Enabled),
-                        "duplicate": name in existing,
+                        "count": prev_count + 1,
+                        "duplicate": prev_count >= 1,
                     }
                 except Exception:
                     continue
-            r = None
 
             exp_in = 0 if desired_in_block else 1
             exp_out = 1 if desired_out_allow else 0
@@ -3118,17 +3590,8 @@ class WindowsFirewallCore:
                     break
 
             return existing, policy_matches
-        except Exception:
-            return None
-        finally:
-            r = None
-            policy = None
-            if coinit:
-                try:
-                    import pythoncom
-                    pythoncom.CoUninitialize()
-                except Exception:
-                    pass
+
+        return self._with_fw_policy(_op)
 
     @staticmethod
     def _build_desired_profile_rules(
@@ -3241,24 +3704,15 @@ class WindowsFirewallCore:
     ) -> Optional[Set[str]]:
         """
         Applies VitoriusFW_Prof_* rule additions, updates, toggles, and removals inside
-        a single HNetCfg.FwPolicy2 COM session (adds/updates before removing obsolete rules
-        to eliminate WFP churn and coverage gaps). Returns set of handled rule names, or None if COM fails.
+        a single serialized HNetCfg.FwPolicy2 COM session (without spurious extra Remove calls).
+        Returns set of handled rule names, or None if COM fails.
         """
         if sys.platform != "win32":
             return None
-        coinit = False
-        policy = None
-        rules_col = None
-        rule_obj = None
         proto_to_num = {"TCP": 6, "UDP": 17, "ICMPV4": 1, "ICMPV6": 58, "ANY": 256}
-        try:
-            import pythoncom
-            import win32com.client
-            pythoncom.CoInitialize()
-            coinit = True
-            policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
-            rules_col = policy.Rules
 
+        def _op(_policy, rules_col):
+            import win32com.client
             handled: Set[str] = set()
             to_toggle: Dict[str, bool] = {}
             to_delete: List[str] = []
@@ -3278,93 +3732,90 @@ class WindowsFirewallCore:
                     if bool(meta.get("enabled", True)) != bool(spec["enabled"]):
                         to_toggle[r_name] = bool(spec["enabled"])
 
-            # Toggle existing kept rules in one pass if needed
+            # Toggle existing kept rules cleanly only when state actually differs
             if to_toggle:
+                toggle_objs: List[Tuple[Any, bool]] = []
                 for r in rules_col:
                     try:
                         rn = str(r.Name or "")
                         if rn in to_toggle:
-                            r.Enabled = bool(to_toggle[rn])
+                            toggle_objs.append((r, bool(to_toggle[rn])))
                     except Exception:
                         continue
-                r = None
+                for r_obj, want_en in toggle_objs:
+                    try:
+                        if bool(getattr(r_obj, "Enabled", not want_en)) != want_en:
+                            r_obj.Enabled = want_en
+                    except Exception:
+                        continue
 
-            # Delete mismatched/duplicate rules that will be replaced right below,
-            # keeping non-conflicting removals for after new rules are added.
+            # Delete mismatched/duplicate rules exact 'count' times (never extra spurious Remove calls!)
             replace_names = {rn for rn in to_delete if rn in desired_rules}
             obsolete_names = [rn for rn in to_delete if rn not in desired_rules]
             for rn in replace_names:
-                for _ in range(3):
+                cnt = max(1, int((existing_prof_rules.get(rn) or {}).get("count", 1) or 1))
+                for _ in range(cnt):
                     try:
                         rules_col.Remove(rn)
                     except Exception:
                         break
 
-            # Add all missing or replaced rules via COM
-            for r_name, spec in desired_rules.items():
-                if r_name in handled:
-                    continue
-                rule_obj = win32com.client.Dispatch("HNetCfg.FWRule")
-                rule_obj.Name = r_name
-                rule_obj.Description = "Crazy Alchemy Security Profile Rule"
-                rule_obj.Direction = 2 if spec["direction"] == "out" else 1
-                rule_obj.Action = 0 if spec["action"] == "block" else 1
-                proto_str = str(spec["protocol"] or "ANY").upper()
-                rule_obj.Protocol = proto_to_num.get(proto_str, 256)
-                port_val = str(spec["port"] or "any").strip()
-                if port_val.lower() != "any" and proto_str in ("TCP", "UDP"):
-                    if spec["direction"] == "in":
-                        rule_obj.LocalPorts = port_val
-                    else:
-                        rule_obj.RemotePorts = port_val
-                if spec.get("remote_ip"):
-                    rule_obj.RemoteAddresses = str(spec["remote_ip"])
-                pmask = int(spec["profile_mask"]) & 7
-                rule_obj.Profiles = 0x7FFFFFFF if pmask == 7 else (pmask or 0x7FFFFFFF)
-                rule_obj.Enabled = bool(spec["enabled"])
-                rules_col.Add(rule_obj)
+            # Add missing or replaced rules via COM
+            rule_obj = None
+            try:
+                for r_name, spec in desired_rules.items():
+                    if r_name in handled:
+                        continue
+                    rule_obj = win32com.client.Dispatch("HNetCfg.FWRule")
+                    rule_obj.Name = r_name
+                    rule_obj.Description = "Crazy Alchemy Security Profile Rule"
+                    rule_obj.Direction = 2 if spec["direction"] == "out" else 1
+                    rule_obj.Action = 0 if spec["action"] == "block" else 1
+                    proto_str = str(spec["protocol"] or "ANY").upper()
+                    rule_obj.Protocol = proto_to_num.get(proto_str, 256)
+                    port_val = str(spec["port"] or "any").strip()
+                    if port_val.lower() != "any" and proto_str in ("TCP", "UDP"):
+                        if spec["direction"] == "in":
+                            rule_obj.LocalPorts = port_val
+                        else:
+                            rule_obj.RemotePorts = port_val
+                    if spec.get("remote_ip"):
+                        rule_obj.RemoteAddresses = str(spec["remote_ip"])
+                    pmask = int(spec["profile_mask"]) & 7
+                    rule_obj.Profiles = 0x7FFFFFFF if pmask == 7 else (pmask or 0x7FFFFFFF)
+                    rule_obj.Enabled = bool(spec["enabled"])
+                    rules_col.Add(rule_obj)
+                    rule_obj = None
+                    handled.add(r_name)
+            finally:
                 rule_obj = None
-                handled.add(r_name)
 
-            # Finally remove obsolete rules from the previous profile
+            # Finally remove obsolete rules exact 'count' times
             for rn in obsolete_names:
-                for _ in range(3):
+                cnt = max(1, int((existing_prof_rules.get(rn) or {}).get("count", 1) or 1))
+                for _ in range(cnt):
                     try:
                         rules_col.Remove(rn)
                     except Exception:
                         break
 
             return handled
-        except Exception as exc:
-            logger.debug(f"COM profile rule batch apply fallback to netsh: {exc}")
-            return None
-        finally:
-            rule_obj = None
-            rules_col = None
-            policy = None
-            if coinit:
-                try:
-                    import pythoncom
-                    pythoncom.CoUninitialize()
-                except Exception:
-                    pass
+
+        res = self._with_fw_policy(_op)
+        if res is None:
+            logger.debug("COM profile rule batch apply fallback to netsh")
+        return res
 
     def _get_mismatched_policy_profiles(self, desired_in_block: bool, desired_out_allow: bool) -> List[str]:
         """Returns list of netsh profile names ('domainprofile','privateprofile','publicprofile') whose policy differs."""
         if sys.platform != "win32":
             return []
-        coinit = False
-        policy = None
         exp_in = 0 if desired_in_block else 1
         exp_out = 1 if desired_out_allow else 0
         bit_to_name = ((1, "domainprofile"), (2, "privateprofile"), (4, "publicprofile"))
-        mismatched: List[str] = []
-        try:
-            import pythoncom
-            import win32com.client
-            pythoncom.CoInitialize()
-            coinit = True
-            policy = win32com.client.Dispatch("HNetCfg.FwPolicy2")
+
+        def _op(policy, _rules_col):
+            mismatched: List[str] = []
             for bit, pname in bit_to_name:
                 try:
                     in_act = int(self._read_com_fw_profile_prop(policy, "DefaultInboundAction", bit))
@@ -3374,16 +3825,9 @@ class WindowsFirewallCore:
                 except Exception:
                     mismatched.append(pname)
             return mismatched
-        except Exception:
-            return ["allprofiles"]
-        finally:
-            policy = None
-            if coinit:
-                try:
-                    import pythoncom
-                    pythoncom.CoUninitialize()
-                except Exception:
-                    pass
+
+        res = self._with_fw_policy(_op)
+        return list(res) if res is not None else ["allprofiles"]
 
     def apply_profile_rules(self, profile_name: str, profile_data: Dict[str, Any], disabled_rules: Optional[List[str]] = None) -> bool:
         """
@@ -3449,17 +3893,20 @@ class WindowsFirewallCore:
                             )
                             if spec is None or meta.get("duplicate") or existing_sig != spec["sig"]:
                                 self.delete_rule_by_name(r_name)
-                    for r_name, spec in desired_rules.items():
-                        if com_state is None and r_name in existing_names:
-                            self.delete_rule_by_name(r_name)
-                        _run_cmd(spec["cmd"])
-                    for old_name in existing_names:
-                        if old_name not in desired_rules:
-                            self.delete_rule_by_name(old_name)
+                    def _netsh_profile_fallback():
+                        for r_name, spec in desired_rules.items():
+                            if com_state is None and r_name in existing_names:
+                                self.delete_rule_by_name(r_name)
+                            _run_cmd(spec["cmd"])
+                        for old_name in existing_names:
+                            if old_name not in desired_rules:
+                                self.delete_rule_by_name(old_name)
+                    self._run_fw_serialized(_netsh_profile_fallback)
 
-                # 6. Apply blocked IPs
+                # 6. Apply blocked IPs (skip already-blocked IPs to avoid redundant netsh churn)
                 for ip in profile_data.get("blocked_ips", []):
-                    self.block_ip(ip)
+                    if not self.is_ip_blocked(ip):
+                        self.block_ip(ip)
 
                 # 7. Apply ICMP ping echo stealth posture
                 self.block_icmp(bool(profile_data.get("icmp_block", False)))
@@ -3471,8 +3918,12 @@ class WindowsFirewallCore:
                 if not policy_already_matches and not self.get_panic_mode(force_refresh=True):
                     in_action = "blockinbound" if block_inbound else "allowinbound"
                     out_action = "allowoutbound" if allow_outbound else "blockoutbound"
-                    for prof_target in self._get_mismatched_policy_profiles(block_inbound, allow_outbound):
-                        _run_cmd(['netsh', 'advfirewall', 'set', prof_target, 'firewallpolicy', f'{in_action},{out_action}'])
+                    mismatched_profs = self._get_mismatched_policy_profiles(block_inbound, allow_outbound)
+                    if mismatched_profs:
+                        def _set_pols():
+                            for prof_target in mismatched_profs:
+                                _run_cmd(['netsh', 'advfirewall', 'set', prof_target, 'firewallpolicy', f'{in_action},{out_action}'])
+                        self._run_fw_serialized(_set_pols)
 
                 self.invalidate_cache()
                 return True
@@ -3493,11 +3944,13 @@ class WindowsFirewallCore:
             ['netsh', 'advfirewall', 'set', 'allprofiles', 'logging', 'allowedconnections', allow_val],
             ['netsh', 'advfirewall', 'set', 'allprofiles', 'logging', 'maxfilesize', '4096'],
         ]
-        for cmd in cmds:
-            try:
-                _run_cmd(cmd, timeout=5)
-            except Exception:
-                pass
+        def _apply_logging_netsh():
+            for cmd in cmds:
+                try:
+                    _run_cmd(cmd, timeout=5)
+                except Exception:
+                    pass
+        self._run_fw_serialized(_apply_logging_netsh)
         self._last_logging_level = lvl
 
     def get_rule_count(self) -> int:

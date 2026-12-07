@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="3.5.0.0" processorArchitecture="*" name="CrazyAlchemy.Launcher" type="win32"/>
-  <description>Crazy Alchemy v3.5.0 LadyZi - Enterprise Firewall &amp; Antivirus Launcher</description>
+  <assemblyIdentity version="3.5.1.0" processorArchitecture="*" name="CrazyAlchemy.Launcher" type="win32"/>
+  <description>Crazy Alchemy v3.5.1 LadyZi - Enterprise Firewall &amp; Antivirus Launcher</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>
       <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">

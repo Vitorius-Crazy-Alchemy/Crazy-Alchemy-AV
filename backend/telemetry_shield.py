@@ -1300,8 +1300,10 @@ class TelemetryShieldEngine:
         return ok
 
     def apply_known_telemetry_blocks(self, only_ips: Optional[Iterable[str]] = None) -> int:
-        """Blocks known standalone telemetry IPs, online-synced telemetry IPs, and custom IPs via firewall."""
-        if not self.fw_core or not hasattr(self.fw_core, "block_ip"):
+        """Blocks known standalone telemetry IPs, online-synced telemetry IPs, and custom IPs via chunked firewall rules."""
+        if not self.fw_core or not (
+            hasattr(self.fw_core, "block_telemetry_ips") or hasattr(self.fw_core, "block_ip")
+        ):
             return 0
         from backend.network_safeguards import is_gaming_profile_active, is_protected_gaming_ip
         if is_gaming_profile_active(getattr(self, "profiles", None)):
@@ -1309,7 +1311,6 @@ class TelemetryShieldEngine:
             return 0
 
         only_set: Optional[Set[str]] = {str(x).strip() for x in only_ips if str(x).strip()} if only_ips is not None else None
-        count = 0
         merged_targets: Dict[str, str] = {ip: meta[1] for ip, meta in KNOWN_TELEMETRY_IPS.items()}
         with self._lock:
             for sip, meta in self._synced_ips.items():
@@ -1318,6 +1319,7 @@ class TelemetryShieldEngine:
             for cip in custom_snapshot:
                 merged_targets[cip] = "Custom Telemetry Watchlist"
 
+        filtered_items: List[Tuple[str, str]] = []
         for ip, vendor in merged_targets.items():
             if only_set is not None and ip not in only_set:
                 continue
@@ -1326,12 +1328,76 @@ class TelemetryShieldEngine:
                 continue
             if is_protected_gaming_ip(ip):
                 continue
+            filtered_items.append((ip, vendor))
+
+        if not filtered_items:
+            return 0
+
+        if hasattr(self.fw_core, "block_telemetry_ips"):
+            try:
+                ok, blocked_cnt = self.fw_core.block_telemetry_ips(
+                    [ip for ip, _vendor in filtered_items],
+                    replace_existing=(only_set is None),
+                    consolidate_legacy=True,
+                )
+                if ok:
+                    return int(blocked_cnt or len(filtered_items))
+            except Exception as exc:
+                logger.debug(f"Chunked telemetry block fallback to per-IP: {exc}")
+
+        if not hasattr(self.fw_core, "block_ip"):
+            return 0
+
+        count = 0
+        for ip, vendor in filtered_items:
             try:
                 if self.fw_core.block_ip(ip, reason=f"Telemetry Shield: {vendor}"):
                     count += 1
             except Exception:
                 pass
         return count
+
+    def consolidate_bloated_telemetry_rules(self, threshold: int = 80) -> int:
+        """
+        Consolidates legacy individual VitoriusFW_Block_IP_* rules belonging to known/synced
+        telemetry endpoints into compact chunked VitoriusFW_Block_Tel_* rules when rule bloat
+        exceeds threshold, preventing Windows Firewall mpssvc bloat.
+        """
+        if not self.fw_core or not hasattr(self.fw_core, "list_vitorius_rules"):
+            return 0
+        if not hasattr(self.fw_core, "block_telemetry_ips"):
+            return 0
+        try:
+            telemetry_ips = self.get_telemetry_ip_set(include_builtin=True)
+            if not telemetry_ips:
+                return 0
+            existing = self.fw_core.list_vitorius_rules() or []
+            matching_legacy_ips: Set[str] = set()
+            legacy_rule_count = 0
+            for r in existing:
+                rn = str(r.get("name", "") or "")
+                if not (rn.startswith("VitoriusFW_Block_IP_") or rn.startswith("VFW_Block_IP_")):
+                    continue
+                rip = str(r.get("remote_ip", "") or "").strip()
+                if rip in telemetry_ips:
+                    matching_legacy_ips.add(rip)
+                    legacy_rule_count += 1
+            if legacy_rule_count < max(2, int(threshold)):
+                return 0
+            ok, consolidated_cnt = self.fw_core.block_telemetry_ips(
+                sorted(matching_legacy_ips),
+                replace_existing=False,
+                consolidate_legacy=True,
+            )
+            if ok:
+                logger.info(
+                    f"Consolidated {legacy_rule_count} individual telemetry firewall rules into compact chunked rules "
+                    f"({consolidated_cnt} IPs)."
+                )
+                return legacy_rule_count
+        except Exception as exc:
+            logger.debug(f"Telemetry rule consolidation notice: {exc}")
+        return 0
 
     # ── Online Telemetry Intelligence Search & Feed Update ────────────
 
@@ -1355,7 +1421,7 @@ class TelemetryShieldEngine:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "CrazyAlchemy-TelemetryShield/3.5.0 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-TelemetryShield/3.5.1 (Windows 11 x64)",
                 "Accept": "text/plain, */*",
             },
         )

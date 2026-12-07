@@ -390,6 +390,8 @@ class WindowsNetworkMonitor:
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._probe_threads: List[threading.Thread] = []
+        self._probe_sockets: List[socket.socket] = []
+        self._probe_sock_lock = threading.Lock()
         self._probe_stop = threading.Event()
         self._connections: List[ConnectionInfo] = []
         self._bandwidth = WindowsBandwidthTracker()
@@ -421,6 +423,20 @@ class WindowsNetworkMonitor:
     def stop(self):
         self._running = False
         self._probe_stop.set()
+        with getattr(self, "_probe_sock_lock", threading.Lock()):
+            sockets = list(getattr(self, "_probe_sockets", ()) or ())
+            if hasattr(self, "_probe_sockets"):
+                self._probe_sockets.clear()
+        for psock in sockets:
+            try:
+                if hasattr(psock, "ioctl") and hasattr(socket, "SIO_RCVALL"):
+                    psock.ioctl(socket.SIO_RCVALL, _RCVALL_OFF)
+            except Exception:
+                pass
+            try:
+                psock.close()
+            except Exception:
+                pass
         if self._thread:
             self._thread.join(timeout=2)
             self._thread = None
@@ -600,6 +616,7 @@ class WindowsNetworkMonitor:
 
         sockets_bound: List[Tuple[socket.socket, str]] = []
         for bip in v4_ips[:3]:
+            s = None
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_IP)
                 s.bind((bip, 0))
@@ -608,11 +625,19 @@ class WindowsNetworkMonitor:
                 if hasattr(s, "ioctl") and hasattr(socket, "SIO_RCVALL"):
                     s.ioctl(socket.SIO_RCVALL, _RCVALL_ON)
                 sockets_bound.append((s, bip))
+                s = None
             except Exception as exc:
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
                 logger.debug(f"Passive inbound probe bind notice on {bip}: {exc}")
 
         if not sockets_bound:
             return
+        with self._probe_sock_lock:
+            self._probe_sockets.extend(sb for sb, _ in sockets_bound)
 
         def _probe_loop(sock: socket.socket):
             try:
@@ -676,7 +701,10 @@ class WindowsNetworkMonitor:
                     is_ip_blk = False
                     if self.fw_core and hasattr(self.fw_core, "is_ip_blocked"):
                         try:
-                            is_ip_blk = bool(self.fw_core.is_ip_blocked(src_ip))
+                            try:
+                                is_ip_blk = bool(self.fw_core.is_ip_blocked(src_ip, allow_stale=True))
+                            except TypeError:
+                                is_ip_blk = bool(self.fw_core.is_ip_blocked(src_ip))
                         except Exception:
                             is_ip_blk = False
 
@@ -697,6 +725,11 @@ class WindowsNetworkMonitor:
                         source="raw_probe",
                     )
             finally:
+                with self._probe_sock_lock:
+                    try:
+                        self._probe_sockets.remove(sock)
+                    except ValueError:
+                        pass
                 try:
                     if hasattr(sock, "ioctl") and hasattr(socket, "SIO_RCVALL"):
                         sock.ioctl(socket.SIO_RCVALL, _RCVALL_OFF)

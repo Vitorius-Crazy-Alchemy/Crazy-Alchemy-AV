@@ -141,44 +141,53 @@ class AegisChameleonEngine:
     # ── Financial Bastion Mode ──────────────────────────────────────────
 
     def set_financial_bastion(self, active: bool, reason: str = "Manual User Toggle") -> bool:
-        """Enforces or releases Financial Bastion Mode."""
-        with self._lock:
-            if active == self._financial_bastion_active:
-                return True
+        """Enforces or releases Financial Bastion Mode without redundant profile re-application."""
+        if not hasattr(self, "_bastion_op_lock"):
+            self._bastion_op_lock = threading.Lock()
+        with self._bastion_op_lock:
+            want_active = bool(active)
+            with self._lock:
+                if want_active == self._financial_bastion_active:
+                    return True
 
-            prev_active = self._financial_bastion_active
-            prev_trigger = self._bastion_triggered_by
-            prev_saved_profile = self._prev_profile_before_bastion
+                prev_active = self._financial_bastion_active
+                prev_trigger = self._bastion_triggered_by
+                prev_saved_profile = self._prev_profile_before_bastion
 
-            self._financial_bastion_active = active
-            self._bastion_triggered_by = reason if active else ""
-            if active:
-                if self.profile_mgr and hasattr(self.profile_mgr, "get_active_profile"):
-                    self._prev_profile_before_bastion = self.profile_mgr.get_active_profile() or "Home"
-                target_profile = "Maximum Security"
+                cur_profile = (
+                    self.profile_mgr.get_active_profile()
+                    if self.profile_mgr and hasattr(self.profile_mgr, "get_active_profile")
+                    else "Home"
+                ) or "Home"
+
+                self._financial_bastion_active = want_active
+                self._bastion_triggered_by = reason if want_active else ""
+                if want_active:
+                    self._prev_profile_before_bastion = cur_profile
+                    target_profile = "Maximum Security"
+                else:
+                    target_profile = self._prev_profile_before_bastion or "Home"
+
+            # Apply profile outside self._lock to avoid lock ordering inversion with profile_mgr._lock
+            if want_active:
+                logger.critical(f"🛡️ [AegisChameleon] ENGAGING FINANCIAL BASTION MODE! Reason: {reason}")
             else:
-                target_profile = self._prev_profile_before_bastion or "Home"
+                logger.info("🛡️ [AegisChameleon] Disengaging Financial Bastion Mode. Restoring baseline profile.")
 
-        # Apply profile outside self._lock to avoid lock ordering inversion with profile_mgr._lock
-        if active:
-            logger.critical(f"🛡️ [AegisChameleon] ENGAGING FINANCIAL BASTION MODE! Reason: {reason}")
-        else:
-            logger.info("🛡️ [AegisChameleon] Disengaging Financial Bastion Mode. Restoring baseline profile.")
+            if target_profile != cur_profile and self.profile_mgr and hasattr(self.profile_mgr, "apply_profile"):
+                try:
+                    ok = self.profile_mgr.apply_profile(target_profile)
+                    if ok is False:
+                        raise RuntimeError(f"apply_profile('{target_profile}') returned False")
+                except Exception as e:
+                    logger.error(f"Failed to apply profile '{target_profile}' during Financial Bastion toggle: {e}")
+                    with self._lock:
+                        self._financial_bastion_active = prev_active
+                        self._bastion_triggered_by = prev_trigger
+                        self._prev_profile_before_bastion = prev_saved_profile
+                    return False
 
-        if self.profile_mgr and hasattr(self.profile_mgr, "apply_profile"):
-            try:
-                ok = self.profile_mgr.apply_profile(target_profile)
-                if ok is False:
-                    raise RuntimeError(f"apply_profile('{target_profile}') returned False")
-            except Exception as e:
-                logger.error(f"Failed to apply profile '{target_profile}' during Financial Bastion toggle: {e}")
-                with self._lock:
-                    self._financial_bastion_active = prev_active
-                    self._bastion_triggered_by = prev_trigger
-                    self._prev_profile_before_bastion = prev_saved_profile
-                return False
-
-        return True
+            return True
 
     # ── Ephemeral Dev-Port Leases ────────────────────────────────────────
 
