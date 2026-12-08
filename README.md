@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.6.2 LadyZi
+# ⚡ Crazy Alchemy v3.6.3 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,24 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.6.2 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ Super-Learning AI Intelligence & Unknown-Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.6.3 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ Super-Learning AI Intelligence & Unknown-Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station or older dual-core workstation requiring responsive low-overhead protection, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without stalling the desktop UI.
 
 ---
 
-## 🚀 What's New in Version 3.6.2 LadyZi
+## 🚀 What's New in Version 3.6.3 LadyZi
+
+- 🏙️ **ALCHEMAP™ Gibson 3D Map Real-Time Disconnect & App Exit Detection ([`backend/cyber_map_engine.py`](backend/cyber_map_engine.py), [`backend/monitor_win.py`](backend/monitor_win.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py), [`ui/app_win.py`](ui/app_win.py))**:
+  - **Instant Removal of Disconnected Sockets & Exited Apps:** Filtered TCP teardown states (`TIME_WAIT`, `FIN_WAIT_1`, `FIN_WAIT_2`, `CLOSE_WAIT`, `CLOSING`, `LAST_ACK`, `CLOSED`, `DELETE_TCB`) and exited PIDs (`_is_pid_alive`) out of `build_snapshot()` so closed browsers and disconnected apps disappear immediately instead of lingering for minutes in `TIME_WAIT`.
+  - **Dead-PID Cache Eviction & Zero Ghost Inbound Edges:** Evicted exited PIDs immediately from `_pid_meta_cache` and `_pid_name_cache` (instead of serving 15-second stale names), and stopped retaining normal closed `ALLOW` inbound sockets for 90 seconds in `recent_inbound` while keeping `DROP` and `PROBE` alerts visible.
+  - **1-Second Live Map Polling:** Reduced `WindowsNetworkMonitor` refresh interval to `1.0s`, added `refresh_now(force=True)` (`max_conn_age_sec=0.05`) for fresh OS socket queries, and added a `1000ms` live-poll timer on `CyberMapPage` while visible (plus immediate `force_poll=True` on navigation).
+- 🛡️ **WindowsApps Store Alias & Startup Reliability Fixes ([`backend/elevation_win.py`](backend/elevation_win.py), [`build/setup_win.py`](build/setup_win.py), [`CrazyAlchemy.bat`](CrazyAlchemy.bat), [`backend/defender_manager.py`](backend/defender_manager.py))**:
+  - **Eliminated Accidental Microsoft Store Launches:** Reordered `find_system_python_exe()` / `find_system_python()` to check PEP 514 `PythonCore` Registry keys, standard install directories, and explicit non-`WindowsApps` `PATH` entries before falling back to `py.exe`, never invoking bare `python.exe` or `python3.exe` stubs. Updated `CrazyAlchemy.bat` and its generator to filter `\WindowsApps\` and fail cleanly instead of falling back to `python.exe`, and guarded `_resolve_launcher_command()` against empty launcher paths.
+  - **Leaner Startup Coexistence Sync:** Tracked actual Group Policy registry changes in `WindowsDefenderManager` (`_write_policy_registry_tracked` / `_delete_policy_registry_values_tracked`) so `gpupdate.exe /force /wait:0` is only triggered when policy values actually change.
+
+<details>
+<summary>📋 Earlier Highlights from v3.6.2 LadyZi</summary>
 
 - 🌐 **AegisMind™ Browser, Download & File-Upload Connectivity Fixes ([`backend/aegismind.py`](backend/aegismind.py), [`backend/aegismind_brain.py`](backend/aegismind_brain.py), [`backend/network_safeguards.py`](backend/network_safeguards.py), [`backend/ghostgate.py`](backend/ghostgate.py), [`backend/beacon_shaper.py`](backend/beacon_shaper.py))**:
   - **Zero Browser False-Positive Network Seals:** Expanded `TRUSTED_WEB_BROWSER_PROCESSES` and `is_trusted_web_browser_process()` across `AegisMindEngine`, `AegisCognitiveBrain`, `GhostGate™`, and `BeaconEntropyShaper™` (covering Chrome, Edge, WebView2, Brave, Firefox, Opera/Opera GX + Opera-scoped `launcher.exe`, Vivaldi, Thorium, Waterfox, Chromium, Arc, Zen, LibreWolf, Floorp, DuckDuckGo, and Comet while keeping untrusted staging spoofs untrusted). Verified browsers are isolated at `LineageThreatCluster` root boundaries from opened downloads, skipped during WAN socket divergence IP hoarding (`_poll_network_divergence`), and protected from automated `NtSuspendProcess`, `block_app`, and `block_ip` actions.
@@ -26,6 +37,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
 - 🛠️ **Automatic v2 Database & Firewall Self-Healing ([`backend/aegismind_brain.py`](backend/aegismind_brain.py), [`backend/aegismind.py`](backend/aegismind.py))**:
   - Added one-time v2 self-healing migration (`_migrate_poisoned_state_if_needed`) to refresh recalibrated priors and purge synthetic zero-variance DNA profiles, stale browser DNA entries, and auto-learned soft-signal false-positive episodes while preserving analyst-confirmed threats.
   - Added automatic one-time firewall healing (`_cleanup_stale_false_positive_fw_rules`) to unblock trusted browser rules and stale `AegisMind Network Seal` / `AegisMind Containment` IPs triggered by earlier soft-signal false positives without touching manual or user-confirmed blocks.
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v3.6.1 LadyZi</summary>
@@ -508,7 +521,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_3_6_2/
+CrazyAlchemy_3_6_3/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -530,7 +543,7 @@ CrazyAlchemy_3_6_2/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_6_2`).
+1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_6_3`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 4. To upgrade an older installation in-place without losing settings, profiles, quarantine vaults, or signature databases, double-click `update.bat` or run `python main_win.py --update`.
@@ -538,7 +551,7 @@ CrazyAlchemy_3_6_2/
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd G:\Vitorius\CrazyAlchemy_3_6_2
+cd G:\Vitorius\CrazyAlchemy_3_6_3
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -546,7 +559,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.6.2 LadyZi
+# 4. Launch Crazy Alchemy v3.6.3 LadyZi
 python main_win.py
 ```
 
@@ -575,5 +588,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.6.2
+- **Edition:** Crazy Alchemy v3.6.3
 - **License:** Released under the [MIT License](LICENSE).

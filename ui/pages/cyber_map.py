@@ -4084,6 +4084,10 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         if self._geo_alarm_timer is not None:
             self._geo_alarm_timer.setInterval(480)
             self._geo_alarm_timer.timeout.connect(self._on_geo_alarm_flash_tick)
+        self._live_poll_timer = QTimer(self) if HAS_PYQT6 else None
+        if self._live_poll_timer is not None:
+            self._live_poll_timer.setInterval(1000)
+            self._live_poll_timer.timeout.connect(self._on_live_poll_tick)
 
         self._init_ui()
         if HAS_PYQT6:
@@ -4802,17 +4806,40 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
     # ── Navigation & Focus API ──────────────────────────────────────────
 
+    def _on_live_poll_tick(self):
+        if not HAS_PYQT6 or not self.isVisible():
+            return
+        if self.main_win is not None:
+            if hasattr(self.main_win, "isVisible") and not self.main_win.isVisible():
+                return
+            if hasattr(self.main_win, "isMinimized") and self.main_win.isMinimized():
+                return
+        if not bool(self._get_map_setting("auto_refresh", True)):
+            return
+        with self._refresh_lock:
+            if self._refresh_in_flight:
+                return
+        self.refresh(force_poll=True)
+
     def set_animation_active(self, active: bool):
         if HAS_PYQT6 and hasattr(self, "canvas"):
             self.canvas.set_animation_active(active)
+        if HAS_PYQT6 and getattr(self, "_live_poll_timer", None) is not None:
+            if active and bool(self._get_map_setting("auto_refresh", True)):
+                if not self._live_poll_timer.isActive():
+                    self._live_poll_timer.start()
+            elif not active and self._live_poll_timer.isActive():
+                self._live_poll_timer.stop()
 
     def _cleanup_on_quit(self):
         self.stop_traceroute(quiet=True)
-        if getattr(self, "_geo_alarm_timer", None) is not None:
-            try:
-                self._geo_alarm_timer.stop()
-            except Exception:
-                pass
+        for tmr_name in ("_live_poll_timer", "_geo_alarm_timer"):
+            tmr = getattr(self, tmr_name, None)
+            if tmr is not None:
+                try:
+                    tmr.stop()
+                except Exception:
+                    pass
         if hasattr(self, "packet_widget") and self.packet_widget is not None:
             try:
                 self.packet_widget.stop_capture()
@@ -5457,7 +5484,10 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             try:
                 if force_poll and hasattr(self.main_win, "monitor") and hasattr(self.main_win.monitor, "refresh_now"):
                     try:
-                        self.main_win.monitor.refresh_now()
+                        try:
+                            self.main_win.monitor.refresh_now(force=True)
+                        except TypeError:
+                            self.main_win.monitor.refresh_now()
                     except Exception:
                         pass
                 snap = self.telemetry.build_snapshot()
