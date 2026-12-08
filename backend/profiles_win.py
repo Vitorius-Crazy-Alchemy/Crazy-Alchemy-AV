@@ -561,8 +561,8 @@ class WindowsProfileManager:
     @staticmethod
     def _build_fallback_factory_config() -> Dict[str, Any]:
         return {
-            "version": "3.6.2 LadyZi",
-            "app_name": "Crazy Alchemy v3.6.2 LadyZi",
+            "version": "3.6.3 LadyZi",
+            "app_name": "Crazy Alchemy v3.6.3 LadyZi",
             "active_profile": "Home",
             "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
             "settings": {
@@ -667,7 +667,7 @@ class WindowsProfileManager:
             return False
         payload = {
             "format": "crazy_alchemy_profile",
-            "version": "3.6.2",
+            "version": "3.6.3",
             "exported_at": local_now_iso(),
             "profile_name": name,
             "profile_data": prof

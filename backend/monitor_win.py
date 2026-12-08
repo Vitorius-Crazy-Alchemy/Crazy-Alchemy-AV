@@ -397,7 +397,7 @@ class WindowsNetworkMonitor:
         self._bandwidth = WindowsBandwidthTracker()
         self._lock = threading.Lock()
         self._collect_lock = threading.Lock()
-        self._refresh_interval = 2.0
+        self._refresh_interval = 1.0
         self._pid_name_cache: Dict[int, str] = {}
         self._pid_exe_cache: Dict[int, str] = {}
         self._known_conn_tuples: Set[Tuple[int, str, str, int, str, int]] = set()
@@ -753,6 +753,10 @@ class WindowsNetworkMonitor:
         now = time.time()
         cached = self._pid_name_cache.get(pid)
         if cached and isinstance(cached, tuple) and (now - cached[1]) < 15.0:
+            if pid > 4 and not psutil.pid_exists(pid):
+                self._pid_name_cache.pop(pid, None)
+                self._pid_exe_cache.pop(pid, None)
+                return "Unknown", ""
             return cached[0], self._pid_exe_cache.get(pid, "")
         try:
             p = psutil.Process(pid)
@@ -778,12 +782,12 @@ class WindowsNetworkMonitor:
     def _resolve_process_name(self, pid: Optional[int]) -> str:
         return self._resolve_process_meta(pid)[0]
 
-    def _query_raw_sockets(self) -> List[Tuple[str, str, int, str, int, str, int]]:
+    def _query_raw_sockets(self, max_conn_age_sec: float = 0.4) -> List[Tuple[str, str, int, str, int, str, int]]:
         raw_rows: List[Tuple[str, str, int, str, int, str, int]] = []
         if HAS_PSUTIL:
             conns = None
             try:
-                conns = get_shared_inet_connections(psutil, max_age_sec=0.8)
+                conns = get_shared_inet_connections(psutil, max_age_sec=max_conn_age_sec)
             except Exception:
                 conns = []
                 for fam_kind in ('inet4', 'inet6'):
@@ -808,8 +812,8 @@ class WindowsNetworkMonitor:
 
         return _parse_netstat_fallback()
 
-    def _collect_connections(self) -> List[ConnectionInfo]:
-        raw_rows = self._query_raw_sockets()
+    def _collect_connections(self, max_conn_age_sec: float = 0.4) -> List[ConnectionInfo]:
+        raw_rows = self._query_raw_sockets(max_conn_age_sec=max_conn_age_sec)
         local_nic_ips = self._gather_local_nic_ips()
 
         # Pass 1: gather all active TCP/UDP listening ports across all PIDs
@@ -994,10 +998,11 @@ class WindowsNetworkMonitor:
 
         return results
 
-    def refresh_now(self) -> List[ConnectionInfo]:
+    def refresh_now(self, force: bool = False) -> List[ConnectionInfo]:
         """Synchronously refreshes connection and bandwidth snapshots."""
+        max_age = 0.05 if force else 0.4
         with self._collect_lock:
-            conns = self._collect_connections()
+            conns = self._collect_connections(max_conn_age_sec=max_age)
             self._bandwidth.update()
             with self._lock:
                 self._connections = conns

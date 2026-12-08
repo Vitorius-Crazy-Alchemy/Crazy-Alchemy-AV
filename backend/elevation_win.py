@@ -110,34 +110,109 @@ def build_task_scheduler_xml(
     return xml
 
 
-def _find_system_python_exe() -> str:
-    """Resolves a real Python interpreter even when called from frozen setup.exe."""
-    if not getattr(sys, "frozen", False):
-        if sys.executable and "\\windowsapps\\" not in sys.executable.lower():
-            return sys.executable
-    for cmd in (
-        ["py.exe", "-3", "-c", "import sys; print(sys.executable)"],
-        ["python.exe", "-c", "import sys; print(sys.executable)"],
-        ["python3.exe", "-c", "import sys; print(sys.executable)"],
-    ):
-        try:
-            out = subprocess.check_output(
-                cmd, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-                timeout=5, creationflags=CREATE_NO_WINDOW
-            ).strip()
-            if out and os.path.exists(out) and "\\windowsapps\\" not in out.lower() and not out.lower().endswith("setup.exe"):
-                chk = subprocess.run([out, "--version"], capture_output=True, timeout=5, creationflags=CREATE_NO_WINDOW)
-                if chk.returncode == 0:
-                    return out
-        except Exception:
+def _is_windowsapps_alias(path_str: Optional[str]) -> bool:
+    """Returns True if a path points to a Microsoft Store WindowsApps execution alias."""
+    norm = str(path_str or "").strip().replace("/", "\\").lower()
+    return "\\windowsapps\\" in norm
+
+
+def _is_valid_python_executable(cand: Optional[str]) -> bool:
+    """Verifies candidate is a real Python executable (never setup.exe or a WindowsApps stub)."""
+    if not cand:
+        return False
+    clean = str(cand).strip().strip('"')
+    low = clean.lower()
+    if not clean or _is_windowsapps_alias(clean) or low.endswith("setup.exe") or not os.path.isfile(clean):
+        return False
+    try:
+        chk = subprocess.run(
+            [clean, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return chk.returncode == 0
+    except Exception:
+        return False
+
+
+def _iter_path_executables(exe_names: Tuple[str, ...]):
+    """Yields matching executable paths from PATH while skipping WindowsApps Store aliases."""
+    path_env = os.environ.get("PATH", "") or ""
+    seen = set()
+    for raw_dir in path_env.split(os.pathsep):
+        clean_dir = raw_dir.strip().strip('"')
+        if not clean_dir or _is_windowsapps_alias(clean_dir + "\\"):
             continue
+        base_dir = Path(clean_dir)
+        if not base_dir.is_dir():
+            continue
+        for exe_name in exe_names:
+            cand = base_dir / exe_name
+            cand_str = str(cand)
+            cand_key = cand_str.lower()
+            if cand_key in seen or _is_windowsapps_alias(cand_str):
+                continue
+            seen.add(cand_key)
+            if cand.is_file():
+                yield cand_str
+
+
+def find_system_python_exe() -> str:
+    """Resolves a real Python 3 executable without invoking WindowsApps Store aliases."""
+    if not getattr(sys, "frozen", False):
+        if _is_valid_python_executable(sys.executable):
+            return sys.executable
+
     if sys.platform == "win32":
+        # 1. Check PEP 514 Windows Registry PythonCore keys first (avoids spawning Store stubs)
+        try:
+            import winreg
+            wow64_64 = getattr(winreg, "KEY_WOW64_64KEY", 0x0100)
+            wow64_32 = getattr(winreg, "KEY_WOW64_32KEY", 0x0200)
+            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                for access_flag in (wow64_64, wow64_32, 0):
+                    try:
+                        with winreg.OpenKey(hive, r"SOFTWARE\Python\PythonCore", 0, winreg.KEY_READ | access_flag) as ck:
+                            versions = []
+                            idx = 0
+                            while True:
+                                try:
+                                    versions.append(winreg.EnumKey(ck, idx))
+                                    idx += 1
+                                except OSError:
+                                    break
+                            for ver_sub in sorted(versions, reverse=True):
+                                try:
+                                    with winreg.OpenKey(ck, f"{ver_sub}\\InstallPath", 0, winreg.KEY_READ | access_flag) as ik:
+                                        for val_name in ("ExecutablePath", ""):
+                                            try:
+                                                raw_val, _ = winreg.QueryValueEx(ik, val_name)
+                                                cand = str(raw_val).strip('" ')
+                                                if os.path.isdir(cand):
+                                                    cand = str(Path(cand) / "python.exe")
+                                                if _is_valid_python_executable(cand):
+                                                    return cand
+                                            except OSError:
+                                                continue
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+
+        # 2. Check standard user/system Python install directories
         search_bases = []
         local_app = os.environ.get("LOCALAPPDATA", "")
         if local_app:
             search_bases.append(Path(local_app) / "Programs" / "Python")
         prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
-        search_bases.extend([Path(prog_files), Path(r"C:\Program Files (x86)"), Path("C:\\")])
+        prog_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        search_bases.extend([Path(prog_files), Path(prog_files_x86), Path("C:\\")])
         try:
             users_dir = Path(os.environ.get("SystemDrive", "C:") + "\\") / "Users"
             if users_dir.is_dir():
@@ -147,11 +222,57 @@ def _find_system_python_exe() -> str:
         except Exception:
             pass
         for base in search_bases:
-            if base.exists():
+            if not base.exists():
+                continue
+            try:
                 for cand in sorted(base.glob("Python3*/python.exe"), reverse=True):
-                    if "\\windowsapps\\" not in str(cand).lower() and cand.is_file():
-                        return str(cand)
-    return "" if getattr(sys, "frozen", False) else sys.executable
+                    cand_str = str(cand)
+                    if _is_valid_python_executable(cand_str):
+                        return cand_str
+            except Exception:
+                continue
+
+        # 3. Resolve explicit PATH entries while skipping WindowsApps Store aliases
+        for cand_str in _iter_path_executables(("python.exe", "python3.exe")):
+            if _is_valid_python_executable(cand_str):
+                return cand_str
+
+        # 4. Last resort: resolved py.exe launcher (never invoke bare python.exe/python3.exe)
+        py_launchers = list(_iter_path_executables(("py.exe",)))
+        for fixed_py in (
+            Path(os.environ.get("SystemRoot", r"C:\Windows")) / "py.exe",
+            Path(local_app) / "Programs" / "Python" / "Launcher" / "py.exe" if local_app else Path(),
+        ):
+            if str(fixed_py) and fixed_py.is_file() and str(fixed_py) not in py_launchers:
+                py_launchers.append(str(fixed_py))
+        for py_launcher in py_launchers:
+            try:
+                out = subprocess.check_output(
+                    [py_launcher, "-3", "-c", "import sys; print(sys.executable)"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5,
+                    creationflags=CREATE_NO_WINDOW,
+                ).strip()
+                if _is_valid_python_executable(out):
+                    return out
+            except Exception:
+                continue
+    else:
+        for cand_str in _iter_path_executables(("python3", "python")):
+            if _is_valid_python_executable(cand_str):
+                return cand_str
+
+    return "" if getattr(sys, "frozen", False) else (
+        sys.executable if _is_valid_python_executable(sys.executable) else ""
+    )
+
+
+def _find_system_python_exe() -> str:
+    """Backward-compatible alias for find_system_python_exe()."""
+    return find_system_python_exe()
 
 
 def _resolve_launcher_command(
@@ -166,25 +287,32 @@ def _resolve_launcher_command(
         else:
             install_dir = Path(__file__).resolve().parent.parent
 
+    def _pythonw_command() -> str:
+        py_exe = _find_system_python_exe()
+        if not py_exe:
+            return ""
+        pythonw = Path(py_exe).parent / "pythonw.exe"
+        return str(pythonw if pythonw.is_file() else py_exe)
+
     if not target_exe:
         exe_name_low = Path(sys.executable).name.lower() if sys.executable else ""
         if getattr(sys, "frozen", False) and exe_name_low in ("crazyalchemy.exe", "vitoriusfirewallwin.exe"):
             cmd_path = sys.executable
             cmd_args = ""
         else:
-            py_exe = _find_system_python_exe()
-            pythonw = Path(py_exe).parent / "pythonw.exe"
-            cmd_path = str(pythonw if pythonw.exists() else py_exe)
+            cmd_path = _pythonw_command()
             target_script = script_path if script_path else str(install_dir / "main_win.py")
-            cmd_args = f'"{target_script}"'
+            cmd_args = f'"{target_script}"' if cmd_path else ""
     else:
         p_target = Path(target_exe)
         if p_target.suffix.lower() == ".exe":
             if (install_dir / "main_win.py").exists() and not (install_dir / "_internal").exists():
-                py_exe = _find_system_python_exe()
-                pythonw = Path(py_exe).parent / "pythonw.exe"
-                cmd_path = str(pythonw if pythonw.exists() else py_exe)
-                cmd_args = f'"{install_dir / "main_win.py"}"'
+                cmd_path = _pythonw_command()
+                if cmd_path:
+                    cmd_args = f'"{install_dir / "main_win.py"}"'
+                else:
+                    cmd_path = str(p_target) if p_target.is_file() else ""
+                    cmd_args = ""
             else:
                 cmd_path = str(p_target)
                 cmd_args = ""
@@ -194,11 +322,13 @@ def _resolve_launcher_command(
                 cmd_path = str(compiled_exe)
                 cmd_args = ""
             else:
-                py_exe = _find_system_python_exe()
-                pythonw = Path(py_exe).parent / "pythonw.exe"
-                cmd_path = str(pythonw if pythonw.exists() else py_exe)
-                target_script = str(install_dir / "main_win.py")
-                cmd_args = f'"{target_script}"'
+                cmd_path = _pythonw_command()
+                if cmd_path:
+                    target_script = str(install_dir / "main_win.py")
+                    cmd_args = f'"{target_script}"'
+                else:
+                    cmd_path = str(p_target) if p_target.is_file() else ""
+                    cmd_args = ""
         else:
             cmd_path = str(p_target)
             cmd_args = ""
@@ -223,6 +353,9 @@ def register_all_users_tray_autostart(
     try:
         import winreg
         cmd_path, cmd_args, _ = _resolve_launcher_command(target_exe, script_path, install_dir)
+        if not cmd_path:
+            logger.warning(f"Cannot register all-users tray autostart for '{app_name}': valid launcher not found.")
+            return False
         full_cmd = f'"{cmd_path}" {cmd_args} --minimized'.strip() if cmd_args else f'"{cmd_path}" --minimized'
         run_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
         access = winreg.KEY_SET_VALUE | getattr(winreg, "KEY_WOW64_64KEY", 0x0100)
@@ -252,6 +385,9 @@ def register_hkcu_run_autostart(
     try:
         import winreg
         cmd_path, cmd_args, _ = _resolve_launcher_command(target_exe, script_path, install_dir)
+        if not cmd_path:
+            logger.warning(f"Cannot register HKCU Run autostart for '{app_name}': valid launcher not found.")
+            return False
         min_flag = " --minimized" if start_minimized else ""
         full_cmd = f'"{cmd_path}" {cmd_args}{min_flag}'.strip() if cmd_args else f'"{cmd_path}"{min_flag}'.strip()
         run_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
@@ -311,6 +447,9 @@ def register_elevation_bypass_task(
     try:
         # Resolve command and script
         cmd_path, cmd_args, install_dir = _resolve_launcher_command(target_exe, script_path, install_dir)
+        if not cmd_path:
+            logger.warning(f"Cannot register elevation bypass tasks for '{app_name}': valid launcher not found.")
+            return False
 
         # 1. On-Demand Task (Instant elevated GUI with zero UAC prompts)
         task_on_demand = app_name

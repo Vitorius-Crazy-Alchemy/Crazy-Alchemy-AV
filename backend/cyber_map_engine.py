@@ -237,6 +237,12 @@ def _extract_rule_blocked_ips(rule: Dict[str, Any]) -> List[str]:
     return results
 
 
+_TEARDOWN_SOCKET_STATES = frozenset({
+    "TIME_WAIT", "CLOSE_WAIT", "CLOSING", "LAST_ACK",
+    "FIN_WAIT_1", "FIN_WAIT_2", "CLOSED", "DELETE_TCB",
+})
+
+
 def _is_pid_alive(pid: int) -> bool:
     """Returns False if pid (>4) has definitely exited; avoids ghost skyscrapers."""
     if not pid or pid <= 4 or not HAS_PSUTIL:
@@ -378,6 +384,10 @@ class CyberMapTelemetryEngine:
         with self._lock:
             cached = self._pid_meta_cache.get(pid)
         if cached and (now - cached[0]) < 15.0:
+            if HAS_PSUTIL and pid > 4 and not psutil.pid_exists(pid):
+                with self._lock:
+                    self._pid_meta_cache.pop(pid, None)
+                return ("Unknown", "", 0, "")
             return cached[1], cached[2], cached[3], cached[4]
 
         name = "Unknown"
@@ -902,6 +912,16 @@ class CyberMapTelemetryEngine:
         listening_ports: Set[int] = set()
         trap_owned_sockets: List[Any] = []
         proc_buckets: Dict[str, Dict[str, Any]] = {}
+        pid_alive_cache: Dict[int, bool] = {}
+
+        def _pid_alive_cached(target_pid: int) -> bool:
+            if target_pid <= 4:
+                return True
+            alive = pid_alive_cache.get(target_pid)
+            if alive is None:
+                alive = _is_pid_alive(target_pid)
+                pid_alive_cache[target_pid] = alive
+            return alive
 
         for c in raw_conns:
             pid = int(getattr(c, "pid", 0) or 0)
@@ -915,6 +935,13 @@ class CyberMapTelemetryEngine:
 
             if active_trap_ports and pid == self_pid and lport in active_trap_ports:
                 trap_owned_sockets.append(c)
+                continue
+
+            # Exclude TCP teardown sockets (TIME_WAIT/FIN_WAIT/CLOSE_WAIT/etc.) and exited PIDs
+            # so disconnected browsers/apps vanish immediately from the 3D map.
+            if proto == "TCP" and state in _TEARDOWN_SOCKET_STATES:
+                continue
+            if pid > 4 and not _pid_alive_cached(pid):
                 continue
 
             p_key = f"proc:pid:{pid}" if pid > 0 else f"proc:sys:{prog.lower()}"
@@ -1427,7 +1454,7 @@ class CyberMapTelemetryEngine:
             prog = str(getattr(c, "program", "System") or "System")
 
             if active_trap_ports and pid == self_pid and lport in active_trap_ports:
-                if state != "LISTEN" and rip and not _is_loopback_or_unspecified(rip):
+                if state != "LISTEN" and state not in _TEARDOWN_SOCKET_STATES and rip and not _is_loopback_or_unspecified(rip):
                     r_info = _ensure_remote_info(rip)
                     r_info["hit_count"] += 1
                     r_info["inbound_count"] += 1
@@ -1439,6 +1466,11 @@ class CyberMapTelemetryEngine:
                     rec = edge_agg.setdefault(agg_k, {"count": 0, "state": state or "TRAPPED", "category": "trapnet", "rip": rip})
                     rec["count"] += 1
                     active_inbound_keys.add((rip, proto, lport))
+                continue
+
+            if proto == "TCP" and state in _TEARDOWN_SOCKET_STATES:
+                continue
+            if pid > 4 and not _pid_alive_cached(pid):
                 continue
 
             p_key = f"proc:pid:{pid}" if pid > 0 else f"proc:sys:{prog.lower()}"
@@ -1524,8 +1556,9 @@ class CyberMapTelemetryEngine:
                 rec["pids"].add(pid)
 
         # Ingest short-lived, passive probe, and Windows Firewall dropped inbound connections
+        # (never retain already-closed normal ALLOW sockets as 90s ghost edges)
         recent_inbound = (
-            monitor.get_recent_inbound(max_age_sec=90.0)
+            monitor.get_recent_inbound(max_age_sec=30.0)
             if monitor is not None and hasattr(monitor, "get_recent_inbound")
             else []
         )
@@ -1543,6 +1576,11 @@ class CyberMapTelemetryEngine:
             iev_source = str(iev.get("source", "socket") or "socket")
             iev_last_seen = float(iev.get("last_seen", 0.0) or 0.0)
             hits = max(1, int(iev.get("hit_count", 1) or 1))
+
+            if iev_source == "socket" and act != "DROP":
+                continue
+            if iev_pid > 4 and act != "DROP" and not _pid_alive_cached(iev_pid):
+                continue
 
             live_blk = (
                 fw_core.is_ip_in_rule_index(sip, rule_idx)

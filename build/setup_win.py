@@ -62,11 +62,11 @@ except (ImportError, AttributeError):
     wintypes = None
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.6.2"
+APP_VERSION = "3.6.3"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.6.2"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.6.3"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 
 REQUIRED_PREREQUISITES = {
@@ -88,14 +88,20 @@ _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 def _is_valid_python_exe(cand: Optional[str]) -> bool:
     """Verifies candidate is a real Python executable (never setup.exe or WindowsApps stub)."""
+    try:
+        from backend.elevation_win import _is_valid_python_executable
+        return _is_valid_python_executable(cand)
+    except Exception:
+        pass
     if not cand:
         return False
-    low = str(cand).strip().lower()
-    if "\\windowsapps\\" in low or low.endswith("setup.exe") or not os.path.isfile(cand):
+    clean = str(cand).strip().strip('"')
+    low = clean.replace("/", "\\").lower()
+    if "\\windowsapps\\" in low or low.endswith("setup.exe") or not os.path.isfile(clean):
         return False
     try:
         res = subprocess.run(
-            [cand, "--version"],
+            [clean, "--version"],
             capture_output=True, text=True, timeout=5, creationflags=_CREATE_NO_WINDOW
         )
         return res.returncode == 0
@@ -104,23 +110,15 @@ def _is_valid_python_exe(cand: Optional[str]) -> bool:
 
 
 def find_system_python() -> str:
-    """Finds a real Python 3 interpreter executable even when running inside frozen setup.exe."""
+    """Finds a real Python 3 interpreter executable without triggering WindowsApps Store aliases."""
+    try:
+        from backend.elevation_win import find_system_python_exe
+        return find_system_python_exe()
+    except Exception:
+        pass
+
     if not getattr(sys, "frozen", False) and _is_valid_python_exe(sys.executable):
         return sys.executable
-
-    for cmd in (
-        ["py.exe", "-3", "-c", "import sys; print(sys.executable)"],
-        ["python.exe", "-c", "import sys; print(sys.executable)"],
-        ["python3.exe", "-c", "import sys; print(sys.executable)"],
-    ):
-        try:
-            out = subprocess.check_output(
-                cmd, stderr=subprocess.DEVNULL, text=True, timeout=5, creationflags=_CREATE_NO_WINDOW
-            ).strip()
-            if _is_valid_python_exe(out):
-                return out
-        except Exception:
-            continue
 
     if sys.platform == "win32":
         if winreg:
@@ -129,11 +127,16 @@ def find_system_python() -> str:
                     try:
                         core_key = r"SOFTWARE\Python\PythonCore"
                         with winreg.OpenKey(hive, core_key, 0, winreg.KEY_READ | access_flag) as ck:
+                            versions = []
                             idx = 0
                             while True:
                                 try:
-                                    ver_sub = winreg.EnumKey(ck, idx)
+                                    versions.append(winreg.EnumKey(ck, idx))
                                     idx += 1
+                                except OSError:
+                                    break
+                            for ver_sub in sorted(versions, reverse=True):
+                                try:
                                     with winreg.OpenKey(ck, f"{ver_sub}\\InstallPath", 0, winreg.KEY_READ | access_flag) as ik:
                                         for val_name in ("ExecutablePath", ""):
                                             try:
@@ -146,7 +149,7 @@ def find_system_python() -> str:
                                             except OSError:
                                                 continue
                                 except OSError:
-                                    break
+                                    continue
                     except OSError:
                         continue
 
@@ -181,6 +184,16 @@ def find_system_python() -> str:
                         return str(exe_cand)
             except Exception:
                 continue
+
+        # Explicit PATH lookup skipping WindowsApps Store aliases (never run bare python.exe/python3.exe)
+        for raw_dir in (os.environ.get("PATH", "") or "").split(os.pathsep):
+            clean_dir = raw_dir.strip().strip('"')
+            if not clean_dir or "\\windowsapps\\" in (clean_dir + "\\").lower():
+                continue
+            for exe_name in ("python.exe", "python3.exe"):
+                cand = Path(clean_dir) / exe_name
+                if _is_valid_python_exe(str(cand)):
+                    return str(cand)
 
     return ""
 
@@ -329,7 +342,7 @@ def ensure_npcap_installed(prereq_dir: Optional[Path] = None, silent: bool = Fal
             target_dl.parent.mkdir(parents=True, exist_ok=True)
             print(f"  [→] Downloading Npcap installer from {NPCAP_DOWNLOAD_URL} ...")
             import urllib.request
-            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy-Setup/3.6.2"})
+            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy-Setup/3.6.3"})
             with urllib.request.urlopen(req, timeout=45) as resp, open(target_dl, "wb") as fh:
                 shutil.copyfileobj(resp, fh)
             if target_dl.is_file() and target_dl.stat().st_size > 100_000:
@@ -1491,24 +1504,36 @@ if %errorlevel% equ 0 (
 :find_python
 set "PYTHON_EXE="
 if exist "{runner_py}" set "PYTHON_EXE={runner_py}"
-if not defined PYTHON_EXE for /d %%D in ("%LOCALAPPDATA%\\Programs\\Python\\Python3*") do (
-    if exist "%%D\\pythonw.exe" set "PYTHON_EXE=%%D\\pythonw.exe"
-)
-if not defined PYTHON_EXE for /d %%D in ("%ProgramFiles%\\Python3*") do (
-    if exist "%%D\\pythonw.exe" set "PYTHON_EXE=%%D\\pythonw.exe"
+if not defined PYTHON_EXE for %%R in ("%LOCALAPPDATA%\\Programs\\Python" "%ProgramFiles%" "%ProgramFiles(x86)%" "C:\\") do (
+    if not defined PYTHON_EXE if exist "%%~R" (
+        for /d %%D in ("%%~R\\Python3*") do (
+            if not defined PYTHON_EXE if exist "%%D\\pythonw.exe" (
+                "%%D\\pythonw.exe" -c "import sys" >nul 2>nul && set "PYTHON_EXE=%%D\\pythonw.exe"
+            )
+            if not defined PYTHON_EXE if exist "%%D\\python.exe" (
+                "%%D\\python.exe" --version >nul 2>nul && set "PYTHON_EXE=%%D\\python.exe"
+            )
+        )
+    )
 )
 if not defined PYTHON_EXE for /f "delims=" %%P in ('py -3 -c "import os, sys; pw=os.path.join(os.path.dirname(sys.executable), 'pythonw.exe'); print(pw if os.path.exists(pw) else sys.executable)" 2^>nul') do (
-    if not defined PYTHON_EXE if exist "%%P" set "PYTHON_EXE=%%P"
+    echo "%%~P" | findstr /i "\\\\WindowsApps\\\\" >nul
+    if errorlevel 1 if exist "%%~P" if not defined PYTHON_EXE set "PYTHON_EXE=%%~P"
 )
 if not defined PYTHON_EXE for /f "delims=" %%P in ('where pythonw 2^>nul') do (
-    echo "%%P" | findstr /i "\\WindowsApps\\" >nul
-    if errorlevel 1 if not defined PYTHON_EXE set "PYTHON_EXE=%%P"
+    echo "%%~P" | findstr /i "\\\\WindowsApps\\\\" >nul
+    if errorlevel 1 if exist "%%~P" if not defined PYTHON_EXE set "PYTHON_EXE=%%~P"
 )
 if not defined PYTHON_EXE for /f "delims=" %%P in ('where python 2^>nul') do (
-    echo "%%P" | findstr /i "\\WindowsApps\\" >nul
-    if errorlevel 1 if not defined PYTHON_EXE set "PYTHON_EXE=%%P"
+    echo "%%~P" | findstr /i "\\\\WindowsApps\\\\" >nul
+    if errorlevel 1 if exist "%%~P" (
+        "%%~P" --version >nul 2>nul && if not defined PYTHON_EXE set "PYTHON_EXE=%%~P"
+    )
 )
-if not defined PYTHON_EXE set "PYTHON_EXE=python.exe"
+if not defined PYTHON_EXE (
+    echo [ERROR] Real Python 3 runtime was not found. Please run setup.bat to install prerequisites.
+    exit /b 1
+)
 
 start "" "%PYTHON_EXE%" "{install_dir / 'main_win.py'}" %*
 exit /b 0

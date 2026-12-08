@@ -1427,7 +1427,7 @@ class EnterpriseAuditEngine:
 
         dossier = {
             "generated_at": local_now_iso(timespec="seconds"),
-            "app": "Crazy Alchemy Audit Enterprise v3.6.2 LadyZi",
+            "app": "Crazy Alchemy Audit Enterprise v3.6.3 LadyZi",
             "summary": summary,
             "telemetry_posture": self.telemetry_shield.get_privacy_posture(include_os_audit=False),
             "baseline_drift": drift,

@@ -111,41 +111,67 @@ def _run_elevated_ps(ps_command: str, timeout: int = 8) -> subprocess.CompletedP
     return _run_ps_command(ps_command, timeout=timeout)
 
 
+def _write_policy_registry_tracked(hive, key_path: str, values: Dict[str, Any]) -> Tuple[bool, bool]:
+    r"""
+    Writes values under HKLM\SOFTWARE\Policies\... via native Win32 winreg,
+    returning (success, changed) without spawning external scripts.
+    """
+    if sys.platform != "win32":
+        return True, False
+    try:
+        import winreg
+        access = winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY
+        changed = False
+        with winreg.CreateKeyEx(hive, key_path, 0, access) as k:
+            for name, value in values.items():
+                reg_type = winreg.REG_DWORD if isinstance(value, int) else winreg.REG_SZ
+                try:
+                    cur_val, cur_type = winreg.QueryValueEx(k, name)
+                    if cur_type == reg_type and cur_val == value:
+                        continue
+                except OSError:
+                    pass
+                winreg.SetValueEx(k, name, 0, reg_type, value)
+                changed = True
+        return True, changed
+    except Exception as e:
+        logger.debug(f"Registry write notice for {key_path}: {e}")
+        return False, False
+
+
 def _write_policy_registry(hive, key_path: str, values: Dict[str, Any]) -> bool:
     r"""
     Writes values under HKLM\SOFTWARE\Policies\... via native Win32 winreg.
     Zero external processes or script files are executed.
     """
-    if sys.platform != "win32":
-        return True
-    try:
-        import winreg
-        with winreg.CreateKeyEx(hive, key_path, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
-            for name, value in values.items():
-                reg_type = winreg.REG_DWORD if isinstance(value, int) else winreg.REG_SZ
-                winreg.SetValueEx(k, name, 0, reg_type, value)
-        return True
-    except Exception as e:
-        logger.debug(f"Registry write notice for {key_path}: {e}")
-        return False
+    ok, _ = _write_policy_registry_tracked(hive, key_path, values)
+    return ok
 
 
-def _delete_policy_registry_values(hive, key_path: str, names: List[str]) -> bool:
-    """Removes Group Policy values to restore Defender to its defaults."""
+def _delete_policy_registry_values_tracked(hive, key_path: str, names: List[str]) -> Tuple[bool, bool]:
+    """Removes Group Policy values, returning (success, changed)."""
     if sys.platform != "win32":
-        return True
+        return True, False
     try:
         import winreg
+        changed = False
         with winreg.OpenKey(hive, key_path, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
             for name in names:
                 try:
                     winreg.DeleteValue(k, name)
+                    changed = True
                 except OSError:
                     pass
-        return True
+        return True, changed
     except Exception as e:
         logger.debug(f"Registry delete notice for {key_path}: {e}")
-        return False
+        return False, False
+
+
+def _delete_policy_registry_values(hive, key_path: str, names: List[str]) -> bool:
+    """Removes Group Policy values to restore Defender to its defaults."""
+    ok, _ = _delete_policy_registry_values_tracked(hive, key_path, names)
+    return ok
 
 
 def clean_stale_tampering_keys():
@@ -812,17 +838,19 @@ class WindowsDefenderManager:
             return False
 
         reg_ok = False
+        reg_changed = False
         try:
             import winreg
-            _delete_policy_registry_values(winreg.HKEY_LOCAL_MACHINE, _POLICY_ATP, ["ForceDefenderPassiveMode"])
-            _delete_policy_registry_values(winreg.HKEY_LOCAL_MACHINE, _DEFENDER_BASE, ["PassiveMode"])
-            ok_rtp = _write_policy_registry(winreg.HKEY_LOCAL_MACHINE, _POLICY_RTP, {
+            _, chg1 = _delete_policy_registry_values_tracked(winreg.HKEY_LOCAL_MACHINE, _POLICY_ATP, ["ForceDefenderPassiveMode"])
+            _, chg2 = _delete_policy_registry_values_tracked(winreg.HKEY_LOCAL_MACHINE, _DEFENDER_BASE, ["PassiveMode"])
+            ok_rtp, chg3 = _write_policy_registry_tracked(winreg.HKEY_LOCAL_MACHINE, _POLICY_RTP, {
                 "DisableRealtimeMonitoring": 1,
             })
-            ok_rep = _write_policy_registry(winreg.HKEY_LOCAL_MACHINE, _POLICY_REPORTING, {
+            ok_rep, chg4 = _write_policy_registry_tracked(winreg.HKEY_LOCAL_MACHINE, _POLICY_REPORTING, {
                 "DisableEnhancedNotifications": 1,
             })
             reg_ok = ok_rtp and ok_rep
+            reg_changed = chg1 or chg2 or chg3 or chg4
         except Exception as e:
             logger.debug(f"Disabled mode registry error: {e}")
             reg_ok = False
@@ -835,7 +863,8 @@ class WindowsDefenderManager:
         )
         ps_ok = (res.returncode == 0)
 
-        self._gpupdate_async()
+        if reg_changed:
+            self._gpupdate_async()
         return reg_ok or ps_ok
 
     def _apply_passive_mode_os(self) -> bool:
@@ -859,21 +888,23 @@ class WindowsDefenderManager:
             return False
 
         reg_ok = False
+        reg_changed = False
         try:
             import winreg
-            ok_atp = _write_policy_registry(winreg.HKEY_LOCAL_MACHINE, _POLICY_ATP, {
+            ok_atp, chg1 = _write_policy_registry_tracked(winreg.HKEY_LOCAL_MACHINE, _POLICY_ATP, {
                 "ForceDefenderPassiveMode": 1,
             })
-            _write_policy_registry(winreg.HKEY_LOCAL_MACHINE, _DEFENDER_BASE, {
+            _, chg2 = _write_policy_registry_tracked(winreg.HKEY_LOCAL_MACHINE, _DEFENDER_BASE, {
                 "PassiveMode": 1,
             })
-            ok_rtp = _write_policy_registry(winreg.HKEY_LOCAL_MACHINE, _POLICY_RTP, {
+            ok_rtp, chg3 = _write_policy_registry_tracked(winreg.HKEY_LOCAL_MACHINE, _POLICY_RTP, {
                 "DisableRealtimeMonitoring": 1,
             })
-            _delete_policy_registry_values(winreg.HKEY_LOCAL_MACHINE, _POLICY_REPORTING, [
+            _, chg4 = _delete_policy_registry_values_tracked(winreg.HKEY_LOCAL_MACHINE, _POLICY_REPORTING, [
                 "DisableEnhancedNotifications"
             ])
             reg_ok = ok_atp and ok_rtp
+            reg_changed = chg1 or chg2 or chg3 or chg4
         except Exception as e:
             logger.debug(f"Passive mode registry error: {e}")
             reg_ok = False
@@ -885,7 +916,8 @@ class WindowsDefenderManager:
         )
         ps_ok = (res.returncode == 0)
 
-        self._gpupdate_async()
+        if reg_changed:
+            self._gpupdate_async()
         return reg_ok or ps_ok
 
     def _apply_active_mode_os(self) -> bool:
@@ -901,9 +933,10 @@ class WindowsDefenderManager:
         clean_stale_tampering_keys()
 
         reg_ok = False
+        reg_changed = False
         try:
             import winreg
-            ok1 = _delete_policy_registry_values(winreg.HKEY_LOCAL_MACHINE, _POLICY_RTP, [
+            ok1, chg1 = _delete_policy_registry_values_tracked(winreg.HKEY_LOCAL_MACHINE, _POLICY_RTP, [
                 "DisableRealtimeMonitoring",
                 "DisableBehaviorMonitoring",
                 "DisableOnAccessProtection",
@@ -911,10 +944,11 @@ class WindowsDefenderManager:
                 "DisableIOAVProtection",
                 "DisableScriptScanning"
             ])
-            ok2 = _delete_policy_registry_values(winreg.HKEY_LOCAL_MACHINE, _POLICY_ATP, ["ForceDefenderPassiveMode"])
-            _delete_policy_registry_values(winreg.HKEY_LOCAL_MACHINE, _POLICY_REPORTING, ["DisableEnhancedNotifications"])
-            _delete_policy_registry_values(winreg.HKEY_LOCAL_MACHINE, _DEFENDER_BASE, ["PassiveMode"])
+            ok2, chg2 = _delete_policy_registry_values_tracked(winreg.HKEY_LOCAL_MACHINE, _POLICY_ATP, ["ForceDefenderPassiveMode"])
+            _, chg3 = _delete_policy_registry_values_tracked(winreg.HKEY_LOCAL_MACHINE, _POLICY_REPORTING, ["DisableEnhancedNotifications"])
+            _, chg4 = _delete_policy_registry_values_tracked(winreg.HKEY_LOCAL_MACHINE, _DEFENDER_BASE, ["PassiveMode"])
             reg_ok = ok1 or ok2
+            reg_changed = chg1 or chg2 or chg3 or chg4
         except Exception as e:
             logger.debug(f"Active coexist mode registry error: {e}")
             reg_ok = False
@@ -931,7 +965,8 @@ class WindowsDefenderManager:
             ps_ok = (res.returncode == 0)
 
         excl_ok = self.configure_mutual_exclusions()
-        self._gpupdate_async()
+        if reg_changed:
+            self._gpupdate_async()
         return reg_ok or ps_ok or excl_ok
 
     def propagate_setting(
