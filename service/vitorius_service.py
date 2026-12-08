@@ -66,10 +66,14 @@ class CoreServiceDaemon:
         self.running = False
         self.fw_core = WindowsFirewallCore()
         self.fw_core._running_in_service = True
+        self.profiles = None
+        self.fw_logger = None
         try:
-            from backend.profiles_win import WindowsProfileManager
+            from backend.profiles_win import FirewallLogger, WindowsProfileManager
             from backend.network_safeguards import set_global_active_profile
+            self.fw_logger = FirewallLogger()
             _prof_mgr = WindowsProfileManager()
+            self.profiles = _prof_mgr
             _active_prof = _prof_mgr.get_active_profile()
             if _active_prof:
                 set_global_active_profile(_active_prof)
@@ -84,9 +88,50 @@ class CoreServiceDaemon:
         self._auth_tokens: Dict[str, float] = {}
         self._failed_auth_by_user: Dict[str, list[float]] = {}
         self._pipe_sem = threading.Semaphore(16)
+        self.ipc_anomaly_callback = None
+        self.aegismind_engine = None
+        try:
+            from backend.aegismind import AegisMindEngine
+            _get_s = self.profiles.get_setting if self.profiles else (lambda _k, d=True: d)
+            self.aegismind_engine = AegisMindEngine(
+                fw_core=self.fw_core,
+                fw_logger=self.fw_logger,
+                adaptive_engine=getattr(self.profiles, "adaptive", None) if self.profiles else None,
+                profiles=self.profiles,
+                av_engine=self.av_engine,
+                auto_contain=bool(_get_s("aegismind_auto_contain", True)),
+                training_mode=bool(_get_s("aegismind_training_mode", False)),
+                auto_learn=bool(_get_s("aegismind_auto_learn", True)),
+                enable_localhost_decoy=bool(_get_s("aegismind_localhost_decoy", True)),
+                enable_stackwalk=bool(_get_s("aegismind_stackwalk_enabled", True)),
+                alert_callback=lambda evt: self.fw_logger.log_event(
+                    "aegismind_threat",
+                    "critical" if ("Training" not in evt.action_taken and ("Frozen" in evt.action_taken or "Containment" in evt.action_taken or "Quarantined" in evt.action_taken or evt.convergence_score >= 0.90)) else "warning",
+                    f"AegisMind™ Service [{','.join(evt.phases)}] AI={int(evt.ai_threat_prob * 100)}%: {evt.process_name} (PID {evt.pid}) - {evt.details}",
+                ) if self.fw_logger else None,
+            )
+            self.fw_core.aegismind_engine = self.aegismind_engine
+            self.ipc_anomaly_callback = self.aegismind_engine.record_control_plane_probe
+        except Exception as _am_exc:
+            logger.debug(f"Service AegisMind initialization notice: {_am_exc}")
 
     def _on_threat(self, threat):
         logger.critical(f"SERVICE DETECTED THREAT: {threat.threat_name} in {threat.file_path}")
+        if self.aegismind_engine is not None and hasattr(self.aegismind_engine, "ingest_external_signal"):
+            try:
+                self.aegismind_engine.ingest_external_signal(
+                    source_engine="RealtimeShieldService",
+                    signal_type="AV.SignatureOrYaraHit",
+                    phase="P2_PAYLOAD_MUTATION",
+                    weight=0.90,
+                    pid=int(getattr(threat, "pid", 0) or 0),
+                    process_name=str(getattr(threat, "file_name", "") or ""),
+                    file_path=str(getattr(threat, "file_path", "") or ""),
+                    details=f"Service shield caught {threat.threat_name}",
+                    confirmed_malicious=True,
+                )
+            except Exception:
+                pass
 
     def start(self):
         self.running = True
@@ -94,6 +139,13 @@ class CoreServiceDaemon:
             win32event.ResetEvent(self._stop_pipe_event)
         logger.info("Vitorius Background Service initializing...")
         self.shield.start()
+        if self.aegismind_engine is not None:
+            try:
+                am_enabled = self.profiles.get_setting("aegismind_enabled", True) if self.profiles else True
+                if am_enabled:
+                    self.aegismind_engine.start()
+            except Exception as exc:
+                logger.debug(f"Service AegisMind start notice: {exc}")
         self._pipe_thread = threading.Thread(target=self._ipc_pipe_loop, daemon=True, name="service-pipe")
         self._pipe_thread.start()
         logger.info("Vitorius Background Service running.")
@@ -105,6 +157,11 @@ class CoreServiceDaemon:
                 win32event.SetEvent(self._stop_pipe_event)
             except Exception as e:
                 logger.debug(f"Stop pipe event notice: {e}")
+        if self.aegismind_engine is not None:
+            try:
+                self.aegismind_engine.stop()
+            except Exception as exc:
+                logger.debug(f"Service AegisMind stop notice: {exc}")
         self.shield.stop()
         if self._pipe_thread and self._pipe_thread.is_alive():
             self._pipe_thread.join(timeout=2.0)
@@ -390,10 +447,21 @@ class CoreServiceDaemon:
         if not ok:
             with self._auth_lock:
                 if len(self._failed_auth_by_user) > 256:
-                    self._failed_auth_by_user.clear()
+                    # Evict oldest idle usernames ONLY rather than wiping active admin lockouts on username spray
+                    oldest_users = sorted(
+                        self._failed_auth_by_user.items(),
+                        key=lambda kv: max(kv[1]) if kv[1] else 0.0,
+                    )[:128]
+                    for old_k, _ in oldest_users:
+                        self._failed_auth_by_user.pop(old_k, None)
                 lst = [t for t in self._failed_auth_by_user.get(user_key, []) if time.time() - t <= 60.0]
                 lst.append(time.time())
                 self._failed_auth_by_user[user_key] = lst
+            if self.ipc_anomaly_callback:
+                try:
+                    self.ipc_anomaly_callback("ServiceIPC.AuthFailure", f"Failed admin authentication for '{user_key}'")
+                except Exception:
+                    pass
             return {"status": "unauthorized", "message": msg}
 
         token = secrets.token_hex(32)
@@ -411,7 +479,8 @@ class CoreServiceDaemon:
                 return {
                     "status": "ok",
                     "panic_mode": self.fw_core.get_panic_mode(),
-                    "shield_active": self.shield.is_running
+                    "shield_active": self.shield.is_running,
+                    "aegismind_active": bool(self.aegismind_engine and self.aegismind_engine.is_running()),
                 }
             if action == "AUTHENTICATE_ADMIN":
                 return self._authenticate_admin_credentials(
@@ -423,6 +492,11 @@ class CoreServiceDaemon:
                 token_valid = self._validate_auth_token(str(req.get("auth_token", "")))
                 if not caller_is_admin and not token_valid:
                     logger.warning(f"Rejected unauthorized service IPC action '{action}' from non-admin caller.")
+                    if self.ipc_anomaly_callback:
+                        try:
+                            self.ipc_anomaly_callback("ServiceIPC.UnauthorizedAction", f"Rejected unauthorized '{action}' over service IPC")
+                        except Exception:
+                            pass
                     return {"status": "unauthorized", "message": "Administrator privilege or verified token required."}
 
             if action == "SET_PANIC":
@@ -451,12 +525,19 @@ class CoreServiceDaemon:
                 ok = bool(app_name and exec_path) and self.fw_core.allow_app(app_name, exec_path)
                 return {"status": "ok" if ok else "error"}
             elif action == "ADD_PORT_RULE":
+                port_s = str(req.get("port", "")).strip()
+                proto_s = str(req.get("protocol", "TCP")).strip()
+                act_s = str(req.get("fw_action", "allow")).strip()
+                dir_s = str(req.get("direction", "in")).strip()
+                rn_s = req.get("rule_name")
+                if rn_s is not None:
+                    rn_s = str(rn_s).strip()
                 ok = self.fw_core.add_port_rule(
-                    port=str(req.get("port", "")).strip(),
-                    protocol=str(req.get("protocol", "TCP")).strip(),
-                    action=str(req.get("fw_action", "allow")).strip(),
-                    direction=str(req.get("direction", "in")).strip(),
-                    rule_name=req.get("rule_name"),
+                    port=port_s,
+                    protocol=proto_s,
+                    action=act_s,
+                    direction=dir_s,
+                    rule_name=rn_s,
                 )
                 return {"status": "ok" if ok else "error"}
             elif action == "REMOVE_PORT_RULE":

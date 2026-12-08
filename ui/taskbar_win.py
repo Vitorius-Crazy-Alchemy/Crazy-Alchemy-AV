@@ -18,7 +18,7 @@ TBPF_NORMAL = 0x00000002        # Green progress bar
 TBPF_ERROR = 0x00000004         # Red progress bar
 TBPF_PAUSED = 0x00000008        # Yellow progress bar
 
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.5.1"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.6.2"
 
 
 def set_app_user_model_id():

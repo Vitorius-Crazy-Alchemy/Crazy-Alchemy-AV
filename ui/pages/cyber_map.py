@@ -5921,6 +5921,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             if md.get("ghostgate"):
                 gg = md["ghostgate"]
                 lines.append(f"GhostGate RIP: {gg.get('rip_address')} ({gg.get('memory_protection')})")
+            if md.get("aegismind"):
+                am = md["aegismind"]
+                phases_s = ", ".join(am.get("active_phases") or []) or "—"
+                lines.append(
+                    f"AegisMind™: {am.get('verdict', 'ELEVATED')} | Score={am.get('convergence_score', 0.0)} | Phases: {phases_s}"
+                )
             if sync_target:
                 proc_ips: List[str] = []
                 for e in out_edges + in_edges:
@@ -6075,7 +6081,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 gg = md.get("ghostgate", {})
                 ex = md.get("exploit_shield", {})
                 lines.extend([
-                    f"GhostGate : {gg.get('total_audited_threads', 0)} threads audited ({len(gg.get('recent_findings', []) or [])} findings)",
+                    f"GhostGate : {gg.get('total_audited_threads', 0)} threads audited ({gg.get('total_findings', len(gg.get('recent_findings', []) or []))} findings)",
                     f"Exploit   : ASR {ex.get('active_asr_rules', 0)}/{ex.get('asr_rules_count', 16)} • {ex.get('exploits_intercepted', 0)} blocked",
                     f"Hardening : {ex.get('hardening_profile', 'Recommended')}",
                 ])
@@ -6085,6 +6091,14 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                     f"EmailWatch: {'ACTIVE' if em.get('is_running') else 'IDLE'}",
                     f"Scanned   : {em.get('attachments_scanned', 0)} attachments ({em.get('threats_intercepted', 0)} blocked)",
                     f"Vault     : {md.get('quarantined_count', 0)} encrypted quarantine items",
+                ])
+            elif "aegismind" in node.node_id:
+                am = md.get("aegismind", {})
+                lines.extend([
+                    f"State     : {'ACTIVE' if am.get('is_running') else 'STANDBY'} (Auto-Contain: {am.get('auto_contain', True)})",
+                    f"Clusters  : {am.get('elevated_clusters', 0)} elevated / {am.get('contained_clusters', 0)} contained",
+                    f"Sensors   : {am.get('agentic_bursts_caught', 0)} bursts | {am.get('indirect_syscalls_caught', 0)} syscalls | {am.get('phantom_hits', 0)} decoy hits",
+                    f"Decoy Port: 127.0.0.1:{am.get('phantom_port', 0) or '—'} | IPC Probes: {am.get('control_plane_probes', 0)}",
                 ])
             elif "canary" in md:
                 cn = md["canary"]
@@ -6099,7 +6113,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 lines.extend([
                     f"Monitored : {dw.get('total_monitored', 0)} email identities",
                     f"Compromised: {dw.get('compromised_accounts', 0)} breaches detected",
-                    f"Last Sync : {dw.get('last_check', '—')}",
+                    f"Last Sync : {dw.get('last_sync') or dw.get('last_check') or 'Never'}",
                 ])
             else:
                 mir = md.get("miragenet", {})
@@ -6324,6 +6338,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 buttons.append(("🌐 Browser Settings", "suggested-action", lambda _=False: self.main_win.navigate_to("settings")))
             elif "chronovault" in node.node_id or "email" in node.node_id or "ghostgate" in node.node_id:
                 buttons.append(("🦠 Antivirus Hub", "suggested-action", lambda _=False: self.main_win.navigate_to("antivirus")))
+            elif "aegismind" in node.node_id:
+                buttons.append(("🧠 AegisMind™ Hub", "suggested-action", lambda _=False: self.main_win.navigate_to("monitor", tab_index=8)))
             elif "canary" in md:
                 buttons.append(("🍯 HoneyToken Hub", "suggested-action", lambda _=False: self.main_win.navigate_to("monitor", tab_index=1)))
 

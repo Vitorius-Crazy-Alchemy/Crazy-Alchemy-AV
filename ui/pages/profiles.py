@@ -411,7 +411,7 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
 
             # Extract services
             checkbox_svcs = {"CoreNetworking", "FileAndPrinterSharing", "mDNS", "SteamClient", "RemoteDesktopLocal"}
-            selected_svcs = [s for s in (prof.get("allowed_services") or []) if s not in checkbox_svcs]
+            selected_svcs = []
             if chk_core.isChecked(): selected_svcs.append("CoreNetworking")
             if chk_fps.isChecked(): selected_svcs.append("FileAndPrinterSharing")
             if chk_mdns.isChecked(): selected_svcs.append("mDNS")

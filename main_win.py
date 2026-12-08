@@ -12,18 +12,29 @@ import subprocess
 from pathlib import Path
 import logging
 
-__version__ = '3.5.1'
+__version__ = '3.6.2'
 __codename__ = 'LadyZi'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.5.1 LadyZi'
+__full_title__ = 'Crazy Alchemy v3.6.2 LadyZi'
+
+if not getattr(sys, "frozen", False):
+    _entry_root = str(Path(__file__).resolve().parent)
+    if _entry_root in sys.path:
+        sys.path.remove(_entry_root)
+    sys.path.insert(0, _entry_root)
 
 # Ensure project root is in sys.path
 from backend.paths import get_resource_dir, ensure_seeded_data
 PROJECT_DIR = get_resource_dir()
-if str(PROJECT_DIR) not in sys.path:
-    sys.path.insert(0, str(PROJECT_DIR))
+_project_dir_str = str(PROJECT_DIR)
+if _project_dir_str in sys.path:
+    if sys.path[0] != _project_dir_str:
+        sys.path.remove(_project_dir_str)
+        sys.path.insert(0, _project_dir_str)
+else:
+    sys.path.insert(0, _project_dir_str)
 
 # Setup logging
 logging.basicConfig(
@@ -150,6 +161,38 @@ def acquire_single_instance_mutex(mutex_name: str = "Local\\CrazyAlchemyWinMutex
     return True, None
 
 
+def _release_windows_mutex(mutex_handle) -> None:
+    """Releases a Win32 single-instance mutex handle safely."""
+    if sys.platform == "win32" and mutex_handle:
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+            k32.ReleaseMutex.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.ReleaseMutex(mutex_handle)
+            k32.CloseHandle(mutex_handle)
+        except Exception as exc:
+            logger.debug(f"Mutex cleanup notice: {exc}")
+
+
+def _stop_startup_subsystems(subsystems: list) -> None:
+    """Best-effort shutdown of partially started subsystems if startup aborts."""
+    for sub in reversed(subsystems):
+        if sub is None:
+            continue
+        for method_name in ("shutdown_all", "stop_auto_update", "stop", "shutdown"):
+            fn = getattr(sub, method_name, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+                break
+
+
 def main():
     if '--version' in sys.argv or '-v' in sys.argv:
         print(__full_title__)
@@ -244,14 +287,8 @@ def main():
         from backend.offline_scanner import run_offline_scan_cli
         return run_offline_scan_cli()
 
-    # Enforce single instance for GUI
-    has_lock, mutex_handle = acquire_single_instance_mutex()
-    if not has_lock:
-        try_forward_cli_to_running_instance(sys.argv, timeout=1.5, retries=6)
-        print("Another instance of Crazy Alchemy is already active.")
-        return 0
-
-    # Check PyQt6 availability
+    # Pre-validate UI and required backend engine modules BEFORE acquiring the GUI mutex
+    # or starting any background subsystem threads.
     try:
         from PyQt6.QtWidgets import QApplication
         from PyQt6.QtGui import QIcon
@@ -262,310 +299,535 @@ def main():
         print("Error: PyQt6 is not installed. Please install with: pip install PyQt6")
         return 1
 
-    logger.info(f"Starting {__full_title__} on Windows 11...")
-
-    # Initialize Backend Subsystems
-    default_config = PROJECT_DIR / "data" / "default_config_win.json"
-    profiles = WindowsProfileManager(str(default_config))
-    startup_disabled_rules = set(profiles.get_setting("disabled_firewall_rules", []) or ())
-    fw_core = WindowsFirewallCore(disabled_rules=startup_disabled_rules, defer_os_sync=True)
-    fw_core.beacon_shaper.set_auto_block(bool(profiles.get_setting("auto_block_beacons", False)))
-    fw_core.lineage_guard.set_auto_block(bool(profiles.get_setting("auto_block_lineage", False)))
-    av_engine = AntivirusEngine(data_dir=runtime_data_dir)
-    monitor = WindowsNetworkMonitor(fw_core=fw_core)
-    fw_core.connection_monitor = monitor
-    scanner = WindowsServiceAppScanner()
-    fw_logger = FirewallLogger()
-
-    # Wire Novel Pillars into Logger and Profiles
-    profiles.adaptive.fw_core = fw_core
-    profiles.adaptive.start()
-
-    # Guarantee loopback rules, firewall state, elevation task sync, and active profile posture asynchronously
-    # so the GUI launches immediately without blocking on netsh/schtasks calls
-    import threading
-    startup_prof_name = profiles.get_active_profile()
-    startup_prof_data = profiles.get_profile(startup_prof_name) or {}
-    fw_core.set_active_profile_context(startup_prof_name)
-    should_autostart_bg = bool(profiles.get_setting("start_with_system", profiles.get_setting("autostart", True)))
-    start_min_bg = bool(profiles.get_setting("start_minimized", False))
-    def _apply_startup_posture():
-        try:
-            fw_core.is_running(force_refresh=True)
-            fw_core.apply_profile_rules(startup_prof_name, startup_prof_data, disabled_rules=list(startup_disabled_rules))
-            try:
-                tel_shield.consolidate_bloated_telemetry_rules(threshold=60)
-            except Exception as _tel_exc:
-                logger.debug(f"Background telemetry rule consolidation notice: {_tel_exc}")
-        except Exception as exc:
-            logger.debug(f"Startup firewall posture notice: {exc}")
-        if sys.platform == "win32" and is_elevated():
-            try:
-                script_path = str(Path(sys.argv[0]).resolve())
-                register_elevation_bypass_task(
-                    script_path=script_path,
-                    include_autostart=should_autostart_bg,
-                    autostart_minimized=start_min_bg,
-                )
-                clean_non_elevated_autostart_entries(remove_hklm=not should_autostart_bg)
-            except Exception as exc:
-                logger.debug(f"Elevation task background sync notice: {exc}")
-    threading.Thread(target=_apply_startup_posture, daemon=True, name="startup-fw-posture").start()
-
-    av_engine.chronovault.alert_callback = lambda alt: fw_logger.log_event(
-        "chronovault_ransomware_rollback", "critical",
-        f"ChronoVault intercepted ransomware in {alt.process_name} (PID {alt.process_id}). Rolled back {len(alt.rolled_back_files)} files!"
-    )
-    av_engine.ghostgate.alert_callback = lambda fnd: fw_logger.log_event(
-        "ghostgate_syscall_evasion", "critical",
-        f"GhostGate detected indirect syscall / unbacked execution: {fnd.process_name} (PID {fnd.process_id}) at {fnd.rip_address}"
-    )
-
-    # Initialize Signature Updater with user-configured interval (2, 5, 12, or 24 hours)
-    update_interval = profiles.get_setting("signature_update_interval_hours", 12)
-    if update_interval not in [2, 5, 12, 24]:
-        update_interval = 12
-
-    mb_api_key = profiles.get_threat_feed_api_key()
-    if mb_api_key and hasattr(av_engine, "set_api_key"):
-        av_engine.set_api_key(mb_api_key)
-
-    av_updater = SignatureUpdater(
-        db_path=runtime_data_dir / "signatures" / "malware_hashes.db",
-        interval_hours=update_interval,
-        fw_logger=fw_logger,
-        api_key=mb_api_key,
-        api_key_provider=profiles.get_threat_feed_api_key,
-    )
-    if profiles.get_setting("signature_auto_update", True):
-        av_updater.start_auto_update()
-
-    # Initialize Real-Time File Shield and start if enabled
-    shield = RealtimeShield(
-        av_engine,
-        on_threat_cb=lambda t: fw_logger.log_event("threat_shield", "critical", f"Shield quarantined: {t.threat_name}")
-    )
-    if profiles.get_setting("realtime_antivirus", True):
-        shield.start()
-
-    # Initialize TrapNet Deception Decoy Ports (only auto-start on launch when enabled in Settings)
-    honeypot_mgr = HoneypotManager(
-        block_callback=fw_core.block_ip,
-        alert_callback=lambda ev: fw_logger.log_event("honeypot_trap", "critical", f"Intruder banned: {ev.source_ip} on port {ev.trap_port}"),
-        ban_mode=str(profiles.get_setting("honeypot_ban_mode", "alert_only") or "alert_only"),
-        exclude_loopback=profiles.get_setting("honeypot_exclude_loopback", True)
-    )
-    fw_core.honeypot_mgr = honeypot_mgr
-    profiles.adaptive.honeypot_mgr = honeypot_mgr
-    if profiles.get_setting("honeypot_autostart", False):
-        honeypot_mgr.start()
-
-    # Start ChainGuard Process Lineage Validator (respecting persisted setting)
-    chainguard_engine = ChainGuardEngine(
-        alert_callback=lambda cg: fw_logger.log_event("chainguard_alert", "critical", f"Suspicious lineage for PID {cg.pid} ({cg.process_name}): {' -> '.join(cg.full_chain)}")
-    )
-    profiles.adaptive.chainguard_engine = chainguard_engine
-    if profiles.get_setting("chainguard_enabled", True):
-        chainguard_engine.start()
-
-    # Start AppPrint Network DNA Profiling (respecting persisted setting)
-    appprint_engine = AppPrintEngine(
-        alert_callback=lambda an: fw_logger.log_event("appprint_anomaly", "warning", f"AppPrint anomaly: {an.app_name} -> {an.details}")
-    )
-    if profiles.get_setting("appprint_enabled", True):
-        appprint_engine.start()
-
-    # Start DarkWeb Identity & Breach Intelligence Monitor
-    darkweb_monitor = DarkWebMonitor(
-        data_dir=runtime_data_dir,
-        fw_logger=fw_logger,
-        check_interval_hours=profiles.get_setting("darkweb_check_interval_hours", 6)
-    )
-    if profiles.get_setting("darkweb_monitoring_enabled", True):
-        darkweb_monitor.start()
-
-    # Start Email Client Antivirus Shield (Outlook, Thunderbird, WinMail, eM Client, Mailbird)
-    email_shield = EmailClientShield(
-        av_engine=av_engine,
-        fw_logger=fw_logger,
-        alert_callback=lambda threat, client, reason: fw_logger.log_event(
-            "email_shield_threat", "critical",
-            f"Email Shield ({client}) intercepted threat: {threat.threat_name} ({reason})"
-        ),
-        enabled_clients=profiles.get_setting("email_monitored_clients", ["outlook", "thunderbird", "winmail", "emclient", "mailbird"])
-    )
-    if profiles.get_setting("email_shield_enabled", True):
-        email_shield.start()
-
-    # Start Anti-Exploit, Memory Protection & Attack Surface Reduction Engine
-    exploit_shield = ExploitShield(
-        fw_logger=fw_logger,
-        alert_callback=lambda ev: fw_logger.log_event(
-            "exploit_shield_threat", "critical",
-            f"Exploit Shield blocked {ev.exploit_type} on PID {ev.pid} ({ev.process_name}): {ev.details}"
-        ),
-        auto_kill_exploits=profiles.get_setting("anti_exploit_auto_kill", True)
-    )
-    from backend.network_safeguards import set_global_active_profile
-    set_global_active_profile(startup_prof_name)
-    fw_core.set_active_profile_context(startup_prof_name)
-    if profiles.get_setting("anti_exploit_enabled", True):
-        startup_exploit_prof = (
-            "Audit" if startup_prof_name == "Gaming"
-            else profiles.get_setting("anti_exploit_profile", "Recommended")
-        )
-        if hasattr(exploit_shield, "prepare_startup_profile"):
-            exploit_shield.prepare_startup_profile(startup_exploit_prof)
-        exploit_shield.start()
-        def _apply_exploit_hardening_bg():
-            try:
-                exploit_shield.apply_hardening_profile(startup_exploit_prof)
-            except Exception as exc:
-                logger.debug(f"Startup exploit profile sync notice: {exc}")
-        threading.Thread(target=_apply_exploit_hardening_bg, daemon=True, name="startup-exploit-profile").start()
-
-    # Windows Defender Antivirus Coexistence & Setting Propagation Manager
-    defender_mgr = WindowsDefenderManager(fw_logger=fw_logger, defer_os_sync=True)
-    defender_mgr.initialize_startup_coexistence(profiles.get_setting("defender_coexistence_mode", "passive_secondary"))
-
-    # Offline Antivirus Scan Manager
-    from backend.offline_scanner import OfflineScanManager
-    offline_scanner = OfflineScanManager(
-        data_dir=runtime_data_dir,
-        fw_core=fw_core,
-        av_engine=av_engine,
-        fw_logger=fw_logger
-    )
-
-    # Telemetry Shield & Enterprise Audit shared singleton initialization
     from backend.telemetry_shield import get_telemetry_shield
     from backend.enterprise_audit import get_enterprise_audit
-    telemetry_shield = get_telemetry_shield(fw_core=fw_core, profiles=profiles, fw_logger=fw_logger)
-    get_enterprise_audit(fw_core=fw_core, profiles=profiles, fw_logger=fw_logger, telemetry_shield=telemetry_shield)
-
-    # Browser Web Shield & Crazy-Style AdBlock Companion
+    from backend.network_safeguards import set_global_active_profile
+    from backend.offline_scanner import OfflineScanManager
+    from backend.aegismind import AegisMindEngine
     from backend.browser_shield import BrowserCompanionServer, ExtensionDeployer
-    try:
-        ExtensionDeployer.deploy_extension_files()
-    except Exception as e:
-        logger.debug(f"Extension deployment notice: {e}")
-    browser_shield = BrowserCompanionServer(
-        port=49211,
-        fw_logger=fw_logger,
-        profiles=profiles,
-        telemetry_shield=telemetry_shield,
-    )
-    mb_api_key = profiles.get_threat_feed_api_key()
-    if mb_api_key:
-        browser_shield.set_api_key(mb_api_key)
-    if profiles.get_setting("browser_protection", True):
-        browser_shield.start()
+    from backend.plugins import PluginManager
 
-    # Install global exception hook to prevent crash-to-desktop from unhandled slot exceptions
-    def global_excepthook(exc_type, exc_val, exc_tb):
-        if issubclass(exc_type, KeyboardInterrupt):
-            sys.__excepthook__(exc_type, exc_val, exc_tb)
-            return
-        logger.critical("Uncaught Exception in GUI loop:", exc_info=(exc_type, exc_val, exc_tb))
+    # Enforce single instance for GUI
+    has_lock, mutex_handle = acquire_single_instance_mutex()
+    if not has_lock:
+        try_forward_cli_to_running_instance(sys.argv, timeout=1.5, retries=6)
+        print("Another instance of Crazy Alchemy is already active.")
+        return 0
+
+    logger.info(f"Starting {__full_title__} on Windows 11...")
+
+    started_subsystems = []
+    plugin_manager = None
+    win = None
+    try:
+        def _dispatch_plugin_hook(hook_name: str, *args, **kwargs):
+            if plugin_manager is not None:
+                try:
+                    plugin_manager.dispatch_hook(hook_name, *args, **kwargs)
+                except Exception:
+                    pass
+
+        # Initialize Backend Subsystems
+        default_config = PROJECT_DIR / "data" / "default_config_win.json"
+        profiles = WindowsProfileManager(str(default_config))
+        startup_disabled_rules = set(profiles.get_setting("disabled_firewall_rules", []) or ())
+        fw_core = WindowsFirewallCore(disabled_rules=startup_disabled_rules, defer_os_sync=True)
+        fw_core.beacon_shaper.set_auto_block(bool(profiles.get_setting("auto_block_beacons", False)))
+        fw_core.lineage_guard.set_auto_block(bool(profiles.get_setting("auto_block_lineage", False)))
+        av_engine = AntivirusEngine(data_dir=runtime_data_dir)
+        monitor = WindowsNetworkMonitor(fw_core=fw_core)
+        fw_core.connection_monitor = monitor
+        scanner = WindowsServiceAppScanner()
+        fw_logger = FirewallLogger()
+
+        # Wire Novel Pillars into Logger and Profiles
+        profiles.adaptive.fw_core = fw_core
+        profiles.adaptive.start()
+        started_subsystems.append(profiles.adaptive)
+
+        # Guarantee loopback rules, firewall state, elevation task sync, and active profile posture asynchronously
+        # so the GUI launches immediately without blocking on netsh/schtasks calls
+        import threading
+        startup_prof_name = profiles.get_active_profile()
+        startup_prof_data = profiles.get_profile(startup_prof_name) or {}
+        fw_core.set_active_profile_context(startup_prof_name)
+        should_autostart_bg = bool(profiles.get_setting("start_with_system", profiles.get_setting("autostart", True)))
+        start_min_bg = bool(profiles.get_setting("start_minimized", False))
+
+        # Telemetry Shield & Enterprise Audit shared singleton initialization (needed before startup posture thread)
+        telemetry_shield = get_telemetry_shield(fw_core=fw_core, profiles=profiles, fw_logger=fw_logger)
+        enterprise_audit = get_enterprise_audit(fw_core=fw_core, profiles=profiles, fw_logger=fw_logger, telemetry_shield=telemetry_shield)
+
+        def _apply_startup_posture():
+            try:
+                fw_core.is_running(force_refresh=True)
+                fw_core.apply_profile_rules(startup_prof_name, startup_prof_data, disabled_rules=list(startup_disabled_rules))
+                try:
+                    telemetry_shield.consolidate_bloated_telemetry_rules(threshold=60)
+                except Exception as _tel_exc:
+                    logger.debug(f"Background telemetry rule consolidation notice: {_tel_exc}")
+            except Exception as exc:
+                logger.debug(f"Startup firewall posture notice: {exc}")
+            if sys.platform == "win32" and is_elevated():
+                try:
+                    script_path = str(Path(sys.argv[0]).resolve())
+                    register_elevation_bypass_task(
+                        script_path=script_path,
+                        include_autostart=should_autostart_bg,
+                        autostart_minimized=start_min_bg,
+                    )
+                    clean_non_elevated_autostart_entries(remove_hklm=not should_autostart_bg)
+                except Exception as exc:
+                    logger.debug(f"Elevation task background sync notice: {exc}")
+        threading.Thread(target=_apply_startup_posture, daemon=True, name="startup-fw-posture").start()
+
+        aegismind_ref: Dict[str, Any] = {"engine": None}
+
+        def _fuse_to_aegismind(**kwargs):
+            eng = aegismind_ref.get("engine")
+            if eng is not None and hasattr(eng, "ingest_external_signal"):
+                try:
+                    eng.ingest_external_signal(**kwargs)
+                except Exception:
+                    pass
+
+        def _on_chronovault_alert(alt):
+            fw_logger.log_event(
+                "chronovault_ransomware_rollback", "critical",
+                f"ChronoVault intercepted ransomware in {alt.process_name} (PID {alt.process_id}). Rolled back {len(alt.rolled_back_files)} files!"
+            )
+            _fuse_to_aegismind(
+                source_engine="ChronoVault",
+                signal_type="Payload.ChronoVaultRansomware",
+                phase="P4_EVASION_MEMORY",
+                weight=0.95,
+                pid=int(getattr(alt, "process_id", 0) or 0),
+                process_name=str(getattr(alt, "process_name", "") or ""),
+                file_path=str(getattr(alt, "target_file", "") or ""),
+                details=f"ChronoVault rollback ({len(getattr(alt, 'rolled_back_files', []) or [])} files, ΔH={getattr(alt, 'entropy_delta', 0):.2f})",
+                confirmed_malicious=True,
+            )
+
+        def _on_ghostgate_alert(fnd):
+            fw_logger.log_event(
+                "ghostgate_syscall_evasion", "critical",
+                f"GhostGate detected indirect syscall / unbacked execution: {fnd.process_name} (PID {fnd.process_id}) at {fnd.rip_address}"
+            )
+            _fuse_to_aegismind(
+                source_engine="GhostGate",
+                signal_type="Memory.GhostGateIndirectSyscall",
+                phase="P4_EVASION_MEMORY",
+                weight=0.85,
+                pid=int(getattr(fnd, "process_id", 0) or 0),
+                process_name=str(getattr(fnd, "process_name", "") or ""),
+                details=f"GhostGate {getattr(fnd, 'threat_category', 'UnbackedExec')} at {getattr(fnd, 'rip_address', '')} ({getattr(fnd, 'memory_protection', '')})",
+                confirmed_malicious=True,
+            )
+
+        av_engine.chronovault.alert_callback = _on_chronovault_alert
+        av_engine.ghostgate.alert_callback = _on_ghostgate_alert
+
+        # Initialize Signature Updater with user-configured interval (2, 5, 12, or 24 hours)
+        update_interval = profiles.get_setting("signature_update_interval_hours", 12)
+        if update_interval not in [2, 5, 12, 24]:
+            update_interval = 12
+
+        mb_api_key = profiles.get_threat_feed_api_key()
+        if mb_api_key and hasattr(av_engine, "set_api_key"):
+            av_engine.set_api_key(mb_api_key)
+
+        av_updater = SignatureUpdater(
+            db_path=runtime_data_dir / "signatures" / "malware_hashes.db",
+            interval_hours=update_interval,
+            fw_logger=fw_logger,
+            api_key=mb_api_key,
+            api_key_provider=profiles.get_threat_feed_api_key,
+        )
+        if profiles.get_setting("signature_auto_update", True):
+            av_updater.start_auto_update()
+            started_subsystems.append(av_updater)
+
+        # Initialize Real-Time File Shield and start if enabled
+        def _on_realtime_shield_threat(t):
+            fw_logger.log_event("threat_shield", "critical", f"Shield quarantined: {t.threat_name}")
+            _dispatch_plugin_hook("on_threat_detected", t)
+            _fuse_to_aegismind(
+                source_engine="RealtimeShield",
+                signal_type="AV.SignatureOrYaraHit",
+                phase="P2_PAYLOAD_MUTATION",
+                weight=0.90,
+                pid=int(getattr(t, "pid", 0) or 0),
+                process_name=str(getattr(t, "file_name", "") or ""),
+                file_path=str(getattr(t, "file_path", "") or ""),
+                details=f"RealtimeShield hit {t.threat_name} ({t.detection_engine})",
+                confirmed_malicious=True,
+            )
+
+        shield = RealtimeShield(
+            av_engine,
+            on_threat_cb=_on_realtime_shield_threat,
+        )
+        if profiles.get_setting("realtime_antivirus", True):
+            shield.start()
+            started_subsystems.append(shield)
+
+        # Initialize TrapNet Deception Decoy Ports (only auto-start on launch when enabled in Settings)
+        def _on_honeypot_trap(ev):
+            fw_logger.log_event("honeypot_trap", "critical", f"Intruder banned: {ev.source_ip} on port {ev.trap_port}")
+            _fuse_to_aegismind(
+                source_engine="TrapNet",
+                signal_type="Deception.TrapNetPortHit",
+                phase="P1_RECON_PROBE",
+                weight=0.72,
+                remote_ip=str(getattr(ev, "source_ip", "") or ""),
+                remote_port=int(getattr(ev, "trap_port", 0) or 0),
+                details=f"TrapNet {getattr(ev, 'trap_service', '')} hit by {ev.source_ip}:{getattr(ev, 'source_port', 0)} ({getattr(ev, 'attack_type', '')})",
+                confirmed_malicious=True,
+            )
+
+        honeypot_mgr = HoneypotManager(
+            block_callback=fw_core.block_ip,
+            alert_callback=_on_honeypot_trap,
+            ban_mode=str(profiles.get_setting("honeypot_ban_mode", "alert_only") or "alert_only"),
+            exclude_loopback=profiles.get_setting("honeypot_exclude_loopback", True)
+        )
+        fw_core.honeypot_mgr = honeypot_mgr
+        profiles.adaptive.honeypot_mgr = honeypot_mgr
+        if profiles.get_setting("honeypot_autostart", False):
+            honeypot_mgr.start()
+            started_subsystems.append(honeypot_mgr)
+
+        # Start ChainGuard Process Lineage Validator (respecting persisted setting)
+        def _on_chainguard_alert(cg):
+            fw_logger.log_event("chainguard_alert", "critical", f"Suspicious lineage for PID {cg.pid} ({cg.process_name}): {' -> '.join(cg.full_chain)}")
+            _fuse_to_aegismind(
+                source_engine="ChainGuard",
+                signal_type="Lineage.ChainGuardAnomaly",
+                phase="P2_PAYLOAD_MUTATION",
+                weight=0.62,
+                pid=int(getattr(cg, "pid", 0) or 0),
+                process_name=str(getattr(cg, "process_name", "") or ""),
+                exe_path=str(getattr(cg, "exe_path", "") or ""),
+                details=" | ".join(getattr(cg, "suspicion_reasons", []) or []) or f"Lineage: {' -> '.join(cg.full_chain)}",
+            )
+
+        chainguard_engine = ChainGuardEngine(
+            alert_callback=_on_chainguard_alert
+        )
+        profiles.adaptive.chainguard_engine = chainguard_engine
+        if profiles.get_setting("chainguard_enabled", True):
+            chainguard_engine.start()
+            started_subsystems.append(chainguard_engine)
+
+        # Start AppPrint Network DNA Profiling (respecting persisted setting)
+        def _on_appprint_anomaly(an):
+            fw_logger.log_event("appprint_anomaly", "warning", f"AppPrint anomaly: {an.app_name} -> {an.details}")
+            _fuse_to_aegismind(
+                source_engine="AppPrint",
+                signal_type="Network.AppPrintDNADrift",
+                phase="P5_EXFIL_LATERAL",
+                weight=0.78 if getattr(an, "severity", "") == "critical" else 0.50,
+                process_name=str(getattr(an, "app_name", "") or ""),
+                remote_ip=str(getattr(an, "remote_ip", "") or ""),
+                remote_port=int(getattr(an, "remote_port", 0) or 0),
+                details=f"AppPrint {getattr(an, 'anomaly_type', '')}: {an.details}",
+            )
+
+        appprint_engine = AppPrintEngine(
+            alert_callback=_on_appprint_anomaly
+        )
+        if profiles.get_setting("appprint_enabled", True):
+            appprint_engine.start()
+            started_subsystems.append(appprint_engine)
+
+        # Start DarkWeb Identity & Breach Intelligence Monitor
+        darkweb_monitor = DarkWebMonitor(
+            data_dir=runtime_data_dir,
+            fw_logger=fw_logger,
+            check_interval_hours=profiles.get_setting("darkweb_check_interval_hours", 6)
+        )
+        if profiles.get_setting("darkweb_monitoring_enabled", True):
+            darkweb_monitor.start()
+            started_subsystems.append(darkweb_monitor)
+
+        # Start Email Client Antivirus Shield (Outlook, Thunderbird, WinMail, eM Client, Mailbird)
+        def _on_email_shield_threat(threat, client, reason):
+            fw_logger.log_event(
+                "email_shield_threat", "critical",
+                f"Email Shield ({client}) intercepted threat: {threat.threat_name} ({reason})"
+            )
+            _dispatch_plugin_hook("on_threat_detected", threat)
+            _fuse_to_aegismind(
+                source_engine="EmailShield",
+                signal_type="AV.EmailAttachmentThreat",
+                phase="P2_PAYLOAD_MUTATION",
+                weight=0.86,
+                process_name=str(client or "email_client"),
+                file_path=str(getattr(threat, "file_path", "") or ""),
+                details=f"Email Shield ({client}) intercepted {threat.threat_name}: {reason}",
+                confirmed_malicious=True,
+            )
+
+        email_shield = EmailClientShield(
+            av_engine=av_engine,
+            fw_logger=fw_logger,
+            alert_callback=_on_email_shield_threat,
+            enabled_clients=profiles.get_setting("email_monitored_clients", ["outlook", "thunderbird", "winmail", "emclient", "mailbird"])
+        )
+        if profiles.get_setting("email_shield_enabled", True):
+            email_shield.start()
+            started_subsystems.append(email_shield)
+
+        # Start Anti-Exploit, Memory Protection & Attack Surface Reduction Engine
+        def _on_exploit_shield_threat(ev):
+            fw_logger.log_event(
+                "exploit_shield_threat", "critical",
+                f"Exploit Shield blocked {ev.exploit_type} on PID {ev.pid} ({ev.process_name}): {ev.details}"
+            )
+            _dispatch_plugin_hook("on_threat_detected", ev)
+            _fuse_to_aegismind(
+                source_engine="ExploitShield",
+                signal_type=f"Exploit.{getattr(ev, 'exploit_type', 'Generic')}",
+                phase="P4_EVASION_MEMORY",
+                weight=0.88,
+                pid=int(getattr(ev, "pid", 0) or 0),
+                process_name=str(getattr(ev, "process_name", "") or ""),
+                details=f"ExploitShield {ev.exploit_type}: {ev.details}",
+                confirmed_malicious=True,
+            )
+
+        exploit_shield = ExploitShield(
+            fw_logger=fw_logger,
+            alert_callback=_on_exploit_shield_threat,
+            auto_kill_exploits=profiles.get_setting("anti_exploit_auto_kill", True)
+        )
+        set_global_active_profile(startup_prof_name)
+        fw_core.set_active_profile_context(startup_prof_name)
+        if profiles.get_setting("anti_exploit_enabled", True):
+            startup_exploit_prof = (
+                "Audit" if startup_prof_name == "Gaming"
+                else profiles.get_setting("anti_exploit_profile", "Recommended")
+            )
+            if hasattr(exploit_shield, "prepare_startup_profile"):
+                exploit_shield.prepare_startup_profile(startup_exploit_prof)
+            exploit_shield.start()
+            started_subsystems.append(exploit_shield)
+            def _apply_exploit_hardening_bg():
+                try:
+                    exploit_shield.apply_hardening_profile(startup_exploit_prof)
+                except Exception as exc:
+                    logger.debug(f"Startup exploit profile sync notice: {exc}")
+            threading.Thread(target=_apply_exploit_hardening_bg, daemon=True, name="startup-exploit-profile").start()
+
+        # Windows Defender Antivirus Coexistence & Setting Propagation Manager
+        defender_mgr = WindowsDefenderManager(fw_logger=fw_logger, defer_os_sync=True)
+        defender_mgr.initialize_startup_coexistence(profiles.get_setting("defender_coexistence_mode", "passive_secondary"))
+
+        # Offline Antivirus Scan Manager
+        offline_scanner = OfflineScanManager(
+            data_dir=runtime_data_dir,
+            fw_core=fw_core,
+            av_engine=av_engine,
+            fw_logger=fw_logger
+        )
+
+        # AegisMind™ Autonomous AI-Agent & Unknown-Exploit Behavioral Defense Engine
+        aegismind_engine = AegisMindEngine(
+            fw_core=fw_core,
+            fw_logger=fw_logger,
+            honeypot_mgr=honeypot_mgr,
+            adaptive_engine=getattr(profiles, "adaptive", None),
+            enterprise_audit=enterprise_audit,
+            profiles=profiles,
+            av_engine=av_engine,
+            auto_contain=bool(profiles.get_setting("aegismind_auto_contain", True)),
+            training_mode=bool(profiles.get_setting("aegismind_training_mode", False)),
+            auto_learn=bool(profiles.get_setting("aegismind_auto_learn", True)),
+            enable_localhost_decoy=bool(profiles.get_setting("aegismind_localhost_decoy", True)),
+            enable_stackwalk=bool(profiles.get_setting("aegismind_stackwalk_enabled", True)),
+            alert_callback=lambda evt: fw_logger.log_event(
+                "aegismind_threat",
+                "critical" if ("Training" not in evt.action_taken and ("Frozen" in evt.action_taken or "Containment" in evt.action_taken or "Quarantined" in evt.action_taken or evt.convergence_score >= 0.90)) else "warning",
+                f"AegisMind™ [{','.join(evt.phases)}] AI={int(evt.ai_threat_prob * 100)}%: {evt.process_name} (PID {evt.pid}) - {evt.details}",
+            ),
+        )
+        aegismind_ref["engine"] = aegismind_engine
+        fw_core.aegismind_engine = aegismind_engine
+        if profiles.get_setting("aegismind_enabled", True):
+            aegismind_engine.start()
+            started_subsystems.append(aegismind_engine)
+
+        # Browser Web Shield & Crazy-Style AdBlock Companion
         try:
-            from PyQt6.QtWidgets import QMessageBox, QApplication
-            if QApplication.instance():
-                QMessageBox.critical(
-                    None,
-                    "Application Notice",
-                    f"An error occurred in Crazy Alchemy:\n\n{exc_val}\n\n"
-                    "The application recovered cleanly and prevented a crash to desktop. See logs for details."
-                )
+            ExtensionDeployer.deploy_extension_files()
+        except Exception as e:
+            logger.debug(f"Extension deployment notice: {e}")
+        try:
+            aegismind_engine.refresh_integrity_baseline()
         except Exception:
             pass
+        browser_shield = BrowserCompanionServer(
+            port=49211,
+            fw_logger=fw_logger,
+            profiles=profiles,
+            telemetry_shield=telemetry_shield,
+            aegismind_callback=aegismind_engine.record_control_plane_probe,
+        )
+        mb_api_key = profiles.get_threat_feed_api_key()
+        if mb_api_key:
+            browser_shield.set_api_key(mb_api_key)
+        if profiles.get_setting("browser_protection", True):
+            browser_shield.start()
+            started_subsystems.append(browser_shield)
 
-    sys.excepthook = global_excepthook
+        # Versioned Plugin Manager & Future Extension SDK Runtime
+        plugin_manager = PluginManager(
+            plugins_dir=runtime_data_dir / "plugins",
+            app_version=__version__,
+            subsystems={
+                "fw_core": fw_core,
+                "av_engine": av_engine,
+                "av_updater": av_updater,
+                "monitor": monitor,
+                "scanner": scanner,
+                "profiles": profiles,
+                "fw_logger": fw_logger,
+                "honeypot_mgr": honeypot_mgr,
+                "chainguard_engine": chainguard_engine,
+                "appprint_engine": appprint_engine,
+                "realtime_shield": shield,
+                "offline_scanner": offline_scanner,
+                "darkweb_monitor": darkweb_monitor,
+                "email_shield": email_shield,
+                "exploit_shield": exploit_shield,
+                "aegismind_engine": aegismind_engine,
+                "enterprise_audit": enterprise_audit,
+                "telemetry_shield": telemetry_shield,
+                "browser_shield": browser_shield,
+                "defender_mgr": defender_mgr,
+            },
+        )
+        started_subsystems.append(plugin_manager)
+        prev_am_cb = aegismind_engine.alert_callback
+        def _am_alert_bridge(evt):
+            if prev_am_cb:
+                try:
+                    prev_am_cb(evt)
+                except Exception:
+                    pass
+            _dispatch_plugin_hook("on_aegismind_event", evt)
+        aegismind_engine.alert_callback = _am_alert_bridge
+        auto_load_plugins = (
+            bool(profiles.get_setting("plugins_enabled", True))
+            and bool(profiles.get_setting("plugins_auto_load", True))
+            and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+        )
+        plugin_manager.discover_plugins(auto_load_enabled=auto_load_plugins)
 
-    # Register AppUserModelID BEFORE constructing QApplication so Windows groups & pins cleanly
-    set_app_user_model_id()
+        # Install global exception hook to prevent crash-to-desktop from unhandled slot exceptions
+        def global_excepthook(exc_type, exc_val, exc_tb):
+            if issubclass(exc_type, KeyboardInterrupt):
+                sys.__excepthook__(exc_type, exc_val, exc_tb)
+                return
+            logger.critical("Uncaught Exception in GUI loop:", exc_info=(exc_type, exc_val, exc_tb))
+            try:
+                from PyQt6.QtWidgets import QMessageBox, QApplication
+                if QApplication.instance():
+                    QMessageBox.critical(
+                        None,
+                        "Application Notice",
+                        f"An error occurred in Crazy Alchemy:\n\n{exc_val}\n\n"
+                        "The application recovered cleanly and prevented a crash to desktop. See logs for details."
+                    )
+            except Exception:
+                pass
 
-    # Launch GUI Application
-    app = QApplication(sys.argv)
-    app.setApplicationName(__title__)
-    app.setApplicationDisplayName(__title__)
-    app_ico = PROJECT_DIR / "data" / "icons" / "crazyalchemy.ico"
-    if app_ico.exists():
-        app.setWindowIcon(QIcon(str(app_ico)))
+        sys.excepthook = global_excepthook
 
-    win = VitoriusFirewallMainWindow(
-        fw_core=fw_core,
-        av_engine=av_engine,
-        av_updater=av_updater,
-        monitor=monitor,
-        scanner=scanner,
-        profiles=profiles,
-        fw_logger=fw_logger,
-        project_dir=PROJECT_DIR,
-        honeypot_mgr=honeypot_mgr,
-        chainguard_engine=chainguard_engine,
-        appprint_engine=appprint_engine,
-        realtime_shield=shield,
-        offline_scanner=offline_scanner,
-        darkweb_monitor=darkweb_monitor,
-        email_shield=email_shield,
-        exploit_shield=exploit_shield,
-        defender_mgr=defender_mgr,
-        browser_shield=browser_shield
-    )
-    if hasattr(win, "notify_signature_sync_completed"):
-        av_updater.on_update_callback = win.notify_signature_sync_completed
+        # Register AppUserModelID BEFORE constructing QApplication so Windows groups & pins cleanly
+        set_app_user_model_id()
 
-    # Check if started minimized to system tray
-    start_minimized = (
-        '--minimized' in sys.argv or
-        '-m' in sys.argv or
-        '--tray' in sys.argv or
-        profiles.get_setting("start_minimized", False)
-    )
+        # Launch GUI Application
+        app = QApplication(sys.argv)
+        app.setApplicationName(__title__)
+        app.setApplicationDisplayName(__title__)
+        app_ico = PROJECT_DIR / "data" / "icons" / "crazyalchemy.ico"
+        if app_ico.exists():
+            app.setWindowIcon(QIcon(str(app_ico)))
 
-    # Handle Explorer Context Menu scan
-    if '--scan' in sys.argv:
-        try:
-            scan_idx = sys.argv.index('--scan')
-            if scan_idx + 1 < len(sys.argv):
-                target_path = sys.argv[scan_idx + 1]
+        win = VitoriusFirewallMainWindow(
+            fw_core=fw_core,
+            av_engine=av_engine,
+            av_updater=av_updater,
+            monitor=monitor,
+            scanner=scanner,
+            profiles=profiles,
+            fw_logger=fw_logger,
+            project_dir=PROJECT_DIR,
+            honeypot_mgr=honeypot_mgr,
+            chainguard_engine=chainguard_engine,
+            appprint_engine=appprint_engine,
+            realtime_shield=shield,
+            offline_scanner=offline_scanner,
+            darkweb_monitor=darkweb_monitor,
+            email_shield=email_shield,
+            exploit_shield=exploit_shield,
+            defender_mgr=defender_mgr,
+            browser_shield=browser_shield,
+            telemetry_shield=telemetry_shield,
+            enterprise_audit=enterprise_audit,
+            aegismind_engine=aegismind_engine,
+            plugin_manager=plugin_manager,
+        )
+        if hasattr(win, "notify_signature_sync_completed"):
+            av_updater.on_update_callback = win.notify_signature_sync_completed
+
+        # Check if started minimized to system tray
+        start_minimized = (
+            '--minimized' in sys.argv or
+            '-m' in sys.argv or
+            '--tray' in sys.argv or
+            profiles.get_setting("start_minimized", False)
+        )
+
+        # Handle Explorer Context Menu scan
+        if '--scan' in sys.argv:
+            try:
+                scan_idx = sys.argv.index('--scan')
+                if scan_idx + 1 < len(sys.argv):
+                    target_path = sys.argv[scan_idx + 1]
+                    win.show()
+                    win.showNormal()
+                    win.raise_()
+                    win.activateWindow()
+                    win.navigate_to("antivirus")
+                    win.pages["antivirus"]._start_scan_thread(target_path, from_context_menu=True)
+                else:
+                    win.show()
+            except Exception as e:
+                logger.debug(f"Error handling scan arg: {e}")
                 win.show()
-                win.showNormal()
-                win.raise_()
-                win.activateWindow()
-                win.navigate_to("antivirus")
-                win.pages["antivirus"]._start_scan_thread(target_path, from_context_menu=True)
-            else:
-                win.show()
-        except Exception as e:
-            logger.debug(f"Error handling scan arg: {e}")
+        elif not start_minimized:
             win.show()
-    elif not start_minimized:
-        win.show()
-    else:
-        logger.info("Started minimized in Windows Notification Area (System Tray).")
+        else:
+            logger.info("Started minimized in Windows Notification Area (System Tray).")
 
-    try:
         return app.exec()
+    except Exception:
+        _stop_startup_subsystems(started_subsystems)
+        raise
     finally:
         try:
-            if getattr(win, "gui_ipc", None):
+            if plugin_manager is not None:
+                plugin_manager.shutdown_all()
+        except Exception:
+            pass
+        try:
+            if win is not None and getattr(win, "gui_ipc", None):
                 win.gui_ipc.stop()
         except Exception:
             pass
-        if sys.platform == "win32" and mutex_handle:
-            try:
-                import ctypes
-                from ctypes import wintypes
-                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-                k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
-                k32.ReleaseMutex.restype = wintypes.BOOL
-                k32.CloseHandle.argtypes = [wintypes.HANDLE]
-                k32.CloseHandle.restype = wintypes.BOOL
-                k32.ReleaseMutex(mutex_handle)
-                k32.CloseHandle(mutex_handle)
-            except Exception as exc:
-                logger.debug(f"Mutex cleanup notice: {exc}")
+        _release_windows_mutex(mutex_handle)
 
 
 def _report_fatal_startup_error(exc: BaseException):

@@ -88,7 +88,7 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
 
         layout.addLayout(stats_box)
 
-        # ── Novel Telemetry Cards Grid (4 cards: TrapNet, ChainGuard, AppPrint, DarkWeb) ──
+        # ── Novel Telemetry Cards Grid (TrapNet, ChainGuard, AppPrint, DarkWeb, AegisMind™) ──
         novel_box = QHBoxLayout()
         novel_box.setSpacing(12)
 
@@ -96,12 +96,14 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
         self.card_chainguard_val = QLabel("0 Chains")
         self.card_appprint_val = QLabel("0 Anomalies")
         self.card_darkweb_val = QLabel("0 Breached")
+        self.card_aegismind_val = QLabel("Armed")
 
         for title, val_lbl, tip, nav_target, tab_idx in [
             ("🍯 TrapNet Deception", self.card_trapnet_val, "Intruders caught on decoy ports", "monitor", 1),
-            ("🧠 ChainGuard Ancestry", self.card_chainguard_val, "Suspicious parent-child process chains", "monitor", 2),
+            ("🧬 ChainGuard Ancestry", self.card_chainguard_val, "Suspicious parent-child process chains", "monitor", 2),
             ("🧬 AppPrint Network DNA", self.card_appprint_val, "Behavioral deviation anomalies", "monitor", 3),
-            ("🕵️ DarkWeb Exposure", self.card_darkweb_val, "Compromised accounts & credential dumps", "darkweb", 4)
+            ("🕵️ DarkWeb Exposure", self.card_darkweb_val, "Compromised accounts & credential dumps", "darkweb", 4),
+            ("🧠 AegisMind™ AI Guard", self.card_aegismind_val, "Autonomous AI & zero-day convergence defense", "monitor", 8),
         ]:
             card = QFrame()
             card.setProperty("class", "stat-card")
@@ -308,6 +310,17 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
         if hasattr(self.main_win, 'darkweb_monitor') and self.main_win.darkweb_monitor:
             dw_stats = self.main_win.darkweb_monitor.get_stats()
             self.card_darkweb_val.setText(f"{dw_stats.get('compromised_accounts', 0)} Breached ({dw_stats.get('total_monitored', 0)}/{dw_stats.get('max_allowed', 999)})")
+
+        if hasattr(self.main_win, 'aegismind_engine') and self.main_win.aegismind_engine:
+            am_stats = self.main_win.aegismind_engine.get_stats()
+            am_elev = am_stats.get('elevated_clusters', 0)
+            am_cont = am_stats.get('total_containments', 0)
+            am_concepts = am_stats.get('brain_total_concepts', 0)
+            am_state = (
+                "Sandbox" if (am_stats.get('is_enabled', True) and am_stats.get('is_running', False) and am_stats.get('training_mode', False))
+                else ("Active" if (am_stats.get('is_enabled', True) and am_stats.get('is_running', False)) else ("Paused" if not am_stats.get('is_enabled', True) else "Standby"))
+            )
+            self.card_aegismind_val.setText(f"{am_elev} Threats ({am_cont} Contained • {am_concepts} Learned • {am_state})")
 
         # Update banner & panic controls
         is_panic_active = self.app_core.get_panic_mode()

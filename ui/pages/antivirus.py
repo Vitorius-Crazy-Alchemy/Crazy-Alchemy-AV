@@ -930,6 +930,13 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             sev,
             final_msg
         )
+        if hasattr(self.main_win, "dispatch_plugin_hook"):
+            self.main_win.dispatch_plugin_hook("on_threat_detected", threat)
+        elif getattr(self.main_win, "plugin_manager", None):
+            try:
+                self.main_win.plugin_manager.dispatch_hook("on_threat_detected", threat)
+            except Exception:
+                pass
         if HAS_PYQT6 and self.threat_detected:
             self.threat_detected.emit(str(threat.threat_name), str(threat.file_path), bool(quarantined))
 

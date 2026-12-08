@@ -1,21 +1,30 @@
 @echo off
 rem ===============================================================================
-rem Crazy Alchemy v3.5.1 LadyZi - 1-Click Silent Elevated Launcher (Zero UAC Prompt)
+rem Crazy Alchemy v3.6.2 LadyZi - 1-Click Silent Elevated Launcher (Zero UAC Prompt)
 rem ===============================================================================
 
+set "SCRIPT_DIR=%~dp0"
+set "TASK_DIR=%SCRIPT_DIR%"
+if "%TASK_DIR:~-1%"=="\" set "TASK_DIR=%TASK_DIR:~0,-1%"
+
 if not "%~1"=="" goto :check_minimized
-schtasks /run /tn "CrazyAlchemy" >nul 2>nul
-if %errorlevel% equ 0 exit /b 0
+schtasks /query /tn "CrazyAlchemy" /xml 2>nul | findstr /i /c:"%TASK_DIR%" >nul 2>nul
+if %errorlevel% equ 0 (
+    schtasks /run /tn "CrazyAlchemy" >nul 2>nul
+    if %errorlevel% equ 0 exit /b 0
+)
 goto :find_python
 
 :check_minimized
 if /i not "%~1"=="--minimized" goto :find_python
 if not "%~2"=="" goto :find_python
-schtasks /run /tn "CrazyAlchemyAutostart" >nul 2>nul
-if %errorlevel% equ 0 exit /b 0
+schtasks /query /tn "CrazyAlchemyAutostart" /xml 2>nul | findstr /i /c:"%TASK_DIR%" >nul 2>nul
+if %errorlevel% equ 0 (
+    schtasks /run /tn "CrazyAlchemyAutostart" >nul 2>nul
+    if %errorlevel% equ 0 exit /b 0
+)
 
 :find_python
-set "SCRIPT_DIR=%~dp0"
 set "PYTHON_EXE="
 
 for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*") do (

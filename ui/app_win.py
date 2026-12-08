@@ -51,7 +51,8 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
     def __init__(self, fw_core, av_engine, av_updater, monitor, scanner, profiles, fw_logger, project_dir: Path,
                  honeypot_mgr=None, chainguard_engine=None, appprint_engine=None, realtime_shield=None,
                  offline_scanner=None, darkweb_monitor=None, email_shield=None, exploit_shield=None,
-                 defender_mgr=None, browser_shield=None, telemetry_shield=None, enterprise_audit=None):
+                 defender_mgr=None, browser_shield=None, telemetry_shield=None, enterprise_audit=None,
+                 aegismind_engine=None, plugin_manager=None):
         if HAS_PYQT6:
             super().__init__()
 
@@ -72,6 +73,8 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self.email_shield = email_shield
         self.exploit_shield = exploit_shield
         self.defender_mgr = defender_mgr
+        self.aegismind_engine = aegismind_engine
+        self.plugin_manager = plugin_manager
         self._force_quit = False
         self._panic_toggle_busy = False
 
@@ -95,26 +98,126 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             self.telemetry_shield = None
             self.enterprise_audit = None
 
+        # AegisMind™ Autonomous AI-Agent & Unknown-Exploit Engine
+        if self.aegismind_engine is None:
+            try:
+                from backend.aegismind import AegisMindEngine
+                self.aegismind_engine = AegisMindEngine(
+                    fw_core=self.fw_core,
+                    fw_logger=self.fw_logger,
+                    honeypot_mgr=self.honeypot_mgr,
+                    adaptive_engine=getattr(self.profiles, "adaptive", None),
+                    enterprise_audit=self.enterprise_audit,
+                    profiles=self.profiles,
+                    av_engine=self.av_engine,
+                    auto_contain=bool(self.profiles.get_setting("aegismind_auto_contain", True)),
+                    training_mode=bool(self.profiles.get_setting("aegismind_training_mode", False)),
+                    auto_learn=bool(self.profiles.get_setting("aegismind_auto_learn", True)),
+                    enable_localhost_decoy=bool(self.profiles.get_setting("aegismind_localhost_decoy", True)),
+                    enable_stackwalk=bool(self.profiles.get_setting("aegismind_stackwalk_enabled", True)),
+                    alert_callback=lambda evt: self.fw_logger.log_event(
+                        "aegismind_threat",
+                        "critical" if ("Training" not in evt.action_taken and ("Frozen" in evt.action_taken or "Containment" in evt.action_taken or "Quarantined" in evt.action_taken or evt.convergence_score >= 0.90)) else "warning",
+                        f"AegisMind™ [{','.join(evt.phases)}] AI={int(evt.ai_threat_prob * 100)}%: {evt.process_name} (PID {evt.pid}) - {evt.details}",
+                    ) if self.fw_logger else None,
+                )
+                if (
+                    self.profiles.get_setting("aegismind_enabled", True)
+                    and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+                ):
+                    self.aegismind_engine.start()
+            except Exception as e:
+                logger.debug(f"AegisMind initialization notice: {e}")
+                self.aegismind_engine = None
+        if self.fw_core is not None and self.aegismind_engine is not None:
+            try:
+                self.fw_core.aegismind_engine = self.aegismind_engine
+            except Exception:
+                pass
+
         # Browser Web Shield & Crazy-Style AdBlock Companion
         if browser_shield:
             self.browser_shield = browser_shield
             if getattr(self.browser_shield, "telemetry_shield", None) is None and self.telemetry_shield is not None:
                 self.browser_shield.telemetry_shield = self.telemetry_shield
+            if getattr(self.browser_shield, "aegismind_callback", None) is None and self.aegismind_engine is not None:
+                self.browser_shield.aegismind_callback = self.aegismind_engine.record_control_plane_probe
         else:
             try:
                 from backend.browser_shield import BrowserCompanionServer, ExtensionDeployer
                 ExtensionDeployer.deploy_extension_files()
+                if self.aegismind_engine is not None:
+                    try:
+                        self.aegismind_engine.refresh_integrity_baseline()
+                    except Exception:
+                        pass
                 self.browser_shield = BrowserCompanionServer(
                     port=49211,
                     fw_logger=self.fw_logger,
                     profiles=self.profiles,
                     telemetry_shield=self.telemetry_shield,
+                    aegismind_callback=getattr(self.aegismind_engine, "record_control_plane_probe", None),
                 )
                 if self.profiles.get_setting("browser_protection", True):
                     self.browser_shield.start()
             except Exception as e:
                 logger.debug(f"Browser companion setup notice: {e}")
                 self.browser_shield = None
+
+        # Versioned Plugin Manager (persists user plugins across future Crazy Alchemy versions)
+        created_plugin_mgr = False
+        subsystem_map = {
+            "fw_core": self.fw_core,
+            "av_engine": self.av_engine,
+            "av_updater": self.av_updater,
+            "monitor": self.monitor,
+            "scanner": self.scanner,
+            "profiles": self.profiles,
+            "fw_logger": self.fw_logger,
+            "honeypot_mgr": self.honeypot_mgr,
+            "chainguard_engine": self.chainguard_engine,
+            "appprint_engine": self.appprint_engine,
+            "realtime_shield": self.realtime_shield,
+            "offline_scanner": self.offline_scanner,
+            "darkweb_monitor": self.darkweb_monitor,
+            "email_shield": self.email_shield,
+            "exploit_shield": self.exploit_shield,
+            "aegismind_engine": self.aegismind_engine,
+            "enterprise_audit": self.enterprise_audit,
+            "telemetry_shield": self.telemetry_shield,
+            "browser_shield": self.browser_shield,
+            "defender_mgr": self.defender_mgr,
+        }
+        if self.plugin_manager is None:
+            try:
+                from backend.plugins import PluginManager
+                self.plugin_manager = PluginManager(subsystems=subsystem_map)
+                created_plugin_mgr = True
+                auto_load = (
+                    bool(self.profiles.get_setting("plugins_enabled", True))
+                    and bool(self.profiles.get_setting("plugins_auto_load", True))
+                    and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+                )
+                self.plugin_manager.discover_plugins(auto_load_enabled=auto_load)
+            except Exception as e:
+                logger.debug(f"Plugin manager initialization notice: {e}")
+                self.plugin_manager = None
+        else:
+            try:
+                self.plugin_manager.attach_subsystems(**subsystem_map)
+            except Exception:
+                pass
+
+        if created_plugin_mgr and self.plugin_manager is not None and self.aegismind_engine is not None:
+            prev_am_cb = getattr(self.aegismind_engine, "alert_callback", None)
+            def _win_am_alert_bridge(evt, _prev=prev_am_cb):
+                if _prev:
+                    try:
+                        _prev(evt)
+                    except Exception:
+                        pass
+                self.dispatch_plugin_hook("on_aegismind_event", evt)
+            self.aegismind_engine.alert_callback = _win_am_alert_bridge
 
         self.setWindowTitle("Crazy Alchemy")
         self.resize(1120, 740)
@@ -175,7 +278,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         if HAS_PYQT6:
             try:
                 from backend.gui_ipc import GuiIpcServer
-                self.gui_ipc = GuiIpcServer(on_command=self._enqueue_gui_ipc_command)
+                self.gui_ipc = GuiIpcServer(
+                    on_command=self._enqueue_gui_ipc_command,
+                    anomaly_callback=getattr(self.aegismind_engine, "record_control_plane_probe", None),
+                )
                 self.gui_ipc.start()
             except Exception as e:
                 logger.debug(f"GUI IPC server startup notice: {e}")
@@ -261,6 +367,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             ("apps", "💻 Services & Apps"),
             ("profiles", "🌐 Security Profiles"),
             ("audit", "🛡️ Audit Enterprise"),
+            ("plugins", "🧩 Plugins"),
             ("logs", "📜 Event Log"),
             ("settings", "⚙️ Settings"),
         ]
@@ -342,7 +449,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self.stack = QStackedWidget()
         from ui.pages import (
             DashboardPage, CyberMapPage, AntivirusPage, RulesPage, MonitorPage,
-            AppsPage, ProfilesPage, AuditEnterprisePage, LogsPage, SettingsPage
+            AppsPage, ProfilesPage, AuditEnterprisePage, PluginsPage, LogsPage, SettingsPage
         )
 
         self.pages = {
@@ -354,6 +461,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             "apps": AppsPage(self),
             "profiles": ProfilesPage(self),
             "audit": AuditEnterprisePage(self),
+            "plugins": PluginsPage(self),
             "logs": LogsPage(self),
             "settings": SettingsPage(self),
         }
@@ -439,6 +547,17 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                     return
                 av_page._start_scan_thread(target_path, from_context_menu=True)
 
+    def dispatch_plugin_hook(self, hook_name: str, *args, **kwargs) -> int:
+        """Safely dispatches a runtime hook to active plugins if PluginManager is available."""
+        pm = getattr(self, "plugin_manager", None)
+        if pm is None or not hasattr(pm, "dispatch_hook"):
+            return 0
+        try:
+            return int(pm.dispatch_hook(hook_name, *args, **kwargs))
+        except Exception as exc:
+            logger.debug(f"Plugin hook '{hook_name}' dispatch notice: {exc}")
+            return 0
+
     def authorize_admin_change(self, action_description: str = "modify security settings") -> bool:
         """
         Requires the Windows Administrator password when running on a Guest / non-Admin
@@ -472,6 +591,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         if save_preference:
             self.profiles.update_settings({"theme": theme_name})
             self.fw_logger.log_event("theme_changed", "info", f"Theme switched to: {theme_name}")
+            self.dispatch_plugin_hook("on_config_changed", {"theme": theme_name})
 
         # Propagate theme notification to pages if supported
         if hasattr(self, "pages") and isinstance(self.pages, dict):
@@ -623,10 +743,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v3.5.1 LadyZi</h2>"
+            "<h2>Crazy Alchemy v3.6.2 LadyZi</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
-            "<p>Featuring ALCHEMAP™ Gibson 3D Map, 167 Forensics, Audit Enterprise, Telemetry Shield, TrapNet Deception, ChainGuard Ancestry, and AppPrint DNA.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.5.1 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p>Featuring AegisMind™ AI Guard, Versioned Plugins, ALCHEMAP™ Gibson 3D Map, 167 Forensics, Audit Enterprise, Telemetry Shield, TrapNet Deception, ChainGuard Ancestry, and AppPrint DNA.</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.6.2 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
@@ -695,6 +815,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                 })
 
         threading.Thread(target=_apply_profile_bg, daemon=True, name=f"profile-switch-{name}").start()
+        self.dispatch_plugin_hook("on_profile_changed", name)
         self.tray.show_notification("Profile Changed", f"Security posture set to {name}")
         self._update_status_ui()
         if HAS_PYQT6 and hasattr(self, "stack") and self.stack:
@@ -792,6 +913,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                 honeypot_mgr=getattr(self, "honeypot_mgr", None),
                 chainguard_engine=getattr(self, "chainguard_engine", None),
                 appprint_engine=getattr(self, "appprint_engine", None),
+                aegismind_engine=getattr(self, "aegismind_engine", None),
                 browser_shield=getattr(self, "browser_shield", None),
                 darkweb_monitor=getattr(self, "darkweb_monitor", None),
                 offline_scanner=getattr(self, "offline_scanner", None),
@@ -1083,6 +1205,12 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             except Exception: pass
         if hasattr(self, 'browser_shield') and self.browser_shield:
             try: self.browser_shield.stop()
+            except Exception: pass
+        if hasattr(self, 'aegismind_engine') and self.aegismind_engine:
+            try: self.aegismind_engine.stop()
+            except Exception: pass
+        if hasattr(self, 'plugin_manager') and self.plugin_manager:
+            try: self.plugin_manager.shutdown_all()
             except Exception: pass
         if hasattr(self, 'enterprise_audit') and self.enterprise_audit:
             try: self.enterprise_audit.stop()

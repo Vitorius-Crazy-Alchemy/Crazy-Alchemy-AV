@@ -243,6 +243,60 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             self.chk_appprint
         ))
 
+        self.chk_aegismind = QCheckBox()
+        self.chk_aegismind.setProperty("class", "antivirus-switch")
+        self.chk_aegismind.toggled.connect(lambda v: self._on_setting_changed("aegismind_enabled", v))
+        c1_lay.addWidget(create_antivirus_option_row(
+            "🧠", "AegisMind™ AI-Agent & Unknown-Exploit Defense",
+            "Detects autonomous exploit loops, payload mutation, indirect syscalls, credential reads, and localhost probing",
+            self.chk_aegismind
+        ))
+
+        self.chk_aegismind_contain = QCheckBox()
+        self.chk_aegismind_contain.setProperty("class", "antivirus-switch")
+        self.chk_aegismind_contain.toggled.connect(lambda v: self._on_setting_changed("aegismind_auto_contain", v))
+        c1_lay.addWidget(create_antivirus_option_row(
+            "🛑", "AegisMind™ Automatic Process-Tree Containment",
+            "Atomically freezes confirmed multi-phase hostile lineage trees and blocks attacker egress",
+            self.chk_aegismind_contain
+        ))
+
+        self.chk_aegismind_autolearn = QCheckBox()
+        self.chk_aegismind_autolearn.setProperty("class", "antivirus-switch")
+        self.chk_aegismind_autolearn.toggled.connect(lambda v: self._on_setting_changed("aegismind_auto_learn", v))
+        c1_lay.addWidget(create_antivirus_option_row(
+            "🧬", "AegisMind™ Continuous Super-Learning (AI Memory & DNA)",
+            "Continuously learns behavioral DNA, threat motifs, causal kill-chain transitions, and action outcomes",
+            self.chk_aegismind_autolearn
+        ))
+
+        self.chk_aegismind_training = QCheckBox()
+        self.chk_aegismind_training.setProperty("class", "antivirus-switch")
+        self.chk_aegismind_training.toggled.connect(lambda v: self._on_setting_changed("aegismind_training_mode", v))
+        c1_lay.addWidget(create_antivirus_option_row(
+            "🧪", "AegisMind™ Training Sandbox (Audit-Only Mode)",
+            "Assesses and learns threats with deep inspection without automatically freezing or blocking processes",
+            self.chk_aegismind_training
+        ))
+
+        self.chk_aegismind_stackwalk = QCheckBox()
+        self.chk_aegismind_stackwalk.setProperty("class", "antivirus-switch")
+        self.chk_aegismind_stackwalk.toggled.connect(lambda v: self._on_setting_changed("aegismind_stackwalk_enabled", v))
+        c1_lay.addWidget(create_antivirus_option_row(
+            "🔬", "AegisMind™ Indirect-Syscall Call-Stack Auditor",
+            "Audits suspended thread call stacks ([RSP]) to catch unbacked execution and indirect syscall gadgets",
+            self.chk_aegismind_stackwalk
+        ))
+
+        self.chk_aegismind_decoy = QCheckBox()
+        self.chk_aegismind_decoy.setProperty("class", "antivirus-switch")
+        self.chk_aegismind_decoy.toggled.connect(lambda v: self._on_setting_changed("aegismind_localhost_decoy", v))
+        c1_lay.addWidget(create_antivirus_option_row(
+            "🪤", "AegisMind™ Phantom Localhost MCP/Admin Decoy",
+            "Runs an unadvertised loopback trap poisoning rogue AI agents with CanaryPoison replay tokens",
+            self.chk_aegismind_decoy
+        ))
+
         self.chk_darkweb = QCheckBox()
         self.chk_darkweb.setProperty("class", "antivirus-switch")
         self.chk_darkweb.toggled.connect(self._on_darkweb_toggled)
@@ -476,6 +530,35 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             self.chk_autorefresh
         ))
 
+        self.chk_plugins_enabled = QCheckBox()
+        self.chk_plugins_enabled.setProperty("class", "antivirus-switch")
+        self.chk_plugins_enabled.toggled.connect(self._on_plugins_enabled_toggled)
+
+        btn_manage_plugins = QPushButton("Manage Plugins")
+        btn_manage_plugins.clicked.connect(lambda: self.main_win.navigate_to("plugins") if hasattr(self.main_win, "navigate_to") else None)
+
+        plugins_ctrl = QWidget()
+        pc_lay = QHBoxLayout(plugins_ctrl)
+        pc_lay.setContentsMargins(0, 0, 0, 0)
+        pc_lay.setSpacing(8)
+        pc_lay.addWidget(btn_manage_plugins)
+        pc_lay.addWidget(self.chk_plugins_enabled)
+
+        c2_lay.addWidget(create_antivirus_option_row(
+            "🧩", "Enable Plugin & Extension Runtime",
+            "Allows SHA-256 verified Crazy Alchemy plugins to load, observe hooks, and render custom UI panels",
+            plugins_ctrl
+        ))
+
+        self.chk_plugins_autoload = QCheckBox()
+        self.chk_plugins_autoload.setProperty("class", "antivirus-switch")
+        self.chk_plugins_autoload.toggled.connect(lambda v: self._on_setting_changed("plugins_auto_load", v))
+        c2_lay.addWidget(create_antivirus_option_row(
+            "🔌", "Auto-Load Enabled Plugins on Startup",
+            "Automatically activates enabled, verified plugins when Crazy Alchemy launches",
+            self.chk_plugins_autoload
+        ))
+
         layout.addWidget(c2)
 
         # ── Card 3: Policy Management & System Cache Flush ──
@@ -561,12 +644,42 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             self.profiles.update_settings({"theme": theme_val})
             self.main_win.fw_logger.log_event("theme_changed", "info", f"Visual theme set to: {theme_val}")
 
+    def _dispatch_config_changed(self, updates: Dict[str, Any]):
+        if hasattr(self.main_win, "dispatch_plugin_hook"):
+            self.main_win.dispatch_plugin_hook("on_config_changed", dict(updates))
+        elif getattr(self.main_win, "plugin_manager", None):
+            try:
+                self.main_win.plugin_manager.dispatch_hook("on_config_changed", dict(updates))
+            except Exception:
+                pass
+
+    def _on_plugins_enabled_toggled(self, checked: bool):
+        if not self._on_setting_changed("plugins_enabled", bool(checked)):
+            return
+        pm = getattr(self.main_win, "plugin_manager", None)
+        if pm:
+            try:
+                if checked:
+                    auto_load = bool(self.profiles.get_setting("plugins_auto_load", True))
+                    pm.discover_plugins(auto_load_enabled=auto_load)
+                else:
+                    pm.shutdown_all()
+            except Exception as exc:
+                logger.debug(f"Plugin runtime toggle notice: {exc}")
+        if hasattr(self.main_win, "pages") and isinstance(self.main_win.pages, dict):
+            pg = self.main_win.pages.get("plugins")
+            if pg and hasattr(pg, "refresh"):
+                pg._render_sig = None
+                pg.refresh()
+        self.refresh()
+
     def _on_setting_changed(self, key: str, val: Any) -> bool:
         if not self.main_win.authorize_admin_change(f"change setting '{key}'"):
             self.refresh()
             return False
         self.profiles.update_settings({key: val})
         self.main_win.fw_logger.log_event("setting_changed", "info", f"Configuration setting updated: {key} = {val}")
+        self._dispatch_config_changed({key: val})
 
         # Propagate setting directly into Windows OS to prevent double running / conflicts
         if self.profiles.get_setting("sync_settings_with_windows", True):
@@ -584,11 +697,31 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             if val:
                 if shield is None and getattr(self.main_win, 'av_engine', None) is not None:
                     from backend.realtime_shield import RealtimeShield
+                    def _on_rt_threat(t):
+                        self.main_win.fw_logger.log_event(
+                            "threat_shield", "critical", f"Shield quarantined: {t.threat_name}"
+                        )
+                        if hasattr(self.main_win, "dispatch_plugin_hook"):
+                            self.main_win.dispatch_plugin_hook("on_threat_detected", t)
+                        am_eng = getattr(self.main_win, "aegismind_engine", None)
+                        if am_eng is not None and hasattr(am_eng, "ingest_external_signal"):
+                            try:
+                                am_eng.ingest_external_signal(
+                                    source_engine="RealtimeShield",
+                                    signal_type="AV.SignatureOrYaraHit",
+                                    phase="P2_PAYLOAD_MUTATION",
+                                    weight=0.90,
+                                    pid=int(getattr(t, "pid", 0) or 0),
+                                    process_name=str(getattr(t, "file_name", "") or ""),
+                                    file_path=str(getattr(t, "file_path", "") or ""),
+                                    details=f"RealtimeShield hit {t.threat_name}",
+                                    confirmed_malicious=True,
+                                )
+                            except Exception:
+                                pass
                     shield = RealtimeShield(
                         self.main_win.av_engine,
-                        on_threat_cb=lambda t: self.main_win.fw_logger.log_event(
-                            "threat_shield", "critical", f"Shield quarantined: {t.threat_name}"
-                        ),
+                        on_threat_cb=_on_rt_threat,
                     )
                     self.main_win.realtime_shield = shield
                 if shield and not getattr(shield, "is_running", False):
@@ -611,6 +744,40 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
                     ap.start()
                 else:
                     ap.stop()
+
+        if key == "aegismind_enabled" and hasattr(self.main_win, 'aegismind_engine'):
+            am = self.main_win.aegismind_engine
+            if am:
+                am.set_enabled(bool(val))
+                if val and not am.is_running():
+                    am.start()
+                elif not val and am.is_running():
+                    am.stop()
+
+        if key == "aegismind_auto_contain" and hasattr(self.main_win, 'aegismind_engine'):
+            am = self.main_win.aegismind_engine
+            if am:
+                am.set_auto_contain(bool(val))
+
+        if key == "aegismind_auto_learn" and hasattr(self.main_win, 'aegismind_engine'):
+            am = self.main_win.aegismind_engine
+            if am and hasattr(am, 'set_auto_learn'):
+                am.set_auto_learn(bool(val))
+
+        if key == "aegismind_training_mode" and hasattr(self.main_win, 'aegismind_engine'):
+            am = self.main_win.aegismind_engine
+            if am and hasattr(am, 'set_training_mode'):
+                am.set_training_mode(bool(val))
+
+        if key == "aegismind_stackwalk_enabled" and hasattr(self.main_win, 'aegismind_engine'):
+            am = self.main_win.aegismind_engine
+            if am and hasattr(am, 'set_stackwalk_enabled'):
+                am.set_stackwalk_enabled(bool(val))
+
+        if key == "aegismind_localhost_decoy" and hasattr(self.main_win, 'aegismind_engine'):
+            am = self.main_win.aegismind_engine
+            if am and hasattr(am, 'set_localhost_decoy_enabled'):
+                am.set_localhost_decoy_enabled(bool(val))
 
         if key == "start_minimized" and self.profiles.get_setting("start_with_system", True):
             try:
@@ -762,6 +929,7 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
 
         self.profiles.update_settings({"defender_coexistence_mode": val})
         self.main_win.fw_logger.log_event("setting_changed", "info", f"Configuration setting updated: defender_coexistence_mode = {val}")
+        self._dispatch_config_changed({"defender_coexistence_mode": val})
 
         mgr = getattr(self.main_win, 'defender_mgr', None)
         apply_ok = mgr.set_defender_mode(val) if mgr else False
@@ -890,6 +1058,7 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             )
             return
         self._update_autostart_status_label(registered=bool(checked))
+        self._dispatch_config_changed({"start_with_system": bool(checked), "autostart": bool(checked)})
         status_msg = "enabled" if checked else "disabled"
         self.main_win.fw_logger.log_event("autostart_changed", "info", f"Start with Windows set to: {status_msg}")
 
@@ -1071,6 +1240,7 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             new_monitored = [cid for cid, chk in client_checkboxes.items() if chk.isChecked()]
             self.profiles.update_settings({"email_monitored_clients": new_monitored})
+            self._dispatch_config_changed({"email_monitored_clients": new_monitored})
             for cid, chk in client_checkboxes.items():
                 shield.set_client_monitored(cid, chk.isChecked())
             self.main_win.fw_logger.log_event(
@@ -1379,6 +1549,7 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             selected_prof = combo_profile.currentData()
             self.profiles.update_settings({"anti_exploit_profile": selected_prof})
+            self._dispatch_config_changed({"anti_exploit_profile": selected_prof})
             shield.apply_hardening_profile(selected_prof)
             QMessageBox.information(
                 self, "Exploit Mitigations Applied",
@@ -1401,6 +1572,7 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
                 self.refresh()
                 return
             self.profiles.update_settings({"signature_update_interval_hours": val})
+            self._dispatch_config_changed({"signature_update_interval_hours": val})
             if hasattr(self.main_win, 'av_updater') and self.main_win.av_updater:
                 self.main_win.av_updater.set_interval(val)
             self.main_win.fw_logger.log_event(
@@ -1481,6 +1653,12 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         self.chk_trapnet_pause_scans.blockSignals(True)
         self.chk_chainguard.blockSignals(True)
         self.chk_appprint.blockSignals(True)
+        self.chk_aegismind.blockSignals(True)
+        self.chk_aegismind_contain.blockSignals(True)
+        self.chk_aegismind_autolearn.blockSignals(True)
+        self.chk_aegismind_training.blockSignals(True)
+        self.chk_aegismind_stackwalk.blockSignals(True)
+        self.chk_aegismind_decoy.blockSignals(True)
         self.chk_darkweb.blockSignals(True)
         self.chk_icmp.blockSignals(True)
         self.chk_guest_lock.blockSignals(True)
@@ -1488,6 +1666,8 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         self.chk_start_minimized.blockSignals(True)
         self.chk_close_tray.blockSignals(True)
         self.chk_autorefresh.blockSignals(True)
+        self.chk_plugins_enabled.blockSignals(True)
+        self.chk_plugins_autoload.blockSignals(True)
 
         cur_theme = self.profiles.get_setting("theme", "dark")
         for i in range(self.combo_theme.count()):
@@ -1526,6 +1706,12 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         self.chk_trapnet_pause_scans.setChecked(self.profiles.get_setting("honeypot_pause_during_scans", True))
         self.chk_chainguard.setChecked(self.profiles.get_setting("chainguard_enabled", True))
         self.chk_appprint.setChecked(self.profiles.get_setting("appprint_enabled", True))
+        self.chk_aegismind.setChecked(self.profiles.get_setting("aegismind_enabled", True))
+        self.chk_aegismind_contain.setChecked(self.profiles.get_setting("aegismind_auto_contain", True))
+        self.chk_aegismind_autolearn.setChecked(self.profiles.get_setting("aegismind_auto_learn", True))
+        self.chk_aegismind_training.setChecked(self.profiles.get_setting("aegismind_training_mode", False))
+        self.chk_aegismind_stackwalk.setChecked(self.profiles.get_setting("aegismind_stackwalk_enabled", True))
+        self.chk_aegismind_decoy.setChecked(self.profiles.get_setting("aegismind_localhost_decoy", True))
         self.chk_darkweb.setChecked(self.profiles.get_setting("darkweb_monitoring_enabled", True))
         active_prof_data = self.profiles.get_profile(self.profiles.get_active_profile()) or {}
         self.chk_icmp.setChecked(bool(active_prof_data.get("icmp_block", self.profiles.get_setting("block_icmp", False))))
@@ -1539,6 +1725,10 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         self.chk_start_minimized.setChecked(self.profiles.get_setting("start_minimized", False))
         self.chk_close_tray.setChecked(self.profiles.get_setting("close_to_tray", True))
         self.chk_autorefresh.setChecked(self.profiles.get_setting("auto_refresh", True))
+        plugins_on = bool(self.profiles.get_setting("plugins_enabled", True))
+        self.chk_plugins_enabled.setChecked(plugins_on)
+        self.chk_plugins_autoload.setChecked(bool(self.profiles.get_setting("plugins_auto_load", True)))
+        self.chk_plugins_autoload.setEnabled(plugins_on)
 
         self.combo_theme.blockSignals(False)
         self.chk_shield.blockSignals(False)
@@ -1554,6 +1744,12 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         self.chk_trapnet_pause_scans.blockSignals(False)
         self.chk_chainguard.blockSignals(False)
         self.chk_appprint.blockSignals(False)
+        self.chk_aegismind.blockSignals(False)
+        self.chk_aegismind_contain.blockSignals(False)
+        self.chk_aegismind_autolearn.blockSignals(False)
+        self.chk_aegismind_training.blockSignals(False)
+        self.chk_aegismind_stackwalk.blockSignals(False)
+        self.chk_aegismind_decoy.blockSignals(False)
         self.chk_darkweb.blockSignals(False)
         self.chk_icmp.blockSignals(False)
         self.chk_guest_lock.blockSignals(False)
@@ -1561,6 +1757,8 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         self.chk_start_minimized.blockSignals(False)
         self.chk_close_tray.blockSignals(False)
         self.chk_autorefresh.blockSignals(False)
+        self.chk_plugins_enabled.blockSignals(False)
+        self.chk_plugins_autoload.blockSignals(False)
 
         # Web Browser Shield & Crazy-Style AdBlock
         if hasattr(self, 'chk_browser_malware'):

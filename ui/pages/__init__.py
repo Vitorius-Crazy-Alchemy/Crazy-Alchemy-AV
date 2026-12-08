@@ -11,6 +11,7 @@ from ui.pages.profiles import ProfilesPage
 from ui.pages.logs import LogsPage
 from ui.pages.settings import SettingsPage
 from ui.pages.audit_enterprise import AuditEnterprisePage
+from ui.pages.plugins import PluginsPage
 
 __all__ = [
     'HAS_PYQT6',
@@ -25,4 +26,5 @@ __all__ = [
     'LogsPage',
     'SettingsPage',
     'AuditEnterprisePage',
+    'PluginsPage',
 ]

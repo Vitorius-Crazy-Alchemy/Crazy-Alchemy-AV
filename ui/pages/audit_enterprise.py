@@ -912,11 +912,15 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         self.refresh(force=True)
 
     def _allow_tel_domain(self, domain: str):
+        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change(f"allowlist telemetry domain {domain}"):
+            return
         self.telemetry_shield.add_custom_rule("allow_domain", domain)
         self.lbl_status_bar.setText(f"✅ Allowlisted domain '{domain}' from telemetry blocking.")
         self.refresh(force=True)
 
     def _add_custom_tel_and_block(self, ip_val: str):
+        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change(f"add & block telemetry IP {ip_val}"):
+            return
         self.telemetry_shield.add_custom_rule("ip", ip_val)
         self._block_tel_ip(ip_val, "User Telemetry Watchlist")
 
@@ -1009,6 +1013,8 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         dlg.exec()
 
     def _on_add_watch_path(self):
+        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change("add confidential watch path"):
+            return
         folder = QFileDialog.getExistingDirectory(self, "Select Confidential Folder to Monitor in Audit Enterprise")
         if folder:
             self.audit_engine.add_watch_path(folder, label=Path(folder).name, sensitivity="HIGH")
@@ -1016,6 +1022,8 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
             self.refresh(force=True)
 
     def _dialog_manage_watchlist(self):
+        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change("manage confidential watchlist paths"):
+            return
         dlg = QDialog(self)
         dlg.setWindowTitle("Confidential Watchlist Paths — Audit Enterprise")
         dlg.setMinimumSize(560, 320)
@@ -1042,6 +1050,9 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         self.refresh(force=True)
 
     def _on_tel_config_changed(self):
+        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change("update Telemetry Shield configuration"):
+            self.refresh(force=True)
+            return
         mode = str(self.combo_tel_mode.currentData() or "strict")
         self.telemetry_shield.set_config(
             enabled=self.chk_tel_enabled.isChecked(),
@@ -1440,6 +1451,8 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         dlg.exec()
 
     def _dialog_add_custom_telemetry(self):
+        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change("add custom telemetry rule"):
+            return
         kinds = ["domain", "ip", "process", "allow_domain"]
         kind, ok1 = QInputDialog.getItem(self, "Add Custom Telemetry Rule", "Rule Type:", kinds, 0, False)
         if not ok1:
@@ -1695,6 +1708,8 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         self.refresh(force=True)
 
     def _on_ack_selected_incident(self):
+        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change("acknowledge security incident"):
+            return
         sel = self.inc_table.selectedItems()
         if not sel:
             return
@@ -1705,6 +1720,8 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
             self.refresh(force=True)
 
     def _on_capture_baseline(self):
+        if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change("capture security baseline"):
+            return
         b = self.audit_engine.capture_baseline(name="Audit Enterprise Known-Good")
         self.lbl_status_bar.setText(
             f"📸 Captured Baseline #{b['id']} ({b['snapshot_hash'][:12]}...): "

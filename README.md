@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.5.1 LadyZi
+# ⚡ Crazy Alchemy v3.6.2 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,58 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.5.1 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.6.2 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ Super-Learning AI Intelligence & Unknown-Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station or older dual-core workstation requiring responsive low-overhead protection, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without stalling the desktop UI.
 
 ---
 
-## 🚀 What's New in Version 3.5.1 LadyZi
+## 🚀 What's New in Version 3.6.2 LadyZi
+
+- 🌐 **AegisMind™ Browser, Download & File-Upload Connectivity Fixes ([`backend/aegismind.py`](backend/aegismind.py), [`backend/aegismind_brain.py`](backend/aegismind_brain.py), [`backend/network_safeguards.py`](backend/network_safeguards.py), [`backend/ghostgate.py`](backend/ghostgate.py), [`backend/beacon_shaper.py`](backend/beacon_shaper.py))**:
+  - **Zero Browser False-Positive Network Seals:** Expanded `TRUSTED_WEB_BROWSER_PROCESSES` and `is_trusted_web_browser_process()` across `AegisMindEngine`, `AegisCognitiveBrain`, `GhostGate™`, and `BeaconEntropyShaper™` (covering Chrome, Edge, WebView2, Brave, Firefox, Opera/Opera GX + Opera-scoped `launcher.exe`, Vivaldi, Thorium, Waterfox, Chromium, Arc, Zen, LibreWolf, Floorp, DuckDuckGo, and Comet while keeping untrusted staging spoofs untrusted). Verified browsers are isolated at `LineageThreatCluster` root boundaries from opened downloads, skipped during WAN socket divergence IP hoarding (`_poll_network_divergence`), and protected from automated `NtSuspendProcess`, `block_app`, and `block_ip` actions.
+  - **Cured Synthetic DNA Baseline Drift & URL/Flag Misclassification:** Stopped `_passive_learn_clean_processes()` from writing synthetic zero-variance defaults (`spawn_rate=0`, `cmd_entropy=3.4`, `cmd_len=len(exe_path)`) into `entity_dna`, and added `_is_benign_url_or_flag_span()` / `_looks_like_path_or_url()` checks so Chromium renderer flags (`--field-trial-handle`, `--enable-features`) and long HTTPS download/upload URLs no longer trigger `high_entropy_blob` or `BehavioralDNADrift`.
+  - **Clean Downloads, Installers, `curl`/`wget` Transfers & SSH `.pub` Uploads:** Added `allow_staging=True` Authenticode signature checks in `is_trusted_signed_binary_cached()` for signed installers running out of `Downloads`, excluded `curl.exe`/`wget.exe` transfers from `Agentic.PayloadMutationLoop` and non-corroborated FTP/SFTP `LateralPortProbe` alerts, exempted SSH public keys (`.ssh\id_*.pub`) and KeePass vaults via `_matches_credential_target()`, ignored non-critical stale `BrowserCompanion` extension token mismatches (`record_control_plane_probe`), and required multi-phase or cross-engine corroboration before autonomous `CONSTRAIN_NETWORK`.
+- 🛠️ **Automatic v2 Database & Firewall Self-Healing ([`backend/aegismind_brain.py`](backend/aegismind_brain.py), [`backend/aegismind.py`](backend/aegismind.py))**:
+  - Added one-time v2 self-healing migration (`_migrate_poisoned_state_if_needed`) to refresh recalibrated priors and purge synthetic zero-variance DNA profiles, stale browser DNA entries, and auto-learned soft-signal false-positive episodes while preserving analyst-confirmed threats.
+  - Added automatic one-time firewall healing (`_cleanup_stale_false_positive_fw_rules`) to unblock trusted browser rules and stale `AegisMind Network Seal` / `AegisMind Containment` IPs triggered by earlier soft-signal false positives without touching manual or user-confirmed blocks.
+
+<details>
+<summary>📋 Earlier Highlights from v3.6.1 LadyZi</summary>
+
+- 🧠 **AegisMind™ Super-Learning Cognitive AI Intelligence ([`backend/aegismind_brain.py`](backend/aegismind_brain.py), [`backend/aegismind.py`](backend/aegismind.py))**:
+  - Added `AegisCognitiveBrain` — a zero-dependency, SQLite-backed online AI learning core with five tightly coupled cognitive engines:
+    - **Online Bayesian Log-Odds Concept Learner**: continuously updates feature weights across command tokens, token bigrams, structural/script motifs, process-lineage transitions, and causal phases from detections and analyst feedback (`confirm_threat` / `train_safe`), with seeded threat/safe priors and boilerplate stopword filtering.
+    - **Welford Behavioral DNA Profiler**: maintains online mean/variance and EWMA statistics per entity (spawn cadence, command entropy/length, network fanout, active hours, and typical ports) to detect out-of-distribution drift via Z-scores.
+    - **Episodic Memory & Case-Based Recall**: persists distilled Threat and Safe episodes in SQLite for similarity recall and instant exact SHA-256 recidivist recognition.
+    - **Causal Kill-Chain Sequence Predictor (`predict_next_phase`)**: learns Markov transition weights across all five defense phases (`P1_RECON_PROBE` → `P2_PAYLOAD_MUTATION` → `P3_CREDENTIAL_HARVEST` → `P4_EVASION_MEMORY` → `P5_EXFIL_LATERAL`) to anticipate escalation before subsequent stages execute.
+    - **Contextual Reinforcement Action Policy & Self-Reflection**: selects graduated autonomous defenses (`OBSERVE`, `DEEP_INSPECT`, `PRE_ARM_CHRONOVAULT`, `DECEIVE_TARPIT`, `CONSTRAIN_NETWORK`, `SUSPEND_THREAT`, `QUARANTINE_ARTIFACT`), learns from action outcomes and user overrides, and consolidates concept/episode memory during self-reflection.
+- 🛡️ **Deeper Script Inspection, Canary Replay & Cross-Engine Fusion ([`backend/aegismind.py`](backend/aegismind.py), [`backend/monitor_win.py`](backend/monitor_win.py), [`service/vitorius_service.py`](service/vitorius_service.py), [`main_win.py`](main_win.py), [`ui/pages/settings.py`](ui/pages/settings.py))**:
+  - Added dynamic script content inspection (`_SCRIPT_THREAT_RULES`), canary token replay attribution, stricter anti-spoof baselining guards, on-demand `analyze_command_or_file()` inspection, and unified cross-engine signal ingestion (`ingest_external_signal()`) spanning LineageGuard™, BeaconShaper, ChronoVault, TrapNet, ChainGuard, AppPrint, ExploitShield, and Real-Time Antivirus.
+- 🎛️ **Super-Learning Brain Hub, Live Controls & v3.6.1 Release Packaging ([`ui/pages/monitor.py`](ui/pages/monitor.py), [`ui/pages/settings.py`](ui/pages/settings.py), [`ui/pages/dashboard.py`](ui/pages/dashboard.py), [`data/default_config_win.json`](data/default_config_win.json))**:
+  - Upgraded **🧠 AegisMind™ AI-Exploit Defense** in **Network Monitor** with three subtabs (**🎯 Live Threat Radar & Actions**, **🧠 Super-Learning Brain & Memory**, and **🧬 Behavioral DNA & Baselines**) featuring **⚠️ Confirm Threat & Learn**, **✅ Release & Train Safe**, **🧠 Run Self-Reflection**, **🧪 Analyze Command / Script...**, and **🧹 Reset AI Memory**.
+  - Added dedicated **Settings** controls (**Continuous Super-Learning**, **Automatic Process-Tree Containment**, **Training Sandbox (Audit-Only Mode)** disabled by default in v3.6.1, **Indirect-Syscall Call-Stack Auditor**, and **Phantom Localhost MCP/Admin Decoy**) plus live learned-concept telemetry on the **Dashboard** AegisMind™ card, alongside `v3.6.1 LadyZi` launcher, extension, and signature DB metadata updates.
+
+</details>
+
+<details>
+<summary>📋 Earlier Highlights from v3.6.0 LadyZi</summary>
+
+- 🧠 **AegisMind™ Autonomous AI-Agent & Unknown-Exploit Behavioral Defense ([`backend/aegismind.py`](backend/aegismind.py), [`backend/adaptive_profiles.py`](backend/adaptive_profiles.py), [`ui/pages/monitor.py`](ui/pages/monitor.py), [`ui/pages/dashboard.py`](ui/pages/dashboard.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py), [`ui/pages/settings.py`](ui/pages/settings.py))**:
+  - Added `AegisMindEngine` with cross-domain multi-phase causal convergence across five stages (`P1_RECON_PROBE` → `P2_PAYLOAD_MUTATION` → `P3_CREDENTIAL_HARVEST` → `P4_EVASION_MEMORY` → `P5_EXFIL_LATERAL`) scoped per process lineage subtree (`LineageThreatCluster`), isolating hostile agent or exploit chains without freezing shared terminals or IDEs.
+  - Combines autonomous AI-agent cadence & Shannon tool-entropy burst scoring, iterative command-mutation drift tracking, inline exploit/tampering detection, suspended thread call-stack & indirect-syscall auditing (`audit_process_call_stack`), read-only credential/HoneyToken handle attribution, high-fanout/lateral socket divergence checks, and an ephemeral loopback MCP/Admin CanaryPoison decoy (`_PhantomDecoyHandler`) integrated with Browser Companion (`:49211`), Service IPC, and GUI IPC probes (`record_control_plane_probe`).
+  - Deterministically freezes confirmed hostile process trees via `NtSuspendProcess` (respecting protected OS/suite and Gaming safeguards), elevates AegisChameleon EAPM pressure (`boost_aegismind_pressure`), feeds **Audit Enterprise** and **Gibson 3D Map** nodes, and adds the **🧠 AegisMind™** tab in **Network Monitor** plus **Dashboard** & **Settings** live controls.
+- 🧩 **Versioned Plugin Architecture & Extension SDK ([`backend/plugins.py`](backend/plugins.py), [`ui/pages/plugins.py`](ui/pages/plugins.py), [`ui/app_win.py`](ui/app_win.py), [`backend/updater.py`](backend/updater.py))**:
+  - Added `PluginManager` and the **🧩 Plugins** desktop view (`PluginsPage`) supporting `.caplugin` / `.zip` and folder-based extensions (`CrazyAlchemyPlugin`, `PluginContext`) stored in the persistent runtime `plugins/` directory across updates.
+  - Enforces `manifest.json` app-version compatibility (`min_app_version`, `max_app_version`) and `PLUGIN_API_VERSION` gating, SHA-256 integrity tamper verification, ZIP-slip / ADS / symlink / zip-bomb protection, runtime hooks (`on_startup`, `on_shutdown`, `on_aegismind_event`, `on_profile_changed`, `on_threat_detected`, `on_config_changed`), and 1-click starter template export (`export_starter_template`).
+- 🛠️ **Startup Resilience, Launcher & Verified Deployment ([`main_win.py`](main_win.py), [`build/setup_win.py`](build/setup_win.py), [`backend/updater.py`](backend/updater.py), [`CrazyAlchemy.bat`](CrazyAlchemy.bat))**:
+  - Ensured [`main_win.py`](main_win.py) puts the project root first on `sys.path` prior to importing `backend.paths`, pre-validates required runtime engines (including `backend.aegismind`, `backend.browser_shield`, and `backend.plugins`) before acquiring `Local\CrazyAlchemyWinMutex` or starting background subsystems, and releases mutex/subsystems cleanly on startup failures.
+  - Added early Windows Defender exclusion registration, stale `__pycache__` cleanup, and post-deployment module verification (`verify_deployed_runtime_files` / `verify_deployed_code_modules`) across [`build/setup_win.py`](build/setup_win.py) and [`backend/updater.py`](backend/updater.py), plus directory-scoped scheduled-task checks in [`CrazyAlchemy.bat`](CrazyAlchemy.bat).
+
+</details>
+
+<details>
+<summary>📋 Earlier Highlights from v3.5.1 LadyZi</summary>
 
 - 🛡️ **Windows Firewall COM/RPC Serialization & BSOD Prevention ([`backend/core_win.py`](backend/core_win.py), [`backend/monitor_win.py`](backend/monitor_win.py))**:
   - Added a dedicated single-thread COM dispatcher (`_FirewallComExecutor` / `vitorius-fw-com`) that initializes COM once (`RPC_E_CHANGED_MODE`-safe) and serializes all `HNetCfg.FwPolicy2` and mutating `netsh` calls—eliminating concurrent RPC enumeration/mutation races against `svchost.exe_mpssvc` (`RPCRT4.dll` access violations / `0x000000EF`) and avoiding Qt GUI STA COM thrashing.
@@ -29,6 +74,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
 - ⚡ **Non-Blocking Financial Bastion & Native Resource Teardown Fixes ([`backend/adaptive_profiles.py`](backend/adaptive_profiles.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py), [`ui/pages/profiles.py`](ui/pages/profiles.py), [`backend/packet_analyzer.py`](backend/packet_analyzer.py), [`backend/monitor_win.py`](backend/monitor_win.py))**:
   - Moved Financial Bastion toggles off the Qt GUI thread into background workers with queued signal refresh and skipped redundant `apply_profile()` runs when already on the target profile.
   - Guarded `PacketCaptureSession` Npcap `pcap_breakloop()` vs. `pcap_close()` with per-handle locks to prevent teardown use-after-free, and ensured `WindowsNetworkMonitor.stop()` disables `SIO_RCVALL` and closes all passive probe sockets cleanly.
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v3.5.0 LadyZi</summary>
@@ -437,7 +484,9 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 
 | Component | Technical Implementation |
 | :--- | :--- |
-| **GUI Framework** | PyQt6 with custom dynamic QSS stylesheet engine (10 desktop views including Audit Enterprise) |
+| **GUI Framework** | PyQt6 with custom dynamic QSS stylesheet engine (11 desktop views including Audit Enterprise & Plugins) |
+| **AegisMind™ AI Guard** | Online Bayesian/DNA/episodic super-learning core (`AegisCognitiveBrain`), Markov causal phase predictor, graduated actions, `NtSuspendProcess` containment, indirect-syscall stack walk & localhost MCP decoy (`aegismind.py`, `aegismind_brain.py`) |
+| **Plugin SDK** | Versioned `.caplugin`/folder runtime, SHA-256 verification, ZIP-slip guard & lifecycle hooks (`plugins.py`, `ui/pages/plugins.py`) |
 | **3D Telemetry Map** | OpenGL-free software 3D `QPainter` canvas, IP Visibility Filter HUD & World Map (`cyber_map.py`, `cyber_map_engine.py`) |
 | **Audit & Telemetry** | SQLite3 WAL Audit Enterprise ledger, Exfil-DNA correlation, Drift Diff & Telemetry Shield (`enterprise_audit.py`, `telemetry_shield.py`) |
 | **167 Forensics Engine** | Tiered Npcap (`wpcap.dll`) / Raw Socket (`SIO_RCVALL`) capture, L3–L7 dissector, JA3 & Wire Sonar (`packet_analyzer.py`, `packet_inspector.py`) |
@@ -459,7 +508,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_3_5_1/
+CrazyAlchemy_3_6_2/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -469,10 +518,10 @@ CrazyAlchemy_3_5_1/
 ├── build_setup_exe.bat          # Native standalone setup.exe builder
 ├── requirements.txt             # Runtime Python dependencies (+ Npcap guide)
 ├── requirements-build.txt       # PyInstaller build dependency
-├── backend/                     # AV engine, Audit Enterprise, Telemetry Shield, Factory Reset, cyber map & shields
+├── backend/                     # AV engine, AegisMind™ Super-Learning, Plugins, Audit Enterprise, Telemetry Shield, Factory Reset, cyber map & shields
 ├── data/                        # Default config, browser extension, icons, YARA rules & clean seed DBs
 ├── service/                     # LocalSystem Windows service & named pipe IPC daemon
-├── ui/                          # PyQt6 main window, tray, Audit Enterprise, Gibson 3D Map & 167 Forensics UI
+├── ui/                          # PyQt6 main window, tray, Plugins, Audit Enterprise, Gibson 3D Map & 167 Forensics UI
 └── build/                       # PyInstaller specs, Inno Setup script & installer engine
 ```
 
@@ -481,7 +530,7 @@ CrazyAlchemy_3_5_1/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_5_1`).
+1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_6_2`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 4. To upgrade an older installation in-place without losing settings, profiles, quarantine vaults, or signature databases, double-click `update.bat` or run `python main_win.py --update`.
@@ -489,7 +538,7 @@ CrazyAlchemy_3_5_1/
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd G:\Vitorius\CrazyAlchemy_3_5_1
+cd G:\Vitorius\CrazyAlchemy_3_6_2
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -497,7 +546,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.5.1 LadyZi
+# 4. Launch Crazy Alchemy v3.6.2 LadyZi
 python main_win.py
 ```
 
@@ -526,5 +575,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.5.1
+- **Edition:** Crazy Alchemy v3.6.2
 - **License:** Released under the [MIT License](LICENSE).

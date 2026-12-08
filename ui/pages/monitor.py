@@ -747,6 +747,204 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         self.table_beacon.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         tb_lay.addWidget(self.table_beacon)
         self.tabs.addTab(tab_beacon, "📡 C2 Beacon FFT Shaper")
+
+        # ── Tab 9: AegisMind™ Super-Learning AI Intelligence & Defense Hub ──
+        tab_aegismind = QWidget()
+        am_lay = QVBoxLayout(tab_aegismind)
+        am_lay.setSpacing(10)
+
+        am_head = QFrame()
+        am_head.setProperty("class", "stat-card")
+        amh_lay = QHBoxLayout(am_head)
+        amh_icon = QLabel("🧠")
+        amh_icon.setStyleSheet("font-size: 26px;")
+        amh_lay.addWidget(amh_icon)
+
+        amt_lay = QVBoxLayout()
+        lbl_am_title = QLabel("AegisMind™ Super-Learning AI Intelligence & Autonomous Exploit Shield")
+        lbl_am_title.setStyleSheet("font-size: 14px; font-weight: bold; color: #f85149;")
+        self.lbl_am_stats = QLabel("State: Initializing • Phantom Decoy: — • AI Memory: 0 • Containments: 0")
+        self.lbl_am_stats.setProperty("class", "subtitle-text")
+        self.lbl_am_stats.setWordWrap(True)
+        amt_lay.addWidget(lbl_am_title)
+        amt_lay.addWidget(self.lbl_am_stats)
+        amh_lay.addLayout(amt_lay, stretch=1)
+
+        self.btn_am_toggle = QPushButton("Pause AegisMind")
+        self.btn_am_toggle.clicked.connect(self._toggle_aegismind)
+        amh_lay.addWidget(self.btn_am_toggle)
+
+        self.btn_am_autocontain = QPushButton("Auto-Contain: ON")
+        self.btn_am_autocontain.clicked.connect(self._toggle_aegismind_autocontain)
+        amh_lay.addWidget(self.btn_am_autocontain)
+
+        self.btn_am_training = QPushButton("Mode: Active Guard")
+        self.btn_am_training.setToolTip("Switch between Active Autonomous Guard and Audit-Only Training Sandbox")
+        self.btn_am_training.clicked.connect(self._toggle_aegismind_training)
+        amh_lay.addWidget(self.btn_am_training)
+
+        self.btn_am_autolearn = QPushButton("Auto-Learn: ON")
+        self.btn_am_autolearn.setToolTip("Toggle continuous online learning of Behavioral DNA & Threat Concepts")
+        self.btn_am_autolearn.clicked.connect(self._toggle_aegismind_autolearn)
+        amh_lay.addWidget(self.btn_am_autolearn)
+
+        btn_am_clear = QPushButton("Reset Telemetry")
+        btn_am_clear.clicked.connect(self._clear_aegismind_telemetry)
+        amh_lay.addWidget(btn_am_clear)
+
+        btn_am_refresh = QPushButton("Refresh")
+        btn_am_refresh.clicked.connect(self._refresh_aegismind)
+        amh_lay.addWidget(btn_am_refresh)
+        am_lay.addWidget(am_head)
+
+        self.am_subtabs = QTabWidget()
+
+        # Subtab 1: Live Threat Radar & Autonomous Actions
+        am_sub1 = QWidget()
+        ams1_lay = QVBoxLayout(am_sub1)
+        ams1_lay.setContentsMargins(4, 8, 4, 4)
+        ams1_lay.setSpacing(6)
+
+        self.table_am_clusters = QTableWidget(0, 7)
+        self.table_am_clusters.setHorizontalHeaderLabels([
+            "Root Process (PID)", "Risk & AI Prob", "Predicted Next Phase", "Causal Phases", "State / Action", "AI Reasoning & Recall", "Cluster ID"
+        ])
+        self.table_am_clusters.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        ams1_lay.addWidget(self.table_am_clusters, stretch=1)
+
+        am_cl_bar = QHBoxLayout()
+        btn_am_deep = QPushButton("🔍 Deep Inspect Selected")
+        btn_am_deep.setProperty("class", "suggested-action")
+        btn_am_deep.setToolTip("Run immediate thread stackwalk, AV YARA scan, open-handle audit, and ChronoVault snapshot")
+        btn_am_deep.clicked.connect(self._deep_inspect_aegismind_cluster)
+        am_cl_bar.addWidget(btn_am_deep)
+
+        btn_am_confirm = QPushButton("⚠️ Confirm Threat & Learn")
+        btn_am_confirm.setProperty("class", "destructive-action")
+        btn_am_confirm.setToolTip("Teach AegisMind AI this cluster is hostile, remember its patterns, and contain it")
+        btn_am_confirm.clicked.connect(self._confirm_aegismind_cluster_threat)
+        am_cl_bar.addWidget(btn_am_confirm)
+
+        btn_am_contain = QPushButton("🛑 Freeze / Contain Now")
+        btn_am_contain.clicked.connect(self._contain_aegismind_cluster)
+        am_cl_bar.addWidget(btn_am_contain)
+
+        self.btn_am_release = QPushButton("✅ Release & Train Safe")
+        self.btn_am_release.setToolTip("Resume suspended processes and teach AegisMind AI this behavior is safe")
+        self.btn_am_release.clicked.connect(self._release_aegismind_cluster)
+        am_cl_bar.addWidget(self.btn_am_release)
+        am_cl_bar.addStretch()
+        ams1_lay.addLayout(am_cl_bar)
+
+        self.table_am_events = QTableWidget(0, 6)
+        self.table_am_events.setHorizontalHeaderLabels([
+            "Timestamp", "Phase & Prediction", "Severity", "Process (PID)", "Action Taken", "Evidence & AI Reasoning"
+        ])
+        self.table_am_events.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        ams1_lay.addWidget(self.table_am_events, stretch=1)
+
+        am_ev_bar = QHBoxLayout()
+        btn_am_evt_safe = QPushButton("✅ Train Event Safe")
+        btn_am_evt_safe.clicked.connect(self._train_aegismind_event_safe)
+        am_ev_bar.addWidget(btn_am_evt_safe)
+
+        btn_am_evt_threat = QPushButton("⚠️ Confirm Event Threat")
+        btn_am_evt_threat.setProperty("class", "destructive-action")
+        btn_am_evt_threat.clicked.connect(self._confirm_aegismind_event_threat)
+        am_ev_bar.addWidget(btn_am_evt_threat)
+
+        btn_am_analyze = QPushButton("🧪 Analyze Command / File with AI...")
+        btn_am_analyze.setProperty("class", "suggested-action")
+        btn_am_analyze.clicked.connect(self._dialog_aegismind_analyze)
+        am_ev_bar.addWidget(btn_am_analyze)
+        am_ev_bar.addStretch()
+        ams1_lay.addLayout(am_ev_bar)
+
+        self.am_subtabs.addTab(am_sub1, "🎯 Live Threat Radar & Actions")
+
+        # Subtab 2: Super-Learning Brain & Episodic Memory
+        am_sub2 = QWidget()
+        ams2_lay = QVBoxLayout(am_sub2)
+        ams2_lay.setContentsMargins(4, 8, 4, 4)
+        ams2_lay.setSpacing(6)
+
+        brain_bar = QHBoxLayout()
+        self.lbl_am_brain_stats = QLabel("AI Brain Online...")
+        self.lbl_am_brain_stats.setStyleSheet("color: #388bfd; font-size: 11px; font-weight: bold;")
+        self.lbl_am_brain_stats.setWordWrap(True)
+        brain_bar.addWidget(self.lbl_am_brain_stats, stretch=1)
+
+        btn_am_reflect = QPushButton("🧠 Run Self-Reflection")
+        btn_am_reflect.setProperty("class", "suggested-action")
+        btn_am_reflect.clicked.connect(self._run_aegismind_reflection)
+        brain_bar.addWidget(btn_am_reflect)
+
+        btn_am_analyze2 = QPushButton("🧪 Analyze Command / Script...")
+        btn_am_analyze2.clicked.connect(self._dialog_aegismind_analyze)
+        brain_bar.addWidget(btn_am_analyze2)
+
+        btn_am_reset_brain = QPushButton("🧹 Reset AI Memory")
+        btn_am_reset_brain.clicked.connect(self._clear_aegismind_brain)
+        brain_bar.addWidget(btn_am_reset_brain)
+        ams2_lay.addLayout(brain_bar)
+
+        self.table_am_concepts = QTableWidget(0, 6)
+        self.table_am_concepts.setHorizontalHeaderLabels([
+            "Learned Concept / Motif", "Polarity", "Log-Odds", "Threat Weight", "Safe Weight", "Hits / Source"
+        ])
+        self.table_am_concepts.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        ams2_lay.addWidget(self.table_am_concepts, stretch=1)
+
+        self.table_am_episodes = QTableWidget(0, 6)
+        self.table_am_episodes.setHorizontalHeaderLabels([
+            "Label", "Root Process", "Phases & Motifs", "Action / Outcome", "Recalls", "Episode Summary"
+        ])
+        self.table_am_episodes.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        ams2_lay.addWidget(self.table_am_episodes, stretch=1)
+
+        self.am_subtabs.addTab(am_sub2, "🧠 Super-Learning Brain & Memory")
+
+        # Subtab 3: Behavioral DNA & Safe Baselines
+        am_sub3 = QWidget()
+        ams3_lay = QVBoxLayout(am_sub3)
+        ams3_lay.setContentsMargins(4, 8, 4, 4)
+        ams3_lay.setSpacing(6)
+
+        dna_bar = QHBoxLayout()
+        btn_am_train_app = QPushButton("➕ Train Trusted App...")
+        btn_am_train_app.setProperty("class", "suggested-action")
+        btn_am_train_app.clicked.connect(self._dialog_train_aegismind_app)
+        dna_bar.addWidget(btn_am_train_app)
+
+        btn_am_rm_base = QPushButton("🗑️ Remove Selected Baseline")
+        btn_am_rm_base.clicked.connect(self._remove_aegismind_baseline)
+        dna_bar.addWidget(btn_am_rm_base)
+
+        btn_am_clr_user = QPushButton("🧹 Clear User-Trained Rules")
+        btn_am_clr_user.clicked.connect(self._clear_aegismind_user_baselines)
+        dna_bar.addWidget(btn_am_clr_user)
+        dna_bar.addStretch()
+        ams3_lay.addLayout(dna_bar)
+
+        self.table_am_baselines = QTableWidget(0, 6)
+        self.table_am_baselines.setHorizontalHeaderLabels([
+            "Application / Key", "Trust State", "Confidence", "Samples", "Allowed Signals", "Baseline Key"
+        ])
+        self.table_am_baselines.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        ams3_lay.addWidget(self.table_am_baselines, stretch=1)
+
+        self.table_am_dna = QTableWidget(0, 6)
+        self.table_am_dna.setHorizontalHeaderLabels([
+            "Entity DNA", "Samples", "Clean Streak / Threats", "Avg Spawns / Ent", "Typical Ports", "Last Seen"
+        ])
+        self.table_am_dna.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        ams3_lay.addWidget(self.table_am_dna, stretch=1)
+
+        self.am_subtabs.addTab(am_sub3, "🧬 Behavioral DNA & Baselines")
+        self.am_subtabs.currentChanged.connect(lambda _: self._refresh_aegismind())
+        am_lay.addWidget(self.am_subtabs, stretch=1)
+
+        self.tabs.addTab(tab_aegismind, "🧠 AegisMind™ AI-Exploit Defense")
         self.tabs.currentChanged.connect(lambda _: self.refresh())
 
         layout.addWidget(self.tabs)
@@ -763,6 +961,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             5: self._refresh_exploit_shield,
             6: self._refresh_lineage_guard,
             7: self._refresh_beacon_shaper,
+            8: self._refresh_aegismind,
         }
         fn = refreshers.get(self.tabs.currentIndex(), self._refresh_sockets)
         fn()
@@ -887,6 +1086,457 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                 self.table_beacon.setItem(r, 5, QTableWidgetItem(str(b.get("action_taken") or "Monitoring")))
 
         self._with_preserved_scroll(self.table_beacon, _populate)
+
+    def _get_aegismind(self):
+        am = getattr(self.main_win, "aegismind_engine", None)
+        if am is None and hasattr(self, "app_core"):
+            am = getattr(self.app_core, "aegismind_engine", None)
+        return am
+
+    def _toggle_aegismind(self):
+        if not HAS_PYQT6:
+            return
+        am = self._get_aegismind()
+        if not am:
+            return
+        new_state = not am.is_enabled()
+        action = "enable" if new_state else "pause"
+        if not self.main_win.authorize_admin_change(f"{action} AegisMind™ AI-Exploit Defense"):
+            return
+        am.set_enabled(new_state)
+        if hasattr(self.main_win, "profiles") and self.main_win.profiles:
+            self.main_win.profiles.update_settings({"aegismind_enabled": new_state})
+        if new_state and not am.is_running():
+            am.start()
+        self.main_win.fw_logger.log_event(
+            "aegismind_toggled", "info",
+            f"AegisMind™ AI-Exploit Defense {'Enabled' if new_state else 'Paused'}"
+        )
+        self._invalidate_render("aegismind_clusters")
+        self._invalidate_render("aegismind_events")
+        self._refresh_aegismind()
+
+    def _toggle_aegismind_autocontain(self):
+        if not HAS_PYQT6:
+            return
+        am = self._get_aegismind()
+        if not am:
+            return
+        new_val = not am.is_auto_contain_enabled()
+        if not self.main_win.authorize_admin_change(f"{'enable' if new_val else 'disable'} AegisMind™ automatic process-tree containment"):
+            return
+        am.set_auto_contain(new_val)
+        if hasattr(self.main_win, "profiles") and self.main_win.profiles:
+            self.main_win.profiles.update_settings({"aegismind_auto_contain": new_val})
+        self._invalidate_render("aegismind_clusters")
+        self._refresh_aegismind()
+
+    def _toggle_aegismind_training(self):
+        if not HAS_PYQT6:
+            return
+        am = self._get_aegismind()
+        if not am:
+            return
+        new_val = not am.is_training_mode()
+        mode_lbl = "Training Sandbox (Audit-Only)" if new_val else "Active Autonomous Guard"
+        if not self.main_win.authorize_admin_change(f"switch AegisMind™ to {mode_lbl}"):
+            return
+        am.set_training_mode(new_val)
+        if hasattr(self.main_win, "profiles") and self.main_win.profiles:
+            self.main_win.profiles.update_settings({"aegismind_training_mode": new_val})
+        self._invalidate_render("aegismind_clusters", "aegismind_events")
+        self._refresh_aegismind()
+
+    def _toggle_aegismind_autolearn(self):
+        if not HAS_PYQT6:
+            return
+        am = self._get_aegismind()
+        if not am:
+            return
+        new_val = not am.is_auto_learn_enabled()
+        if not self.main_win.authorize_admin_change(f"{'enable' if new_val else 'disable'} AegisMind™ continuous AI learning"):
+            return
+        am.set_auto_learn(new_val)
+        if hasattr(self.main_win, "profiles") and self.main_win.profiles:
+            self.main_win.profiles.update_settings({"aegismind_auto_learn": new_val})
+        self._refresh_aegismind()
+
+    def _selected_aegismind_cluster_id(self) -> str:
+        if not HAS_PYQT6 or not hasattr(self, "table_am_clusters"):
+            return ""
+        row = self.table_am_clusters.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "Select Cluster", "Select a cluster row in the table above first.")
+            return ""
+        cid_item = self.table_am_clusters.item(row, 6)
+        return cid_item.text().strip() if cid_item else ""
+
+    def _deep_inspect_aegismind_cluster(self):
+        am = self._get_aegismind()
+        cid = self._selected_aegismind_cluster_id()
+        if not am or not cid:
+            return
+        ok, msg = am.inspect_cluster_deeply(cid)
+        QMessageBox.information(self, "AegisMind™ Deep Inspection", msg if ok else f"Notice: {msg}")
+        self._invalidate_render("aegismind_clusters", "aegismind_events")
+        self._refresh_aegismind()
+
+    def _confirm_aegismind_cluster_threat(self):
+        am = self._get_aegismind()
+        cid = self._selected_aegismind_cluster_id()
+        if not am or not cid:
+            return
+        if not self.main_win.authorize_admin_change(f"confirm threat and contain AegisMind™ cluster {cid}"):
+            return
+        ok, msg = am.confirm_threat(cluster_id=cid, contain=True, quarantine=False)
+        QMessageBox.information(self, "AegisMind™ Threat Learned", msg if ok else f"Notice: {msg}")
+        self._invalidate_render("aegismind_clusters", "aegismind_events", "aegismind_concepts", "aegismind_episodes")
+        self._refresh_aegismind()
+
+    def _contain_aegismind_cluster(self):
+        am = self._get_aegismind()
+        cid = self._selected_aegismind_cluster_id()
+        if not am or not cid:
+            return
+        if not self.main_win.authorize_admin_change(f"freeze and contain AegisMind™ cluster {cid}"):
+            return
+        ok, msg = am.contain_cluster_now(cid)
+        QMessageBox.information(self, "AegisMind™ Containment", msg if ok else f"Notice: {msg}")
+        self._invalidate_render("aegismind_clusters", "aegismind_events")
+        self._refresh_aegismind()
+
+    def _release_aegismind_cluster(self):
+        if not HAS_PYQT6 or not hasattr(self, "table_am_clusters"):
+            return
+        am = self._get_aegismind()
+        if not am:
+            return
+        cid = self._selected_aegismind_cluster_id()
+        if not cid:
+            return
+        if not self.main_win.authorize_admin_change(f"release and train-safe AegisMind™ cluster {cid}"):
+            return
+        ok, msg = am.release_contained_cluster(cid, allowlist=True)
+        QMessageBox.information(self, "AegisMind™ Cluster Release", msg if ok else f"Notice: {msg}")
+        self._invalidate_render("aegismind_clusters", "aegismind_events", "aegismind_baselines", "aegismind_concepts", "aegismind_episodes")
+        self._refresh_aegismind()
+
+    def _train_aegismind_event_safe(self):
+        if not HAS_PYQT6 or not hasattr(self, "table_am_events"):
+            return
+        am = self._get_aegismind()
+        if not am:
+            return
+        row = self.table_am_events.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "Select Event", "Select an event row in the table above first.")
+            return
+        ts_item = self.table_am_events.item(row, 0)
+        evt_id = str(ts_item.data(Qt.ItemDataRole.UserRole) or "") if ts_item else ""
+        if not evt_id:
+            return
+        if not self.main_win.authorize_admin_change("train AegisMind™ event as safe"):
+            return
+        ok, msg = am.train_event_safe(event_id=evt_id)
+        QMessageBox.information(self, "AegisMind™ Safe Training", msg if ok else f"Notice: {msg}")
+        self._invalidate_render("aegismind_clusters", "aegismind_events", "aegismind_baselines", "aegismind_concepts", "aegismind_episodes")
+        self._refresh_aegismind()
+
+    def _confirm_aegismind_event_threat(self):
+        if not HAS_PYQT6 or not hasattr(self, "table_am_events"):
+            return
+        am = self._get_aegismind()
+        if not am:
+            return
+        row = self.table_am_events.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "Select Event", "Select an event row in the table above first.")
+            return
+        ts_item = self.table_am_events.item(row, 0)
+        evt_id = str(ts_item.data(Qt.ItemDataRole.UserRole) or "") if ts_item else ""
+        if not evt_id:
+            return
+        if not self.main_win.authorize_admin_change("confirm event as threat and teach AegisMind™"):
+            return
+        ok, msg = am.confirm_threat(event_id=evt_id, contain=True)
+        QMessageBox.information(self, "AegisMind™ Threat Confirmed", msg if ok else f"Notice: {msg}")
+        self._invalidate_render("aegismind_clusters", "aegismind_events", "aegismind_concepts", "aegismind_episodes")
+        self._refresh_aegismind()
+
+    def _dialog_aegismind_analyze(self):
+        am = self._get_aegismind()
+        if not am:
+            return
+        text, ok = QInputDialog.getText(
+            self,
+            "AegisMind™ Cognitive AI Inspector",
+            "Enter a suspicious command line or local script/executable path to evaluate with AegisMind™ AI:",
+        )
+        if not ok or not text.strip():
+            return
+        res = am.analyze_command_or_file(text.strip())
+        if res.get("error"):
+            QMessageBox.warning(self, "Analysis Notice", str(res["error"]))
+            return
+        summary = (
+            f"Target: {res.get('target')}\n"
+            f"AI Threat Probability: {res.get('threat_pct', 0)}%\n"
+            f"Recommended Action: {res.get('recommended_action')} (Confidence {res.get('action_confidence', 0)})\n"
+            f"Predicted Next Phase: {res.get('predicted_next_phase') or 'None'} "
+            f"(Escalation Risk {int(float(res.get('escalation_risk', 0)) * 100)}%)\n"
+            f"Recalled Episode: {res.get('recalled_label') or 'None'} "
+            f"({int(float(res.get('recalled_similarity', 0)) * 100)}%)\n"
+            f"Motifs: {', '.join(res.get('extracted_motifs') or ['none'])}\n"
+            f"Top Reasoning Factors:\n- " + "\n- ".join(res.get("top_factors") or ["No elevated factors"])
+        )
+        QMessageBox.information(self, "AegisMind™ AI Assessment", summary)
+
+    def _run_aegismind_reflection(self):
+        am = self._get_aegismind()
+        if not am:
+            return
+        res = am.run_cognitive_reflection()
+        QMessageBox.information(
+            self,
+            "AegisMind™ Cognitive Consolidation",
+            f"Self-reflection cycle completed:\n"
+            f"• Synthesized compound threat patterns: {res.get('synthesized_patterns', 0)}\n"
+            f"• Pruned stale unreinforced tokens: {res.get('pruned_transient_tokens', 0)}",
+        )
+        self._invalidate_render("aegismind_concepts")
+        self._refresh_aegismind()
+
+    def _clear_aegismind_brain(self):
+        am = self._get_aegismind()
+        if not am:
+            return
+        if not self.main_win.authorize_admin_change("reset AegisMind™ learned AI memory (keeping built-in priors)"):
+            return
+        am.clear_cognitive_memory(keep_priors=True)
+        self._invalidate_render("aegismind_concepts", "aegismind_episodes", "aegismind_dna")
+        self._refresh_aegismind()
+
+    def _dialog_train_aegismind_app(self):
+        am = self._get_aegismind()
+        if not am:
+            return
+        exe_path, _ = QFileDialog.getOpenFileName(
+            self, "Select Trusted Application Executable", "", "Executables (*.exe *.bat *.cmd *.ps1 *.py);;All Files (*)"
+        )
+        if not exe_path:
+            return
+        if not self.main_win.authorize_admin_change(f"train AegisMind™ to trust {os.path.basename(exe_path)}"):
+            return
+        ok, msg = am.train_process_safe(exe_path=exe_path)
+        QMessageBox.information(self, "AegisMind™ Trusted App Training", msg if ok else f"Notice: {msg}")
+        self._invalidate_render("aegismind_baselines")
+        self._refresh_aegismind()
+
+    def _remove_aegismind_baseline(self):
+        am = self._get_aegismind()
+        if not am or not hasattr(self, "table_am_baselines"):
+            return
+        row = self.table_am_baselines.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "Remove Baseline", "Select a baseline row first.")
+            return
+        bkey_item = self.table_am_baselines.item(row, 5)
+        bkey = bkey_item.text().strip() if bkey_item else ""
+        if not bkey:
+            return
+        if not self.main_win.authorize_admin_change(f"remove AegisMind™ baseline {bkey}"):
+            return
+        am.remove_baseline(bkey)
+        self._invalidate_render("aegismind_baselines")
+        self._refresh_aegismind()
+
+    def _clear_aegismind_user_baselines(self):
+        am = self._get_aegismind()
+        if not am:
+            return
+        if not self.main_win.authorize_admin_change("clear user-trained AegisMind™ safe baselines"):
+            return
+        cnt = am.clear_baselines(user_only=True)
+        QMessageBox.information(self, "Baselines Cleared", f"Removed {cnt} user-trained baseline rule(s).")
+        self._invalidate_render("aegismind_baselines")
+        self._refresh_aegismind()
+
+    def _clear_aegismind_telemetry(self):
+        if not HAS_PYQT6:
+            return
+        am = self._get_aegismind()
+        if not am:
+            return
+        if not self.main_win.authorize_admin_change("reset AegisMind™ telemetry"):
+            return
+        am.clear_telemetry()
+        self._invalidate_render("aegismind_clusters", "aegismind_events")
+        self._refresh_aegismind()
+
+    def _refresh_aegismind(self):
+        if not HAS_PYQT6 or not hasattr(self, "table_am_clusters"):
+            return
+        am = self._get_aegismind()
+        if not am:
+            self.lbl_am_stats.setText("AegisMind™ engine not initialized.")
+            return
+        st = am.get_stats()
+        enabled = bool(st.get("is_enabled", True))
+        running = bool(st.get("is_running", False))
+        auto_contain = bool(st.get("auto_contain", True))
+        training_mode = bool(st.get("training_mode", False))
+        auto_learn = bool(st.get("auto_learn", True))
+        state_str = (
+            "TRAINING SANDBOX" if (enabled and running and training_mode)
+            else ("ACTIVE GUARD" if (enabled and running) else ("PAUSED" if not enabled else "STANDBY"))
+        )
+        decoy_port = st.get("phantom_port", 0) or "OFF"
+        self.lbl_am_stats.setText(
+            f"State: {state_str} • Decoy: 127.0.0.1:{decoy_port} • "
+            f"AI Memory: {st.get('brain_total_concepts', 0)} Concepts / {st.get('brain_total_episodes', 0)} Episodes / "
+            f"{st.get('brain_dna_profiles', 0)} DNA • Precision: {st.get('brain_policy_precision_pct', 100.0)}% • "
+            f"Syscalls: {st.get('indirect_syscalls_caught', 0)} • Contained: {st.get('contained_clusters', 0)}/{st.get('total_containments', 0)}"
+        )
+        if hasattr(self, "btn_am_toggle"):
+            self.btn_am_toggle.setText("Pause AegisMind" if enabled else "Enable AegisMind")
+        if hasattr(self, "btn_am_autocontain"):
+            self.btn_am_autocontain.setText(f"Auto-Contain: {'ON' if auto_contain else 'OFF'}")
+        if hasattr(self, "btn_am_training"):
+            self.btn_am_training.setText("Mode: Training Sandbox" if training_mode else "Mode: Active Guard")
+        if hasattr(self, "btn_am_autolearn"):
+            self.btn_am_autolearn.setText(f"Auto-Learn: {'ON' if auto_learn else 'OFF'}")
+
+        sub_idx = self.am_subtabs.currentIndex() if hasattr(self, "am_subtabs") else 0
+
+        if sub_idx == 0:
+            clusters = am.get_active_clusters(limit=40, min_score=0.20)
+            cl_sig = tuple(
+                (
+                    c.get("cluster_id"), c.get("convergence_score"), c.get("ai_threat_pct"),
+                    c.get("contained"), c.get("signals_count"), c.get("recommended_action"),
+                    c.get("predicted_next_phase"),
+                )
+                for c in clusters
+            )
+            if self._should_render("aegismind_clusters", cl_sig):
+                def _pop_clusters():
+                    self.table_am_clusters.setRowCount(len(clusters))
+                    for r, c in enumerate(clusters):
+                        state_lbl = (
+                            "CONTAINED (FROZEN)" if c.get("contained")
+                            else f"{c.get('verdict', 'TRACKING')} ({c.get('recommended_action', 'OBSERVE')})"
+                        )
+                        pred = c.get("predicted_next_phase") or "—"
+                        if pred != "—":
+                            pred = f"{pred} ({int(float(c.get('predicted_next_prob', 0.0)) * 100)}%)"
+                        reasons = list(c.get("ai_reasoning") or [])
+                        if c.get("recalled_episode_id") and float(c.get("recalled_similarity", 0.0)) >= 0.55:
+                            reasons.insert(0, f"Recall {int(float(c['recalled_similarity']) * 100)}% {str(c.get('recalled_label', '')).upper()}")
+                        reason_txt = " | ".join(reasons[:3]) or c.get("recent_summary", "")
+
+                        self.table_am_clusters.setItem(r, 0, QTableWidgetItem(f"{c.get('root_name', '?')} ({c.get('root_pid', 0)})"))
+                        self.table_am_clusters.setItem(r, 1, QTableWidgetItem(f"{float(c.get('convergence_score', 0.0)):.2f} | AI {c.get('ai_threat_pct', 0)}%"))
+                        self.table_am_clusters.setItem(r, 2, QTableWidgetItem(pred))
+                        self.table_am_clusters.setItem(r, 3, QTableWidgetItem(", ".join(c.get("active_phases") or [])))
+                        self.table_am_clusters.setItem(r, 4, QTableWidgetItem(state_lbl))
+                        self.table_am_clusters.setItem(r, 5, QTableWidgetItem(reason_txt))
+                        self.table_am_clusters.setItem(r, 6, QTableWidgetItem(str(c.get("cluster_id", ""))))
+                self._with_preserved_scroll(self.table_am_clusters, _pop_clusters)
+
+            events = am.get_recent_events(limit=60)
+            ev_sig = tuple(
+                (e.get("event_id"), e.get("action_taken"), e.get("ai_threat_pct"), e.get("details"))
+                for e in events
+            )
+            if self._should_render("aegismind_events", ev_sig):
+                def _pop_events():
+                    self.table_am_events.setRowCount(len(events))
+                    for r, e in enumerate(events):
+                        phases_lbl = ", ".join(e.get("phases") or []) or str(e.get("signal_type", ""))
+                        if e.get("predicted_next_phase"):
+                            phases_lbl = f"{phases_lbl} → Next: {e.get('predicted_next_phase')}"
+                        sev_lbl = str(e.get("severity") or "WARNING").upper()
+                        ev_text = str(e.get("details", ""))
+                        if e.get("ai_reasoning"):
+                            ev_text = f"{ev_text} [AI {e.get('ai_threat_pct', 0)}%: {e.get('ai_reasoning')}]"
+                        ts_item = QTableWidgetItem(str(e.get("timestamp_str", "")))
+                        ts_item.setData(Qt.ItemDataRole.UserRole, str(e.get("event_id", "")))
+                        self.table_am_events.setItem(r, 0, ts_item)
+                        self.table_am_events.setItem(r, 1, QTableWidgetItem(phases_lbl))
+                        self.table_am_events.setItem(r, 2, QTableWidgetItem(sev_lbl))
+                        self.table_am_events.setItem(r, 3, QTableWidgetItem(f"{e.get('process_name', '')} ({e.get('pid', 0)})"))
+                        self.table_am_events.setItem(r, 4, QTableWidgetItem(str(e.get("action_taken", ""))))
+                        self.table_am_events.setItem(r, 5, QTableWidgetItem(ev_text))
+                self._with_preserved_scroll(self.table_am_events, _pop_events)
+
+        elif sub_idx == 1 and hasattr(self, "table_am_concepts"):
+            b = am.get_brain_overview()
+            self.lbl_am_brain_stats.setText(
+                f"Threat Concepts: {b.get('threat_concepts', 0)} • Safe Concepts: {b.get('safe_concepts', 0)} • "
+                f"Episodes: {b.get('threat_episodes', 0)} Threat / {b.get('safe_episodes', 0)} Safe • "
+                f"Causal Edges: {b.get('causal_transitions', 0)} • Assessments: {b.get('total_assessments', 0)} • "
+                f"Recalls: {b.get('total_recalls', 0)} • Policy Precision: {b.get('policy_precision_pct', 100.0)}%"
+            )
+            concepts = am.get_learned_concepts(limit=80)
+            c_sig = tuple((c.get("feature_key"), c.get("log_odds"), c.get("hit_count")) for c in concepts)
+            if self._should_render("aegismind_concepts", c_sig):
+                def _pop_concepts():
+                    self.table_am_concepts.setRowCount(len(concepts))
+                    for r, c in enumerate(concepts):
+                        self.table_am_concepts.setItem(r, 0, QTableWidgetItem(str(c.get("feature_key", ""))))
+                        self.table_am_concepts.setItem(r, 1, QTableWidgetItem(str(c.get("polarity", ""))))
+                        self.table_am_concepts.setItem(r, 2, QTableWidgetItem(f"{float(c.get('log_odds', 0.0)):+.2f}"))
+                        self.table_am_concepts.setItem(r, 3, QTableWidgetItem(f"{float(c.get('threat_weight', 0.0)):.2f}"))
+                        self.table_am_concepts.setItem(r, 4, QTableWidgetItem(f"{float(c.get('safe_weight', 0.0)):.2f}"))
+                        self.table_am_concepts.setItem(r, 5, QTableWidgetItem(f"{c.get('hit_count', 0)} ({c.get('source', '')})"))
+                self._with_preserved_scroll(self.table_am_concepts, _pop_concepts)
+
+            episodes = am.get_episodic_memory(limit=60)
+            ep_sig = tuple((ep.get("episode_id"), ep.get("label"), ep.get("recall_count")) for ep in episodes)
+            if self._should_render("aegismind_episodes", ep_sig):
+                def _pop_eps():
+                    self.table_am_episodes.setRowCount(len(episodes))
+                    for r, ep in enumerate(episodes):
+                        pm = ", ".join(ep.get("phases") or [])
+                        if ep.get("motifs"):
+                            pm = f"{pm} | {','.join((ep.get('motifs') or [])[:3])}"
+                        self.table_am_episodes.setItem(r, 0, QTableWidgetItem(f"{ep.get('label', '')} ({int(float(ep.get('confidence', 0)) * 100)}%)"))
+                        self.table_am_episodes.setItem(r, 1, QTableWidgetItem(str(ep.get("root_name", ""))))
+                        self.table_am_episodes.setItem(r, 2, QTableWidgetItem(pm))
+                        self.table_am_episodes.setItem(r, 3, QTableWidgetItem(f"{ep.get('outcome', '')} / {ep.get('action_taken', '')}"))
+                        self.table_am_episodes.setItem(r, 4, QTableWidgetItem(str(ep.get("recall_count", 0))))
+                        self.table_am_episodes.setItem(r, 5, QTableWidgetItem(str(ep.get("summary", ""))))
+                self._with_preserved_scroll(self.table_am_episodes, _pop_eps)
+
+        elif sub_idx == 2 and hasattr(self, "table_am_baselines"):
+            baselines = am.get_learned_baselines()
+            b_sig = tuple((b.get("baseline_key"), b.get("trust_state"), b.get("sample_count")) for b in baselines)
+            if self._should_render("aegismind_baselines", b_sig):
+                def _pop_base():
+                    self.table_am_baselines.setRowCount(len(baselines))
+                    for r, b in enumerate(baselines):
+                        self.table_am_baselines.setItem(r, 0, QTableWidgetItem(str(b.get("display_name", ""))))
+                        self.table_am_baselines.setItem(r, 1, QTableWidgetItem(str(b.get("trust_state", ""))))
+                        self.table_am_baselines.setItem(r, 2, QTableWidgetItem(f"{float(b.get('confidence', 0.0)):.2f}"))
+                        self.table_am_baselines.setItem(r, 3, QTableWidgetItem(str(b.get("sample_count", 0))))
+                        self.table_am_baselines.setItem(r, 4, QTableWidgetItem(", ".join(b.get("learned_signals") or [])))
+                        self.table_am_baselines.setItem(r, 5, QTableWidgetItem(str(b.get("baseline_key", ""))))
+                self._with_preserved_scroll(self.table_am_baselines, _pop_base)
+
+            dnas = am.get_entity_dna_profiles(limit=80)
+            d_sig = tuple((d.get("entity_key"), d.get("sample_count"), d.get("threat_hits")) for d in dnas)
+            if self._should_render("aegismind_dna", d_sig):
+                def _pop_dna():
+                    self.table_am_dna.setRowCount(len(dnas))
+                    for r, d in enumerate(dnas):
+                        ports_s = ", ".join(str(p) for p in (d.get("top_ports") or [])) or "—"
+                        self.table_am_dna.setItem(r, 0, QTableWidgetItem(str(d.get("display_name", ""))))
+                        self.table_am_dna.setItem(r, 1, QTableWidgetItem(str(d.get("sample_count", 0))))
+                        self.table_am_dna.setItem(r, 2, QTableWidgetItem(f"{d.get('clean_streak', 0)} clean / {d.get('threat_hits', 0)} threats"))
+                        self.table_am_dna.setItem(r, 3, QTableWidgetItem(f"{d.get('spawn_mean', 0.0)} / H={d.get('ent_mean', 0.0)}"))
+                        self.table_am_dna.setItem(r, 4, QTableWidgetItem(ports_s))
+                        self.table_am_dna.setItem(r, 5, QTableWidgetItem(str(d.get("last_seen_str", ""))))
+                self._with_preserved_scroll(self.table_am_dna, _pop_dna)
 
     def _dialog_miragenet_hub(self):
         if not HAS_PYQT6 or not hasattr(self.main_win, "honeypot_mgr") or not hasattr(self.main_win.honeypot_mgr, "miragenet"):
@@ -1886,6 +2536,8 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         if hasattr(self.main_win, 'honeypot_mgr') and self.main_win.honeypot_mgr:
             mgr = self.main_win.honeypot_mgr.honey_token_mgr
             deployed = mgr.deploy_all_canaries()
+            if hasattr(mgr, "start_watchdog"):
+                mgr.start_watchdog()
             self._invalidate_render("trap_canaries")
             self._refresh_trapnet()
             if deployed:
