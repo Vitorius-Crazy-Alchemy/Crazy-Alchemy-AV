@@ -416,17 +416,20 @@ def is_trusted_signed_binary_cached(exe_path: str) -> bool:
 
     key = os.path.normcase(clean_path)
     now = time.time()
+    try:
+        st = os.stat(clean_path)
+        if not os.path.isfile(clean_path):
+            return False
+        file_sig = (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return False
+
     with _sig_cache_lock:
         cached = _sig_cache.get(key)
-        if cached:
-            age = now - cached[1]
-            if age < 30.0:
-                return cached[0]
-            if age < 600.0 and os.path.isfile(clean_path):
-                return cached[0]
-
-    if not os.path.isfile(clean_path):
-        return False
+        if cached and len(cached) == 3:
+            cached_ok, cached_ts, cached_fsig = cached
+            if cached_fsig == file_sig and (now - cached_ts) < 600.0:
+                return cached_ok
 
     is_valid = False
     try:
@@ -441,5 +444,5 @@ def is_trusted_signed_binary_cached(exe_path: str) -> bool:
             stale_keys = [k for k, _ in sorted(_sig_cache.items(), key=lambda kv: kv[1][1])[:1024]]
             for sk in stale_keys:
                 _sig_cache.pop(sk, None)
-        _sig_cache[key] = (bool(is_valid), now)
+        _sig_cache[key] = (bool(is_valid), now, file_sig)
     return bool(is_valid)

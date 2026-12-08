@@ -62,11 +62,11 @@ except (ImportError, AttributeError):
     wintypes = None
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.5.1"
+APP_VERSION = "3.6.1"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.5.1"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.6.1"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 
 REQUIRED_PREREQUISITES = {
@@ -329,7 +329,7 @@ def ensure_npcap_installed(prereq_dir: Optional[Path] = None, silent: bool = Fal
             target_dl.parent.mkdir(parents=True, exist_ok=True)
             print(f"  [→] Downloading Npcap installer from {NPCAP_DOWNLOAD_URL} ...")
             import urllib.request
-            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy-Setup/3.5.1"})
+            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy-Setup/3.6.1"})
             with urllib.request.urlopen(req, timeout=45) as resp, open(target_dl, "wb") as fh:
                 shutil.copyfileobj(resp, fh)
             if target_dl.is_file() and target_dl.stat().st_size > 100_000:
@@ -1467,18 +1467,26 @@ def create_application_launcher(install_dir: Path) -> str:
         runner_py = ""
 
     launcher_bat = install_dir / "CrazyAlchemy.bat"
+    norm_install_dir = str(install_dir).rstrip("\\/")
     bat_content = f"""@echo off
 rem Crazy Alchemy 1-Click Silent Elevated Launcher (Zero UAC Prompt)
+set "TASK_DIR={norm_install_dir}"
 if not "%~1"=="" goto :check_minimized
-schtasks /run /tn "CrazyAlchemy" >nul 2>nul
-if %errorlevel% equ 0 exit /b 0
+schtasks /query /tn "CrazyAlchemy" /xml 2>nul | findstr /i /c:"%TASK_DIR%" >nul 2>nul
+if %errorlevel% equ 0 (
+    schtasks /run /tn "CrazyAlchemy" >nul 2>nul
+    if %errorlevel% equ 0 exit /b 0
+)
 goto :find_python
 
 :check_minimized
 if /i not "%~1"=="--minimized" goto :find_python
 if not "%~2"=="" goto :find_python
-schtasks /run /tn "CrazyAlchemyAutostart" >nul 2>nul
-if %errorlevel% equ 0 exit /b 0
+schtasks /query /tn "CrazyAlchemyAutostart" /xml 2>nul | findstr /i /c:"%TASK_DIR%" >nul 2>nul
+if %errorlevel% equ 0 (
+    schtasks /run /tn "CrazyAlchemyAutostart" >nul 2>nul
+    if %errorlevel% equ 0 exit /b 0
+)
 
 :find_python
 set "PYTHON_EXE="
@@ -1547,6 +1555,46 @@ def _grant_all_users_read_execute(target_dir: Path):
             logger.debug(f"icacls grant notice for {sid}: {e}")
 
 
+def verify_deployed_runtime_files(source_dir: Path, target_dir: Path) -> List[str]:
+    """
+    Verifies all required runtime modules (including backend/aegismind.py and every module
+    imported by main_win.py) exist in target_dir after deployment, auto-repairing once
+    from source_dir if a file was missed during copy.
+    """
+    try:
+        from backend.updater import verify_deployed_code_modules
+        return verify_deployed_code_modules(source_dir, target_dir)
+    except Exception:
+        pass
+
+    missing: List[str] = []
+    if (source_dir / "backend").is_dir() or (source_dir / "main_win.py").is_file():
+        candidates = ["main_win.py"]
+        for folder in ("backend", "ui", "service"):
+            s_dir = source_dir / folder
+            if s_dir.is_dir():
+                for py_f in s_dir.rglob("*.py"):
+                    if "__pycache__" not in py_f.parts:
+                        candidates.append(py_f.relative_to(source_dir).as_posix())
+        for critical in ("backend/__init__.py", "backend/paths.py", "backend/core_win.py", "backend/aegismind.py"):
+            if critical not in candidates and (source_dir / "main_win.py").is_file():
+                candidates.append(critical)
+        for rel in sorted(set(candidates)):
+            dst_f = target_dir / rel
+            if dst_f.is_file():
+                continue
+            src_f = source_dir / rel
+            if src_f.is_file() and src_f.resolve() != dst_f.resolve():
+                try:
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+                except Exception:
+                    pass
+            if not dst_f.is_file():
+                missing.append(rel)
+    return missing
+
+
 def run_installation(
     source_dir: Path,
     target_dir: Optional[Path] = None,
@@ -1554,7 +1602,7 @@ def run_installation(
     launch_after: bool = False,
     all_users_guest_lock: Optional[bool] = None,
     silent: bool = False
-):
+) -> bool:
     print("=" * 65)
     print(f"  {APP_NAME} v{APP_VERSION} ({APP_CODENAME})")
     print("  Enterprise Windows 11 Firewall & Antivirus Setup")
@@ -1599,6 +1647,15 @@ def run_installation(
     print(f"[*] [2/5] Target Installation Directory: {target_dir}")
     target_dir.mkdir(parents=True, exist_ok=True)
 
+    # Pre-register Windows Defender exclusions for target_dir before copying files so
+    # real-time AV scanning does not lock or remove modules like backend/aegismind.py mid-install.
+    if sys.platform == "win32":
+        try:
+            from backend.defender_manager import ensure_defender_app_exclusions
+            ensure_defender_app_exclusions(extra_paths=[str(target_dir)])
+        except Exception as e:
+            logger.debug(f"Pre-copy Defender exclusion notice: {e}")
+
     # Phase 3: Copy Program Files and Data Assets
     print("[*] [3/5] Deploying Application Files, Assets, and Signatures...")
     existing_install = (not (source_dir.resolve() == target_dir.resolve())) and (
@@ -1613,6 +1670,12 @@ def run_installation(
                     subprocess.run(["net.exe", "stop", svc_name], capture_output=True, creationflags=_CREATE_NO_WINDOW, timeout=15)
                 except Exception:
                     pass
+        for stale_root in ("backend", "ui", "service"):
+            stale_base = target_dir / stale_root
+            if stale_base.is_dir():
+                for pyc_dir in stale_base.rglob("__pycache__"):
+                    if pyc_dir.is_dir():
+                        shutil.rmtree(pyc_dir, ignore_errors=True)
 
     ignore_patterns = shutil.ignore_patterns(
         "*.pyc", "__pycache__", ".git*", "dist", "dist_installer", "build", "*.spec"
@@ -1756,6 +1819,15 @@ def run_installation(
         except Exception as e:
             logger.debug(f"Defender exclusion / ASR setup notice: {e}")
 
+    # Verify all required Python runtime modules (including backend/aegismind.py) deployed cleanly
+    missing_runtime = verify_deployed_runtime_files(source_dir, target_dir)
+    if missing_runtime:
+        print(
+            "[✗] Deployment verification failed — missing required runtime file(s): "
+            + ", ".join(missing_runtime)
+        )
+        return False
+
     print("[✓] Program files deployed successfully.")
 
     # Phase 4: Create Desktop & Start Menu Shortcuts
@@ -1874,6 +1946,8 @@ def run_installation(
         except Exception as e:
             logger.debug(f"Launch notice: {e}")
 
+    return True
+
 
 def find_source_dir() -> Path:
     """Resolves the source repository directory across scripts and frozen exes."""
@@ -1920,10 +1994,11 @@ if __name__ == "__main__":
     elif any(f in sys.argv for f in ("--single-user", "--no-all-users")):
         all_users_opt = False
 
-    run_installation(
+    ok = run_installation(
         source_dir=src,
         install_service=install_svc,
         launch_after=launch_app,
         all_users_guest_lock=all_users_opt,
         silent=is_silent
     )
+    sys.exit(0 if ok else 1)

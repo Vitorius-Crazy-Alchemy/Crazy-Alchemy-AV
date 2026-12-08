@@ -89,6 +89,7 @@ class AegisChameleonEngine:
         self._trapnet_pressure: float = 0.0
         self._ancestry_pressure: float = 0.0
         self._usb_pressure: float = 0.0
+        self._aegismind_pressure: float = 0.0
 
         self._running = False
         self._thread: Optional[threading.Thread] = None
@@ -353,13 +354,26 @@ class AegisChameleonEngine:
             self._ancestry_pressure = ancestry_pressure
             self._trapnet_pressure = trapnet_pressure
             bastion_floor = 0.65 if self._financial_bastion_active else 0.0
+            aegismind_floor = min(1.0, max(0.0, self._aegismind_pressure) * 0.85) if self._aegismind_pressure > 0.0 else 0.0
             self._current_eapm = min(
                 1.0,
                 max(
                     bastion_floor,
+                    aegismind_floor,
                     0.20 * self._wifi_pressure +
                     0.35 * self._trapnet_pressure +
                     0.35 * self._ancestry_pressure +
-                    0.10 * self._usb_pressure + 0.05
+                    0.10 * self._usb_pressure +
+                    0.25 * self._aegismind_pressure + 0.05
                 ),
             )
+
+    def boost_aegismind_pressure(self, pressure: float) -> None:
+        """Applies AegisMind™ cross-domain causal convergence pressure into EAPM scoring."""
+        try:
+            val = min(1.0, max(0.0, float(pressure)))
+        except (TypeError, ValueError):
+            val = 0.0
+        with self._lock:
+            self._aegismind_pressure = val
+        self._recalculate_eapm()

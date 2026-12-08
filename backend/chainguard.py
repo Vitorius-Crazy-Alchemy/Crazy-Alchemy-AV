@@ -426,9 +426,9 @@ class ChainGuardEngine:
             and is_trusted_signed_binary_cached(exe_path)
         )
         ide_or_dev_hosts = {
-            "explorer.exe", "devenv.exe", "code.exe", "cursor.exe", "windsurf.exe",
+            "devenv.exe", "code.exe", "cursor.exe", "windsurf.exe",
             "rider64.exe", "idea64.exe", "pycharm64.exe", "dotnet.exe",
-            "wt.exe", "windowsterminal.exe", "services.exe", "svchost.exe",
+            "wt.exe", "windowsterminal.exe",
         }
         has_dev_ancestor = any(anc in ide_or_dev_hosts for anc in full_chain[:-1])
 

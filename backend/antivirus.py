@@ -315,7 +315,8 @@ def verify_file_signature(file_path: str) -> Tuple[bool, str]:
 
     # 3. Headless Fallback ONLY if native WinTrust DLL failed to load
     try:
-        cmd = f"(Get-AuthenticodeSignature '{resolved_path}').Status"
+        safe_ps = resolved_path.replace("'", "''")
+        cmd = f"(Get-AuthenticodeSignature '{safe_ps}').Status"
         flags = {
             "capture_output": True,
             "text": True,
@@ -611,7 +612,10 @@ ANTIVIRUS_KNOWN_FILENAMES: Set[str] = {
     "main_win.py", "setup_win.py", "make_setup.py", "build_win.spec",
     "build_setup_exe.spec", "installer.iss", "build.bat", "setup.bat",
     "uninstall.bat", "vitoriusfirewallwin.bat", "crazy_alchemy.jpg",
-    "trough-pain-comes-salvation.mp3", "requirements.txt"
+    "trough-pain-comes-salvation.mp3", "requirements.txt",
+    "aegismind.py", "aegismind_brain.py", "antivirus.py", "antivirus_updater.py",
+    "offline_scanner.py", "realtime_shield.py", "defender_manager.py",
+    "chronovault.py", "ghostgate.py", "core_win.py",
 }
 
 ANTIVIRUS_SUITE_FOLDERS: Set[str] = {
@@ -672,6 +676,10 @@ def get_antivirus_roots() -> Set[Path]:
     # 1. Project / Source tree
     proj_dir = Path(__file__).resolve().parent.parent
     roots.add(proj_dir)
+    try:
+        roots.add(Path(os.path.realpath(proj_dir)))
+    except Exception:
+        pass
 
     # 2. Predefined and installed application locations
     for env_var in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA"]:
@@ -709,22 +717,29 @@ def get_antivirus_roots() -> Set[Path]:
         except Exception:
             pass
 
-    # 4. Windows Uninstall registry key InstallLocation
+    # 4. Windows Registry InstallLocation (Inno Setup, Uninstall, and Suite keys)
     if sys.platform == "win32":
         try:
             import winreg
+            reg_subkeys = (
+                r"SOFTWARE\CrazyAlchemy",
+                r"SOFTWARE\VitoriusFirewallWin",
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\CrazyAlchemy",
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\VitoriusFirewallWin",
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E72F9A3B-4D1C-4B33-90AE-8B7C2A1E5092}_is1",
+            )
+            wow64_flag = getattr(winreg, "KEY_WOW64_64KEY", 0x0100)
             for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-                for subkey in (
-                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\CrazyAlchemy",
-                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\VitoriusFirewallWin"
-                ):
-                    try:
-                        with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as k:
-                            loc, _ = winreg.QueryValueEx(k, "InstallLocation")
-                            if loc:
-                                roots.add(Path(loc))
-                    except Exception:
-                        pass
+                for subkey in reg_subkeys:
+                    for access in (winreg.KEY_READ | wow64_flag, winreg.KEY_READ):
+                        try:
+                            with winreg.OpenKey(hive, subkey, 0, access) as k:
+                                loc, _ = winreg.QueryValueEx(k, "InstallLocation")
+                                if loc:
+                                    roots.add(Path(str(loc).strip().strip('"')))
+                                    break
+                        except Exception:
+                            pass
         except Exception:
             pass
 
@@ -995,14 +1010,22 @@ def is_antivirus_process(proc: Any) -> bool:
             cmdline = proc.get('cmdline') or []
 
         if cmdline:
-            cmd_str = " ".join(cmdline).lower()
-            for keyword in [
-                "main_win.py", "setup_win.py", "make_setup.py", "vitorius_service.py",
-                "crazy alchemy", "vitorius firewall win", "crazyalchemy", "vitoriusfirewallwin",
-                "antigravity"
-            ]:
-                if keyword in cmd_str:
-                    return True
+            exe_name = os.path.basename((proc_exe or cmdline[0] or "")).lower()
+            if exe_name in {"python.exe", "pythonw.exe", "python3.exe", "py.exe", "pyw.exe", "python"}:
+                proj_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                for tok in cmdline[1:]:
+                    tok_s = str(tok or "").strip()
+                    if not tok_s:
+                        continue
+                    tok_l = tok_s.lower()
+                    if tok_l in {"-c", "--command", "-m"} or tok_l.startswith("-c"):
+                        break
+                    if tok_s.startswith("-"):
+                        continue
+                    cand = tok_s if os.path.isabs(tok_s) else os.path.join(proj_root, tok_s)
+                    if os.path.exists(cand) and is_antivirus_program_file(cand):
+                        return True
+                    break
 
         return False
     except Exception:
@@ -3041,7 +3064,7 @@ class AntivirusEngine:
         try:
             mb_data = f"query=get_info&hash={clean}".encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.5.1 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.6.1 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -3074,7 +3097,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.5.1 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.6.1 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -3108,7 +3131,7 @@ class AntivirusEngine:
         try:
             uh_payload = f"sha256_hash={clean}".encode('utf-8') if len(clean) == 64 else f"md5_hash={clean}".encode('utf-8')
             uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.5.1 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.6.1 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:

@@ -1,6 +1,6 @@
 {
-  "version": "3.5.1 LadyZi",
-  "app_name": "Crazy Alchemy v3.5.1 LadyZi",
+  "version": "3.6.1 LadyZi",
+  "app_name": "Crazy Alchemy v3.6.1 LadyZi",
   "developer": "Crazy Alchemy",
   "license": "MIT",
   "profiles": {
@@ -156,6 +156,14 @@
     "audit_enterprise_enabled": true,
     "audit_sample_open_files": true,
     "audit_retention_days": 90,
-    "audit_sensitive_watch_paths": []
+    "audit_sensitive_watch_paths": [],
+    "aegismind_enabled": true,
+    "aegismind_training_mode": false,
+    "aegismind_auto_learn": true,
+    "aegismind_auto_contain": true,
+    "aegismind_localhost_decoy": true,
+    "aegismind_stackwalk_enabled": true,
+    "plugins_enabled": true,
+    "plugins_auto_load": true
   }
 }

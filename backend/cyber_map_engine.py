@@ -603,6 +603,18 @@ class CyberMapTelemetryEngine:
         lg_events = lineage_guard.get_recent_events(limit=25) if lineage_guard and hasattr(lineage_guard, "get_recent_events") else []
         lg_by_pid = {e.get("process_id"): e for e in lg_events if e.get("process_id")}
 
+        # AegisMind™ Counter-Agentic & Unknown-Exploit Engine
+        aegismind = self._get("aegismind_engine") or (getattr(fw_core, "aegismind_engine", None) if fw_core else None)
+        am_stats = aegismind.get_stats() if aegismind and hasattr(aegismind, "get_stats") else {}
+        am_clusters = aegismind.get_active_clusters(limit=30, min_score=0.35) if aegismind and hasattr(aegismind, "get_active_clusters") else []
+        am_by_pid: Dict[int, Dict[str, Any]] = {}
+        for cl in am_clusters:
+            for cl_pid in (cl.get("pids") or []):
+                if isinstance(cl_pid, int) and cl_pid > 4:
+                    prev_cl = am_by_pid.get(cl_pid)
+                    if not prev_cl or float(cl.get("convergence_score", 0.0)) > float(prev_cl.get("convergence_score", 0.0)):
+                        am_by_pid[cl_pid] = cl
+
         # BeaconEntropyShaper
         beacon_shaper = getattr(fw_core, "beacon_shaper", None) if fw_core else None
         bs_stats = beacon_shaper.get_stats() if beacon_shaper and hasattr(beacon_shaper, "get_stats") else {}
@@ -730,10 +742,15 @@ class CyberMapTelemetryEngine:
             },
         )
 
-        # Inner Shield Bastion Pods (ChronoVault, Browser Bridge, Email Shield, HoneyToken Canaries)
+        # Inner Shield Bastion Pods (ChronoVault, Browser Bridge, Email Shield, HoneyToken Canaries, AegisMind™)
         cv_infected = bool(cv_stats.get("total_rollbacks", 0) > 0 or cv_alerts)
         gg_ex_infected = bool(gg_findings or ex_stats.get("exploits_intercepted", 0) > 0)
         em_infected = bool(em_stats.get("threats_intercepted", 0) > 0 or pending_quarantine_items)
+        am_infected = bool(
+            am_stats.get("contained_clusters", 0) > 0
+            or am_stats.get("elevated_clusters", 0) > 0
+            or am_stats.get("phantom_hits", 0) > 0
+        )
         pod_specs = [
             (
                 "pod:browser_shield",
@@ -786,6 +803,24 @@ class CyberMapTelemetryEngine:
                     f"VAULT: {len(quarantined_items)}",
                 ],
                 {"email_shield": em_stats, "quarantined_count": len(quarantined_items), "is_infected": em_infected},
+            ),
+            (
+                "pod:aegismind",
+                "AEGISMIND™ AI DEFENSE",
+                (
+                    f"{am_stats.get('elevated_clusters', 0)} Threats • "
+                    f"{am_stats.get('total_containments', 0)} Contained • "
+                    f"{am_stats.get('brain_total_concepts', 0)} Concepts • "
+                    f"Decoy :{am_stats.get('phantom_port', 0) or 'OFF'}"
+                ),
+                38.0, 4.45,
+                "infected" if am_infected else ("core" if am_stats.get("is_running") else "warning"),
+                (["AEGISMIND INTRUSION"] if am_infected else []) + [
+                    "AI SHIELD ACTIVE" if am_stats.get("is_running") else "PAUSED",
+                    f"EPISODES: {am_stats.get('brain_total_episodes', 0)}",
+                    f"SYSCALLS: {am_stats.get('indirect_syscalls_caught', 0)}",
+                ],
+                {"aegismind": am_stats, "clusters": am_clusters[:5], "is_infected": am_infected},
             ),
         ]
 
@@ -965,6 +1000,21 @@ class CyberMapTelemetryEngine:
                     "outbound": 0,
                     "internal": 0,
                 }
+        for pid, am_cl in am_by_pid.items():
+            if not _is_pid_alive(pid):
+                continue
+            p_key = f"proc:pid:{pid}"
+            if p_key not in proc_buckets:
+                am_name, _, _, _ = self._get_process_meta(pid)
+                proc_buckets[p_key] = {
+                    "pid": pid,
+                    "program": am_name if am_name and am_name != "System" else (am_cl.get("root_name") or "unknown"),
+                    "conns": [],
+                    "listen_ports": set(),
+                    "inbound": 0,
+                    "outbound": 0,
+                    "internal": 0,
+                }
         for itm in scanned_items:
             if not getattr(itm, "is_enabled", True):
                 p_low = (itm.exec_name or itm.name or "").lower()
@@ -1011,6 +1061,7 @@ class CyberMapTelemetryEngine:
             lg_evt = lg_by_pid.get(pid)
             gg_f = gg_by_pid.get(pid)
             ex_f = ex_by_pid.get(pid)
+            am_cl = am_by_pid.get(pid)
             proc_beacons = beacon_by_proc.get(p_low, [])
             matched_quarantine = bool(
                 exe_path and os.path.normcase(os.path.normpath(exe_path)) in quarantined_paths
@@ -1025,6 +1076,8 @@ class CyberMapTelemetryEngine:
                 infection_reasons.append("ExploitShield Intercept")
             if gg_f:
                 infection_reasons.append("GhostGate Memory Intrusion")
+            if am_cl:
+                infection_reasons.append(f"AegisMind™ AI/Exploit ({am_cl.get('active_phases_count', 1)} phases)")
             if proc_beacons:
                 infection_reasons.append("C2 Beacon Activity")
             if matched_quarantine:
@@ -1055,7 +1108,7 @@ class CyberMapTelemetryEngine:
                 color_role = "blocked"
                 risk = 0.85
                 flags.append("FW BLOCKED")
-            if cg_chain or lg_evt or ex_f:
+            if cg_chain or lg_evt or ex_f or am_cl:
                 color_role = "infected"
                 risk = 0.95
                 if cg_chain:
@@ -1064,6 +1117,9 @@ class CyberMapTelemetryEngine:
                     flags.append("LINEAGE VIOLATION")
                 if ex_f:
                     flags.append("EXPLOIT BLOCKED")
+                if am_cl:
+                    risk = max(risk, 0.98 if am_cl.get("contained") else 0.92)
+                    flags.append("AEGISMIND CONTAINED" if am_cl.get("contained") else "AEGISMIND CONVERGENCE")
             elif gg_f or matched_quarantine:
                 color_role = "infected"
                 risk = 0.92
@@ -1138,6 +1194,7 @@ class CyberMapTelemetryEngine:
                     "lineage_guard": lg_evt,
                     "ghostgate": gg_f,
                     "exploit": ex_f,
+                    "aegismind": am_cl,
                 },
             )
             proc_by_name_map.setdefault(p_low, p_key)
@@ -2188,6 +2245,8 @@ class CyberMapTelemetryEngine:
             "tarpits": int(bs_stats.get("active_tarpits_count", 0) or 0),
             "quarantined_threats": len(quarantined_items),
             "ghostgate_findings": len(gg_findings),
+            "aegismind_clusters": int(am_stats.get("elevated_clusters", 0) or 0),
+            "aegismind_contained": int(am_stats.get("total_containments", 0) or 0),
             "chronovault_rollbacks": int(cv_stats.get("total_rollbacks", 0) or 0),
             "exploit_blocks": int(ex_stats.get("exploits_intercepted", 0) or 0),
             "browser_threats": browser_threats,

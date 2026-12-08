@@ -859,11 +859,15 @@ class EnterpriseAuditEngine:
         base_score = 88 if sensitivity == "CRITICAL" else 74
         if trust in ("Unsigned", "StagingPath"):
             base_score = min(100, base_score + 10)
-        if access_source in ("honeytoken", "chronovault"):
+        if access_source in ("honeytoken", "chronovault", "aegismind"):
             base_score = 98
         sev = "critical" if base_score >= 85 else "high"
-        inc_type = "CANARY_TRIP" if access_source == "honeytoken" else (
-            "CHRONOVAULT_ROLLBACK" if access_source == "chronovault" else "EXFIL_TOXIC_COMBO"
+        inc_type = (
+            "AEGISMIND_INTRUSION" if access_source == "aegismind" else (
+                "CANARY_TRIP" if access_source == "honeytoken" else (
+                    "CHRONOVAULT_ROLLBACK" if access_source == "chronovault" else "EXFIL_TOXIC_COMBO"
+                )
+            )
         )
         inc_key = f"{inc_type}:{process_name.lower()}:{Path(file_path).name.lower()}:{primary_ip}"
         ip_desc = f" -> WAN {','.join(wan_ips[:3])}" if wan_ips else ""
@@ -903,7 +907,7 @@ class EnterpriseAuditEngine:
             is_gaming_profile_active,
         )
 
-        if is_gaming_profile_active(getattr(self, "_profiles", None)):
+        if is_gaming_profile_active(getattr(self, "profiles", None)):
             return 0
 
         now = time.time()
@@ -1423,7 +1427,7 @@ class EnterpriseAuditEngine:
 
         dossier = {
             "generated_at": local_now_iso(timespec="seconds"),
-            "app": "Crazy Alchemy Audit Enterprise v3.5.1 LadyZi",
+            "app": "Crazy Alchemy Audit Enterprise v3.6.1 LadyZi",
             "summary": summary,
             "telemetry_posture": self.telemetry_shield.get_privacy_posture(include_os_audit=False),
             "baseline_drift": drift,

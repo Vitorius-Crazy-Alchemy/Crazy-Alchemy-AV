@@ -310,7 +310,7 @@ class AbuseCHDomainManager:
         try:
             req_data = json.dumps({"query": "get_iocs", "days": 7 if api_key else 3}).encode("utf-8")
             headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.5.1 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.6.1 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if api_key:
@@ -342,7 +342,7 @@ class AbuseCHDomainManager:
         if api_key:
             try:
                 headers = {
-                    "User-Agent": "CrazyAlchemy-AV/3.5.1 (Windows 11 x64)",
+                    "User-Agent": "CrazyAlchemy-AV/3.6.1 (Windows 11 x64)",
                     "Auth-Key": api_key
                 }
                 req = urllib.request.Request(URLHAUS_RECENT_API, headers=headers)
@@ -370,7 +370,7 @@ class AbuseCHDomainManager:
                     req = urllib.request.Request(
                         mirror_url,
                         headers={
-                            "User-Agent": "CrazyAlchemy-AV/3.5.1 (Windows 11 x64)",
+                            "User-Agent": "CrazyAlchemy-AV/3.6.1 (Windows 11 x64)",
                             "Range": "bytes=0-1048576"
                         }
                     )
@@ -572,6 +572,28 @@ class BrowserDetector:
             }
         }
 
+    @staticmethod
+    def _extract_exe_from_registry_value(val: Any) -> Optional[str]:
+        """Extracts and validates an executable path from a Windows registry command or App Paths value."""
+        raw = str(val or "").strip()
+        if not raw:
+            return None
+        expanded = os.path.expandvars(raw).strip()
+        candidate = ""
+        if expanded.startswith('"'):
+            end_q = expanded.find('"', 1)
+            if end_q > 1:
+                candidate = expanded[1:end_q].strip()
+        if not candidate:
+            exe_match = re.match(r'(?i)^(.+?\.exe)(?:\s|$)', expanded.strip('"'))
+            if exe_match:
+                candidate = exe_match.group(1).strip(' \t\r\n"')
+            else:
+                candidate = expanded.strip(' \t\r\n"')
+        if candidate and os.path.exists(candidate):
+            return os.path.normpath(candidate)
+        return None
+
     @classmethod
     def find_browser_executable(cls, info: Dict[str, Any]) -> Optional[str]:
         """Resolves the browser executable path via filesystem paths and Windows Registry."""
@@ -596,10 +618,9 @@ class BrowserDetector:
                         try:
                             with winreg.OpenKey(root, sub) as k:
                                 val, _ = winreg.QueryValueEx(k, "")
-                                if val:
-                                    clean_p = val.strip(' \t\r\n"')
-                                    if os.path.exists(clean_p):
-                                        return os.path.normpath(clean_p)
+                                resolved = cls._extract_exe_from_registry_value(val)
+                                if resolved:
+                                    return resolved
                         except Exception:
                             pass
             except Exception:
@@ -615,10 +636,9 @@ class BrowserDetector:
                     try:
                         with winreg.OpenKey(root, sub) as k:
                             val, _ = winreg.QueryValueEx(k, "")
-                            if val:
-                                clean_p = val.strip(' \t\r\n"')
-                                if os.path.exists(clean_p):
-                                    return os.path.normpath(clean_p)
+                            resolved = cls._extract_exe_from_registry_value(val)
+                            if resolved:
+                                return resolved
                     except Exception:
                         pass
             except Exception:
@@ -818,7 +838,7 @@ class ExtensionDeployer:
         manifest_data = {
             "manifest_version": 3,
             "name": "Crazy Alchemy Web Shield & Crazy AdBlock",
-            "version": "3.5.1",
+            "version": "3.6.1",
             "description": "Real-time malware, phishing, and crypto-drainer defense powered by Crazy Alchemy Desktop Antivirus, with Crazy-style ultra-fast Ad & Tracker blocking.",
             "permissions": [
                 "declarativeNetRequest",
@@ -975,9 +995,12 @@ async function pingCompanion() {
                 if (cfgRes.ok) {
                     const cfg = await cfgRes.json();
                     let changed = false;
-                    if (typeof cfg.browser_protection === "boolean" && cfg.browser_protection !== settings.malware_protection) {
-                        settings.malware_protection = cfg.browser_protection;
-                        changed = true;
+                    if (typeof cfg.browser_protection === "boolean" || typeof cfg.browser_malware_protection === "boolean") {
+                        const effectiveMalware = (cfg.browser_protection !== false) && (cfg.browser_malware_protection !== false);
+                        if (effectiveMalware !== settings.malware_protection) {
+                            settings.malware_protection = effectiveMalware;
+                            changed = true;
+                        }
                     }
                     if (typeof cfg.adblock_enabled === "boolean" && cfg.adblock_enabled !== settings.adblock_enabled) {
                         settings.adblock_enabled = cfg.adblock_enabled;
@@ -1077,9 +1100,16 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 // Listen for messages from content.js and popup.js
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === "ADS_BLOCKED_REPORT") {
-        const count = msg.count || 1;
+        const count = Math.max(1, parseInt(msg.count, 10) || 1);
         stats.ads_blocked += count;
         chrome.storage.local.set({ stats });
+        try {
+            fetch(`${COMPANION_URL}/api/report_ad`, {
+                method: "POST",
+                headers: authHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({ count })
+            }).catch(() => {});
+        } catch (e) {}
         sendResponse({ success: true, total: stats.ads_blocked });
     } else if (msg.type === "GET_STATUS") {
         sendResponse({ settings, stats });
@@ -1111,6 +1141,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
     function applyCosmeticBlock() {
         if (document.getElementById('crazy-alchemy-adblock-styles')) return;
+        const mountTarget = document.head || document.documentElement;
+        if (!mountTarget) {
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', applyCosmeticBlock, { once: true });
+            }
+            return;
+        }
         const style = document.createElement('style');
         style.id = 'crazy-alchemy-adblock-styles';
         style.textContent = `
@@ -1129,7 +1166,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 opacity: 0 !important;
             }
         `;
-        (document.head || document.documentElement).appendChild(style);
+        mountTarget.appendChild(style);
     }
 
     function scanAndCountAds() {
@@ -1411,7 +1448,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         </label>
     </div>
     <div class="footer">
-        Crazy Alchemy v3.5.1 LadyZi Desktop Suite
+        Crazy Alchemy v3.6.1 LadyZi Desktop Suite
     </div>
     <script src="popup.js"></script>
 </body>
@@ -1616,6 +1653,23 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-CA-Token")
 
+    def _notify_probe(self, reason: str):
+        server = getattr(self.server, "app_server", None)
+        cb = getattr(server, "aegismind_callback", None) if server else None
+        if cb:
+            try:
+                origin = (self.headers.get("Origin") or "").strip()
+                eff_reason = (
+                    f"trusted_ext_origin:{reason}"
+                    if origin and origin.startswith(_TRUSTED_EXT_PREFIXES)
+                    else reason
+                )
+                client_ip = str(self.client_address[0]) if self.client_address else "127.0.0.1"
+                client_port = int(self.client_address[1]) if self.client_address and len(self.client_address) > 1 else 0
+                cb("BrowserCompanion", eff_reason, client_ip=client_ip, client_port=client_port)
+            except Exception:
+                pass
+
     def _is_authorized(self) -> bool:
         server = getattr(self.server, "app_server", None)
         expected = getattr(server, "auth_token", None) if server else None
@@ -1642,8 +1696,8 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
             if self._is_authorized():
                 data = {
                     "status": "online",
-                    "version": "3.5.1 LadyZi",
-                    "app": "Crazy Alchemy v3.5.1 LadyZi",
+                    "version": "3.6.1 LadyZi",
+                    "app": "Crazy Alchemy v3.6.1 LadyZi",
                     "threats_blocked": server.threats_blocked if server else 0,
                     "ads_blocked": server.ads_blocked if server else 0,
                     "abuse_ch_domains": server.get_domain_count() if server else 0,
@@ -1651,9 +1705,10 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
                     "active_profile": server.get_active_profile() if server else "Home"
                 }
             else:
-                data = {"status": "online", "version": "3.5.1 LadyZi", "authenticated": False}
+                data = {"status": "online", "version": "3.6.1 LadyZi", "authenticated": False}
             self._send_json(200, data)
         elif not self._is_authorized():
+            self._notify_probe(f"unauthorized_get:{path}")
             self._send_json(403, {"error": "Forbidden: missing or invalid companion token"})
         elif path == "/api/config":
             server = getattr(self.server, "app_server", None)
@@ -1684,6 +1739,7 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self._is_authorized():
+            self._notify_probe(f"unauthorized_post:{self.path}")
             self._send_json(403, {"error": "Forbidden: missing or invalid companion token"})
             return
 
@@ -1772,11 +1828,12 @@ class BrowserCompanionServer:
         "telemetry_protection_enabled": "telemetry_protection_enabled",
     }
 
-    def __init__(self, port: int = DEFAULT_COMPANION_PORT, fw_logger=None, profiles=None, auth_token: Optional[str] = None, telemetry_shield=None):
+    def __init__(self, port: int = DEFAULT_COMPANION_PORT, fw_logger=None, profiles=None, auth_token: Optional[str] = None, telemetry_shield=None, aegismind_callback=None):
         self.port = port
         self.fw_logger = fw_logger
         self.profiles = profiles
         self.telemetry_shield = telemetry_shield
+        self.aegismind_callback = aegismind_callback
         self.auth_token = auth_token or ExtensionDeployer.get_companion_token()
         self.threats_blocked = 0
         self.ads_blocked = 0
@@ -1858,8 +1915,6 @@ class BrowserCompanionServer:
                 profile_updates[mapped_key] = bool_val
                 if k in ("malware_protection", "browser_malware_protection"):
                     sanitized_runtime["browser_malware_protection"] = bool_val
-                    sanitized_runtime["browser_protection"] = bool_val
-                    profile_updates["browser_protection"] = bool_val
                 elif k in ("adblock_enabled", "browser_adblock"):
                     sanitized_runtime["adblock_enabled"] = bool_val
                 elif k in ("miner_protection", "browser_miner_block"):

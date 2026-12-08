@@ -916,13 +916,28 @@ class WindowsNetworkMonitor:
             ):
                 if self.fw_core and r_ip and not is_loopback_or_unspecified_ip(r_ip):
                     try:
+                        am_eng = getattr(self.fw_core, "aegismind_engine", None)
                         if hasattr(self.fw_core, "lineage_guard") and self.fw_core.lineage_guard.is_enabled():
-                            self.fw_core.lineage_guard.evaluate_socket_attempt(
+                            lg_blocked, lg_reason = self.fw_core.lineage_guard.evaluate_socket_attempt(
                                 pid=pid, remote_ip=r_ip, remote_port=r_port, process_name_override=prog
                             )
+                            if lg_blocked and am_eng is not None and hasattr(am_eng, "ingest_external_signal"):
+                                am_eng.ingest_external_signal(
+                                    source_engine="LineageGuard",
+                                    signal_type="Lineage.MacroLOLBin",
+                                    phase="P2_PAYLOAD_MUTATION",
+                                    weight=0.82,
+                                    pid=pid,
+                                    process_name=prog,
+                                    exe_path=exe_path,
+                                    remote_ip=r_ip,
+                                    remote_port=r_port,
+                                    details=lg_reason,
+                                    confirmed_malicious=True,
+                                )
                         if hasattr(self.fw_core, "beacon_shaper") and self.fw_core.beacon_shaper.is_enabled():
                             try:
-                                self.fw_core.beacon_shaper.record_connection_event(
+                                bs_hit, bs_alert = self.fw_core.beacon_shaper.record_connection_event(
                                     remote_ip=r_ip,
                                     remote_port=r_port,
                                     process_name=prog,
@@ -931,8 +946,25 @@ class WindowsNetworkMonitor:
                                     pid=pid,
                                 )
                             except TypeError:
-                                self.fw_core.beacon_shaper.record_connection_event(
+                                bs_hit, bs_alert = self.fw_core.beacon_shaper.record_connection_event(
                                     remote_ip=r_ip, remote_port=r_port, process_name=prog
+                                )
+                            if bs_hit and bs_alert is not None and am_eng is not None and hasattr(am_eng, "ingest_external_signal"):
+                                am_eng.ingest_external_signal(
+                                    source_engine="BeaconShaper",
+                                    signal_type="Network.PeriodicC2Beacon",
+                                    phase="P5_EXFIL_LATERAL",
+                                    weight=0.78,
+                                    pid=pid,
+                                    process_name=prog,
+                                    exe_path=exe_path,
+                                    remote_ip=r_ip,
+                                    remote_port=r_port,
+                                    details=(
+                                        f"FFT C2 beacon (~{bs_alert.estimated_beacon_interval_sec:.1f}s, "
+                                        f"PSD={bs_alert.spectral_power:.2f}) to {bs_alert.remote_host}"
+                                    ),
+                                    confirmed_malicious=True,
                                 )
                     except Exception:
                         pass

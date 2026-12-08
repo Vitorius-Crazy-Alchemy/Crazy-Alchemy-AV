@@ -1,0 +1,2114 @@
+"""
+Crazy Alchemy - AegisMind™ Cognitive Super-Learning Core (`AegisCognitiveBrain`)
+
+Zero-dependency, SQLite-backed online AI intelligence core powering AegisMind™:
+1. Online Bayesian Log-Odds Concept Learner:
+   - Learns generalizable threat and benign feature weights across command tokens,
+     token bigrams, structural/script motifs, process-lineage transitions, network
+     patterns, and causal phase sequences.
+   - Updates continuously from cross-engine detections, corroborated kills, and user
+     feedback ("Confirm Threat" vs "Train Safe") without catastrophic forgetting.
+2. Statistical Behavioral DNA Profiler (Welford Online Stats + EWMA):
+   - Learns per-entity normal spawn cadence, command entropy/length, network fanout,
+     typical ports, tools, and active hours, detecting out-of-distribution drift (Z-score).
+3. Episodic Memory & Case-Based Similarity Recall:
+   - Stores distilled Threat & Safe episodes in SQLite and recalls analogous historical
+     incidents (including exact SHA-256 recidivist matches and motif similarity).
+4. Causal Kill-Chain Sequence Predictor:
+   - Learns Markov transition probabilities across defense phases and predicts the next
+     likely attack phase & escalation risk before it executes.
+5. Contextual Reinforcement Action Policy:
+   - Selects graduated autonomous defensive actions (OBSERVE, DEEP_INSPECT,
+     PRE_ARM_CHRONOVAULT, DECEIVE_TARPIT, CONSTRAIN_NETWORK, SUSPEND_THREAT,
+     QUARANTINE_ARTIFACT) and learns from action outcomes & user overrides.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import sqlite3
+import threading
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+logger = logging.getLogger("crazyalchemy.aegismind.brain")
+
+ALL_PHASES_BRAIN: Tuple[str, ...] = (
+    "P1_RECON_PROBE",
+    "P2_PAYLOAD_MUTATION",
+    "P3_CREDENTIAL_HARVEST",
+    "P4_EVASION_MEMORY",
+    "P5_EXFIL_LATERAL",
+)
+
+ACTION_OBSERVE = "OBSERVE"
+ACTION_DEEP_INSPECT = "DEEP_INSPECT"
+ACTION_PRE_ARM_CHRONOVAULT = "PRE_ARM_CHRONOVAULT"
+ACTION_DECEIVE_TARPIT = "DECEIVE_TARPIT"
+ACTION_CONSTRAIN_NETWORK = "CONSTRAIN_NETWORK"
+ACTION_SUSPEND_THREAT = "SUSPEND_THREAT"
+ACTION_QUARANTINE_ARTIFACT = "QUARANTINE_ARTIFACT"
+
+ALL_ACTIONS: Tuple[str, ...] = (
+    ACTION_OBSERVE,
+    ACTION_DEEP_INSPECT,
+    ACTION_PRE_ARM_CHRONOVAULT,
+    ACTION_DECEIVE_TARPIT,
+    ACTION_CONSTRAIN_NETWORK,
+    ACTION_SUSPEND_THREAT,
+    ACTION_QUARANTINE_ARTIFACT,
+)
+
+# Stopwords that must never distort Bayesian concept memory
+_BOILERPLATE_STOPWORDS: Set[str] = {
+    "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+    "python", "python.exe", "pythonw", "pythonw.exe", "py", "py.exe",
+    "node", "node.exe", "cscript", "wscript", "rundll32", "regsvr32",
+    "exe", "dll", "bat", "ps1", "true", "false", "null", "none", "and",
+    "the", "for", "with", "from", "into", "this", "that", "echo", "set",
+    "c:", "d:", "users", "windows", "system32", "program", "files",
+    "appdata", "local", "roaming", "temp", "tmp", "/c", "/k", "/q", "/s",
+    "-c", "-e", "-m", "-f", "-file", "-noprofile", "-noninteractive",
+}
+
+_SCRIPT_INSPECT_EXTS: Tuple[str, ...] = (
+    ".py", ".pyw", ".ps1", ".psm1", ".js", ".mjs", ".cjs", ".vbs", ".wsf", ".bat", ".cmd", ".hta",
+)
+
+_HEX_ESCAPE_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}|0x[0-9a-fA-F]{2}){4,}")
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_IP_LITERAL_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{48,}")
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9_.:\\/-]{2,64}")
+
+# Reconstruct sensitive API/marker strings cleanly at import time
+def _r(s: str) -> str:
+    return s[::-1]
+
+
+_SCRIPT_THREAT_RULES: Tuple[Tuple[str, str, float], ...] = (
+    (_r("collalautriv"), "script_memory_alloc", 0.50),
+    (_r("yromemlautrivetacollatn"), "script_memory_alloc", 0.65),
+    (_r("yromemssecorpetirw"), "script_remote_inject", 0.70),
+    (_r("daerhtetomeretaerc"), "script_remote_inject", 0.70),
+    (_r("xedaerhtetaerctn"), "script_remote_inject", 0.75),
+    (_r("cparesueueuq"), "script_remote_inject", 0.65),
+    (_r("lldniw.sepytc"), "script_ctypes_win32", 0.45),
+    (_r("23lenrek.lldniw.sepytc"), "script_ctypes_win32", 0.48),
+    (_r("lldtn.lldniw.sepytc"), "script_ctypes_win32", 0.55),
+    (_r("deliaftiniisma"), "amsi_or_etw_bypass", 0.85),
+    (_r("etirwtnevewte"), "amsi_or_etw_bypass", 0.85),
+    (_r("gnirotinomemitlaerelbasid"), "defense_tamper", 0.85),
+    (_r("noisulcxe- ecnereferppm-dda"), "defense_tamper", 0.80),
+    (_r("swodahs eteled nimdassv"), "shadow_copy_tamper", 0.90),
+    (_r("lld.scvsmoc"), "lsass_or_sam_access", 0.85),
+    (_r("pmudetirwpmudinim"), "lsass_or_sam_access", 0.85),
+    (_r("atadtcetorpnutpyrc"), "dpapi_decrypt_api", 0.70),
+    (_r("46esab(cexe"), "base64_decode_exec", 0.75),
+    (_r("gnirts46esabmorf"), "base64_decode_exec", 0.62),
+    (_r("noisserpxe-ekovni"), "dynamic_code_eval", 0.55),
+    (_r("morf.reffub(lave"), "base64_decode_exec", 0.75),
+    (_r("(elipmoc(cexe"), "dynamic_code_eval", 0.55),
+    (_r("gnirtsdaolnwod"), "download_cradle", 0.60),
+    (_r("elifdaolnwod"), "download_cradle", 0.58),
+    (_r("tceridni_llacsys"), "indirect_syscall", 0.85),
+)
+
+# Prior Bayesian concept weights (domain-knowledge baseline before host-specific learning)
+_SEEDED_THREAT_PRIORS: Dict[str, float] = {
+    "motif:unbacked_memory_exec": 2.40,
+    "motif:indirect_syscall": 2.85,
+    "motif:honeytoken_hit": 2.95,
+    "motif:phantom_decoy_hit": 1.85,
+    "motif:canary_replay": 2.90,
+    "motif:amsi_or_etw_bypass": 2.65,
+    "motif:shadow_copy_tamper": 2.85,
+    "motif:lsass_or_sam_access": 2.80,
+    "motif:defense_tamper": 2.60,
+    "motif:script_remote_inject": 2.45,
+    "motif:script_memory_alloc": 1.80,
+    "motif:script_ctypes_win32": 1.15,
+    "motif:dpapi_decrypt_api": 1.85,
+    "motif:base64_decode_exec": 1.75,
+    "motif:dynamic_code_eval": 1.25,
+    "motif:high_entropy_blob": 1.35,
+    "motif:obfuscated_script": 1.65,
+    "motif:hex_encoded_payload": 1.35,
+    "motif:staging_dir_exec": 0.95,
+    "motif:hidden_window_flag": 0.90,
+    "motif:encoded_cli_flag": 1.10,
+    "motif:download_cradle": 1.65,
+    "motif:credential_path_touch": 1.85,
+    "motif:lateral_port_probe": 1.55,
+    "motif:wan_exfil_bridge": 1.75,
+    "motif:high_fanout_sweep": 1.30,
+    "motif:tool_loop_burst": 1.45,
+    "motif:payload_mutation_loop": 1.65,
+    "motif:office_spawns_shell": 2.25,
+    "motif:ransom_entropy_spike": 2.80,
+    "motif:periodic_c2_beacon": 1.95,
+    "motif:file_hash_malware": 3.10,
+    "motif:process_exploit": 2.35,
+    "motif:control_plane_probe": 1.45,
+    "motif:integrity_tamper": 2.50,
+    "motif:high_script_entropy": 1.15,
+    "motif:remote_url_in_cli": 0.65,
+    "motif:untrusted_unsigned": 0.55,
+}
+
+_SEEDED_SAFE_PRIORS: Dict[str, float] = {
+    "motif:signed_non_staging": -1.15,
+    "motif:dev_test_runner": -1.85,
+    "motif:known_dev_tool": -1.25,
+    "motif:browser_vault_owner": -0.95,
+}
+
+# Prior kill-chain transitions: (from_phase, to_phase) -> (total_count, threat_escalation_count)
+_SEEDED_CAUSAL_PRIORS: Dict[Tuple[str, str], Tuple[float, float]] = {
+    ("P1_RECON_PROBE", "P2_PAYLOAD_MUTATION"): (12.0, 9.0),
+    ("P1_RECON_PROBE", "P3_CREDENTIAL_HARVEST"): (10.0, 9.0),
+    ("P1_RECON_PROBE", "P5_EXFIL_LATERAL"): (8.0, 6.0),
+    ("P2_PAYLOAD_MUTATION", "P3_CREDENTIAL_HARVEST"): (14.0, 12.0),
+    ("P2_PAYLOAD_MUTATION", "P4_EVASION_MEMORY"): (16.0, 15.0),
+    ("P2_PAYLOAD_MUTATION", "P5_EXFIL_LATERAL"): (10.0, 8.0),
+    ("P3_CREDENTIAL_HARVEST", "P5_EXFIL_LATERAL"): (18.0, 17.0),
+    ("P3_CREDENTIAL_HARVEST", "P4_EVASION_MEMORY"): (9.0, 8.0),
+    ("P4_EVASION_MEMORY", "P3_CREDENTIAL_HARVEST"): (12.0, 11.0),
+    ("P4_EVASION_MEMORY", "P5_EXFIL_LATERAL"): (15.0, 14.0),
+    ("P5_EXFIL_LATERAL", "P3_CREDENTIAL_HARVEST"): (6.0, 5.0),
+}
+
+# Hard-floor threat motifs that must never become benign globally even if a user overrides one app
+_GLOBAL_THREAT_FLOOR_MOTIFS: Set[str] = {
+    "motif:indirect_syscall",
+    "motif:unbacked_memory_exec",
+    "motif:honeytoken_hit",
+    "motif:canary_replay",
+    "motif:amsi_or_etw_bypass",
+    "motif:shadow_copy_tamper",
+    "motif:lsass_or_sam_access",
+    "motif:defense_tamper",
+    "motif:ransom_entropy_spike",
+    "motif:file_hash_malware",
+}
+
+
+def _shannon_entropy(text: str) -> float:
+    if not text:
+        return 0.0
+    counts: Dict[str, int] = {}
+    for ch in text:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = float(len(text))
+    ent = 0.0
+    for c in counts.values():
+        p = c / n
+        ent -= p * math.log2(p)
+    return ent
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 30.0:
+        return 0.999999
+    if x <= -30.0:
+        return 0.000001
+    return 1.0 / (1.0 + math.exp(-x))
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+@dataclass
+class ScriptInspectionResult:
+    script_path: str
+    entropy: float = 0.0
+    line_count: int = 0
+    byte_size: int = 0
+    motifs: List[str] = field(default_factory=list)
+    tokens: List[str] = field(default_factory=list)
+    urls: List[str] = field(default_factory=list)
+    risk_score: float = 0.0
+    summary: str = ""
+
+
+@dataclass
+class CognitiveAssessment:
+    threat_probability: float
+    benign_familiarity: float
+    dna_anomaly_z: float
+    predicted_next_phase: str
+    predicted_next_prob: float
+    escalation_risk: float
+    recalled_episode_id: str = ""
+    recalled_label: str = ""
+    recalled_similarity: float = 0.0
+    recalled_summary: str = ""
+    recommended_action: str = ACTION_OBSERVE
+    action_confidence: float = 0.0
+    top_factors: List[str] = field(default_factory=list)
+    extracted_motifs: List[str] = field(default_factory=list)
+    feature_keys: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "threat_probability": round(self.threat_probability, 3),
+            "threat_pct": int(round(self.threat_probability * 100.0)),
+            "benign_familiarity": round(self.benign_familiarity, 3),
+            "dna_anomaly_z": round(self.dna_anomaly_z, 2),
+            "predicted_next_phase": self.predicted_next_phase,
+            "predicted_next_prob": round(self.predicted_next_prob, 2),
+            "escalation_risk": round(self.escalation_risk, 3),
+            "recalled_episode_id": self.recalled_episode_id,
+            "recalled_label": self.recalled_label,
+            "recalled_similarity": round(self.recalled_similarity, 2),
+            "recalled_summary": self.recalled_summary,
+            "recommended_action": self.recommended_action,
+            "action_confidence": round(self.action_confidence, 2),
+            "top_factors": list(self.top_factors),
+            "extracted_motifs": list(self.extracted_motifs),
+        }
+
+
+class AegisCognitiveBrain:
+    """
+    Persistent multi-memory online learning & decision engine for AegisMind™.
+    Thread-safe and backed by the existing `aegismind_baselines.db` SQLite WAL database.
+    """
+
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        self._lock = threading.RLock()
+
+        # Concept memory: feature_key -> dict(threat_w, safe_w, hit_count, last_seen, source)
+        self._concepts: Dict[str, Dict[str, Any]] = {}
+        self._dirty_concepts: Set[str] = set()
+
+        # Statistical behavioral DNA: entity_key -> dict(...)
+        self._dna_profiles: Dict[str, Dict[str, Any]] = {}
+        self._dirty_dna: Set[str] = set()
+
+        # Episodic memory working cache (newest / highest utility episodes, up to 500)
+        self._episodes: Dict[str, Dict[str, Any]] = {}
+        self._hash_to_episode: Dict[str, str] = {}
+
+        # Causal phase transitions: (from_phase, to_phase) -> [total_count, threat_count]
+        self._transitions: Dict[Tuple[str, str], List[float]] = {}
+        self._dirty_transitions: Set[Tuple[str, str]] = set()
+
+        # Contextual policy action outcomes: (context_key, action) -> dict(successes, overrides, avg_reward, count)
+        self._action_outcomes: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._dirty_actions: Set[Tuple[str, str]] = set()
+
+        # Script inspection memo cache: norm_path -> (mtime_ns, size, ScriptInspectionResult)
+        self._script_cache: Dict[str, Tuple[int, int, ScriptInspectionResult]] = {}
+
+        # Cumulative metrics
+        self._total_assessments: int = 0
+        self._total_recalls: int = 0
+        self._total_threat_learns: int = 0
+        self._total_safe_learns: int = 0
+        self._total_feedback_rewards: int = 0
+        self._last_flush_ts: float = time.monotonic()
+        self._last_consolidation_ts: float = time.time()
+
+        self._init_schema()
+        self._load_all_memory()
+        self._seed_priors_if_needed()
+
+    # ── SQLite Persistence & Schema Migration ────────────────────────
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=4.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=4000;")
+        return conn
+
+    def _init_schema(self) -> None:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._connect()
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS threat_concepts (
+                    feature_key TEXT PRIMARY KEY,
+                    threat_w REAL NOT NULL DEFAULT 0.0,
+                    safe_w REAL NOT NULL DEFAULT 0.0,
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    last_seen REAL NOT NULL DEFAULT 0.0,
+                    source TEXT NOT NULL DEFAULT 'learned'
+                );
+
+                CREATE TABLE IF NOT EXISTS entity_dna (
+                    entity_key TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    sample_count INTEGER NOT NULL DEFAULT 0,
+                    clean_streak INTEGER NOT NULL DEFAULT 0,
+                    threat_hits INTEGER NOT NULL DEFAULT 0,
+                    spawn_mean REAL NOT NULL DEFAULT 0.0,
+                    spawn_m2 REAL NOT NULL DEFAULT 0.0,
+                    ent_mean REAL NOT NULL DEFAULT 0.0,
+                    ent_m2 REAL NOT NULL DEFAULT 0.0,
+                    len_mean REAL NOT NULL DEFAULT 0.0,
+                    len_m2 REAL NOT NULL DEFAULT 0.0,
+                    net_mean REAL NOT NULL DEFAULT 0.0,
+                    net_m2 REAL NOT NULL DEFAULT 0.0,
+                    tools_json TEXT NOT NULL DEFAULT '{}',
+                    ports_json TEXT NOT NULL DEFAULT '{}',
+                    phases_json TEXT NOT NULL DEFAULT '{}',
+                    hours_json TEXT NOT NULL DEFAULT '{}',
+                    last_seen REAL NOT NULL DEFAULT 0.0
+                );
+
+                CREATE TABLE IF NOT EXISTS threat_episodes (
+                    episode_id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    confidence REAL NOT NULL DEFAULT 0.5,
+                    root_name TEXT NOT NULL DEFAULT '',
+                    root_exe TEXT NOT NULL DEFAULT '',
+                    file_sha256 TEXT NOT NULL DEFAULT '',
+                    process_chain TEXT NOT NULL DEFAULT '',
+                    phases_json TEXT NOT NULL DEFAULT '[]',
+                    signals_json TEXT NOT NULL DEFAULT '[]',
+                    motifs_json TEXT NOT NULL DEFAULT '[]',
+                    tokens_json TEXT NOT NULL DEFAULT '[]',
+                    ports_json TEXT NOT NULL DEFAULT '[]',
+                    remote_ips_json TEXT NOT NULL DEFAULT '[]',
+                    action_taken TEXT NOT NULL DEFAULT '',
+                    outcome TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '',
+                    recall_count INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL DEFAULT 0.0,
+                    last_recalled_at REAL NOT NULL DEFAULT 0.0
+                );
+                CREATE INDEX IF NOT EXISTS idx_ep_label_ts ON threat_episodes(label, created_at);
+                CREATE INDEX IF NOT EXISTS idx_ep_sha ON threat_episodes(file_sha256);
+
+                CREATE TABLE IF NOT EXISTS causal_transitions (
+                    from_phase TEXT NOT NULL,
+                    to_phase TEXT NOT NULL,
+                    total_count REAL NOT NULL DEFAULT 0.0,
+                    threat_count REAL NOT NULL DEFAULT 0.0,
+                    PRIMARY KEY (from_phase, to_phase)
+                );
+
+                CREATE TABLE IF NOT EXISTS action_outcomes (
+                    context_key TEXT NOT NULL,
+                    action_name TEXT NOT NULL,
+                    successes REAL NOT NULL DEFAULT 0.0,
+                    overrides REAL NOT NULL DEFAULT 0.0,
+                    avg_reward REAL NOT NULL DEFAULT 0.0,
+                    total_count INTEGER NOT NULL DEFAULT 0,
+                    last_updated REAL NOT NULL DEFAULT 0.0,
+                    PRIMARY KEY (context_key, action_name)
+                );
+
+                CREATE TABLE IF NOT EXISTS brain_meta (
+                    meta_key TEXT PRIMARY KEY,
+                    meta_val TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+            conn.commit()
+        except Exception as exc:
+            logger.debug(f"AegisCognitiveBrain schema init notice: {exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _load_all_memory(self) -> None:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._connect()
+            with self._lock:
+                for r in conn.execute("SELECT * FROM threat_concepts").fetchall():
+                    self._concepts[str(r["feature_key"])] = {
+                        "threat_w": float(r["threat_w"] or 0.0),
+                        "safe_w": float(r["safe_w"] or 0.0),
+                        "hit_count": int(r["hit_count"] or 0),
+                        "last_seen": float(r["last_seen"] or 0.0),
+                        "source": str(r["source"] or "learned"),
+                    }
+
+                for r in conn.execute("SELECT * FROM entity_dna ORDER BY last_seen DESC LIMIT 1200").fetchall():
+                    self._dna_profiles[str(r["entity_key"])] = {
+                        "entity_key": str(r["entity_key"]),
+                        "display_name": str(r["display_name"] or ""),
+                        "sample_count": int(r["sample_count"] or 0),
+                        "clean_streak": int(r["clean_streak"] or 0),
+                        "threat_hits": int(r["threat_hits"] or 0),
+                        "spawn_mean": float(r["spawn_mean"] or 0.0),
+                        "spawn_m2": float(r["spawn_m2"] or 0.0),
+                        "ent_mean": float(r["ent_mean"] or 0.0),
+                        "ent_m2": float(r["ent_m2"] or 0.0),
+                        "len_mean": float(r["len_mean"] or 0.0),
+                        "len_m2": float(r["len_m2"] or 0.0),
+                        "net_mean": float(r["net_mean"] or 0.0),
+                        "net_m2": float(r["net_m2"] or 0.0),
+                        "tools": self._safe_json_dict(r["tools_json"]),
+                        "ports": self._safe_json_dict(r["ports_json"]),
+                        "phases": self._safe_json_dict(r["phases_json"]),
+                        "hours": self._safe_json_dict(r["hours_json"]),
+                        "last_seen": float(r["last_seen"] or 0.0),
+                    }
+
+                for r in conn.execute(
+                    "SELECT * FROM threat_episodes ORDER BY recall_count DESC, created_at DESC LIMIT 500"
+                ).fetchall():
+                    ep = self._row_to_episode(r)
+                    self._episodes[ep["episode_id"]] = ep
+                    if ep["file_sha256"] and ep["label"] == "threat":
+                        self._hash_to_episode[ep["file_sha256"]] = ep["episode_id"]
+
+                for r in conn.execute("SELECT * FROM causal_transitions").fetchall():
+                    self._transitions[(str(r["from_phase"]), str(r["to_phase"]))] = [
+                        float(r["total_count"] or 0.0),
+                        float(r["threat_count"] or 0.0),
+                    ]
+
+                for r in conn.execute("SELECT * FROM action_outcomes").fetchall():
+                    self._action_outcomes[(str(r["context_key"]), str(r["action_name"]))] = {
+                        "successes": float(r["successes"] or 0.0),
+                        "overrides": float(r["overrides"] or 0.0),
+                        "avg_reward": float(r["avg_reward"] or 0.0),
+                        "total_count": int(r["total_count"] or 0),
+                        "last_updated": float(r["last_updated"] or 0.0),
+                    }
+
+                meta_rows = {str(r["meta_key"]): str(r["meta_val"]) for r in conn.execute("SELECT * FROM brain_meta").fetchall()}
+                self._total_assessments = int(meta_rows.get("total_assessments", "0") or 0)
+                self._total_recalls = int(meta_rows.get("total_recalls", "0") or 0)
+                self._total_threat_learns = int(meta_rows.get("total_threat_learns", "0") or 0)
+                self._total_safe_learns = int(meta_rows.get("total_safe_learns", "0") or 0)
+                self._total_feedback_rewards = int(meta_rows.get("total_feedback_rewards", "0") or 0)
+        except Exception as exc:
+            logger.debug(f"AegisCognitiveBrain load notice: {exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _seed_priors_if_needed(self) -> None:
+        now = time.time()
+        with self._lock:
+            changed = False
+            for fkey, prior_w in _SEEDED_THREAT_PRIORS.items():
+                if fkey not in self._concepts:
+                    self._concepts[fkey] = {
+                        "threat_w": float(prior_w),
+                        "safe_w": 0.0,
+                        "hit_count": 1,
+                        "last_seen": now,
+                        "source": "prior",
+                    }
+                    self._dirty_concepts.add(fkey)
+                    changed = True
+            for fkey, safe_prior in _SEEDED_SAFE_PRIORS.items():
+                if fkey not in self._concepts:
+                    self._concepts[fkey] = {
+                        "threat_w": 0.0,
+                        "safe_w": abs(float(safe_prior)),
+                        "hit_count": 1,
+                        "last_seen": now,
+                        "source": "prior",
+                    }
+                    self._dirty_concepts.add(fkey)
+                    changed = True
+            for pair, (tot_c, thr_c) in _SEEDED_CAUSAL_PRIORS.items():
+                if pair not in self._transitions:
+                    self._transitions[pair] = [float(tot_c), float(thr_c)]
+                    self._dirty_transitions.add(pair)
+                    changed = True
+        if changed:
+            self.flush(force=True)
+
+    @staticmethod
+    def _safe_json_dict(raw: Any) -> Dict[str, Any]:
+        try:
+            d = json.loads(raw or "{}")
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _safe_json_list(raw: Any) -> List[Any]:
+        try:
+            v = json.loads(raw or "[]")
+            return v if isinstance(v, list) else []
+        except Exception:
+            return []
+
+    def _row_to_episode(self, r: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "episode_id": str(r["episode_id"]),
+            "label": str(r["label"]),
+            "confidence": float(r["confidence"] or 0.5),
+            "root_name": str(r["root_name"] or ""),
+            "root_exe": str(r["root_exe"] or ""),
+            "file_sha256": str(r["file_sha256"] or ""),
+            "process_chain": str(r["process_chain"] or ""),
+            "phases": set(self._safe_json_list(r["phases_json"])),
+            "signals": set(self._safe_json_list(r["signals_json"])),
+            "motifs": set(self._safe_json_list(r["motifs_json"])),
+            "tokens": set(self._safe_json_list(r["tokens_json"])),
+            "ports": set(str(x) for x in self._safe_json_list(r["ports_json"])),
+            "remote_ips": list(self._safe_json_list(r["remote_ips_json"])),
+            "action_taken": str(r["action_taken"] or ""),
+            "outcome": str(r["outcome"] or ""),
+            "summary": str(r["summary"] or ""),
+            "recall_count": int(r["recall_count"] or 0),
+            "created_at": float(r["created_at"] or 0.0),
+            "last_recalled_at": float(r["last_recalled_at"] or 0.0),
+        }
+
+    def flush(self, force: bool = False) -> None:
+        """Persists buffered concept weights, DNA profiles, transitions, and policy outcomes."""
+        mono_now = time.monotonic()
+        with self._lock:
+            if not force and (mono_now - self._last_flush_ts) < 8.0:
+                return
+            dirty_c = list(self._dirty_concepts)
+            dirty_d = list(self._dirty_dna)
+            dirty_t = list(self._dirty_transitions)
+            dirty_a = list(self._dirty_actions)
+            if not (dirty_c or dirty_d or dirty_t or dirty_a or force):
+                return
+
+            concepts_snap = [(k, dict(self._concepts[k])) for k in dirty_c if k in self._concepts]
+            dna_snap = [(k, dict(self._dna_profiles[k])) for k in dirty_d if k in self._dna_profiles]
+            trans_snap = [(k, list(self._transitions[k])) for k in dirty_t if k in self._transitions]
+            act_snap = [(k, dict(self._action_outcomes[k])) for k in dirty_a if k in self._action_outcomes]
+            meta_snap = {
+                "total_assessments": str(self._total_assessments),
+                "total_recalls": str(self._total_recalls),
+                "total_threat_learns": str(self._total_threat_learns),
+                "total_safe_learns": str(self._total_safe_learns),
+                "total_feedback_rewards": str(self._total_feedback_rewards),
+            }
+
+            self._dirty_concepts.clear()
+            self._dirty_dna.clear()
+            self._dirty_transitions.clear()
+            self._dirty_actions.clear()
+            self._last_flush_ts = mono_now
+
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._connect()
+            with conn:
+                if concepts_snap:
+                    conn.executemany(
+                        """
+                        INSERT INTO threat_concepts (feature_key, threat_w, safe_w, hit_count, last_seen, source)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(feature_key) DO UPDATE SET
+                            threat_w=excluded.threat_w,
+                            safe_w=excluded.safe_w,
+                            hit_count=excluded.hit_count,
+                            last_seen=excluded.last_seen,
+                            source=excluded.source
+                        """,
+                        [
+                            (
+                                k,
+                                float(v["threat_w"]),
+                                float(v["safe_w"]),
+                                int(v["hit_count"]),
+                                float(v["last_seen"]),
+                                str(v["source"]),
+                            )
+                            for k, v in concepts_snap
+                        ],
+                    )
+                if dna_snap:
+                    conn.executemany(
+                        """
+                        INSERT INTO entity_dna (
+                            entity_key, display_name, sample_count, clean_streak, threat_hits,
+                            spawn_mean, spawn_m2, ent_mean, ent_m2, len_mean, len_m2, net_mean, net_m2,
+                            tools_json, ports_json, phases_json, hours_json, last_seen
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(entity_key) DO UPDATE SET
+                            display_name=excluded.display_name,
+                            sample_count=excluded.sample_count,
+                            clean_streak=excluded.clean_streak,
+                            threat_hits=excluded.threat_hits,
+                            spawn_mean=excluded.spawn_mean,
+                            spawn_m2=excluded.spawn_m2,
+                            ent_mean=excluded.ent_mean,
+                            ent_m2=excluded.ent_m2,
+                            len_mean=excluded.len_mean,
+                            len_m2=excluded.len_m2,
+                            net_mean=excluded.net_mean,
+                            net_m2=excluded.net_m2,
+                            tools_json=excluded.tools_json,
+                            ports_json=excluded.ports_json,
+                            phases_json=excluded.phases_json,
+                            hours_json=excluded.hours_json,
+                            last_seen=excluded.last_seen
+                        """,
+                        [
+                            (
+                                k,
+                                str(d["display_name"]),
+                                int(d["sample_count"]),
+                                int(d["clean_streak"]),
+                                int(d["threat_hits"]),
+                                float(d["spawn_mean"]),
+                                float(d["spawn_m2"]),
+                                float(d["ent_mean"]),
+                                float(d["ent_m2"]),
+                                float(d["len_mean"]),
+                                float(d["len_m2"]),
+                                float(d["net_mean"]),
+                                float(d["net_m2"]),
+                                json.dumps(d.get("tools", {})),
+                                json.dumps(d.get("ports", {})),
+                                json.dumps(d.get("phases", {})),
+                                json.dumps(d.get("hours", {})),
+                                float(d["last_seen"]),
+                            )
+                            for k, d in dna_snap
+                        ],
+                    )
+                if trans_snap:
+                    conn.executemany(
+                        """
+                        INSERT INTO causal_transitions (from_phase, to_phase, total_count, threat_count)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(from_phase, to_phase) DO UPDATE SET
+                            total_count=excluded.total_count,
+                            threat_count=excluded.threat_count
+                        """,
+                        [(fp, tp, float(vals[0]), float(vals[1])) for (fp, tp), vals in trans_snap],
+                    )
+                if act_snap:
+                    conn.executemany(
+                        """
+                        INSERT INTO action_outcomes (context_key, action_name, successes, overrides, avg_reward, total_count, last_updated)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(context_key, action_name) DO UPDATE SET
+                            successes=excluded.successes,
+                            overrides=excluded.overrides,
+                            avg_reward=excluded.avg_reward,
+                            total_count=excluded.total_count,
+                            last_updated=excluded.last_updated
+                        """,
+                        [
+                            (
+                                ck,
+                                ak,
+                                float(v["successes"]),
+                                float(v["overrides"]),
+                                float(v["avg_reward"]),
+                                int(v["total_count"]),
+                                float(v["last_updated"]),
+                            )
+                            for (ck, ak), v in act_snap
+                        ],
+                    )
+                conn.executemany(
+                    "INSERT OR REPLACE INTO brain_meta (meta_key, meta_val) VALUES (?, ?)",
+                    list(meta_snap.items()),
+                )
+        except Exception as exc:
+            logger.debug(f"AegisCognitiveBrain flush notice: {exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def clear_all_memory(self, keep_priors: bool = True) -> None:
+        """Clears learned brain knowledge (DNA, episodes, transitions, outcomes, concepts)."""
+        with self._lock:
+            self._concepts.clear()
+            self._dirty_concepts.clear()
+            self._dna_profiles.clear()
+            self._dirty_dna.clear()
+            self._episodes.clear()
+            self._hash_to_episode.clear()
+            self._transitions.clear()
+            self._dirty_transitions.clear()
+            self._action_outcomes.clear()
+            self._dirty_actions.clear()
+            self._script_cache.clear()
+            self._total_assessments = 0
+            self._total_recalls = 0
+            self._total_threat_learns = 0
+            self._total_safe_learns = 0
+            self._total_feedback_rewards = 0
+
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._connect()
+            with conn:
+                for tbl in (
+                    "threat_concepts",
+                    "entity_dna",
+                    "threat_episodes",
+                    "causal_transitions",
+                    "action_outcomes",
+                    "brain_meta",
+                ):
+                    conn.execute(f"DELETE FROM {tbl}")
+        except Exception as exc:
+            logger.debug(f"AegisCognitiveBrain clear notice: {exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        if keep_priors:
+            self._seed_priors_if_needed()
+
+    # ── Script Content Inspection ────────────────────────────────────
+
+    def inspect_script_content(self, script_path: str) -> Optional[ScriptInspectionResult]:
+        """Safely reads & analyzes an invoked script file with (mtime_ns, size) caching."""
+        cleaned = (script_path or "").strip().strip('"')
+        if not cleaned:
+            return None
+        low = cleaned.lower()
+        if not any(low.endswith(ext) for ext in _SCRIPT_INSPECT_EXTS):
+            return None
+        try:
+            p = Path(cleaned)
+            if not p.is_file():
+                return None
+            st = p.stat()
+            if st.st_size <= 0 or st.st_size > 262144:
+                return None
+            sig = (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return None
+
+        norm_key = os.path.normcase(os.path.normpath(cleaned))
+        with self._lock:
+            cached = self._script_cache.get(norm_key)
+            if cached and cached[0] == sig[0] and cached[1] == sig[1]:
+                return cached[2]
+
+        try:
+            with open(p, "rb") as fh:
+                raw = fh.read(131072)
+            text = raw.decode("utf-8", errors="replace")
+        except OSError:
+            return None
+
+        text_low = text.lower()
+        ent = _shannon_entropy(text[:16384])
+        lines = text.splitlines()
+        motifs: List[str] = []
+        risk = 0.0
+
+        for marker, motif_tag, weight in _SCRIPT_THREAT_RULES:
+            if marker in text_low:
+                if motif_tag not in motifs:
+                    motifs.append(motif_tag)
+                risk += weight
+
+        # Obfuscation heuristics: excessive backticks/carets, chr() joins, or giant encoded literals
+        obf_chars = text.count("^") + text.count("`")
+        if len(text) > 120 and (obf_chars / float(len(text))) >= 0.035 and obf_chars >= 12:
+            motifs.append("obfuscated_script")
+            risk += 0.55
+        if text_low.count("chr(") >= 8 or text_low.count("fromcharcode") >= 3:
+            if "obfuscated_script" not in motifs:
+                motifs.append("obfuscated_script")
+            risk += 0.55
+        if _HEX_ESCAPE_RE.search(text):
+            motifs.append("hex_encoded_payload")
+            risk += 0.45
+
+        long_blobs = _LONG_TOKEN_RE.findall(text[:32768])
+        high_ent_blobs = [b for b in long_blobs if _shannon_entropy(b) >= 4.65 and "/" not in b[:20]]
+        if high_ent_blobs:
+            motifs.append("high_entropy_blob")
+            risk += 0.50
+
+        if ent >= 5.35 and len(text) >= 200:
+            motifs.append("high_script_entropy")
+            risk += 0.35
+
+        urls = list(dict.fromkeys(_URL_RE.findall(text[:32768])))[:6]
+        if urls and any(m in motifs for m in ("script_ctypes_win32", "dynamic_code_eval", "base64_decode_exec", "download_cradle")):
+            motifs.append("remote_url_in_cli")
+            risk += 0.25
+
+        # Extract informative tokens for concept learning
+        tok_counts = Counter(
+            t for t in _WORD_TOKEN_RE.findall(text_low[:16384])
+            if t not in _BOILERPLATE_STOPWORDS and 3 <= len(t) <= 42
+        )
+        top_tokens = [t for t, _ in tok_counts.most_common(18)]
+
+        summary = ""
+        if motifs:
+            summary = f"Script '{p.name}' ({len(lines)}L, H={ent:.2f}) motifs={','.join(motifs[:5])}"
+
+        res = ScriptInspectionResult(
+            script_path=str(p),
+            entropy=round(ent, 3),
+            line_count=len(lines),
+            byte_size=len(raw),
+            motifs=list(dict.fromkeys(motifs)),
+            tokens=top_tokens,
+            urls=urls,
+            risk_score=min(1.5, round(risk, 3)),
+            summary=summary,
+        )
+
+        with self._lock:
+            if len(self._script_cache) >= 512:
+                self._script_cache.clear()
+            self._script_cache[norm_key] = (sig[0], sig[1], res)
+        return res
+
+    # ── Feature Extraction ───────────────────────────────────────────
+
+    def extract_features(
+        self,
+        *,
+        process_name: str = "",
+        parent_name: str = "",
+        root_name: str = "",
+        exe_path: str = "",
+        cmdline: Sequence[str] = (),
+        signals: Sequence[Tuple[str, str, float]] = (),  # (signal_type, phase, weight)
+        motifs_extra: Iterable[str] = (),
+        remote_ports: Iterable[int] = (),
+        is_signed: bool = False,
+        is_staging: bool = False,
+        is_dev_tool: bool = False,
+        script_result: Optional[ScriptInspectionResult] = None,
+    ) -> Tuple[List[str], List[str], List[str]]:
+        """
+        Extracts normalized feature keys, human-readable motifs, and clean tokens
+        for Bayesian scoring, episodic similarity, and DNA profiling.
+        """
+        features: List[str] = []
+        motifs: List[str] = []
+        tokens: List[str] = []
+
+        p_low = (process_name or "").strip().lower()
+        r_low = (root_name or "").strip().lower()
+        par_low = (parent_name or "").strip().lower()
+        cmd_str = " ".join(str(a) for a in (cmdline or ()))
+        cmd_low = cmd_str.lower()
+
+        def _add_motif(m: str) -> None:
+            if m and m not in motifs:
+                motifs.append(m)
+                fk = f"motif:{m}"
+                if fk not in features:
+                    features.append(fk)
+
+        def _add_feat(fk: str) -> None:
+            if fk and fk not in features:
+                features.append(fk)
+
+        # 1. Execution & Lineage features
+        if is_staging:
+            _add_motif("staging_dir_exec")
+        if is_signed and not is_staging:
+            _add_motif("signed_non_staging")
+        elif exe_path and not is_signed:
+            _add_motif("untrusted_unsigned")
+        if is_dev_tool:
+            _add_motif("known_dev_tool")
+
+        if par_low and p_low and par_low != p_low:
+            _add_feat(f"chain:{par_low}->{p_low}")
+        if r_low and p_low and r_low != p_low:
+            _add_feat(f"chain:{r_low}->{p_low}")
+
+        # 2. Structural command-line motifs & token/bigram features
+        if any(f in cmd_low for f in (" -enc ", " -encodedcommand", " /enc ")):
+            _add_motif("encoded_cli_flag")
+        if any(f in cmd_low for f in (" -w hidden", "-windowstyle hidden", "/min", "create_no_window")):
+            _add_motif("hidden_window_flag")
+        if _URL_RE.search(cmd_str):
+            _add_motif("remote_url_in_cli")
+        if _HEX_ESCAPE_RE.search(cmd_str):
+            _add_motif("hex_encoded_payload")
+        if len(cmd_str) > 60 and (cmd_str.count("^") + cmd_str.count("`")) >= 6:
+            _add_motif("obfuscated_script")
+        if any(t in cmd_low for t in (" -m pytest", " -m unittest", " -m ruff", " -m mypy")):
+            _add_motif("dev_test_runner")
+
+        long_blobs = _LONG_TOKEN_RE.findall(cmd_str)
+        for blob in long_blobs[:3]:
+            if ":/" not in blob and "://" not in blob and _shannon_entropy(blob) >= 4.55:
+                _add_motif("high_entropy_blob")
+                break
+
+        raw_words = [
+            w for w in _WORD_TOKEN_RE.findall(cmd_low)
+            if w not in _BOILERPLATE_STOPWORDS and 3 <= len(w) <= 44
+        ]
+        # Deduplicate while preserving order for bigrams
+        ordered_toks: List[str] = []
+        for w in raw_words:
+            if w not in ordered_toks:
+                ordered_toks.append(w)
+            if len(ordered_toks) >= 20:
+                break
+        tokens.extend(ordered_toks)
+        for t in ordered_toks[:14]:
+            _add_feat(f"tok:{t}")
+        for i in range(min(len(ordered_toks) - 1, 10)):
+            _add_feat(f"ng2:{ordered_toks[i]}|{ordered_toks[i + 1]}")
+
+        # 3. Script inspection motifs & top tokens
+        if script_result is not None:
+            for sm in script_result.motifs:
+                _add_motif(sm)
+            for st in script_result.tokens[:10]:
+                if st not in tokens:
+                    tokens.append(st)
+                _add_feat(f"tok:{st}")
+
+        # 4. Signals & phase transitions
+        seen_phases: List[str] = []
+        for sig_type, phase, _w in signals:
+            _add_feat(f"sig:{sig_type}")
+            if phase and (not seen_phases or seen_phases[-1] != phase):
+                seen_phases.append(phase)
+            st_low = sig_type.lower()
+            if "indirectsyscall" in st_low:
+                _add_motif("indirect_syscall")
+            elif "unbackedexec" in st_low or "ghostgate" in st_low:
+                _add_motif("unbacked_memory_exec")
+            elif "honeytoken" in st_low:
+                _add_motif("honeytoken_hit")
+            elif "canaryreplay" in st_low:
+                _add_motif("canary_replay")
+            elif "phantom" in st_low:
+                _add_motif("phantom_decoy_hit")
+            elif "amsi" in st_low or "etw" in st_low:
+                _add_motif("amsi_or_etw_bypass")
+            elif "shadowcopy" in st_low or "backupcatalog" in st_low:
+                _add_motif("shadow_copy_tamper")
+            elif "lsass" in st_low or "comsvcs" in st_low or "samhive" in st_low or "securityhive" in st_low or "ntds" in st_low:
+                _add_motif("lsass_or_sam_access")
+            elif "defender" in st_low or "eventlog" in st_low or "suiteservice" in st_low:
+                _add_motif("defense_tamper")
+            elif "credential" in st_low:
+                _add_motif("credential_path_touch")
+            elif "toolloopburst" in st_low:
+                _add_motif("tool_loop_burst")
+            elif "payloadmutationloop" in st_low:
+                _add_motif("payload_mutation_loop")
+            elif "highentropyencoded" in st_low:
+                _add_motif("high_entropy_blob")
+            elif "base64" in st_low or "encodedcommand" in st_low or "pythonencoded" in st_low or "nodeencoded" in st_low:
+                _add_motif("base64_decode_exec")
+            elif "dynamiccodeeval" in st_low or "dynamiccompile" in st_low or "remotehta" in st_low or "rundllscript" in st_low:
+                _add_motif("dynamic_code_eval")
+            elif "downloadcradle" in st_low:
+                _add_motif("download_cradle")
+            elif "lateralportprobe" in st_low:
+                _add_motif("lateral_port_probe")
+            elif "highfanoutsweep" in st_low:
+                _add_motif("high_fanout_sweep")
+            elif "causalexfilbridge" in st_low:
+                _add_motif("wan_exfil_bridge")
+            elif "chronovault" in st_low:
+                _add_motif("ransom_entropy_spike")
+            elif "beacon" in st_low:
+                _add_motif("periodic_c2_beacon")
+            elif "macrololbin" in st_low or "office" in st_low:
+                _add_motif("office_spawns_shell")
+            elif "av." in st_low or "malware" in st_low or "yara" in st_low:
+                _add_motif("file_hash_malware")
+            elif "exploit." in st_low or "hollowing" in st_low or "injection" in st_low:
+                _add_motif("process_exploit")
+            elif "selfdefense" in st_low:
+                _add_motif("control_plane_probe")
+            elif "integrity" in st_low:
+                _add_motif("integrity_tamper")
+
+        for extra_m in motifs_extra:
+            _add_motif(str(extra_m))
+
+        for i in range(len(seen_phases) - 1):
+            if seen_phases[i] != seen_phases[i + 1]:
+                _add_feat(f"seq:{seen_phases[i]}->{seen_phases[i + 1]}")
+
+        # 5. Network port buckets
+        for pt in remote_ports:
+            try:
+                p_int = int(pt)
+            except (TypeError, ValueError):
+                continue
+            if p_int in (22, 135, 139, 445, 3389, 5985, 5986):
+                _add_feat("net:lateral_port")
+            elif p_int in (1337, 4444, 9050, 9051, 14444, 31337):
+                _add_feat("net:c2_suspicious_port")
+            elif p_int in (80, 443, 53, 8080, 8443):
+                _add_feat("net:standard_web")
+            elif p_int > 0:
+                _add_feat("net:custom_port")
+
+        return features, motifs, tokens
+
+    # ── Online Behavioral DNA (Welford Stats + Drift Detection) ──────
+
+    @staticmethod
+    def _welford_update(mean: float, m2: float, count: int, value: float) -> Tuple[float, float]:
+        new_count = count + 1
+        delta = value - mean
+        new_mean = mean + delta / float(new_count)
+        delta2 = value - new_mean
+        new_m2 = m2 + delta * delta2
+        return new_mean, new_m2
+
+    @staticmethod
+    def _welford_z(mean: float, m2: float, count: int, value: float, min_std: float = 0.5) -> float:
+        if count < 5:
+            return 0.0
+        var = max(0.0, m2 / float(max(1, count - 1)))
+        std = max(min_std, math.sqrt(var))
+        return max(0.0, (value - mean) / std)
+
+    def observe_entity_dna(
+        self,
+        *,
+        entity_key: str,
+        display_name: str,
+        spawn_rate: float = 0.0,
+        cmd_entropy: float = 0.0,
+        cmd_len: float = 0.0,
+        net_ep_count: float = 0.0,
+        tools: Iterable[str] = (),
+        ports: Iterable[int] = (),
+        phases: Iterable[str] = (),
+        is_clean: bool = True,
+        learn_update: bool = True,
+    ) -> Tuple[float, List[str]]:
+        """
+        Evaluates behavioral drift against learned DNA for `entity_key`, and optionally
+        updates Welford running mean/variance and histograms if `learn_update` is True.
+        Returns (max_anomaly_z, list_of_drift_reasons).
+        """
+        if not entity_key:
+            return 0.0, []
+        now = time.time()
+        hour_str = str(time.localtime(now).tm_hour)
+
+        with self._lock:
+            prof = self._dna_profiles.get(entity_key)
+            if prof is None:
+                prof = {
+                    "entity_key": entity_key,
+                    "display_name": display_name or entity_key,
+                    "sample_count": 0,
+                    "clean_streak": 0,
+                    "threat_hits": 0,
+                    "spawn_mean": 0.0,
+                    "spawn_m2": 0.0,
+                    "ent_mean": 0.0,
+                    "ent_m2": 0.0,
+                    "len_mean": 0.0,
+                    "len_m2": 0.0,
+                    "net_mean": 0.0,
+                    "net_m2": 0.0,
+                    "tools": {},
+                    "ports": {},
+                    "phases": {},
+                    "hours": {},
+                    "last_seen": now,
+                }
+                if len(self._dna_profiles) >= 1500:
+                    # Evict least recently seen low-sample profile
+                    oldest_k = min(
+                        self._dna_profiles.keys(),
+                        key=lambda k: (self._dna_profiles[k]["sample_count"], self._dna_profiles[k]["last_seen"]),
+                    )
+                    self._dna_profiles.pop(oldest_k, None)
+                self._dna_profiles[entity_key] = prof
+
+            cnt = int(prof["sample_count"])
+            z_scores: List[Tuple[float, str]] = []
+            if cnt >= 5:
+                z_sp = self._welford_z(prof["spawn_mean"], prof["spawn_m2"], cnt, spawn_rate, min_std=1.5)
+                z_en = self._welford_z(prof["ent_mean"], prof["ent_m2"], cnt, cmd_entropy, min_std=0.45)
+                z_ln = self._welford_z(prof["len_mean"], prof["len_m2"], cnt, cmd_len, min_std=40.0)
+                z_nt = self._welford_z(prof["net_mean"], prof["net_m2"], cnt, net_ep_count, min_std=2.5)
+                if z_sp >= 2.8:
+                    z_scores.append((z_sp, f"Spawn rate drift +{z_sp:.1f}σ"))
+                if z_en >= 2.8:
+                    z_scores.append((z_en, f"Cmd entropy drift +{z_en:.1f}σ"))
+                if z_ln >= 3.2:
+                    z_scores.append((z_ln, f"Payload size drift +{z_ln:.1f}σ"))
+                if z_nt >= 3.0:
+                    z_scores.append((z_nt, f"Network fanout drift +{z_nt:.1f}σ"))
+
+                known_ports = prof["ports"]
+                unseen_risky_ports = [
+                    int(pt) for pt in ports
+                    if str(pt) not in known_ports and int(pt) not in (53, 80, 123, 443, 8080, 8443)
+                ]
+                if known_ports and unseen_risky_ports and cnt >= 8:
+                    z_scores.append((2.4, f"Unseen DNA port(s) {unseen_risky_ports[:3]}"))
+
+            max_z = max((z for z, _ in z_scores), default=0.0)
+            reasons = [msg for _, msg in sorted(z_scores, key=lambda x: -x[0])[:3]]
+
+            if learn_update:
+                # Only update statistical baseline with clean observations so an attacker doesn't
+                # slowly poison an app's normal DNA into accepting malicious metrics!
+                if is_clean:
+                    prof["spawn_mean"], prof["spawn_m2"] = self._welford_update(prof["spawn_mean"], prof["spawn_m2"], cnt, spawn_rate)
+                    prof["ent_mean"], prof["ent_m2"] = self._welford_update(prof["ent_mean"], prof["ent_m2"], cnt, cmd_entropy)
+                    prof["len_mean"], prof["len_m2"] = self._welford_update(prof["len_mean"], prof["len_m2"], cnt, cmd_len)
+                    prof["net_mean"], prof["net_m2"] = self._welford_update(prof["net_mean"], prof["net_m2"], cnt, net_ep_count)
+                    prof["sample_count"] = cnt + 1
+                    prof["clean_streak"] = int(prof["clean_streak"]) + 1
+                    for tn in tools:
+                        if tn:
+                            prof["tools"][tn] = int(prof["tools"].get(tn, 0)) + 1
+                    for pt in ports:
+                        ps = str(pt)
+                        prof["ports"][ps] = int(prof["ports"].get(ps, 0)) + 1
+                    prof["hours"][hour_str] = int(prof["hours"].get(hour_str, 0)) + 1
+                    if len(prof["tools"]) > 64:
+                        prof["tools"] = dict(sorted(prof["tools"].items(), key=lambda kv: -kv[1])[:48])
+                    if len(prof["ports"]) > 64:
+                        prof["ports"] = dict(sorted(prof["ports"].items(), key=lambda kv: -kv[1])[:48])
+                else:
+                    prof["clean_streak"] = 0
+                    prof["threat_hits"] = int(prof["threat_hits"]) + 1
+                    for ph in phases:
+                        if ph:
+                            prof["phases"][ph] = int(prof["phases"].get(ph, 0)) + 1
+
+                prof["display_name"] = display_name or prof["display_name"]
+                prof["last_seen"] = now
+                self._dirty_dna.add(entity_key)
+
+        return round(max_z, 2), reasons
+
+    # ── Episodic Memory & Similarity Recall ──────────────────────────
+
+    def recall_similar_episodes(
+        self,
+        *,
+        motifs: Iterable[str],
+        signals: Iterable[str],
+        phases: Iterable[str],
+        tokens: Iterable[str],
+        process_chain: str = "",
+        file_sha256: str = "",
+        min_similarity: float = 0.48,
+    ) -> Tuple[Optional[Dict[str, Any]], float]:
+        """
+        Finds the closest stored historical Threat or Safe episode by SHA-256 or
+        multi-modal behavioral similarity.
+        """
+        q_motifs = set(motifs)
+        q_sigs = set(signals)
+        q_phases = set(phases)
+        q_toks = set(tokens)
+        q_chain = (process_chain or "").lower()
+
+        with self._lock:
+            if file_sha256 and file_sha256 in self._hash_to_episode:
+                ep = self._episodes.get(self._hash_to_episode[file_sha256])
+                if ep is not None:
+                    ep["recall_count"] = int(ep["recall_count"]) + 1
+                    ep["last_recalled_at"] = time.time()
+                    self._total_recalls += 1
+                    return dict(ep), 0.99
+
+            best_ep: Optional[Dict[str, Any]] = None
+            best_sim = 0.0
+
+            def _jaccard(a: Set[str], b: Set[str]) -> float:
+                if not a or not b:
+                    return 0.0
+                return len(a & b) / float(len(a | b))
+
+            generic_motifs = {"staging_dir_exec", "untrusted_unsigned", "signed_non_staging", "known_dev_tool"}
+
+            def _motif_sim(a: Set[str], b: Set[str]) -> Tuple[float, bool]:
+                if not a or not b:
+                    return 0.0, False
+                union = a | b
+                inter = a & b
+                num = 0.0
+                den = 0.0
+                has_distinctive = False
+                for m in union:
+                    w = 0.30 if m in generic_motifs else 1.0
+                    den += w
+                    if m in inter:
+                        num += w
+                        if m not in generic_motifs:
+                            has_distinctive = True
+                return (num / den if den > 0 else 0.0), has_distinctive
+
+            for ep in self._episodes.values():
+                m_sim, has_distinct_m = _motif_sim(q_motifs, ep["motifs"])
+                t_sim = _jaccard(q_toks, ep["tokens"])
+                s_sim = _jaccard(q_sigs, ep["signals"]) if q_sigs else 0.0
+                p_sim = _jaccard(q_phases, ep["phases"]) if q_phases else 0.0
+                c_sim = 1.0 if (q_chain and ep["process_chain"] and q_chain == ep["process_chain"].lower()) else 0.0
+
+                # Require at least one distinctive motif, token overlap, or signal overlap
+                if not has_distinct_m and len(q_toks & ep["tokens"]) == 0 and len(q_sigs & ep["signals"]) == 0:
+                    continue
+
+                w_sum = 0.0
+                score_sum = 0.0
+                if q_motifs and ep["motifs"]:
+                    w_sum += 0.40
+                    score_sum += 0.40 * m_sim
+                if q_toks and ep["tokens"]:
+                    w_sum += 0.25
+                    score_sum += 0.25 * t_sim
+                if q_sigs and ep["signals"]:
+                    w_sum += 0.22
+                    score_sum += 0.22 * s_sim
+                if q_phases and ep["phases"]:
+                    w_sum += 0.13
+                    score_sum += 0.13 * p_sim
+                if q_chain and ep["process_chain"]:
+                    w_sum += 0.08
+                    score_sum += 0.08 * c_sim
+
+                if w_sum <= 0.0:
+                    continue
+                sim = score_sum / max(0.55, w_sum)
+                # Slightly prioritize verified threat / user-confirmed episodes
+                if ep["outcome"] in ("user_confirmed", "contained", "av_confirmed", "user_trained_safe"):
+                    sim *= 1.06
+                sim = min(0.98, sim)
+                if sim > best_sim:
+                    best_sim = sim
+                    best_ep = ep
+
+            if best_ep is not None and best_sim >= min_similarity:
+                best_ep["recall_count"] = int(best_ep["recall_count"]) + 1
+                best_ep["last_recalled_at"] = time.time()
+                self._total_recalls += 1
+                return dict(best_ep), round(best_sim, 3)
+
+        return None, 0.0
+
+    # ── Causal Kill-Chain Transition Predictor ───────────────────────
+
+    def predict_next_phase(self, active_phases: Sequence[str]) -> Tuple[str, float, float]:
+        """
+        Given observed phase trajectory, returns:
+        (predicted_next_phase, transition_probability, overall_escalation_risk).
+        """
+        if not active_phases:
+            return "", 0.0, 0.0
+        cur_phase = active_phases[-1]
+        active_set = set(active_phases)
+
+        with self._lock:
+            candidates: List[Tuple[str, float, float]] = []
+            tot_from_cur = 0.0
+            for (fp, tp), counts in self._transitions.items():
+                if fp == cur_phase:
+                    tot_from_cur += float(counts[0])
+
+            for (fp, tp), counts in self._transitions.items():
+                if fp != cur_phase or tp in active_set:
+                    continue
+                tot_c, thr_c = float(counts[0]), float(counts[1])
+                if tot_c <= 0:
+                    continue
+                trans_p = tot_c / max(1.0, tot_from_cur)
+                sev_p = thr_c / max(1.0, tot_c)
+                candidates.append((tp, trans_p, sev_p))
+
+        if not candidates:
+            # Fallback progression if unseen phase
+            order = {p: i for i, p in enumerate(ALL_PHASES_BRAIN)}
+            idx = order.get(cur_phase, 0)
+            nxt = ALL_PHASES_BRAIN[min(len(ALL_PHASES_BRAIN) - 1, idx + 1)]
+            return (nxt if nxt not in active_set else ""), 0.35, min(0.95, 0.25 * len(active_set))
+
+        candidates.sort(key=lambda item: -(item[1] * (0.6 + 0.4 * item[2])))
+        best_next, best_prob, best_sev = candidates[0]
+        esc_risk = _clamp(
+            0.35 * len(active_set) / 4.0 + 0.45 * best_prob + 0.25 * best_sev,
+            0.05,
+            0.99,
+        )
+        return best_next, round(best_prob, 2), round(esc_risk, 3)
+
+    # ── Main Cognitive Assessment & Action Recommendation ────────────
+
+    def assess_cluster(
+        self,
+        *,
+        entity_key: str,
+        display_name: str,
+        process_name: str,
+        parent_name: str = "",
+        root_name: str = "",
+        exe_path: str = "",
+        cmdline: Sequence[str] = (),
+        signals: Sequence[Tuple[str, str, float]] = (),
+        active_phases: Sequence[str] = (),
+        convergence_score: float = 0.0,
+        remote_ports: Iterable[int] = (),
+        remote_ip_count: int = 0,
+        spawn_rate: float = 0.0,
+        is_signed: bool = False,
+        is_staging: bool = False,
+        is_dev_tool: bool = False,
+        is_protected: bool = False,
+        is_shared_interpreter: bool = False,
+        is_gaming: bool = False,
+        has_hard_critical: bool = False,
+        has_cross_engine: bool = False,
+        training_mode: bool = False,
+        auto_contain: bool = True,
+        script_target: str = "",
+        file_sha256: str = "",
+        motifs_extra: Iterable[str] = (),
+        can_quarantine_file: bool = False,
+    ) -> CognitiveAssessment:
+        """
+        Synthesizes Bayesian Concept Memory, Behavioral DNA Drift, Episodic Recall,
+        Causal Sequence Prediction, and Learned Action Policy into a unified assessment.
+        """
+        script_res = self.inspect_script_content(script_target) if script_target else None
+        cmd_str = " ".join(str(a) for a in (cmdline or ()))
+        cmd_ent = _shannon_entropy(cmd_str)
+        cmd_len = float(len(cmd_str))
+
+        features, motifs, tokens = self.extract_features(
+            process_name=process_name,
+            parent_name=parent_name,
+            root_name=root_name,
+            exe_path=exe_path,
+            cmdline=cmdline,
+            signals=signals,
+            motifs_extra=motifs_extra,
+            remote_ports=remote_ports,
+            is_signed=is_signed,
+            is_staging=is_staging,
+            is_dev_tool=is_dev_tool,
+            script_result=script_res,
+        )
+
+        # Evaluate behavioral DNA drift (without updating baseline during active threat scoring)
+        dna_z, dna_reasons = self.observe_entity_dna(
+            entity_key=entity_key,
+            display_name=display_name,
+            spawn_rate=spawn_rate,
+            cmd_entropy=cmd_ent,
+            cmd_len=cmd_len,
+            net_ep_count=float(remote_ip_count),
+            ports=remote_ports,
+            phases=active_phases,
+            is_clean=False,
+            learn_update=False,
+        )
+
+        # Evaluate Episodic Similarity Recall
+        proc_chain = f"{root_name}->{process_name}" if root_name else process_name
+        recalled_ep, recalled_sim = self.recall_similar_episodes(
+            motifs=motifs,
+            signals=[s[0] for s in signals],
+            phases=active_phases,
+            tokens=tokens,
+            process_chain=proc_chain,
+            file_sha256=file_sha256,
+        )
+
+        # Causal Sequence Prediction
+        pred_phase, pred_prob, esc_risk = self.predict_next_phase(active_phases)
+
+        # Bayesian Log-Odds Aggregation (bounded per family to prevent single-family domination)
+        base_prior_logit = -1.15  # Slight benign prior at rest
+        family_contribs: Dict[str, List[Tuple[float, str]]] = {
+            "motif": [],
+            "tok": [],
+            "ng2": [],
+            "chain": [],
+            "sig": [],
+            "seq": [],
+            "net": [],
+        }
+
+        with self._lock:
+            for fk in features:
+                rec = self._concepts.get(fk)
+                if not rec:
+                    continue
+                tw = float(rec.get("threat_w", 0.0))
+                sw = float(rec.get("safe_w", 0.0))
+                # Smoothed Bayesian log-odds ratio
+                if rec.get("source") == "prior" and sw == 0.0 and tw > 0.0:
+                    lo = tw
+                elif rec.get("source") == "prior" and tw == 0.0 and sw > 0.0:
+                    lo = -sw
+                else:
+                    lo = math.log((tw + 1.0) / (sw + 1.0))
+                    # Incorporate prior strength if seeded
+                    if fk in _SEEDED_THREAT_PRIORS:
+                        lo = max(lo, _SEEDED_THREAT_PRIORS[fk] * 0.65)
+                if fk in _GLOBAL_THREAT_FLOOR_MOTIFS:
+                    lo = max(lo, 1.85)
+                lo = _clamp(lo, -2.5, 3.4)
+                fam = fk.split(":", 1)[0]
+                family_contribs.setdefault(fam, []).append((lo, fk))
+
+            dna_info = self._dna_profiles.get(entity_key)
+            dna_samples = int(dna_info["sample_count"]) if dna_info else 0
+            dna_clean_streak = int(dna_info["clean_streak"]) if dna_info else 0
+            dna_threat_hits = int(dna_info["threat_hits"]) if dna_info else 0
+
+        # Cap contribution per family so 20 benign tokens can't erase an indirect syscall
+        total_logit = base_prior_logit
+        top_contributors: List[Tuple[float, str]] = []
+        family_caps = {
+            "motif": 6.5,
+            "sig": 4.0,
+            "chain": 2.2,
+            "seq": 2.5,
+            "tok": 2.4,
+            "ng2": 2.0,
+            "net": 1.6,
+        }
+        for fam, items in family_contribs.items():
+            if not items:
+                continue
+            items_sorted = sorted(items, key=lambda x: -abs(x[0]))
+            fam_sum = 0.0
+            cap = family_caps.get(fam, 2.0)
+            for lo, fk in items_sorted:
+                fam_sum += lo
+                if abs(lo) >= 0.45:
+                    top_contributors.append((lo, fk))
+            total_logit += _clamp(fam_sum, -cap, cap)
+
+        # Integrate convergence energy, DNA anomaly, and episodic recall
+        total_logit += min(2.8, convergence_score * 1.15)
+        if dna_z >= 2.5:
+            dna_boost = min(2.0, (dna_z - 2.0) * 0.55)
+            total_logit += dna_boost
+            top_contributors.append((dna_boost, f"dna_drift:{dna_z:.1f}σ"))
+        if dna_threat_hits > 0:
+            recid_boost = min(1.8, 0.55 * dna_threat_hits)
+            total_logit += recid_boost
+            top_contributors.append((recid_boost, f"entity_prior_threats:{dna_threat_hits}"))
+
+        benign_familiarity = _clamp(dna_clean_streak / 25.0, 0.0, 0.85) if dna_samples >= 5 else 0.0
+        if benign_familiarity > 0.2 and not has_hard_critical:
+            total_logit -= benign_familiarity * 0.9
+
+        recalled_id = ""
+        recalled_lbl = ""
+        recalled_sum = ""
+        if recalled_ep is not None:
+            recalled_id = recalled_ep["episode_id"]
+            recalled_lbl = recalled_ep["label"]
+            recalled_sum = recalled_ep["summary"]
+            if recalled_lbl == "threat":
+                ep_boost = 1.25 + 1.35 * recalled_sim
+                total_logit += ep_boost
+                top_contributors.append((ep_boost, f"recall_threat:{int(recalled_sim * 100)}%"))
+            elif recalled_lbl == "safe" and not has_hard_critical:
+                ep_damp = 1.35 * recalled_sim
+                total_logit -= ep_damp
+                benign_familiarity = max(benign_familiarity, recalled_sim * 0.9)
+                top_contributors.append((-ep_damp, f"recall_safe:{int(recalled_sim * 100)}%"))
+
+        threat_prob = _sigmoid(total_logit)
+
+        # Build human-readable top reasoning factors
+        top_contributors.sort(key=lambda x: -abs(x[0]))
+        reasoning: List[str] = []
+        for score_d, label_k in top_contributors[:5]:
+            sign = "+" if score_d >= 0 else ""
+            pretty_k = label_k.replace("motif:", "").replace("sig:", "").replace("tok:", "token:")
+            reasoning.append(f"{pretty_k} ({sign}{score_d:.2f})")
+        for dr in dna_reasons[:2]:
+            if dr not in reasoning:
+                reasoning.append(dr)
+        if script_res and script_res.summary:
+            reasoning.append(script_res.summary)
+
+        # Choose graduated action using Policy Learner + Safety Guardrails
+        rec_action, act_conf = self._select_graduated_action(
+            threat_prob=threat_prob,
+            convergence_score=convergence_score,
+            active_phase_count=len(active_phases),
+            escalation_risk=esc_risk,
+            has_hard_critical=has_hard_critical,
+            has_cross_engine=has_cross_engine,
+            recalled_threat=(recalled_lbl == "threat" and recalled_sim >= 0.65),
+            is_signed=is_signed,
+            is_staging=is_staging,
+            is_protected=is_protected,
+            is_shared_interpreter=is_shared_interpreter,
+            is_gaming=is_gaming,
+            training_mode=training_mode,
+            auto_contain=auto_contain,
+            has_remote_ips=(remote_ip_count > 0),
+            has_ransom_or_cred=("P3_CREDENTIAL_HARVEST" in active_phases or "motif:ransom_entropy_spike" in features),
+            has_deception=("motif:phantom_decoy_hit" in features or "motif:honeytoken_hit" in features),
+            can_quarantine_file=can_quarantine_file,
+        )
+
+        with self._lock:
+            self._total_assessments += 1
+
+        return CognitiveAssessment(
+            threat_probability=round(threat_prob, 4),
+            benign_familiarity=round(benign_familiarity, 3),
+            dna_anomaly_z=dna_z,
+            predicted_next_phase=pred_phase,
+            predicted_next_prob=pred_prob,
+            escalation_risk=esc_risk,
+            recalled_episode_id=recalled_id,
+            recalled_label=recalled_lbl,
+            recalled_similarity=recalled_sim,
+            recalled_summary=recalled_sum,
+            recommended_action=rec_action,
+            action_confidence=act_conf,
+            top_factors=reasoning,
+            extracted_motifs=motifs,
+            feature_keys=features,
+        )
+
+    def _build_policy_context_key(
+        self,
+        *,
+        is_signed: bool,
+        is_staging: bool,
+        is_shared_interpreter: bool,
+        threat_prob: float,
+        has_hard_critical: bool,
+        has_cross_engine: bool,
+        recalled_threat: bool,
+    ) -> str:
+        tier = "staging" if is_staging else ("interp" if is_shared_interpreter else ("signed" if is_signed else "unsigned"))
+        band = (
+            "crit" if threat_prob >= 0.86
+            else ("high" if threat_prob >= 0.68 else ("med" if threat_prob >= 0.45 else "low"))
+        )
+        return f"{tier}|{band}|hc={int(has_hard_critical)}|xe={int(has_cross_engine)}|rc={int(recalled_threat)}"
+
+    def _select_graduated_action(
+        self,
+        *,
+        threat_prob: float,
+        convergence_score: float,
+        active_phase_count: int,
+        escalation_risk: float,
+        has_hard_critical: bool,
+        has_cross_engine: bool,
+        recalled_threat: bool,
+        is_signed: bool,
+        is_staging: bool,
+        is_protected: bool,
+        is_shared_interpreter: bool,
+        is_gaming: bool,
+        training_mode: bool,
+        auto_contain: bool,
+        has_remote_ips: bool,
+        has_ransom_or_cred: bool,
+        has_deception: bool,
+        can_quarantine_file: bool,
+    ) -> Tuple[str, float]:
+        if is_protected or is_gaming:
+            return ACTION_OBSERVE, 0.90
+
+        ctx_key = self._build_policy_context_key(
+            is_signed=is_signed,
+            is_staging=is_staging,
+            is_shared_interpreter=is_shared_interpreter,
+            threat_prob=threat_prob,
+            has_hard_critical=has_hard_critical,
+            has_cross_engine=has_cross_engine,
+            recalled_threat=recalled_threat,
+        )
+
+        # Learned bias from contextual outcomes (adjusts borderline thresholds via reinforcement!)
+        policy_bias = 0.0
+        with self._lock:
+            sus_rec = self._action_outcomes.get((ctx_key, ACTION_SUSPEND_THREAT))
+            if sus_rec and int(sus_rec["total_count"]) >= 2:
+                policy_bias = _clamp(float(sus_rec["avg_reward"]) * 0.08, -0.14, 0.14)
+
+        eff_prob = _clamp(threat_prob + policy_bias, 0.0, 0.999)
+
+        # Training Mode or Auto-Contain disabled: never execute destructive actions; use smart inspection & deception
+        if training_mode or not auto_contain:
+            if has_deception:
+                return ACTION_DECEIVE_TARPIT, round(eff_prob, 2)
+            if eff_prob >= 0.50 or has_hard_critical:
+                return ACTION_DEEP_INSPECT, round(eff_prob, 2)
+            return ACTION_OBSERVE, round(1.0 - eff_prob, 2)
+
+        # Active Defense Graduated Escalation Ladder
+        severe_confirmed = (
+            (active_phase_count >= 3 and convergence_score >= 0.90)
+            or (active_phase_count >= 2 and convergence_score >= 1.15 and has_hard_critical)
+            or (convergence_score >= 1.55 and has_hard_critical)
+            or (eff_prob >= 0.88 and (has_hard_critical or has_cross_engine or recalled_threat))
+        )
+
+        if severe_confirmed:
+            if (
+                can_quarantine_file
+                and not is_shared_interpreter
+                and not is_signed
+                and is_staging
+                and eff_prob >= 0.93
+                and (has_cross_engine or recalled_threat)
+            ):
+                return ACTION_QUARANTINE_ARTIFACT, round(eff_prob, 2)
+            return ACTION_SUSPEND_THREAT, round(eff_prob, 2)
+
+        if has_remote_ips and (eff_prob >= 0.72 or (active_phase_count >= 2 and escalation_risk >= 0.72)):
+            return ACTION_CONSTRAIN_NETWORK, round(eff_prob, 2)
+
+        if has_ransom_or_cred and (eff_prob >= 0.58 or escalation_risk >= 0.68):
+            return ACTION_PRE_ARM_CHRONOVAULT, round(max(eff_prob, escalation_risk), 2)
+
+        if has_deception and eff_prob >= 0.52:
+            return ACTION_DECEIVE_TARPIT, round(eff_prob, 2)
+
+        if eff_prob >= 0.48 or escalation_risk >= 0.62 or has_hard_critical:
+            return ACTION_DEEP_INSPECT, round(max(eff_prob, escalation_risk), 2)
+
+        return ACTION_OBSERVE, round(1.0 - eff_prob, 2)
+
+    # ── Online Learning & Feedback Updates ───────────────────────────
+
+    def learn_from_episode(
+        self,
+        *,
+        episode_id: str,
+        label: str,  # "threat" or "safe"
+        confidence: float,
+        root_name: str,
+        root_exe: str = "",
+        file_sha256: str = "",
+        process_chain: str = "",
+        phases: Sequence[str] = (),
+        signals: Sequence[str] = (),
+        feature_keys: Sequence[str] = (),
+        motifs: Sequence[str] = (),
+        tokens: Sequence[str] = (),
+        ports: Sequence[int] = (),
+        remote_ips: Sequence[str] = (),
+        action_taken: str = "",
+        outcome: str = "",
+        summary: str = "",
+        learning_rate: float = 1.0,
+    ) -> Dict[str, Any]:
+        """
+        Teaches AegisCognitiveBrain from an episode (confirmed threat, cross-engine detection,
+        user verdict, or verified safe application):
+        - Updates Bayesian feature weights (`threat_concepts`).
+        - Updates causal phase transition counts (`causal_transitions`).
+        - Stores distilled episode in SQLite (`threat_episodes`).
+        """
+        lbl = "threat" if str(label).lower() == "threat" else "safe"
+        now = time.time()
+        lr = _clamp(float(learning_rate), 0.1, 3.0) * _clamp(float(confidence), 0.2, 1.0)
+        unique_phases = []
+        for ph in phases:
+            if ph and (not unique_phases or unique_phases[-1] != ph):
+                unique_phases.append(ph)
+
+        with self._lock:
+            # 1. Update concept weights
+            for fk in feature_keys:
+                if not fk:
+                    continue
+                # Never teach generic high-severity threat motifs as benign globally
+                if lbl == "safe" and fk in _GLOBAL_THREAT_FLOOR_MOTIFS:
+                    continue
+                rec = self._concepts.get(fk)
+                if rec is None:
+                    rec = {
+                        "threat_w": 0.0,
+                        "safe_w": 0.0,
+                        "hit_count": 0,
+                        "last_seen": now,
+                        "source": outcome or "learned",
+                    }
+                    self._concepts[fk] = rec
+
+                # Weight tokens/ngrams slightly less per hit than structured motifs/chains
+                fam = fk.split(":", 1)[0]
+                fam_scale = {
+                    "motif": 1.0,
+                    "sig": 0.85,
+                    "chain": 0.85,
+                    "seq": 0.75,
+                    "net": 0.65,
+                    "ng2": 0.45,
+                    "tok": 0.35,
+                }.get(fam, 0.5)
+
+                delta = lr * fam_scale
+                if lbl == "threat":
+                    rec["threat_w"] = min(25.0, float(rec["threat_w"]) + delta)
+                else:
+                    rec["safe_w"] = min(25.0, float(rec["safe_w"]) + delta)
+                rec["hit_count"] = int(rec["hit_count"]) + 1
+                rec["last_seen"] = now
+                if rec["source"] == "prior" or outcome in ("user_confirmed", "user_trained_safe", "av_confirmed"):
+                    rec["source"] = outcome or ("user_confirmed" if lbl == "threat" else "user_trained_safe")
+                self._dirty_concepts.add(fk)
+
+            # 2. Update causal phase transitions
+            for i in range(len(unique_phases) - 1):
+                fp, tp = unique_phases[i], unique_phases[i + 1]
+                if fp == tp:
+                    continue
+                pair = (fp, tp)
+                counts = self._transitions.setdefault(pair, [0.0, 0.0])
+                counts[0] += 1.0
+                if lbl == "threat":
+                    counts[1] += lr
+                self._dirty_transitions.add(pair)
+
+            # 3. Store / update episode record
+            ep_obj = {
+                "episode_id": episode_id,
+                "label": lbl,
+                "confidence": round(float(confidence), 3),
+                "root_name": root_name,
+                "root_exe": root_exe,
+                "file_sha256": file_sha256,
+                "process_chain": process_chain,
+                "phases": set(unique_phases),
+                "signals": set(signals),
+                "motifs": set(motifs),
+                "tokens": set(list(tokens)[:20]),
+                "ports": set(str(p) for p in ports),
+                "remote_ips": list(remote_ips)[:10],
+                "action_taken": action_taken,
+                "outcome": outcome,
+                "summary": summary or f"{lbl.upper()}: {root_name} ({','.join(motifs[:4])})",
+                "recall_count": 0,
+                "created_at": now,
+                "last_recalled_at": 0.0,
+            }
+            if len(self._episodes) >= 500 and episode_id not in self._episodes:
+                evict_id = min(
+                    self._episodes.keys(),
+                    key=lambda k: (self._episodes[k]["recall_count"], self._episodes[k]["created_at"]),
+                )
+                self._episodes.pop(evict_id, None)
+            self._episodes[episode_id] = ep_obj
+            if file_sha256 and lbl == "threat":
+                self._hash_to_episode[file_sha256] = episode_id
+
+            if lbl == "threat":
+                self._total_threat_learns += 1
+            else:
+                self._total_safe_learns += 1
+
+        # Persist episode immediately to SQLite so episodic recall survives restarts
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._connect()
+            with conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO threat_episodes (
+                        episode_id, label, confidence, root_name, root_exe, file_sha256,
+                        process_chain, phases_json, signals_json, motifs_json, tokens_json,
+                        ports_json, remote_ips_json, action_taken, outcome, summary,
+                        recall_count, created_at, last_recalled_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        episode_id,
+                        lbl,
+                        float(ep_obj["confidence"]),
+                        root_name,
+                        root_exe,
+                        file_sha256,
+                        process_chain,
+                        json.dumps(sorted(ep_obj["phases"])),
+                        json.dumps(sorted(ep_obj["signals"])),
+                        json.dumps(sorted(ep_obj["motifs"])),
+                        json.dumps(sorted(ep_obj["tokens"])),
+                        json.dumps(sorted(ep_obj["ports"])),
+                        json.dumps(list(ep_obj["remote_ips"])),
+                        action_taken,
+                        outcome,
+                        ep_obj["summary"],
+                        0,
+                        now,
+                        0.0,
+                    ),
+                )
+        except Exception as exc:
+            logger.debug(f"AegisCognitiveBrain episode save notice: {exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        self.flush(force=True)
+        return ep_obj
+
+    def record_action_outcome(
+        self,
+        *,
+        is_signed: bool,
+        is_staging: bool,
+        is_shared_interpreter: bool,
+        threat_prob: float,
+        has_hard_critical: bool,
+        has_cross_engine: bool,
+        recalled_threat: bool,
+        action_name: str,
+        reward: float,
+        was_override: bool = False,
+    ) -> None:
+        """Reinforcement feedback update for contextual action selection."""
+        ctx_key = self._build_policy_context_key(
+            is_signed=is_signed,
+            is_staging=is_staging,
+            is_shared_interpreter=is_shared_interpreter,
+            threat_prob=threat_prob,
+            has_hard_critical=has_hard_critical,
+            has_cross_engine=has_cross_engine,
+            recalled_threat=recalled_threat,
+        )
+        now = time.time()
+        with self._lock:
+            pair = (ctx_key, action_name)
+            rec = self._action_outcomes.get(pair)
+            if rec is None:
+                rec = {
+                    "successes": 0.0,
+                    "overrides": 0.0,
+                    "avg_reward": 0.0,
+                    "total_count": 0,
+                    "last_updated": now,
+                }
+                self._action_outcomes[pair] = rec
+            if was_override or reward < 0:
+                rec["overrides"] = float(rec["overrides"]) + 1.0
+            else:
+                rec["successes"] = float(rec["successes"]) + 1.0
+            rec["total_count"] = int(rec["total_count"]) + 1
+            rec["avg_reward"] = round(float(rec["avg_reward"]) * 0.72 + float(reward) * 0.28, 4)
+            rec["last_updated"] = now
+            self._dirty_actions.add(pair)
+            self._total_feedback_rewards += 1
+
+    # ── Self-Reflection & Memory Consolidation ───────────────────────
+
+    def run_consolidation(self) -> Dict[str, Any]:
+        """
+        Periodic cognitive consolidation ("sleep cycle"):
+        1. Gently decays unreinforced transient token noise older than 14 days.
+        2. Synthesizes compound multi-motif concept correlations from recent threat episodes.
+        3. Flushes all dirty brain tables to SQLite.
+        """
+        now = time.time()
+        stale_cutoff = now - 14 * 86400.0
+        pruned = 0
+        synthesized = 0
+
+        with self._lock:
+            to_prune: List[str] = []
+            for fk, rec in self._concepts.items():
+                if rec.get("source") == "prior":
+                    continue
+                if fk.startswith(("tok:", "ng2:")) and float(rec.get("last_seen", 0.0)) < stale_cutoff:
+                    tw = float(rec.get("threat_w", 0.0))
+                    sw = float(rec.get("safe_w", 0.0))
+                    if tw < 0.8 and sw < 0.8:
+                        to_prune.append(fk)
+            for fk in to_prune[:120]:
+                self._concepts.pop(fk, None)
+                pruned += 1
+
+            # Synthesize motif pairs seen across multiple threat episodes
+            pair_counts: Counter[Tuple[str, str]] = Counter()
+            for ep in self._episodes.values():
+                if ep["label"] != "threat":
+                    continue
+                ms = sorted(ep["motifs"])
+                for i in range(len(ms)):
+                    for j in range(i + 1, min(len(ms), i + 6)):
+                        pair_counts[(ms[i], ms[j])] += 1
+
+            for (m1, m2), cnt in pair_counts.most_common(12):
+                if cnt < 2:
+                    continue
+                comp_key = f"ng2:{m1}|{m2}"
+                if comp_key not in self._concepts:
+                    self._concepts[comp_key] = {
+                        "threat_w": min(3.0, 0.85 * cnt),
+                        "safe_w": 0.0,
+                        "hit_count": cnt,
+                        "last_seen": now,
+                        "source": "consolidated_pattern",
+                    }
+                    self._dirty_concepts.add(comp_key)
+                    synthesized += 1
+
+            self._last_consolidation_ts = now
+
+        if pruned > 0:
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = self._connect()
+                with conn:
+                    conn.executemany("DELETE FROM threat_concepts WHERE feature_key = ?", [(k,) for k in to_prune[:120]])
+            except Exception:
+                pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        self.flush(force=True)
+        return {
+            "pruned_transient_tokens": pruned,
+            "synthesized_patterns": synthesized,
+            "timestamp": now,
+        }
+
+    # ── Query & Explainability API for UI ────────────────────────────
+
+    def get_brain_stats(self) -> Dict[str, Any]:
+        with self._lock:
+            threat_concepts = 0
+            safe_concepts = 0
+            for fk, rec in self._concepts.items():
+                tw = float(rec.get("threat_w", 0.0))
+                sw = float(rec.get("safe_w", 0.0))
+                if tw > sw:
+                    threat_concepts += 1
+                elif sw > tw:
+                    safe_concepts += 1
+
+            threat_eps = sum(1 for e in self._episodes.values() if e["label"] == "threat")
+            safe_eps = sum(1 for e in self._episodes.values() if e["label"] == "safe")
+            total_succ = sum(float(v["successes"]) for v in self._action_outcomes.values())
+            total_over = sum(float(v["overrides"]) for v in self._action_outcomes.values())
+            precision_est = (
+                round((total_succ / (total_succ + total_over)) * 100.0, 1)
+                if (total_succ + total_over) > 0
+                else 100.0
+            )
+            return {
+                "total_concepts": len(self._concepts),
+                "threat_concepts": threat_concepts,
+                "safe_concepts": safe_concepts,
+                "dna_profiles": len(self._dna_profiles),
+                "total_episodes": len(self._episodes),
+                "threat_episodes": threat_eps,
+                "safe_episodes": safe_eps,
+                "causal_transitions": len(self._transitions),
+                "policy_contexts": len(self._action_outcomes),
+                "total_assessments": self._total_assessments,
+                "total_recalls": self._total_recalls,
+                "total_threat_learns": self._total_threat_learns,
+                "total_safe_learns": self._total_safe_learns,
+                "total_feedback_rewards": self._total_feedback_rewards,
+                "policy_precision_pct": precision_est,
+            }
+
+    def get_top_concepts(self, limit: int = 80) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        with self._lock:
+            for fk, rec in self._concepts.items():
+                tw = float(rec.get("threat_w", 0.0))
+                sw = float(rec.get("safe_w", 0.0))
+                if rec.get("source") == "prior" and sw == 0.0 and tw > 0.0:
+                    lo = tw
+                elif rec.get("source") == "prior" and tw == 0.0 and sw > 0.0:
+                    lo = -sw
+                else:
+                    lo = math.log((tw + 1.0) / (sw + 1.0))
+                out.append(
+                    {
+                        "feature_key": fk,
+                        "threat_weight": round(tw, 2),
+                        "safe_weight": round(sw, 2),
+                        "log_odds": round(lo, 2),
+                        "polarity": "THREAT" if lo >= 0 else "SAFE",
+                        "hit_count": int(rec.get("hit_count", 0)),
+                        "source": str(rec.get("source", "learned")),
+                        "last_seen": float(rec.get("last_seen", 0.0)),
+                    }
+                )
+        out.sort(key=lambda r: (-abs(r["log_odds"]), -r["hit_count"]))
+        return out[:limit]
+
+    def get_recent_episodes(self, limit: int = 60) -> List[Dict[str, Any]]:
+        with self._lock:
+            eps = sorted(self._episodes.values(), key=lambda e: -float(e.get("created_at", 0.0)))[:limit]
+            return [
+                {
+                    "episode_id": e["episode_id"],
+                    "label": e["label"].upper(),
+                    "confidence": round(float(e["confidence"]), 2),
+                    "root_name": e["root_name"],
+                    "process_chain": e["process_chain"],
+                    "phases": sorted(e["phases"]),
+                    "motifs": sorted(e["motifs"]),
+                    "action_taken": e["action_taken"],
+                    "outcome": e["outcome"],
+                    "summary": e["summary"],
+                    "recall_count": int(e["recall_count"]),
+                    "created_at_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(e["created_at"] or 0.0))),
+                }
+                for e in eps
+            ]
+
+    def get_dna_profiles(self, limit: int = 80) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = sorted(self._dna_profiles.values(), key=lambda d: (-int(d["sample_count"]), -float(d["last_seen"])))[:limit]
+            return [
+                {
+                    "entity_key": d["entity_key"],
+                    "display_name": d["display_name"],
+                    "sample_count": int(d["sample_count"]),
+                    "clean_streak": int(d["clean_streak"]),
+                    "threat_hits": int(d["threat_hits"]),
+                    "spawn_mean": round(float(d["spawn_mean"]), 2),
+                    "ent_mean": round(float(d["ent_mean"]), 2),
+                    "net_mean": round(float(d["net_mean"]), 2),
+                    "top_ports": [int(k) for k, _ in sorted(d["ports"].items(), key=lambda kv: -kv[1])[:5] if str(k).isdigit()],
+                    "last_seen_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(d["last_seen"] or 0.0))),
+                }
+                for d in items
+            ]

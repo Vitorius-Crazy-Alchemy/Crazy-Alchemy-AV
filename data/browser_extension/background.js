@@ -1,6 +1,6 @@
 // Crazy Alchemy Web Shield & Crazy AdBlock Service Worker
 const COMPANION_URL = "http://127.0.0.1:49211";
-const COMPANION_TOKEN = "8bf5e949410cfe8eb4692f106236228e1926ae2533ace7fc60dbdf98d844a37a";
+const COMPANION_TOKEN = "__COMPANION_TOKEN__";
 let settings = {
     malware_protection: true,
     adblock_enabled: true,
@@ -58,9 +58,12 @@ async function pingCompanion() {
                 if (cfgRes.ok) {
                     const cfg = await cfgRes.json();
                     let changed = false;
-                    if (typeof cfg.browser_protection === "boolean" && cfg.browser_protection !== settings.malware_protection) {
-                        settings.malware_protection = cfg.browser_protection;
-                        changed = true;
+                    if (typeof cfg.browser_protection === "boolean" || typeof cfg.browser_malware_protection === "boolean") {
+                        const effectiveMalware = (cfg.browser_protection !== false) && (cfg.browser_malware_protection !== false);
+                        if (effectiveMalware !== settings.malware_protection) {
+                            settings.malware_protection = effectiveMalware;
+                            changed = true;
+                        }
                     }
                     if (typeof cfg.adblock_enabled === "boolean" && cfg.adblock_enabled !== settings.adblock_enabled) {
                         settings.adblock_enabled = cfg.adblock_enabled;
@@ -160,9 +163,16 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 // Listen for messages from content.js and popup.js
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === "ADS_BLOCKED_REPORT") {
-        const count = msg.count || 1;
+        const count = Math.max(1, parseInt(msg.count, 10) || 1);
         stats.ads_blocked += count;
         chrome.storage.local.set({ stats });
+        try {
+            fetch(`${COMPANION_URL}/api/report_ad`, {
+                method: "POST",
+                headers: authHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({ count })
+            }).catch(() => {});
+        } catch (e) {}
         sendResponse({ success: true, total: stats.ads_blocked });
     } else if (msg.type === "GET_STATUS") {
         sendResponse({ settings, stats });

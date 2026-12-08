@@ -1421,7 +1421,7 @@ class TelemetryShieldEngine:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "CrazyAlchemy-TelemetryShield/3.5.1 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-TelemetryShield/3.6.1 (Windows 11 x64)",
                 "Accept": "text/plain, */*",
             },
         )

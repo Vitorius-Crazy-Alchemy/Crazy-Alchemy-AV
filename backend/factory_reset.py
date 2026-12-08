@@ -46,6 +46,7 @@ def factory_reset_application(
     honeypot_mgr: Any = None,
     chainguard_engine: Any = None,
     appprint_engine: Any = None,
+    aegismind_engine: Any = None,
     browser_shield: Any = None,
     darkweb_monitor: Any = None,
     offline_scanner: Any = None,
@@ -199,6 +200,15 @@ def factory_reset_application(
 
         _run_step("lineage_guard", _reset_lineage, report)
 
+    am_eng = aegismind_engine or (getattr(fw_core, "aegismind_engine", None) if fw_core is not None else None)
+    if am_eng is not None:
+        def _reset_aegismind():
+            if hasattr(am_eng, "reset_to_defaults"):
+                am_eng.reset_to_defaults()
+            return True
+
+        _run_step("aegismind_engine", _reset_aegismind, report)
+
     # 9. Reset Browser Shield runtime overrides & counters
     if browser_shield is not None:
         def _reset_browser():
@@ -232,9 +242,10 @@ def factory_reset_application(
 
         _run_step("darkweb_monitor", _reset_darkweb, report)
 
-    if sync_os_policies and offline_scanner is not None and hasattr(offline_scanner, "has_pending_scan"):
+    if sync_os_policies and offline_scanner is not None:
         def _reset_offline():
-            if offline_scanner.has_pending_scan() and hasattr(offline_scanner, "cancel_scan"):
+            pending_fn = getattr(offline_scanner, "is_pending", None) or getattr(offline_scanner, "has_pending_scan", None)
+            if callable(pending_fn) and pending_fn() and hasattr(offline_scanner, "cancel_scan"):
                 offline_scanner.cancel_scan()
             return True
 

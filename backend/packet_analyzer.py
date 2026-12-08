@@ -46,6 +46,21 @@ except ImportError:
 from backend.net_intel import classify_ip_scope, normalize_target_ip
 
 
+def _safe_decompress_gzip(raw: bytes, max_out: int = 262144) -> Optional[bytes]:
+    """Decompresses gzip streams with strict memory caps to defeat zip-bomb DoS."""
+    if not raw or max_out <= 0:
+        return None
+    try:
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        out = dec.decompress(raw[:131072], max_out)
+        rem = max_out - len(out)
+        if rem > 0:
+            out += dec.flush(rem)
+        return out[:max_out]
+    except Exception:
+        return None
+
+
 LINKTYPE_NULL = 0
 LINKTYPE_ETHERNET = 1
 LINKTYPE_RAW = 101
@@ -194,12 +209,11 @@ def classify_payload_content(data: bytes, protocol_hint: str = "") -> Tuple[str,
     if data.startswith(b"\xff\xd8\xff"):
         return "JPEG Image", _ascii_preview(data)
     if data.startswith(b"\x1f\x8b\x08"):
-        try:
-            decomp = gzip.decompress(data[:65536])
+        decomp = _safe_decompress_gzip(data[:65536], max_out=262144)
+        if decomp is not None:
             sub_tag, sub_prev = classify_payload_content(decomp, protocol_hint=protocol_hint)
             return f"GZIP ({sub_tag})", sub_prev
-        except Exception:
-            return "GZIP Compressed Stream", _ascii_preview(data)
+        return "GZIP Compressed Stream", _ascii_preview(data)
 
     stripped = data.lstrip()
     if stripped.startswith((b"{", b"[")) and len(stripped) >= 2:
@@ -717,13 +731,9 @@ def _parse_http_payload(data: bytes) -> Optional[Dict[str, Any]]:
         cenc = headers.get("Content-Encoding", headers.get("content-encoding", "")).lower()
         decoded_body = body_bytes
         if "gzip" in cenc or body_bytes.startswith(b"\x1f\x8b\x08"):
-            try:
-                decoded_body = gzip.decompress(body_bytes)
-            except Exception:
-                try:
-                    decoded_body = zlib.decompress(body_bytes, 16 + zlib.MAX_WBITS)
-                except Exception:
-                    decoded_body = body_bytes
+            decomp_body = _safe_decompress_gzip(body_bytes, max_out=262144)
+            if decomp_body is not None:
+                decoded_body = decomp_body
         body_preview = decoded_body[:2048].decode("utf-8", errors="replace")
     return {
         "first_line": first_line,

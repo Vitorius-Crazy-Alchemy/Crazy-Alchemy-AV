@@ -559,6 +559,14 @@ def _enable_se_debug_privilege() -> bool:
         return False
 
 
+_CRITICAL_UNTERMINABLE_NAMES = frozenset({
+    "system", "registry", "idle", "system idle process", "memory compression",
+    "smss.exe", "csrss.exe", "wininit.exe", "services.exe", "lsass.exe",
+    "winlogon.exe", "dwm.exe", "fontdrvhost.exe",
+    "crazyalchemyservice.exe", "vitorius_service.exe",
+})
+
+
 def terminate_process_pid(
     pid: int,
     allow_ipc: bool = True,
@@ -566,7 +574,7 @@ def terminate_process_pid(
 ) -> Tuple[bool, str]:
     """
     Reliably terminates a target PID on Windows with verification:
-      1. Validates PID > 4 and != current PID.
+      1. Validates PID > 4 and != current PID, and protects critical OS/service processes.
       2. Enables SeDebugPrivilege (best-effort) and calls psutil terminate/kill + wait.
       3. Escalates to taskkill /F, Background Service IPC (KILL_PID), and UAC taskkill if needed.
       4. Verifies the process no longer exists before returning True.
@@ -580,6 +588,13 @@ def terminate_process_pid(
 
     if psutil is None:
         return False, "psutil is not available."
+
+    try:
+        target_name = (psutil.Process(pid_int).name() or "").strip().lower()
+        if target_name in _CRITICAL_UNTERMINABLE_NAMES:
+            return False, f"Refused to terminate critical OS/service process '{target_name}' (PID {pid_int})."
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        pass
 
     def _is_dead() -> bool:
         try:
@@ -1750,6 +1765,31 @@ class WindowsFirewallCore:
             return True
         return False
 
+    @staticmethod
+    def _validate_port_rule_args(
+        port: str,
+        protocol: str,
+        action: str,
+        direction: str,
+        rule_name: str,
+    ) -> Optional[Tuple[str, str, str, str, str]]:
+        p_str = str(port or "").strip()
+        if p_str.lower() != "any" and not re.fullmatch(r"\d{1,5}(-\d{1,5})?(,\d{1,5}(-\d{1,5})?)*", p_str):
+            return None
+        proto_u = str(protocol or "TCP").strip().upper()
+        if proto_u not in {"TCP", "UDP", "ANY", "ICMPV4", "ICMPV6"}:
+            return None
+        act_l = str(action or "allow").strip().lower()
+        if act_l not in {"allow", "block"}:
+            return None
+        dir_l = str(direction or "in").strip().lower()
+        if dir_l not in {"in", "out"}:
+            return None
+        rn = str(rule_name or "").strip()
+        if not _safe_netsh_rule_token(rn):
+            return None
+        return p_str, proto_u, act_l, dir_l, rn
+
     def add_port_rule(
         self,
         port: str,
@@ -1759,27 +1799,34 @@ class WindowsFirewallCore:
         rule_name: Optional[str] = None,
     ) -> bool:
         """Add port rule (e.g. 80, 443, 27015-27030) with optional explicit rule name."""
-        rule_name = rule_name or f"{RULE_PREFIX}Port_{port}_{protocol.upper()}_{direction.upper()}"
+        raw_name = rule_name or f"{RULE_PREFIX}Port_{port}_{protocol.upper()}_{direction.upper()}"
+        validated = self._validate_port_rule_args(port, protocol, action, direction, raw_name)
+        if validated is None:
+            logger.warning(f"Rejected invalid port rule parameters: port={port!r} proto={protocol!r} action={action!r} dir={direction!r}")
+            return False
+        p_str, proto_u, act_l, dir_l, rule_name = validated
         try:
             _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_name}'])
-            res = _run_cmd([
+            cmd = [
                 'netsh', 'advfirewall', 'firewall', 'add', 'rule',
                 f'name={rule_name}',
-                f'dir={direction.lower()}',
-                f'action={action.lower()}',
-                f'protocol={protocol.upper()}',
-                f'localport={port}',
+                f'dir={dir_l}',
+                f'action={act_l}',
+                f'protocol={proto_u}',
                 'profile=any'
-            ])
+            ]
+            if p_str.lower() != "any":
+                cmd.insert(-1, f'localport={p_str}')
+            res = _run_cmd(cmd)
             self.invalidate_cache()
             if res.returncode == 0:
                 return True
             return self._exec_fw_ipc({
                 "action": "ADD_PORT_RULE",
-                "port": str(port),
-                "protocol": protocol.upper(),
-                "fw_action": action.lower(),
-                "direction": direction.lower(),
+                "port": p_str,
+                "protocol": proto_u,
+                "fw_action": act_l,
+                "direction": dir_l,
                 "rule_name": rule_name,
             })
         except Exception as e:
@@ -3432,14 +3479,19 @@ class WindowsFirewallCore:
     def add_service_rule(self, service_name: str, port: str, protocol: str = "TCP", action: str = "allow") -> bool:
         """Adds or modifies a rule for a named system service."""
         rule_name = f"{RULE_PREFIX}Svc_{service_name}_{port}_{protocol.upper()}"
+        validated = self._validate_port_rule_args(port, protocol, action, "in", rule_name)
+        if validated is None:
+            logger.warning(f"Rejected invalid service rule parameters for {service_name!r}")
+            return False
+        p_str, proto_u, act_l, _, rule_name = validated
         try:
             res = _run_cmd([
                 'netsh', 'advfirewall', 'firewall', 'add', 'rule',
                 f'name={rule_name}',
                 'dir=in',
-                f'action={action.lower()}',
-                f'protocol={protocol.upper()}',
-                f'localport={port}',
+                f'action={act_l}',
+                f'protocol={proto_u}',
+                f'localport={p_str}',
                 'profile=any'
             ])
             self.invalidate_cache()
@@ -3498,6 +3550,21 @@ class WindowsFirewallCore:
                 if mutated:
                     self.invalidate_cache()
                 ok = ok_v4 and ok_v6
+                if not ok:
+                    if self._exec_fw_ipc({"action": "SET_ICMP", "block": True}):
+                        self.invalidate_cache()
+                        logger.info("ICMP Echo Requests (Ping) blocked via Service IPC.")
+                        return True
+                    if not self._is_elevated_or_service():
+                        elev_cmd = (
+                            f'(netsh advfirewall firewall delete rule name="{rule_v4}" >nul 2>&1 || ver>nul) & '
+                            f'(netsh advfirewall firewall delete rule name="{rule_v6}" >nul 2>&1 || ver>nul) & '
+                            f'netsh advfirewall firewall add rule name="{rule_v4}" dir=in action=block protocol=icmpv4:8,any & '
+                            f'netsh advfirewall firewall add rule name="{rule_v6}" dir=in action=block protocol=icmpv6:128,any'
+                        )
+                        if _run_cmd_elevated(elev_cmd):
+                            self.invalidate_cache()
+                            ok = self._rule_exists(rule_v4) and self._rule_exists(rule_v6)
                 if ok and mutated:
                     logger.info("ICMP Echo Requests (Ping) blocked on Windows 11.")
                 return ok
@@ -3512,6 +3579,19 @@ class WindowsFirewallCore:
                 ok = (r1_ok and r2_ok) or (
                     not self._rule_exists(rule_v4) and not self._rule_exists(rule_v6)
                 )
+                if not ok:
+                    if self._exec_fw_ipc({"action": "SET_ICMP", "block": False}):
+                        self.invalidate_cache()
+                        logger.info("ICMP Echo Requests unblocked via Service IPC.")
+                        return True
+                    if not self._is_elevated_or_service():
+                        elev_cmd = (
+                            f'(netsh advfirewall firewall delete rule name="{rule_v4}" >nul 2>&1 || ver>nul) & '
+                            f'(netsh advfirewall firewall delete rule name="{rule_v6}" >nul 2>&1 || ver>nul)'
+                        )
+                        if _run_cmd_elevated(elev_cmd):
+                            self.invalidate_cache()
+                            ok = (not self._rule_exists(rule_v4) and not self._rule_exists(rule_v6))
                 if ok:
                     logger.info("ICMP Echo Requests unblocked.")
                 return ok

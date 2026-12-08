@@ -156,8 +156,10 @@ class GuiIpcServer:
         self,
         on_command: Callable[[str, str], None],
         state_path: Optional[Path] = None,
+        anomaly_callback: Optional[Callable[[str, str], None]] = None,
     ):
         self._on_command = on_command
+        self.anomaly_callback = anomaly_callback
         self.state_path = get_gui_ipc_state_path(state_path)
         self.token = secrets.token_hex(24)
         self.pid = os.getpid()
@@ -167,6 +169,7 @@ class GuiIpcServer:
         self._stop_event = win32event.CreateEvent(None, 1, 0, None) if HAS_WIN32_PIPE else None
         self._running = False
         self._thread: Optional[threading.Thread] = None
+        self._worker_sem = threading.Semaphore(8)
 
     def start(self) -> int:
         if self._running:
@@ -238,6 +241,11 @@ class GuiIpcServer:
 
             req_token = str(req.get("token", ""))
             if not req_token or not hmac.compare_digest(req_token, self.token):
+                if self.anomaly_callback:
+                    try:
+                        self.anomaly_callback("GuiIPC.UnauthorizedToken", "Invalid token sent to GUI IPC endpoint")
+                    except Exception:
+                        pass
                 return b'{"status":"unauthorized"}'
 
             action = str(req.get("action", "")).strip().lower()
@@ -247,7 +255,18 @@ class GuiIpcServer:
 
             if action == "scan":
                 target = str(req.get("path", "")).strip()
-                if not target or "\x00" in target or len(target) > 32768:
+                if (
+                    not target
+                    or "\x00" in target
+                    or len(target) > 32768
+                    or target.startswith("\\\\")
+                    or target.startswith("//")
+                ):
+                    if self.anomaly_callback:
+                        try:
+                            self.anomaly_callback("GuiIPC.InvalidScanPath", f"Blocked suspicious scan path over GUI IPC: {target[:80]!r}")
+                        except Exception:
+                            pass
                     return b'{"status":"error","error":"invalid_path"}'
                 self._on_command("scan", target)
                 return b'{"status":"ok"}'
@@ -439,9 +458,16 @@ class GuiIpcServer:
             if addr and addr[0] != "127.0.0.1":
                 conn.close()
                 continue
+            if not self._worker_sem.acquire(blocking=False):
+                conn.close()
+                continue
+            def _run_tcp(c=conn):
+                try:
+                    self._handle_tcp_client(c)
+                finally:
+                    self._worker_sem.release()
             threading.Thread(
-                target=self._handle_tcp_client,
-                args=(conn,),
+                target=_run_tcp,
                 daemon=True,
                 name="gui-ipc-tcp-worker",
             ).start()

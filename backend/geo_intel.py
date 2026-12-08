@@ -36,7 +36,7 @@ from backend.network_safeguards import PUBLIC_DNS_RESOLVERS, get_active_dns_serv
 
 logger = logging.getLogger("crazyalchemy.geo_intel")
 
-_USER_AGENT = "VitoriusCrazyAlchemy/3.5.1 (Gibson3D-GeoIntel; Windows)"
+_USER_AGENT = "VitoriusCrazyAlchemy/3.6.1 (Gibson3D-GeoIntel; Windows)"
 _GEO_CACHE_TTL_SEC = 1800.0
 _GEO_CACHE_MAX = 1024
 _CIDR_CACHE_TTL_SEC = 3600.0
@@ -1656,7 +1656,7 @@ def sync_geo_attack_feed_db(timeout: float = 5.5) -> Tuple[int, List[str], List[
 def _fetch_sans_dshield_attackers(timeout: float = 6.5) -> Tuple[str, List[Dict[str, Any]], str]:
     """Queries SANS ISC DShield global sensor attack telemetry."""
     headers = {
-        "User-Agent": "CrazyAlchemyGibson3D/3.5.1 (SecurityTelemetry; contact=security@vitorius.local)",
+        "User-Agent": "CrazyAlchemyGibson3D/3.6.1 (SecurityTelemetry; contact=security@vitorius.local)",
         "Accept": "application/json",
     }
     urls = (

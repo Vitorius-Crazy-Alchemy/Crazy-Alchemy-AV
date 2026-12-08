@@ -62,9 +62,11 @@ PRESERVED_DATA_SUBDIRS: Set[str] = {
     "backups",
     "honeytokens",
     "browser_extension",
+    "plugins",
 }
 PRESERVED_DATA_FILES: Set[str] = {
     "appprint.db",
+    "aegismind_baselines.db",
     "chainguard_events.db",
     "darkweb_monitor.db",
     "honeypot_events.db",
@@ -84,6 +86,7 @@ PERSISTENT_DATA_FILENAMES: Tuple[str, ...] = (
     "telemetry_shield_state.json",
     "blocked_ip_history.json",
     "appprint.db",
+    "aegismind_baselines.db",
     "chainguard_events.db",
     "darkweb_monitor.db",
     "honeypot_events.db",
@@ -99,6 +102,7 @@ PERSISTENT_DATA_SUBDIRS: Tuple[str, ...] = (
     "HoneyTokens",
     "signatures",
     "browser_extension",
+    "plugins",
 )
 CODE_COPY_ITEMS: Tuple[str, ...] = (
     "backend",
@@ -860,7 +864,7 @@ def migrate_and_preserve_data(plan: UpdatePlan) -> Tuple[List[str], Dict[str, in
             if src_f.is_file() and not dst_f.exists():
                 _sqlite_safe_copy(src_f, dst_f)
                 migrated.append(f"{fname} <- {src_f}")
-        for sub in ("quarantine", "HoneyTokens", "logs", "backups"):
+        for sub in ("quarantine", "HoneyTokens", "logs", "backups", "plugins"):
             src_sub = src_root / sub
             dst_sub = runtime_data_dir / sub
             if src_sub.is_dir() and not _same_path(src_sub, dst_sub):
@@ -872,6 +876,22 @@ def migrate_and_preserve_data(plan: UpdatePlan) -> Tuple[List[str], Dict[str, in
                             continue
                         src_wf = rp / wf
                         dst_wf = dst_sub / rel / wf
+                        if sub == "plugins" and rel == Path(".") and wf == "plugins_state.json" and dst_wf.exists():
+                            try:
+                                src_st = json.loads(src_wf.read_text(encoding="utf-8"))
+                                dst_st = json.loads(dst_wf.read_text(encoding="utf-8"))
+                                if isinstance(src_st, dict) and isinstance(dst_st, dict):
+                                    added_entries = 0
+                                    for pid, pmeta in src_st.items():
+                                        if pid not in dst_st and isinstance(pmeta, dict):
+                                            dst_st[pid] = pmeta
+                                            added_entries += 1
+                                    if added_entries:
+                                        dst_wf.write_text(json.dumps(dst_st, indent=2), encoding="utf-8")
+                                        migrated.append(f"plugins/plugins_state.json (+{added_entries}) <- {src_wf}")
+                            except Exception:
+                                pass
+                            continue
                         if not dst_wf.exists():
                             _sqlite_safe_copy(src_wf, dst_wf)
                             migrated.append(f"{sub}/{rel / wf} <- {src_wf}")
@@ -974,6 +994,77 @@ def _restore_rollback_copy(plan: UpdatePlan, rollback_dir: Path) -> None:
             shutil.copy2(root_p / fname, dst_f)
 
 
+def _extract_required_local_modules(main_script: Path) -> List[str]:
+    """Extracts local backend/ui/service module paths imported by main_win.py."""
+    if not main_script.is_file():
+        return []
+    try:
+        text = main_script.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    refs: Set[str] = set()
+    for mod in re.findall(r"^\s*(?:from|import)\s+((?:backend|ui|service)\.[A-Za-z0-9_.]+)", text, re.MULTILINE):
+        parts = mod.split(".")
+        if len(parts) >= 2:
+            refs.add("/".join(parts[:2]))
+    return sorted(refs)
+
+
+def verify_deployed_code_modules(source_dir: Path, target_dir: Path) -> List[str]:
+    """
+    Verifies all Python runtime modules (including backend/aegismind.py and all modules
+    imported by main_win.py) exist in target_dir after deployment, repairing once from
+    source_dir if needed. Returns a list of relative paths still missing.
+    """
+    has_source_code = (source_dir / "backend").is_dir() or (source_dir / "main_win.py").is_file()
+    if not has_source_code:
+        missing_frozen: List[str] = []
+        if (source_dir / "_internal").is_dir() and not (target_dir / "_internal").is_dir():
+            missing_frozen.append("_internal")
+        if (source_dir / EXE_NAME).is_file() and not (target_dir / EXE_NAME).is_file():
+            missing_frozen.append(EXE_NAME)
+        return missing_frozen
+
+    required_relpaths: Set[str] = set()
+    if (source_dir / "main_win.py").is_file():
+        required_relpaths.add("main_win.py")
+
+    for folder in ("backend", "ui", "service"):
+        src_folder = source_dir / folder
+        if not src_folder.is_dir():
+            continue
+        for py_file in src_folder.rglob("*.py"):
+            if "__pycache__" in py_file.parts:
+                continue
+            required_relpaths.add(py_file.relative_to(source_dir).as_posix())
+
+    for mod_prefix in _extract_required_local_modules(source_dir / "main_win.py"):
+        mod_file = f"{mod_prefix}.py"
+        mod_pkg = f"{mod_prefix}/__init__.py"
+        if not ((target_dir / mod_file).is_file() or (target_dir / mod_pkg).is_file()):
+            if (source_dir / mod_pkg).is_file():
+                required_relpaths.add(mod_pkg)
+            else:
+                required_relpaths.add(mod_file)
+
+    still_missing: List[str] = []
+    for rel in sorted(required_relpaths):
+        dst_file = target_dir / rel
+        if dst_file.is_file():
+            continue
+        src_file = source_dir / rel
+        if src_file.is_file() and not _same_path(src_file, dst_file):
+            try:
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst_file)
+            except Exception as exc:
+                logger.warning(f"Repair copy failed for {rel}: {exc}")
+        if not dst_file.is_file():
+            still_missing.append(rel)
+
+    return still_missing
+
+
 def deploy_updated_program_files(plan: UpdatePlan, rollback_dir: Optional[Path] = None) -> None:
     """Copies new program code/assets into target_dir while strictly preserving runtime/user data."""
     if rollback_dir is not None:
@@ -1058,6 +1149,13 @@ def deploy_updated_program_files(plan: UpdatePlan, rollback_dir: Optional[Path] 
         unblock_directory_files(plan.target_dir)
     except Exception:
         pass
+
+    # Verify all required Python runtime modules (including backend/aegismind.py) are intact
+    missing_mods = verify_deployed_code_modules(plan.source_dir, plan.target_dir)
+    if missing_mods:
+        raise FileNotFoundError(
+            "Deployment verification failed; missing required module(s): " + ", ".join(missing_mods)
+        )
 
 
 def _refresh_windows_integration(plan: UpdatePlan, warnings: List[str], launch_after: bool = True) -> List[str]:

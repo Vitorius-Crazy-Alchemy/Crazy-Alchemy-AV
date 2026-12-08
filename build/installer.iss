@@ -3,11 +3,11 @@
 ; Generates standalone setup.exe with Desktop Icon and System Tray Startup
 
 #define MyAppName "Crazy Alchemy"
-#define MyAppVersion "3.5.1"
+#define MyAppVersion "3.6.1"
 #define MyAppCodename "LadyZi"
 #define MyAppPublisher "Crazy Alchemy"
 #define MyAppExeName "CrazyAlchemy.exe"
-#define MyAppUserModelID "CrazyAlchemy.SecuritySuite.3.5.1"
+#define MyAppUserModelID "CrazyAlchemy.SecuritySuite.3.6.1"
 
 [Setup]
 AppId={{E72F9A3B-4D1C-4B33-90AE-8B7C2A1E5092}
@@ -41,8 +41,8 @@ Name: "installservice"; Description: "Register Crazy Alchemy Background Service 
 
 [Files]
 ; Dist payload or source files (strictly exclude user/mutable runtime data directories so upgrades never lose data)
-Source: "..\dist\CrazyAlchemy\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\signatures\*.db*,data\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json"; Check: DirExists(ExpandConstant('{src}\..\dist\CrazyAlchemy'))
-Source: "..\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".git*,.gemini*,dist*,build*,build_setup_exe.bat,download_prerequisites.bat,*.spec,*.pyc,__pycache__,*\_metadata\*,*_metadata,config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\signatures\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json,data\*.db*"
+Source: "..\dist\CrazyAlchemy\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\plugins\*,data\signatures\*.db*,data\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json"; Check: DirExists(ExpandConstant('{src}\..\dist\CrazyAlchemy'))
+Source: "..\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".git*,.gemini*,dist*,build*,build_setup_exe.bat,download_prerequisites.bat,*.spec,*.pyc,__pycache__,*\_metadata\*,*_metadata,config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\plugins\*,data\signatures\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json,data\*.db*"
 ; Baseline signature DBs copied only when absent so existing user-updated ThreatFox/URLhaus DBs are preserved
 Source: "..\data\signatures\malware_hashes.db"; DestDir: "{app}\data\signatures"; Flags: onlyifdoesntexist; Check: FileExists(ExpandConstant('{src}\..\data\signatures\malware_hashes.db'))
 Source: "..\data\signatures\malware_domains.db"; DestDir: "{app}\data\signatures"; Flags: onlyifdoesntexist; Check: FileExists(ExpandConstant('{src}\..\data\signatures\malware_domains.db'))

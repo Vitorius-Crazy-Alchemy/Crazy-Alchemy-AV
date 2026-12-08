@@ -7,6 +7,13 @@
 
     function applyCosmeticBlock() {
         if (document.getElementById('crazy-alchemy-adblock-styles')) return;
+        const mountTarget = document.head || document.documentElement;
+        if (!mountTarget) {
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', applyCosmeticBlock, { once: true });
+            }
+            return;
+        }
         const style = document.createElement('style');
         style.id = 'crazy-alchemy-adblock-styles';
         style.textContent = `
@@ -25,7 +32,7 @@
                 opacity: 0 !important;
             }
         `;
-        (document.head || document.documentElement).appendChild(style);
+        mountTarget.appendChild(style);
     }
 
     function scanAndCountAds() {

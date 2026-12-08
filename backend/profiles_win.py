@@ -12,7 +12,7 @@ import time
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, List, Tuple, Callable
 from backend.adaptive_profiles import AegisChameleonEngine
 from backend.time_utils import local_now_iso, format_timestamp_local
 
@@ -297,6 +297,7 @@ class WindowsProfileManager:
             self.default_config_path = str(cand) if cand.exists() else None
         self._config: Dict[str, Any] = {}
         self._active_profile: str = ""
+        self.post_save_callbacks: List[Callable[[], None]] = []
         self._load_config()
 
         # Novel Pillar 3: AegisChameleon™ Intent-Aware Morphing & EAPM
@@ -358,6 +359,11 @@ class WindowsProfileManager:
             self.config_file.parent.mkdir(parents=True, exist_ok=True)
             with open(self.config_file, 'w', encoding='utf-8') as f:
                 json.dump(self._config, f, indent=2)
+            for cb in list(getattr(self, "post_save_callbacks", ())):
+                try:
+                    cb()
+                except Exception:
+                    pass
         except Exception as e:
             logger.error(f"Error saving config file: {e}")
 
@@ -555,8 +561,8 @@ class WindowsProfileManager:
     @staticmethod
     def _build_fallback_factory_config() -> Dict[str, Any]:
         return {
-            "version": "3.5.1 LadyZi",
-            "app_name": "Crazy Alchemy v3.5.1 LadyZi",
+            "version": "3.6.1 LadyZi",
+            "app_name": "Crazy Alchemy v3.6.1 LadyZi",
             "active_profile": "Home",
             "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
             "settings": {
@@ -594,6 +600,14 @@ class WindowsProfileManager:
                 "audit_sample_open_files": True,
                 "audit_retention_days": 90,
                 "audit_sensitive_watch_paths": [],
+                "aegismind_enabled": True,
+                "aegismind_training_mode": False,
+                "aegismind_auto_learn": True,
+                "aegismind_auto_contain": True,
+                "aegismind_localhost_decoy": True,
+                "aegismind_stackwalk_enabled": True,
+                "plugins_enabled": True,
+                "plugins_auto_load": True,
             },
         }
 
@@ -653,7 +667,7 @@ class WindowsProfileManager:
             return False
         payload = {
             "format": "crazy_alchemy_profile",
-            "version": "3.5.1",
+            "version": "3.6.1",
             "exported_at": local_now_iso(),
             "profile_name": name,
             "profile_data": prof
