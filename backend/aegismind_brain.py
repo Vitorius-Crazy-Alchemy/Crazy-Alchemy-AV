@@ -39,6 +39,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+try:
+    from backend.network_safeguards import (
+        TRUSTED_WEB_BROWSER_PROCESSES,
+        is_path_in_untrusted_staging_dir,
+        is_trusted_web_browser_process,
+    )
+except Exception:
+    TRUSTED_WEB_BROWSER_PROCESSES = set()
+
+    def is_path_in_untrusted_staging_dir(_path: str = "") -> bool:
+        return False
+
+    def is_trusted_web_browser_process(_process_name: str = "", _exe_path: str = "") -> bool:
+        return False
+
 logger = logging.getLogger("crazyalchemy.aegismind.brain")
 
 ALL_PHASES_BRAIN: Tuple[str, ...] = (
@@ -88,6 +103,26 @@ _URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 _IP_LITERAL_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{48,}")
 _WORD_TOKEN_RE = re.compile(r"[a-z0-9_.:\\/-]{2,64}")
+_URI_BEFORE_TOKEN_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]{1,15}://\S*$")
+_BENIGN_LONG_FLAG_RE = re.compile(
+    r"(?:^|\s)--(?!(?:enc|encoded|payload|shell|eval|exec|cmd)[a-z0-9-]*=)[a-z0-9][a-z0-9_-]*=\S*$",
+    re.IGNORECASE,
+)
+
+
+def _is_benign_url_or_flag_span(text: str, start: int, end: int) -> bool:
+    """Returns True if a long token span sits inside a URL/URI, Chromium/CLI flag, or multi-hyphen slug."""
+    prefix = text[max(0, start - 160):start]
+    if _URI_BEFORE_TOKEN_RE.search(prefix):
+        return True
+    if _BENIGN_LONG_FLAG_RE.search(prefix):
+        return True
+    blob = text[start:end]
+    if ":/" in blob or "://" in blob:
+        return True
+    if blob.count("-") >= 3 and "+" not in blob and "=" not in blob:
+        return True
+    return False
 
 # Reconstruct sensitive API/marker strings cleanly at import time
 def _r(s: str) -> str:
@@ -142,7 +177,7 @@ _SEEDED_THREAT_PRIORS: Dict[str, float] = {
     "motif:high_entropy_blob": 1.35,
     "motif:obfuscated_script": 1.65,
     "motif:hex_encoded_payload": 1.35,
-    "motif:staging_dir_exec": 0.95,
+    "motif:staging_dir_exec": 0.35,
     "motif:hidden_window_flag": 0.90,
     "motif:encoded_cli_flag": 1.10,
     "motif:download_cradle": 1.65,
@@ -160,8 +195,8 @@ _SEEDED_THREAT_PRIORS: Dict[str, float] = {
     "motif:control_plane_probe": 1.45,
     "motif:integrity_tamper": 2.50,
     "motif:high_script_entropy": 1.15,
-    "motif:remote_url_in_cli": 0.65,
-    "motif:untrusted_unsigned": 0.55,
+    "motif:remote_url_in_cli": 0.25,
+    "motif:untrusted_unsigned": 0.25,
 }
 
 _SEEDED_SAFE_PRIORS: Dict[str, float] = {
@@ -169,6 +204,8 @@ _SEEDED_SAFE_PRIORS: Dict[str, float] = {
     "motif:dev_test_runner": -1.85,
     "motif:known_dev_tool": -1.25,
     "motif:browser_vault_owner": -0.95,
+    "motif:verified_browser": -2.20,
+    "motif:valid_signature_in_staging": -0.85,
 }
 
 # Prior kill-chain transitions: (from_phase, to_phase) -> (total_count, threat_escalation_count)
@@ -317,12 +354,14 @@ class AegisCognitiveBrain:
         self._total_threat_learns: int = 0
         self._total_safe_learns: int = 0
         self._total_feedback_rewards: int = 0
+        self._schema_migration_version: int = 0
         self._last_flush_ts: float = time.monotonic()
         self._last_consolidation_ts: float = time.time()
 
         self._init_schema()
         self._load_all_memory()
         self._seed_priors_if_needed()
+        self._migrate_poisoned_state_if_needed()
 
     # ── SQLite Persistence & Schema Migration ────────────────────────
 
@@ -495,6 +534,7 @@ class AegisCognitiveBrain:
                 self._total_threat_learns = int(meta_rows.get("total_threat_learns", "0") or 0)
                 self._total_safe_learns = int(meta_rows.get("total_safe_learns", "0") or 0)
                 self._total_feedback_rewards = int(meta_rows.get("total_feedback_rewards", "0") or 0)
+                self._schema_migration_version = int(meta_rows.get("schema_migration_version", "0") or 0)
         except Exception as exc:
             logger.debug(f"AegisCognitiveBrain load notice: {exc}")
         finally:
@@ -537,6 +577,161 @@ class AegisCognitiveBrain:
                     changed = True
         if changed:
             self.flush(force=True)
+
+    def _migrate_poisoned_state_if_needed(self) -> None:
+        """
+        One-time v2 self-healing migration:
+        - Refreshes recalibrated prior weights when not explicitly overridden by user feedback.
+        - Purges synthetic zero-variance passive entity_dna rows and stale browser DNA records.
+        - Purges false-positive auto-learned soft-signal / browser threat_episodes from older builds.
+        """
+        if self._schema_migration_version >= 2:
+            return
+
+        hard_critical_motifs = set(_GLOBAL_THREAT_FLOOR_MOTIFS) | {
+            "motif:office_spawns_shell",
+            "motif:process_exploit",
+            "motif:integrity_tamper",
+            "motif:download_cradle",
+            "motif:base64_decode_exec",
+            "motif:script_remote_inject",
+        }
+        soft_only_signal_prefixes = (
+            "Anomaly.BehavioralDNADrift",
+            "Staging.UnsignedBinary",
+            "SelfDefense.BrowserCompanion",
+            "Network.HighFanoutSweep",
+            "Agentic.PayloadMutationLoop",
+            "Agentic.ToolLoopBurst",
+        )
+        soft_signal_concept_keys = {
+            "sig:Anomaly.BehavioralDNADrift",
+            "sig:Staging.UnsignedBinary",
+            "sig:SelfDefense.BrowserCompanion.TokenMismatch",
+            "sig:Network.HighFanoutSweep",
+            "sig:Agentic.PayloadMutationLoop",
+        }
+
+        dna_to_delete: List[str] = []
+        ep_to_delete: List[str] = []
+
+        with self._lock:
+            now = time.time()
+            # 1. Refresh recalibrated prior weights
+            for fkey, prior_w in _SEEDED_THREAT_PRIORS.items():
+                rec = self._concepts.get(fkey)
+                if rec is None or rec.get("source") in ("prior", "auto_learned", "learned", ""):
+                    self._concepts[fkey] = {
+                        "threat_w": float(prior_w),
+                        "safe_w": 0.0,
+                        "hit_count": 1,
+                        "last_seen": now,
+                        "source": "prior",
+                    }
+                    self._dirty_concepts.add(fkey)
+            for fkey, safe_prior in _SEEDED_SAFE_PRIORS.items():
+                rec = self._concepts.get(fkey)
+                if rec is None or rec.get("source") in ("prior", "auto_learned", "learned", ""):
+                    self._concepts[fkey] = {
+                        "threat_w": 0.0,
+                        "safe_w": abs(float(safe_prior)),
+                        "hit_count": 1,
+                        "last_seen": now,
+                        "source": "prior",
+                    }
+                    self._dirty_concepts.add(fkey)
+
+            # Reset false-positive auto-inflated soft signal concepts
+            for skey in soft_signal_concept_keys:
+                rec = self._concepts.get(skey)
+                if rec and rec.get("source") not in ("user_confirmed", "av_confirmed"):
+                    rec["threat_w"] = min(float(rec.get("threat_w", 0.0)), 0.35)
+                    self._dirty_concepts.add(skey)
+
+            # 2. Identify poisoned synthetic or browser entity_dna entries
+            for ek, prof in list(self._dna_profiles.items()):
+                disp_low = str(prof.get("display_name", "")).strip().lower()
+                ek_low = ek.strip().lower()
+                tail = ek_low.split(":")[-1]
+                is_browser_dna = (
+                    disp_low in TRUSTED_WEB_BROWSER_PROCESSES
+                    or tail in TRUSTED_WEB_BROWSER_PROCESSES
+                    or any(b in ek_low for b in ("brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe"))
+                )
+                cnt = int(prof.get("sample_count", 0))
+                is_synthetic_zero = (
+                    cnt >= 1
+                    and float(prof.get("spawn_m2", 0.0)) <= 1e-6
+                    and float(prof.get("ent_m2", 0.0)) <= 1e-6
+                    and float(prof.get("len_m2", 0.0)) <= 1e-6
+                    and float(prof.get("net_m2", 0.0)) <= 1e-6
+                    and float(prof.get("spawn_mean", 0.0)) == 0.0
+                    and float(prof.get("net_mean", 0.0)) == 0.0
+                    and abs(float(prof.get("ent_mean", 0.0)) - 3.4) <= 0.05
+                )
+                if is_browser_dna or is_synthetic_zero:
+                    dna_to_delete.append(ek)
+                    self._dna_profiles.pop(ek, None)
+                    self._dirty_dna.discard(ek)
+
+            # 3. Identify false-positive auto-learned threat episodes
+            for ep_id, ep in list(self._episodes.items()):
+                if ep.get("label") != "threat":
+                    continue
+                if ep.get("outcome") in ("user_confirmed", "av_confirmed"):
+                    continue
+                rname = str(ep.get("root_name", "")).strip().lower()
+                rexe = str(ep.get("root_exe", "")).strip()
+                sigs = [str(s) for s in (ep.get("signals") or ())]
+                motifs = [f"motif:{m}" if not str(m).startswith("motif:") else str(m) for m in (ep.get("motifs") or ())]
+                has_hard = any(m in hard_critical_motifs for m in motifs)
+                is_browser_ep = (
+                    is_trusted_web_browser_process(rname, rexe)
+                    if rexe
+                    else (rname in TRUSTED_WEB_BROWSER_PROCESSES)
+                )
+                is_soft_only = bool(sigs) and all(
+                    any(s.startswith(pref) for pref in soft_only_signal_prefixes) for s in sigs
+                )
+                if (is_browser_ep and not has_hard) or (is_soft_only and not has_hard):
+                    ep_to_delete.append(ep_id)
+                    self._episodes.pop(ep_id, None)
+
+            if ep_to_delete:
+                self._hash_to_episode = {
+                    str(ep["file_sha256"]): str(ep["episode_id"])
+                    for ep in self._episodes.values()
+                    if ep.get("file_sha256") and ep.get("label") == "threat"
+                }
+
+            self._schema_migration_version = 2
+
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._connect()
+            with conn:
+                if dna_to_delete:
+                    conn.executemany("DELETE FROM entity_dna WHERE entity_key = ?", [(k,) for k in dna_to_delete])
+                if ep_to_delete:
+                    conn.executemany("DELETE FROM threat_episodes WHERE episode_id = ?", [(eid,) for eid in ep_to_delete])
+                conn.execute(
+                    "INSERT OR REPLACE INTO brain_meta (meta_key, meta_val) VALUES (?, ?)",
+                    ("schema_migration_version", "2"),
+                )
+        except Exception as exc:
+            logger.debug(f"AegisCognitiveBrain v2 migration notice: {exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        self.flush(force=True)
+        if dna_to_delete or ep_to_delete:
+            logger.info(
+                f"AegisCognitiveBrain v2 migration cleaned {len(dna_to_delete)} synthetic/browser DNA profiles "
+                f"and {len(ep_to_delete)} false-positive episodes"
+            )
 
     @staticmethod
     def _safe_json_dict(raw: Any) -> Dict[str, Any]:
@@ -600,6 +795,7 @@ class AegisCognitiveBrain:
                 "total_threat_learns": str(self._total_threat_learns),
                 "total_safe_learns": str(self._total_safe_learns),
                 "total_feedback_rewards": str(self._total_feedback_rewards),
+                "schema_migration_version": str(self._schema_migration_version),
             }
 
             self._dirty_concepts.clear()
@@ -755,6 +951,7 @@ class AegisCognitiveBrain:
             self._total_threat_learns = 0
             self._total_safe_learns = 0
             self._total_feedback_rewards = 0
+            self._schema_migration_version = 2
 
         conn: Optional[sqlite3.Connection] = None
         try:
@@ -839,8 +1036,14 @@ class AegisCognitiveBrain:
             motifs.append("hex_encoded_payload")
             risk += 0.45
 
-        long_blobs = _LONG_TOKEN_RE.findall(text[:32768])
-        high_ent_blobs = [b for b in long_blobs if _shannon_entropy(b) >= 4.65 and "/" not in b[:20]]
+        text_head = text[:32768]
+        high_ent_blobs = [
+            m.group(0)
+            for m in _LONG_TOKEN_RE.finditer(text_head)
+            if _shannon_entropy(m.group(0)) >= 4.65
+            and "/" not in m.group(0)[:20]
+            and not _is_benign_url_or_flag_span(text_head, m.start(), m.end())
+        ]
         if high_ent_blobs:
             motifs.append("high_entropy_blob")
             risk += 0.50
@@ -899,6 +1102,8 @@ class AegisCognitiveBrain:
         is_signed: bool = False,
         is_staging: bool = False,
         is_dev_tool: bool = False,
+        is_browser: bool = False,
+        has_valid_signature: Optional[bool] = None,
         script_result: Optional[ScriptInspectionResult] = None,
     ) -> Tuple[List[str], List[str], List[str]]:
         """
@@ -927,11 +1132,15 @@ class AegisCognitiveBrain:
                 features.append(fk)
 
         # 1. Execution & Lineage features
+        if is_browser:
+            _add_motif("verified_browser")
         if is_staging:
             _add_motif("staging_dir_exec")
         if is_signed and not is_staging:
             _add_motif("signed_non_staging")
-        elif exe_path and not is_signed:
+        elif is_staging and has_valid_signature is True:
+            _add_motif("valid_signature_in_staging")
+        elif exe_path and not is_signed and has_valid_signature is not True:
             _add_motif("untrusted_unsigned")
         if is_dev_tool:
             _add_motif("known_dev_tool")
@@ -955,11 +1164,14 @@ class AegisCognitiveBrain:
         if any(t in cmd_low for t in (" -m pytest", " -m unittest", " -m ruff", " -m mypy")):
             _add_motif("dev_test_runner")
 
-        long_blobs = _LONG_TOKEN_RE.findall(cmd_str)
-        for blob in long_blobs[:3]:
-            if ":/" not in blob and "://" not in blob and _shannon_entropy(blob) >= 4.55:
-                _add_motif("high_entropy_blob")
-                break
+        if not is_browser:
+            for m in _LONG_TOKEN_RE.finditer(cmd_str):
+                blob = m.group(0)
+                if _is_benign_url_or_flag_span(cmd_str, m.start(), m.end()):
+                    continue
+                if _shannon_entropy(blob) >= 4.55:
+                    _add_motif("high_entropy_blob")
+                    break
 
         raw_words = [
             w for w in _WORD_TOKEN_RE.findall(cmd_low)
@@ -1104,6 +1316,7 @@ class AegisCognitiveBrain:
         phases: Iterable[str] = (),
         is_clean: bool = True,
         learn_update: bool = True,
+        is_browser: bool = False,
     ) -> Tuple[float, List[str]]:
         """
         Evaluates behavioral drift against learned DNA for `entity_key`, and optionally
@@ -1111,6 +1324,8 @@ class AegisCognitiveBrain:
         Returns (max_anomaly_z, list_of_drift_reasons).
         """
         if not entity_key:
+            return 0.0, []
+        if is_browser:
             return 0.0, []
         now = time.time()
         hour_str = str(time.localtime(now).tm_hour)
@@ -1148,8 +1363,19 @@ class AegisCognitiveBrain:
                 self._dna_profiles[entity_key] = prof
 
             cnt = int(prof["sample_count"])
+            # Reject synthetic zero-variance passive baselines (from older builds) so they cannot trigger z-spikes
+            has_synthetic_zero = (
+                cnt >= 1
+                and float(prof.get("spawn_m2", 0.0)) <= 1e-6
+                and float(prof.get("ent_m2", 0.0)) <= 1e-6
+                and float(prof.get("len_m2", 0.0)) <= 1e-6
+                and float(prof.get("net_m2", 0.0)) <= 1e-6
+                and float(prof.get("spawn_mean", 0.0)) == 0.0
+                and float(prof.get("net_mean", 0.0)) == 0.0
+                and abs(float(prof.get("ent_mean", 0.0)) - 3.4) <= 0.05
+            )
             z_scores: List[Tuple[float, str]] = []
-            if cnt >= 5:
+            if cnt >= 5 and not has_synthetic_zero:
                 z_sp = self._welford_z(prof["spawn_mean"], prof["spawn_m2"], cnt, spawn_rate, min_std=1.5)
                 z_en = self._welford_z(prof["ent_mean"], prof["ent_m2"], cnt, cmd_entropy, min_std=0.45)
                 z_ln = self._welford_z(prof["len_mean"], prof["len_m2"], cnt, cmd_len, min_std=40.0)
@@ -1384,6 +1610,8 @@ class AegisCognitiveBrain:
         is_protected: bool = False,
         is_shared_interpreter: bool = False,
         is_gaming: bool = False,
+        is_browser: bool = False,
+        has_valid_signature: Optional[bool] = None,
         has_hard_critical: bool = False,
         has_cross_engine: bool = False,
         training_mode: bool = False,
@@ -1414,6 +1642,8 @@ class AegisCognitiveBrain:
             is_signed=is_signed,
             is_staging=is_staging,
             is_dev_tool=is_dev_tool,
+            is_browser=is_browser,
+            has_valid_signature=has_valid_signature,
             script_result=script_res,
         )
 
@@ -1429,6 +1659,7 @@ class AegisCognitiveBrain:
             phases=active_phases,
             is_clean=False,
             learn_update=False,
+            is_browser=is_browser,
         )
 
         # Evaluate Episodic Similarity Recall
@@ -1532,9 +1763,10 @@ class AegisCognitiveBrain:
             recalled_lbl = recalled_ep["label"]
             recalled_sum = recalled_ep["summary"]
             if recalled_lbl == "threat":
-                ep_boost = 1.25 + 1.35 * recalled_sim
-                total_logit += ep_boost
-                top_contributors.append((ep_boost, f"recall_threat:{int(recalled_sim * 100)}%"))
+                if not is_browser or has_hard_critical:
+                    ep_boost = 1.25 + 1.35 * recalled_sim
+                    total_logit += ep_boost
+                    top_contributors.append((ep_boost, f"recall_threat:{int(recalled_sim * 100)}%"))
             elif recalled_lbl == "safe" and not has_hard_critical:
                 ep_damp = 1.35 * recalled_sim
                 total_logit -= ep_damp
@@ -1570,6 +1802,7 @@ class AegisCognitiveBrain:
             is_protected=is_protected,
             is_shared_interpreter=is_shared_interpreter,
             is_gaming=is_gaming,
+            is_browser=is_browser,
             training_mode=training_mode,
             auto_contain=auto_contain,
             has_remote_ips=(remote_ip_count > 0),
@@ -1638,6 +1871,7 @@ class AegisCognitiveBrain:
         has_ransom_or_cred: bool,
         has_deception: bool,
         can_quarantine_file: bool,
+        is_browser: bool = False,
     ) -> Tuple[str, float]:
         if is_protected or is_gaming:
             return ACTION_OBSERVE, 0.90
@@ -1661,6 +1895,14 @@ class AegisCognitiveBrain:
 
         eff_prob = _clamp(threat_prob + policy_bias, 0.0, 0.999)
 
+        # Trusted web browsers never trigger automated IP/app firewall blocking or process suspension
+        if is_browser:
+            if has_deception:
+                return ACTION_DECEIVE_TARPIT, round(eff_prob, 2)
+            if has_hard_critical or eff_prob >= 0.78:
+                return ACTION_DEEP_INSPECT, round(eff_prob, 2)
+            return ACTION_OBSERVE, round(1.0 - eff_prob, 2)
+
         # Training Mode or Auto-Contain disabled: never execute destructive actions; use smart inspection & deception
         if training_mode or not auto_contain:
             if has_deception:
@@ -1674,7 +1916,13 @@ class AegisCognitiveBrain:
             (active_phase_count >= 3 and convergence_score >= 0.90)
             or (active_phase_count >= 2 and convergence_score >= 1.15 and has_hard_critical)
             or (convergence_score >= 1.55 and has_hard_critical)
-            or (eff_prob >= 0.88 and (has_hard_critical or has_cross_engine or recalled_threat))
+            or (
+                eff_prob >= 0.88
+                and (
+                    has_hard_critical
+                    or ((has_cross_engine or recalled_threat) and (not is_signed or active_phase_count >= 2))
+                )
+            )
         )
 
         if severe_confirmed:
@@ -1689,7 +1937,13 @@ class AegisCognitiveBrain:
                 return ACTION_QUARANTINE_ARTIFACT, round(eff_prob, 2)
             return ACTION_SUSPEND_THREAT, round(eff_prob, 2)
 
-        if has_remote_ips and (eff_prob >= 0.72 or (active_phase_count >= 2 and escalation_risk >= 0.72)):
+        if has_remote_ips and (
+            (
+                eff_prob >= 0.78
+                and (active_phase_count >= 2 or has_hard_critical or has_cross_engine or recalled_threat or convergence_score >= 0.85)
+            )
+            or (active_phase_count >= 2 and escalation_risk >= 0.76 and convergence_score >= 0.80)
+        ):
             return ACTION_CONSTRAIN_NETWORK, round(eff_prob, 2)
 
         if has_ransom_or_cred and (eff_prob >= 0.58 or escalation_risk >= 0.68):

@@ -68,6 +68,7 @@ from backend.aegismind_brain import (
     CognitiveAssessment,
 )
 from backend.network_safeguards import (
+    TRUSTED_WEB_BROWSER_PROCESSES,
     is_gaming_or_anticheat_process,
     is_gaming_profile_active,
     is_jit_or_dynamic_runtime_process,
@@ -75,6 +76,7 @@ from backend.network_safeguards import (
     is_path_in_untrusted_staging_dir,
     is_protected_gaming_ip,
     is_trusted_signed_binary_cached,
+    is_trusted_web_browser_process,
 )
 
 logger = logging.getLogger("crazyalchemy.aegismind")
@@ -160,10 +162,7 @@ LATERAL_AND_EXFIL_PORTS: Set[int] = {
     21, 22, 23, 135, 137, 139, 445, 1433, 3306, 3389, 5432, 5900, 5985, 5986, 6379,
 }
 
-BROWSERS_EXEMPT_FROM_FANOUT: Set[str] = {
-    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
-    "opera_gx.exe", "vivaldi.exe", "waterfox.exe", "thorium.exe", "msedgewebview2.exe",
-}
+BROWSERS_EXEMPT_FROM_FANOUT: Set[str] = TRUSTED_WEB_BROWSER_PROCESSES
 
 MAIL_AND_BROWSER_VAULT_OWNERS: Set[str] = BROWSERS_EXEMPT_FROM_FANOUT | {"thunderbird.exe"}
 
@@ -190,7 +189,8 @@ _INTERPRETER_BOILERPLATE_TOKENS: Set[str] = {
 _DYNAMIC_JIT_MODULE_MARKERS: Tuple[str, ...] = (
     "clr.dll", "coreclr.dll", "mscorwks.dll", "libcef.dll",
     "embeddedbrowserwebview.dll", "msedgewebview2", "qt5qml.dll",
-    "qt6qml.dll", "qt5webengine", "qt6webengine",
+    "qt6qml.dll", "qt5webengine", "qt6webengine", "qtwebenginecore.dll",
+    "chrome.dll", "msedge.dll", "opera_browser.dll", "v8.dll", "v8_libbase.dll",
     "python3", "node.dll", "jvm.dll", "chakra.dll", "chakrahost.dll",
     "jscript9.dll", "xul.dll", "mozjs", "mono-2.0", "unityplayer.dll", "luajit",
 )
@@ -207,7 +207,7 @@ _SERVICE_TAMPER_VERBS: Tuple[str, ...] = (
 
 _LOOPBACK_DEV_DB_PORTS: Set[int] = {21, 22, 1433, 3306, 5432, 6379}
 _DB_DEV_PORTS: Set[int] = {1433, 3306, 5432, 6379}
-STANDARD_WEB_AND_INFRA_PORTS: Set[int] = {53, 80, 123, 443, 8080, 8443}
+STANDARD_WEB_AND_INFRA_PORTS: Set[int] = {53, 80, 123, 443, 8000, 8080, 8443, 8888}
 
 # High-confidence compromise/deception/tampering signals that remain logged
 # (without blocking) in Training Mode unless explicitly trained safe by user.
@@ -252,6 +252,15 @@ _VENV_OR_DEV_SEGMENTS: Tuple[str, ...] = (
 
 _CLI_CRED_EXEMPT_TOOLS: Set[str] = {
     "ssh.exe", "scp.exe", "sftp.exe", "git.exe", "gpg.exe", "docker.exe", "kubectl.exe", "aws.exe", "gh.exe",
+}
+_FILE_TRANSFER_CLIENTS: Set[str] = {
+    "curl.exe", "wget.exe", "scp.exe", "sftp.exe", "ssh.exe", "ftp.exe",
+    "winscp.exe", "filezilla.exe", "fzsftp.exe",
+}
+_VAULT_OWNER_EXEMPTIONS: Dict[str, Tuple[str, ...]] = {
+    "keepass.exe": ("keepass",),
+    "keepassxc.exe": ("keepass",),
+    "keepass2.exe": ("keepass",),
 }
 
 
@@ -351,7 +360,6 @@ HIGH_CONFIDENCE_SIGNAL_PREFIXES: Tuple[str, ...] = (
     "AV.",
     "Exploit.",
     "Network.LateralPortProbe",
-    "Network.HighFanoutSweep",
     "Network.PeriodicC2Beacon",
 )
 
@@ -419,7 +427,16 @@ def _tokenize_payload_cmdline(cmdline: Iterable[str]) -> Set[str]:
 
 
 def _looks_like_path_or_url(cmd_str: str, blob: str, start_idx: int) -> bool:
-    """Distinguishes filesystem paths and URL segments from genuinely encoded Base64 payloads."""
+    """Distinguishes filesystem paths, URLs, and benign CLI flags from genuinely encoded Base64 payloads."""
+    pre_window = cmd_str[max(0, start_idx - 160):start_idx]
+    if re.search(r"[a-zA-Z][a-zA-Z0-9+.-]{1,15}://\S*$", pre_window):
+        return True
+    if re.search(
+        r"(?:^|\s)--(?!(?:enc|encoded|payload|shell|eval|exec|cmd)[a-z0-9-]*=)[a-z0-9][a-z0-9_-]*=\S*$",
+        pre_window,
+        re.IGNORECASE,
+    ):
+        return True
     prefix = cmd_str[max(0, start_idx - 4):start_idx]
     # Drive-letter forward-slash path (e.g. C:/Users/...) or URL scheme prefix (https://...)
     if prefix.endswith((":/", "://")) or (len(prefix) >= 2 and prefix[-2] == ":" and prefix[-1] == "/"):
@@ -432,6 +449,21 @@ def _looks_like_path_or_url(cmd_str: str, blob: str, start_idx: int) -> bool:
         if "+" not in blob and not blob.endswith("=") and re.search(r"/[a-z]{4,}/[a-z]{4,}", low_b):
             return True
     return False
+
+
+_SSH_ID_TOKEN_RE = re.compile(r"\\.ssh\\id_[^\s'\";,<>|]*")
+
+
+def _matches_credential_target(norm_path_lower: str) -> Iterable[Tuple[str, str]]:
+    """Yields matching (pattern, category) credential targets, excluding harmless SSH .pub public keys."""
+    for pat, cat in CREDENTIAL_TARGET_PATTERNS:
+        if pat not in norm_path_lower:
+            continue
+        if pat == "\\.ssh\\id_":
+            matches = _SSH_ID_TOKEN_RE.findall(norm_path_lower)
+            if matches and all(m.rstrip("\"'").endswith(".pub") for m in matches):
+                continue
+        yield pat, cat
 
 
 def _cmdline_mutation_distance(a: Set[str], b: Set[str]) -> float:
@@ -689,6 +721,7 @@ class LineageThreatCluster:
     remote_endpoints: Set[str] = field(default_factory=set)
     remote_endpoint_timestamps: Dict[str, float] = field(default_factory=dict)
     remote_ips_seen: Set[str] = field(default_factory=set)
+    remote_ip_timestamps: Dict[str, float] = field(default_factory=dict)
     has_high_confidence_signal: bool = False
     contained: bool = False
     contained_at: float = 0.0
@@ -707,6 +740,16 @@ class LineageThreatCluster:
     pre_armed_chronovault_at: float = 0.0
     learned_threat_recorded: bool = False
     verdict: str = "MONITORING"  # MONITORING, ELEVATED, CONTAINED, ALERT_ONLY, CONFIRMED_THREAT
+
+    def prune_stale_remote_ips(self, now: float, ttl_sec: float = 180.0) -> None:
+        """Expires aged-out timed remote IPs while preserving manually injected IPs."""
+        if not self.remote_ip_timestamps:
+            return
+        cutoff = now - ttl_sec
+        expired = [ip for ip, ts in self.remote_ip_timestamps.items() if ts < cutoff]
+        for ip in expired:
+            self.remote_ip_timestamps.pop(ip, None)
+            self.remote_ips_seen.discard(ip)
 
     def decayed_phase_scores(self, now: float, decay_window_sec: float = 180.0) -> Dict[str, float]:
         """Computes decayed phase energy from recent signals within `decay_window_sec`."""
@@ -1075,9 +1118,17 @@ class AegisMindEngine:
 
         self._init_baseline_db()
         self.brain = AegisCognitiveBrain(self._baseline_db_path)
+        self._stale_fw_cleaned = False
+        self._stale_ext_probe_log_ts: Dict[int, float] = {}
         with self._lock:
             self._load_baselines_locked(force=True)
         self._seed_critical_file_hashes()
+        if self.fw_core is not None:
+            threading.Thread(
+                target=self._cleanup_stale_false_positive_fw_rules,
+                name="aegismind-fw-heal",
+                daemon=True,
+            ).start()
         if self.profiles is not None and hasattr(self.profiles, "post_save_callbacks"):
             try:
                 if self.refresh_integrity_baseline not in self.profiles.post_save_callbacks:
@@ -1190,6 +1241,106 @@ class AegisMindEngine:
                     conn.close()
                 except Exception:
                     pass
+
+    def _cleanup_stale_false_positive_fw_rules(self) -> Dict[str, int]:
+        """
+        One-time v2 healing: unblocks web browsers and stale AegisMind auto-seal IPs
+        created by false-positive soft signals in earlier builds, leaving manual and
+        user-confirmed threat blocks untouched.
+        """
+        summary = {"unblocked_ips": 0, "unblocked_apps": 0}
+        if self.fw_core is None:
+            return summary
+
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self.brain._connect()
+            row = conn.execute(
+                "SELECT meta_val FROM brain_meta WHERE meta_key = 'fw_fp_cleaned_v2'"
+            ).fetchone()
+            if row and str(row["meta_val"] or "") == "1":
+                return summary
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        fp_reasons = (
+            "Anomaly.BehavioralDNADrift",
+            "Staging.UnsignedBinary",
+            "SelfDefense.BrowserCompanion",
+            "Network.HighFanoutSweep",
+            "Agentic.PayloadMutationLoop",
+        )
+
+        # 1. Remove stale AegisMind auto-seal IP blocks triggered solely by false-positive soft signals
+        ip_hist = getattr(self.fw_core, "ip_history", None)
+        if ip_hist is not None and hasattr(ip_hist, "get_tracked_blocked_ips"):
+            try:
+                for rip in ip_hist.get_tracked_blocked_ips(active_only=True):
+                    hist = ip_hist.get_ip_history(rip)
+                    reason = str((hist or {}).get("block_reason") or "")
+                    is_auto_aegis = reason.startswith("AegisMind Network Seal (") or reason.startswith("AegisMind Containment (")
+                    if is_auto_aegis and any(fp in reason for fp in fp_reasons):
+                        try:
+                            if self.fw_core.unblock_ip(rip):
+                                summary["unblocked_ips"] += 1
+                        except Exception:
+                            pass
+            except Exception as exc:
+                logger.debug(f"AegisMind IP firewall heal notice: {exc}")
+
+        # 2. Remove stale Vitorius App Block rules targeting trusted web browsers
+        if hasattr(self.fw_core, "list_vitorius_rules"):
+            try:
+                seen_programs: Set[str] = set()
+                for rule in self.fw_core.list_vitorius_rules() or ():
+                    if not isinstance(rule, dict):
+                        continue
+                    if str(rule.get("action", "")).lower() != "block":
+                        continue
+                    prog = str(rule.get("program", "") or "").strip()
+                    if not prog or prog.lower() in ("any", "*"):
+                        continue
+                    norm_prog = prog.lower()
+                    if norm_prog in seen_programs:
+                        continue
+                    if is_trusted_web_browser_process(exe_path=prog):
+                        seen_programs.add(norm_prog)
+                        try:
+                            if self.fw_core.unblock_app(os.path.basename(prog), prog):
+                                summary["unblocked_apps"] += 1
+                        except Exception:
+                            pass
+            except Exception as exc:
+                logger.debug(f"AegisMind browser firewall heal notice: {exc}")
+
+        conn2: Optional[sqlite3.Connection] = None
+        try:
+            conn2 = self.brain._connect()
+            with conn2:
+                conn2.execute(
+                    "INSERT OR REPLACE INTO brain_meta (meta_key, meta_val) VALUES ('fw_fp_cleaned_v2', '1')"
+                )
+        except Exception:
+            pass
+        finally:
+            if conn2 is not None:
+                try:
+                    conn2.close()
+                except Exception:
+                    pass
+
+        if summary["unblocked_ips"] or summary["unblocked_apps"]:
+            logger.info(
+                f"AegisMind v2 healed {summary['unblocked_ips']} stale auto-seal IPs and "
+                f"{summary['unblocked_apps']} blocked browser rules"
+            )
+        return summary
 
     def _load_baselines_locked(self, force: bool = False) -> None:
         now = time.monotonic()
@@ -1625,6 +1776,9 @@ class AegisMindEngine:
             p_name, p_exe, p_ppid, p_ctime = parent_meta
             if p_name in LINEAGE_CLUSTER_BOUNDARY_PARENTS:
                 break
+            # Stop at trusted browser boundary whenever the spawned process is an external downloaded app/script
+            if is_trusted_web_browser_process(p_name, p_exe) and not is_trusted_web_browser_process(proc_name, exe_path):
+                break
             visited.add(cur_ppid)
             cur_pid = cur_ppid
             cur_name = p_name
@@ -1814,6 +1968,8 @@ class AegisMindEngine:
                 cl.cross_engine_hits += 1
             if remote_ip and not is_non_routable_or_critical_ip(remote_ip, include_private=True):
                 cl.remote_ips_seen.add(remote_ip)
+                cl.remote_ip_timestamps[remote_ip] = now
+            cl.prune_stale_remote_ips(now)
             if remote_ip and remote_port > 0:
                 cl.remote_endpoint_timestamps[f"{remote_ip}:{remote_port}"] = now
 
@@ -1858,11 +2014,13 @@ class AegisMindEngine:
             cl_already_contained = cl.contained
 
         is_staging = bool(eff_exe and _is_extended_staging(eff_exe))
-        is_signed = bool(eff_exe and not is_staging and is_trusted_signed_binary_cached(eff_exe))
+        has_valid_sig = bool(eff_exe and is_trusted_signed_binary_cached(eff_exe, allow_staging=True))
+        is_signed = bool(eff_exe and not is_staging and has_valid_sig)
         is_dev = p_low in BENIGN_DEV_AND_BUILD_TOOLS
         is_prot = _is_protected_os_or_suite_process(p_low, eff_exe, pid)
         is_interp = p_low in SHARED_SYSTEM_INTERPRETERS
         is_game = is_gaming_profile_active(self.profiles) or is_gaming_or_anticheat_process(p_low, eff_exe)
+        is_browser = is_trusted_web_browser_process(p_low or root_name_snap, eff_exe or root_exe_snap)
         file_sha = _sha256_file(Path(eff_exe)) if (eff_exe and not is_interp and is_staging) else ""
         can_quar = bool(
             self.av_engine is not None
@@ -1870,7 +2028,9 @@ class AegisMindEngine:
             and eff_exe
             and is_staging
             and not is_signed
+            and not has_valid_sig
             and not is_interp
+            and not is_browser
             and os.path.isfile(eff_exe)
         )
 
@@ -1894,6 +2054,8 @@ class AegisMindEngine:
             is_protected=is_prot,
             is_shared_interpreter=is_interp,
             is_gaming=is_game,
+            is_browser=is_browser,
+            has_valid_signature=has_valid_sig,
             has_hard_critical=cl.has_high_confidence_signal or is_hard_critical,
             has_cross_engine=has_cross_eng,
             training_mode=is_training,
@@ -1954,6 +2116,7 @@ class AegisMindEngine:
         if (
             is_auto_learn
             and not cl.learned_threat_recorded
+            and (not is_browser or is_hard_critical)
             and (
                 should_contain
                 or (is_cross_engine and assessment.threat_probability >= 0.78)
@@ -2294,10 +2457,14 @@ class AegisMindEngine:
         blocked_ips: List[str] = []
         blocked_apps: List[str] = []
         with self._lock:
+            root_is_browser = is_trusted_web_browser_process(cl.root_name, cl.root_exe)
             ips_snap = sorted(cl.remote_ips_seen)
             names_map = dict(cl.process_names)
             exes_map = dict(cl.exe_paths)
             pids_snap = list(cl.pids)
+
+        if root_is_browser:
+            return "Alert-Only (Verified Browser Protected)"
 
         if self.fw_core:
             for rip in ips_snap[:6]:
@@ -2314,10 +2481,11 @@ class AegisMindEngine:
                 if (
                     pexe
                     and pname not in SHARED_SYSTEM_INTERPRETERS
+                    and not is_trusted_web_browser_process(pname, pexe)
                     and not _is_protected_os_or_suite_process(pname, pexe, tpid)
                     and not is_gaming_or_anticheat_process(pname, pexe)
                     and _is_extended_staging(pexe)
-                    and not is_trusted_signed_binary_cached(pexe)
+                    and not is_trusted_signed_binary_cached(pexe, allow_staging=True)
                     and os.path.isfile(pexe)
                 ):
                     try:
@@ -2480,10 +2648,16 @@ class AegisMindEngine:
 
         with self._lock:
             root_pid = cl.root_pid
+            root_is_browser = is_trusted_web_browser_process(cl.root_name, cl.root_exe)
             target_pids = sorted(cl.pids, key=lambda p: (0 if p == root_pid else 1, p))
             names_map = dict(cl.process_names)
             exes_map = dict(cl.exe_paths)
             ips_to_block = sorted(cl.remote_ips_seen)
+
+        if root_is_browser and trigger_sig.signal_type not in HARD_CRITICAL_SIGNAL_TYPES:
+            with self._lock:
+                cl.verdict = "ALERT_ONLY (Browser Protected)"
+            return "Alert-Only (Verified Browser Protected)"
 
         def _collect_children(seed_pids: List[int]) -> List[int]:
             added: List[int] = []
@@ -2512,7 +2686,11 @@ class AegisMindEngine:
         for tpid in list(target_pids):
             pname = names_map.get(tpid, "")
             pexe = exes_map.get(tpid, "")
-            if _is_protected_os_or_suite_process(pname, pexe, tpid) or is_gaming_or_anticheat_process(pname, pexe):
+            if (
+                _is_protected_os_or_suite_process(pname, pexe, tpid)
+                or is_gaming_or_anticheat_process(pname, pexe)
+                or is_trusted_web_browser_process(pname, pexe)
+            ):
                 continue
             if _suspend_or_resume_pid_win32(tpid, suspend=True):
                 frozen_pids.append(tpid)
@@ -2522,23 +2700,31 @@ class AegisMindEngine:
         for lpid in late_children:
             pname = names_map.get(lpid, "")
             pexe = exes_map.get(lpid, "")
-            if _is_protected_os_or_suite_process(pname, pexe, lpid) or is_gaming_or_anticheat_process(pname, pexe):
+            if (
+                _is_protected_os_or_suite_process(pname, pexe, lpid)
+                or is_gaming_or_anticheat_process(pname, pexe)
+                or is_trusted_web_browser_process(pname, pexe)
+            ):
                 continue
             if _suspend_or_resume_pid_win32(lpid, suspend=True):
                 frozen_pids.append(lpid)
 
-        # Pass 3: Block standalone untrusted binaries & external attacker IPs (never global system interpreters)
+        # Pass 3: Block standalone untrusted binaries & external attacker IPs (never global system interpreters/browsers)
         for tpid in target_pids:
             pname = names_map.get(tpid, "")
             pexe = exes_map.get(tpid, "")
-            if _is_protected_os_or_suite_process(pname, pexe, tpid) or is_gaming_or_anticheat_process(pname, pexe):
+            if (
+                _is_protected_os_or_suite_process(pname, pexe, tpid)
+                or is_gaming_or_anticheat_process(pname, pexe)
+                or is_trusted_web_browser_process(pname, pexe)
+            ):
                 continue
             if (
                 self.fw_core
                 and pexe
                 and pname not in SHARED_SYSTEM_INTERPRETERS
                 and os.path.isfile(pexe)
-                and not is_trusted_signed_binary_cached(pexe)
+                and not is_trusted_signed_binary_cached(pexe, allow_staging=True)
             ):
                 try:
                     if self.fw_core.block_app(pname or os.path.basename(pexe), pexe):
@@ -2546,7 +2732,7 @@ class AegisMindEngine:
                 except Exception:
                     pass
 
-        if self.fw_core:
+        if self.fw_core and not root_is_browser:
             for rip in ips_to_block[:6]:
                 if is_protected_gaming_ip(rip) or is_non_routable_or_critical_ip(rip, include_private=True):
                     continue
@@ -3382,10 +3568,11 @@ class AegisMindEngine:
         mutation_details = ""
 
         is_benign_dev_tool = p_low in BENIGN_DEV_AND_BUILD_TOOLS
+        is_browser_proc = is_trusted_web_browser_process(p_low, exe_path)
 
         if record_cadence:
             with self._lock:
-                if not is_benign_dev_tool:
+                if not is_benign_dev_tool and not is_browser_proc:
                     cl.spawn_timestamps.append(now)
                     cl.spawned_tool_names.append(p_low)
 
@@ -3414,8 +3601,12 @@ class AegisMindEngine:
                                 f"{unique_tools} distinct tools (Entropy={tool_ent:.2f}, Fano={fano:.2f})"
                             )
 
-                # B. Iterative Payload Mutation Drift (AI retrying mutated commands)
-                if p_low in DYNAMIC_SCRIPT_AND_LOLBINS and len(payload_tokens) >= 2:
+                # B. Iterative Payload Mutation Drift (AI retrying mutated commands; skip transfer tools like curl/wget)
+                if (
+                    p_low in DYNAMIC_SCRIPT_AND_LOLBINS
+                    and p_low not in {"curl.exe", "wget.exe"}
+                    and len(payload_tokens) >= 2
+                ):
                     hist = cl.interpreter_cmd_history.setdefault(p_low, deque(maxlen=12))
                     recent_cmds = [(ts, toks) for ts, toks in hist if (now - ts) <= 90.0]
                     if recent_cmds:
@@ -3424,10 +3615,10 @@ class AegisMindEngine:
                         if 0.06 <= drift <= 0.65 and (now - prev_ts) <= 60.0:
                             cl.mutation_hits += 1
                             is_inline_or_untrusted = (
-                                any(f in cmd_low for f in (" -c ", " -e ", " -enc", " /c ", " -command ", "http://", "https://"))
+                                any(f in cmd_low for f in (" -c ", " -e ", " -enc", " /c ", " -command "))
                                 or (cl.root_exe and not is_trusted_signed_binary_cached(cl.root_exe))
                             )
-                            needed_hits = 2 if is_inline_or_untrusted else 4
+                            needed_hits = 2 if (is_inline_or_untrusted and not (script_target and " -c " not in cmd_low and " -e " not in cmd_low)) else 4
                             if cl.mutation_hits >= needed_hits:
                                 mutation_alert = True
                                 mutation_details = (
@@ -3503,9 +3694,9 @@ class AegisMindEngine:
                         details=f"Detected '{marker}' inside {p_low} command line",
                     ) or last_evt
 
-        # E. High-entropy encoded blob / inline script payload (ignore filesystem paths & URLs)
+        # E. High-entropy encoded blob / inline script payload (ignore filesystem paths, CLI flags & URLs)
         b64_match = _BASE64_BLOB_RE.search(cmd_str)
-        if b64_match and p_low in DYNAMIC_SCRIPT_AND_LOLBINS and not is_python_test_runner:
+        if b64_match and p_low in DYNAMIC_SCRIPT_AND_LOLBINS and not is_python_test_runner and not is_browser_proc:
             blob = b64_match.group(0)
             if not _looks_like_path_or_url(cmd_str, blob, b64_match.start()):
                 ent = _shannon_entropy_str(blob)
@@ -3530,7 +3721,7 @@ class AegisMindEngine:
             and _is_extended_staging(exe_path)
             and not is_dev_env_bin
             and not is_benign_dev_tool
-            and not is_trusted_signed_binary_cached(exe_path)
+            and not is_trusted_signed_binary_cached(exe_path, allow_staging=True)
         ):
             last_evt = self._record_signal(
                 pid=pid,
@@ -3544,27 +3735,26 @@ class AegisMindEngine:
                 details=f"Unsigned binary running from staging path: {exe_path}",
             ) or last_evt
 
-        if p_low not in _CLI_CRED_EXEMPT_TOOLS and not is_python_test_runner:
+        if p_low not in _CLI_CRED_EXEMPT_TOOLS and not is_python_test_runner and not is_browser_proc:
             norm_cmd_path = cmd_low.replace("/", "\\")
-            for pat, cat in CREDENTIAL_TARGET_PATTERNS:
-                if pat in norm_cmd_path:
-                    if p_low == "node.exe" and "npm" in cat.lower():
-                        continue
-                    if p_low in {"python.exe", "pythonw.exe", "py.exe"} and "pypi" in cat.lower():
-                        continue
-                    last_evt = self._record_signal(
-                        pid=pid,
-                        process_name=p_low,
-                        exe_path=exe_path,
-                        ppid=ppid,
-                        create_time=create_time,
-                        signal_type="Credential.CLIReference",
-                        phase=PHASE_P3_CREDENTIALS,
-                        weight=0.55,
-                        details=f"Command line references {cat} ({pat})",
-                        file_path=pat,
-                        cmdline=cmdline,
-                    ) or last_evt
+            for pat, cat in _matches_credential_target(norm_cmd_path):
+                if p_low == "node.exe" and "npm" in cat.lower():
+                    continue
+                if p_low in {"python.exe", "pythonw.exe", "py.exe"} and "pypi" in cat.lower():
+                    continue
+                last_evt = self._record_signal(
+                    pid=pid,
+                    process_name=p_low,
+                    exe_path=exe_path,
+                    ppid=ppid,
+                    create_time=create_time,
+                    signal_type="Credential.CLIReference",
+                    phase=PHASE_P3_CREDENTIALS,
+                    weight=0.55,
+                    details=f"Command line references {cat} ({pat})",
+                    file_path=pat,
+                    cmdline=cmdline,
+                ) or last_evt
 
         # G. Cross-Process CanaryPoison Replay Detection
         if issued_canaries_snap and cmd_low:
@@ -3615,7 +3805,7 @@ class AegisMindEngine:
                     ) or last_evt
 
         # I. Statistical Behavioral DNA Drift Check (detects out-of-distribution deviations on known entities)
-        if not is_benign_dev_tool and not is_python_test_runner:
+        if not is_benign_dev_tool and not is_python_test_runner and not is_browser_proc:
             _, primary_ek, disp_ek = _build_baseline_keys(
                 p_low, exe_path, cl.root_name, cl.root_exe, script_target=script_target
             )
@@ -3750,14 +3940,37 @@ class AegisMindEngine:
             self.brain.observe_entity_dna(
                 entity_key=ek,
                 display_name=os.path.basename(pexe) or pname,
-                spawn_rate=0.0,
-                cmd_entropy=3.4,
-                cmd_len=float(len(pexe)),
-                net_ep_count=0.0,
-                tools=[pname],
                 is_clean=True,
-                learn_update=True,
+                learn_update=False,
             )
+            # Only feed Welford statistical DNA from actual observed CLI/socket telemetry (never synthetic constants),
+            # and skip verified browsers whose tab/URL lengths and CDN fanout vary continuously by design.
+            if HAS_PSUTIL and not is_trusted_web_browser_process(pname, pexe):
+                try:
+                    pr = psutil.Process(pid)
+                    obs_cmd = pr.cmdline() or []
+                    if obs_cmd:
+                        obs_str = " ".join(str(x) for x in obs_cmd)
+                        conn_fn = getattr(pr, "net_connections", None) or getattr(pr, "connections", None)
+                        net_cnt = 0.0
+                        if callable(conn_fn):
+                            try:
+                                net_cnt = float(len(conn_fn(kind="inet")))
+                            except Exception:
+                                net_cnt = 0.0
+                        self.brain.observe_entity_dna(
+                            entity_key=ek,
+                            display_name=os.path.basename(pexe) or pname,
+                            spawn_rate=1.0,
+                            cmd_entropy=_shannon_entropy_str(obs_str),
+                            cmd_len=float(len(obs_str)),
+                            net_ep_count=net_cnt,
+                            tools=[pname],
+                            is_clean=True,
+                            learn_update=True,
+                        )
+                except Exception:
+                    pass
             learned_this_tick += 1
 
     # ── Sensor 2: Call-Stack Return-Address & RW->RX Syscall Auditor ──
@@ -3776,6 +3989,7 @@ class AegisMindEngine:
             _is_suite_process_or_admin_child(pid, process_name, exe_path)
             or is_gaming_or_anticheat_process(process_name, exe_path)
             or is_jit_or_dynamic_runtime_process(process_name, exe_path)
+            or is_trusted_web_browser_process(process_name, exe_path)
         ):
             return []
 
@@ -3912,8 +4126,10 @@ class AegisMindEngine:
                 return False
 
             p_low_name = (process_name or "").strip().lower()
-            is_jit_target = is_jit_or_dynamic_runtime_process(p_low_name, resolved_exe) or (
-                p_low_name in BROWSERS_EXEMPT_FROM_FANOUT
+            is_jit_target = (
+                is_jit_or_dynamic_runtime_process(p_low_name, resolved_exe)
+                or is_trusted_web_browser_process(p_low_name, resolved_exe)
+                or (p_low_name in BROWSERS_EXEMPT_FROM_FANOUT)
             )
             wow64_suspend = getattr(kernel32, "Wow64SuspendThread", None) if target_is_wow64 else None
             wow64_get_ctx = getattr(kernel32, "Wow64GetThreadContext", None) if target_is_wow64 else None
@@ -4201,31 +4417,36 @@ class AegisMindEngine:
                     )
                     continue
 
-                is_vault_owner = pname in MAIL_AND_BROWSER_VAULT_OWNERS
-                for pat, cat in CREDENTIAL_TARGET_PATTERNS:
-                    if pat in fnorm:
-                        cat_low = cat.lower()
-                        if is_vault_owner and ("browser" in cat_low or "firefox" in cat_low or "nss" in cat_low):
-                            continue
-                        if pname == "node.exe" and "npm" in cat_low:
-                            continue
-                        if pname in {"python.exe", "pythonw.exe", "py.exe"} and "pypi" in cat_low:
-                            continue
-                        if pname in _CLI_CRED_EXEMPT_TOOLS and (
-                            "ssh" in cat_low or "git" in cat_low or "docker" in cat_low or "kubernetes" in cat_low
-                        ):
-                            continue
-                        self._record_signal(
-                            pid=pid,
-                            process_name=pname,
-                            exe_path=pexe,
-                            signal_type="Credential.OpenHandle",
-                            phase=PHASE_P3_CREDENTIALS,
-                            weight=0.58,
-                            details=f"Process holds open handle to {cat}: {fpath}",
-                            file_path=fpath,
-                        )
-                        break
+                is_vault_owner = (
+                    is_trusted_web_browser_process(pname, pexe)
+                    or pname in MAIL_AND_BROWSER_VAULT_OWNERS
+                )
+                vault_exempt_cats = _VAULT_OWNER_EXEMPTIONS.get(pname, ())
+                for pat, cat in _matches_credential_target(fnorm):
+                    cat_low = cat.lower()
+                    if is_vault_owner and ("browser" in cat_low or "firefox" in cat_low or "nss" in cat_low):
+                        continue
+                    if vault_exempt_cats and any(tag in cat_low for tag in vault_exempt_cats):
+                        continue
+                    if pname == "node.exe" and "npm" in cat_low:
+                        continue
+                    if pname in {"python.exe", "pythonw.exe", "py.exe"} and "pypi" in cat_low:
+                        continue
+                    if pname in _CLI_CRED_EXEMPT_TOOLS and (
+                        "ssh" in cat_low or "git" in cat_low or "docker" in cat_low or "kubernetes" in cat_low
+                    ):
+                        continue
+                    self._record_signal(
+                        pid=pid,
+                        process_name=pname,
+                        exe_path=pexe,
+                        signal_type="Credential.OpenHandle",
+                        phase=PHASE_P3_CREDENTIALS,
+                        weight=0.58,
+                        details=f"Process holds open handle to {cat}: {fpath}",
+                        file_path=fpath,
+                    )
+                    break
 
     # ── Sensor 4 & 5: Phantom Localhost Decoy & Control-Plane Probes ─
 
@@ -4368,18 +4589,27 @@ class AegisMindEngine:
                 return
             is_stale_browser_ext = (
                 surface == "BrowserCompanion"
-                and pname in BROWSERS_EXEMPT_FROM_FANOUT
-                and not (pexe and _is_extended_staging(pexe))
+                and is_trusted_web_browser_process(pname, pexe)
                 and ("trusted_ext_origin" in reason or "unauthorized_" in reason)
                 and severity != "critical"
             )
+            if is_stale_browser_ext:
+                # Re-installing or restarting Crazy Alchemy temporarily leaves an older extension tab
+                # presenting a stale companion token; never taint the browser cluster or block browsing.
+                now_probe = time.time()
+                with self._lock:
+                    prev_log = self._stale_ext_probe_log_ts.get(pid, 0.0)
+                    if (now_probe - prev_log) >= 60.0:
+                        self._stale_ext_probe_log_ts[pid] = now_probe
+                        logger.debug(f"Ignored stale BrowserCompanion extension token from {pname} (PID {pid}): {reason}")
+                return
             self._record_signal(
                 pid=pid,
                 process_name=pname or f"pid_{pid}",
                 exe_path=pexe,
-                signal_type=f"SelfDefense.{surface}.TokenMismatch" if is_stale_browser_ext else f"SelfDefense.{surface}",
+                signal_type=f"SelfDefense.{surface}",
                 phase=PHASE_P1_RECON,
-                weight=0.18 if is_stale_browser_ext else (0.65 if severity == "critical" else 0.48),
+                weight=0.65 if severity == "critical" else 0.48,
                 details=f"Control-plane probe against {surface}: {reason}",
                 remote_ip=client_ip,
                 remote_port=client_port,
@@ -4420,7 +4650,12 @@ class AegisMindEngine:
                     remote_ip=client_ip,
                 )
                 self._events.append(evt)
-            if burst_cnt >= 5 and self.adaptive_engine and hasattr(self.adaptive_engine, "boost_aegismind_pressure"):
+            is_stale_unattributed_ext = (
+                surface == "BrowserCompanion"
+                and "trusted_ext_origin:" in reason
+                and severity != "critical"
+            )
+            if burst_cnt >= 5 and not is_stale_unattributed_ext and self.adaptive_engine and hasattr(self.adaptive_engine, "boost_aegismind_pressure"):
                 try:
                     self.adaptive_engine.boost_aegismind_pressure(0.75)
                 except Exception:
@@ -4465,6 +4700,7 @@ class AegisMindEngine:
             if (
                 _is_suite_process_or_admin_child(pid, pname, pexe, ppid=ppid)
                 or is_gaming_or_anticheat_process(pname, pexe)
+                or is_trusted_web_browser_process(pname, pexe)
             ):
                 continue
 
@@ -4473,13 +4709,15 @@ class AegisMindEngine:
                 continue
 
             with self._lock:
-                # Track endpoints within a rolling 60s window (excluding loopback/unspecified/DNS IPs)
+                # Track endpoints within a rolling window (excluding loopback/unspecified/DNS IPs)
                 for rip, rport in endpoints:
                     if not is_non_routable_or_critical_ip(rip, include_private=False):
                         ep_key = f"{rip}:{rport}"
                         cl.remote_endpoint_timestamps[ep_key] = now
                     if not is_non_routable_or_critical_ip(rip, include_private=True):
                         cl.remote_ips_seen.add(rip)
+                        cl.remote_ip_timestamps[rip] = now
+                cl.prune_stale_remote_ips(now)
 
                 ep_cutoff = now - 60.0
                 if cl.remote_endpoint_timestamps:
@@ -4542,12 +4780,18 @@ class AegisMindEngine:
                 if pt in LATERAL_AND_EXFIL_PORTS
                 and not (pt in _LOOPBACK_DEV_DB_PORTS and is_non_routable_or_critical_ip(ip, include_private=False))
                 and not (pname in _CLI_CRED_EXEMPT_TOOLS and pt == 22)
+                and not (pname in _FILE_TRANSFER_CLIENTS and pt in (21, 22) and not strong_prior)
                 and not (pt in _DB_DEV_PORTS and len(db_targets) < 2 and not strong_prior)
             ]
+            is_untrusted_staging_exe = bool(
+                pexe
+                and _is_extended_staging(pexe)
+                and not is_trusted_signed_binary_cached(pexe, allow_staging=True)
+            )
             if (
                 lateral_hits
                 and pname not in BENIGN_DEV_AND_BUILD_TOOLS
-                and (pname in DYNAMIC_SCRIPT_AND_LOLBINS or (pexe and _is_extended_staging(pexe)))
+                and (pname in DYNAMIC_SCRIPT_AND_LOLBINS or is_untrusted_staging_exe)
             ):
                 lip, lpt = lateral_hits[0]
                 self._record_signal(

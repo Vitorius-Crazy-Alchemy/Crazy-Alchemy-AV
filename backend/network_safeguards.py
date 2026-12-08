@@ -170,11 +170,19 @@ GAMING_INSTALL_PATH_MARKERS: Tuple[str, ...] = (
     "\\games\\",
 )
 
-# Legitimate JIT, WebView2, Electron, CLR, JVM, Python, and IDE runtimes that allocate
-# MEM_PRIVATE / MEM_MAPPED executable pages during normal code execution.
-JIT_AND_DYNAMIC_CODE_PROCESSES: Set[str] = {
+# Legitimate web browsers whose multi-tab / multi-CDN traffic, file uploads/downloads,
+# WebView subprocesses, and JIT allocations must never trigger automated firewall blocks.
+TRUSTED_WEB_BROWSER_PROCESSES: Set[str] = {
     "chrome.exe", "msedge.exe", "msedgewebview2.exe", "firefox.exe", "brave.exe",
     "opera.exe", "opera_gx.exe", "vivaldi.exe", "thorium.exe", "waterfox.exe",
+    "chromium.exe", "arc.exe", "zen.exe", "librewolf.exe", "floorp.exe",
+    "duckduckgo.exe", "comet.exe", "palemoon.exe", "seamonkey.exe", "maxthon.exe",
+    "dragon.exe",
+}
+
+# Legitimate JIT, WebView2, Electron, CLR, JVM, Python, and IDE runtimes that allocate
+# MEM_PRIVATE / MEM_MAPPED executable pages during normal code execution.
+JIT_AND_DYNAMIC_CODE_PROCESSES: Set[str] = TRUSTED_WEB_BROWSER_PROCESSES | {
     "node.exe", "code.exe", "cursor.exe", "windsurf.exe", "electron.exe",
     "dotnet.exe", "java.exe", "javaw.exe", "python.exe", "pythonw.exe", "py.exe",
     "powershell.exe", "pwsh.exe", "devenv.exe", "msbuild.exe", "rider64.exe",
@@ -235,6 +243,19 @@ def get_shared_inet_connections(psutil_mod: Any, max_age_sec: float = 1.2) -> li
         _net_conn_cache_items = conns
         _net_conn_cache_ts = time.monotonic()
     return list(conns)
+
+
+def is_trusted_web_browser_process(process_name: str = "", exe_path: str = "") -> bool:
+    """Returns True for legitimate web browsers running outside untrusted staging folders."""
+    norm_path = (exe_path or "").strip().strip('"').lower().replace("/", "\\")
+    if norm_path and is_path_in_untrusted_staging_dir(norm_path):
+        return False
+    pname = (process_name or "").strip().lower()
+    if not pname and norm_path:
+        pname = os.path.basename(norm_path)
+    if pname == "launcher.exe":
+        return "\\opera" in norm_path
+    return pname in TRUSTED_WEB_BROWSER_PROCESSES
 
 
 def is_jit_or_dynamic_runtime_process(process_name: str = "", exe_path: str = "") -> bool:
@@ -406,12 +427,12 @@ def is_protected_gaming_ip(ip_str: str) -> bool:
     return False
 
 
-def is_trusted_signed_binary_cached(exe_path: str) -> bool:
-    """Checks Authenticode signature with a 10-minute in-memory cache (skips staging folders)."""
+def is_trusted_signed_binary_cached(exe_path: str, allow_staging: bool = False) -> bool:
+    """Checks Authenticode signature with a 10-minute in-memory cache."""
     clean_path = (exe_path or "").strip().strip('"')
     if not clean_path:
         return False
-    if is_path_in_untrusted_staging_dir(clean_path):
+    if not allow_staging and is_path_in_untrusted_staging_dir(clean_path):
         return False
 
     key = os.path.normcase(clean_path)

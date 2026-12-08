@@ -3064,7 +3064,7 @@ class AntivirusEngine:
         try:
             mb_data = f"query=get_info&hash={clean}".encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.6.1 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.6.2 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -3097,7 +3097,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.6.1 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.6.2 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -3131,7 +3131,7 @@ class AntivirusEngine:
         try:
             uh_payload = f"sha256_hash={clean}".encode('utf-8') if len(clean) == 64 else f"md5_hash={clean}".encode('utf-8')
             uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.6.1 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.6.2 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:

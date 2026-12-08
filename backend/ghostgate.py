@@ -63,7 +63,8 @@ JIT_RUNTIME_PROCESSES: Set[str] = set(JIT_AND_DYNAMIC_CODE_PROCESSES)
 _DYNAMIC_JIT_MODULE_MARKERS: Tuple[str, ...] = (
     "clr.dll", "coreclr.dll", "mscorwks.dll", "libcef.dll",
     "embeddedbrowserwebview.dll", "msedgewebview2", "qt5qml.dll",
-    "qt6qml.dll", "qt5webengine", "qt6webengine",
+    "qt6qml.dll", "qt5webengine", "qt6webengine", "qtwebenginecore.dll",
+    "chrome.dll", "msedge.dll", "opera_browser.dll", "v8.dll", "v8_libbase.dll",
     "python3", "node.dll", "jvm.dll", "chakra.dll", "chakrahost.dll",
     "jscript9.dll", "xul.dll", "mozjs", "mono-2.0", "unityplayer.dll", "luajit",
 )

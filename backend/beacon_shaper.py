@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 
 from backend.network_safeguards import (
     TRUSTED_GAMING_AND_VOICE_PROCESSES,
+    TRUSTED_WEB_BROWSER_PROCESSES,
     is_gaming_or_anticheat_process,
     is_gaming_profile_active,
     is_protected_gaming_ip,
@@ -28,13 +29,12 @@ logger = logging.getLogger('crazyalchemy.firewall.beaconshaper')
 
 TRUSTED_BEACON_PROCESSES: Set[str] = {
     "antigravity.exe", "code.exe", "cursor.exe", "python.exe", "pythonw.exe",
-    "node.exe", "git.exe", "chrome.exe", "msedge.exe", "firefox.exe",
-    "brave.exe", "opera.exe", "vivaldi.exe", "svchost.exe", "system",
+    "node.exe", "git.exe", "svchost.exe", "system",
     "devenv.exe", "idea64.exe", "pycharm64.exe", "clion64.exe",
     "rider64.exe", "webstorm64.exe", "rust-analyzer.exe",
     "onedrive.exe", "teams.exe", "ms-teams.exe", "outlook.exe", "thunderbird.exe",
     "slack.exe", "dropbox.exe", "spotify.exe", "zoom.exe",
-} | TRUSTED_GAMING_AND_VOICE_PROCESSES
+} | TRUSTED_WEB_BROWSER_PROCESSES | TRUSTED_GAMING_AND_VOICE_PROCESSES
 
 
 @dataclass
