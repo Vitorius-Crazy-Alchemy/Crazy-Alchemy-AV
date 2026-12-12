@@ -1,4 +1,4 @@
-# Crazy Alchemy v3.6.2 - Core Python Dependencies
+# Crazy Alchemy v3.6.4 - Core Python Dependencies
 # Required for running the application, GUI, active shields, and threat intelligence:
 PyQt6>=6.5.0
 psutil>=5.9.0

@@ -12,12 +12,12 @@ import subprocess
 from pathlib import Path
 import logging
 
-__version__ = '3.6.3'
+__version__ = '3.6.4'
 __codename__ = 'LadyZi'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.6.3 LadyZi'
+__full_title__ = 'Crazy Alchemy v3.6.4 LadyZi'
 
 if not getattr(sys, "frozen", False):
     _entry_root = str(Path(__file__).resolve().parent)
@@ -658,14 +658,16 @@ def main():
             started_subsystems.append(aegismind_engine)
 
         # Browser Web Shield & Crazy-Style AdBlock Companion
-        try:
-            ExtensionDeployer.deploy_extension_files()
-        except Exception as e:
-            logger.debug(f"Extension deployment notice: {e}")
-        try:
-            aegismind_engine.refresh_integrity_baseline()
-        except Exception:
-            pass
+        def _async_extension_and_integrity_init():
+            try:
+                ExtensionDeployer.deploy_extension_files()
+            except Exception as e:
+                logger.debug(f"Extension deployment notice: {e}")
+            try:
+                aegismind_engine.refresh_integrity_baseline()
+            except Exception:
+                pass
+
         browser_shield = BrowserCompanionServer(
             port=49211,
             fw_logger=fw_logger,
@@ -679,6 +681,11 @@ def main():
         if profiles.get_setting("browser_protection", True):
             browser_shield.start()
             started_subsystems.append(browser_shield)
+        threading.Thread(
+            target=_async_extension_and_integrity_init,
+            name="ext-deploy-init",
+            daemon=True,
+        ).start()
 
         # Versioned Plugin Manager & Future Extension SDK Runtime
         plugin_manager = PluginManager(

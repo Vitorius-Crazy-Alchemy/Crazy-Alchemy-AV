@@ -60,7 +60,7 @@ class AppsPage(QScrollArea if HAS_PYQT6 else object):
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Filter applications or services by name...")
-        self.search_input.textChanged.connect(self.refresh)
+        self._search_debounce = bind_debounced_search(self.search_input, self.refresh)
         f_lay.addWidget(self.search_input, stretch=1)
 
         self.cat_combo = QComboBox()

@@ -1,6 +1,6 @@
 @echo off
 rem ===============================================================================
-rem Crazy Alchemy v3.6.3 LadyZi - 1-Click Silent Elevated Launcher (Zero UAC Prompt)
+rem Crazy Alchemy v3.6.4 LadyZi - 1-Click Silent Elevated Launcher (Zero UAC Prompt)
 rem ===============================================================================
 
 set "SCRIPT_DIR=%~dp0"

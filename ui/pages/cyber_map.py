@@ -10,6 +10,7 @@ Browser Shield, DarkWeb Monitor, and AegisChameleon EAPM).
 from __future__ import annotations
 
 from collections import deque
+import concurrent.futures
 import ipaddress
 import json
 import math
@@ -2397,8 +2398,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
     def _pick_node_at(self, sx: float, sy: float) -> Optional[str]:
         pt = QPointF(sx, sy)
-        # Iterate from frontmost (lowest depth) to farthest
-        for _, face_polys, bbox, nid in sorted(self._hit_nodes, key=lambda item: item[0]):
+        # Iterate frontmost-to-farthest using painter order (already depth-sorted descending)
+        for _, face_polys, bbox, nid in reversed(self._hit_nodes):
             if not bbox.adjusted(-4.0, -4.0, 4.0, 4.0).contains(pt):
                 continue
             if (bbox.width() <= 10.0 or bbox.height() <= 10.0) and bbox.adjusted(-4.0, -4.0, 4.0, 4.0).contains(pt):
@@ -2918,6 +2919,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self._draw_clipped_world_polyline(painter, pts_3d, w, h)
 
     def _draw_pulses(self, painter: QPainter, w: float, h: float, snap: CyberCitySnapshot, node_map: Dict[str, CyberNode]):
+        fallback_col = _ROLE_QCOLORS["alert"][0]
         for p in snap.pulses:
             if p.node_id in self._hidden_node_ids:
                 continue
@@ -2928,9 +2930,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             phase = (self._anim_phase * 0.9 + offset) % 1.0
             rad = 18.0 + phase * 62.0
             alpha = int(190 * (1.0 - phase))
-            c_hex = ROLE_COLORS.get(p.color_role, ROLE_COLORS["alert"])[0]
-            col = QColor(c_hex)
-            col.setAlpha(alpha)
+            base_col = _ROLE_QCOLORS.get(p.color_role, (fallback_col, None))[0]
+            col = QColor(base_col.red(), base_col.green(), base_col.blue(), alpha)
             painter.setPen(QPen(col, 2.0))
             pts_3d = [(node.x + rad * cos_a, 1.0, node.z + rad * sin_a) for cos_a, sin_a in _UNIT_CIRCLE_24]
             self._draw_clipped_world_polyline(painter, pts_3d, w, h)
@@ -3236,8 +3237,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         ]
         apex_w = (node.x, node.y + node.height, node.z)
 
-        c_hex, _ = ROLE_COLORS.get(node.color_role, ROLE_COLORS["decoy"])
-        col = QColor(c_hex)
+        col = _ROLE_QCOLORS.get(node.color_role, _ROLE_QCOLORS["decoy"])[0]
         painter.setPen(QPen(QColor(col.red(), col.green(), col.blue(), int(240 * opacity)), 1.6))
         painter.setBrush(QColor(col.red(), col.green(), col.blue(), int(78 * opacity)))
 
@@ -4039,6 +4039,10 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self._refresh_in_flight = False
         self._queued_force_poll = False
         self._pending_geo_payload: Optional[Tuple[Dict[str, Any], List[GeolocationRiskRow]]] = None
+        self._pending_cached_attack_rep: Optional[AttackOriginReport] = None
+        self._snapshot_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="gibson_snapshot_worker"
+        )
         self._geo_table_dirty: bool = True
 
         self._whois_req_id = 0
@@ -4055,10 +4059,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self._geo_selected_cc: str = ""
         self._geo_block_busy: bool = False
         self._attack_req_id = 0
-        self._last_attack_report: Optional[AttackOriginReport] = (
-            get_last_attack_report()
-            or build_attack_report_from_cache(fw_core=getattr(main_win, "fw_core", None))
-        )
+        self._last_attack_report: Optional[AttackOriginReport] = get_last_attack_report()
         self._attack_selected_cc: str = ""
 
         # Strict manual-only scan policy: nothing triggers automatic WHOIS, RDAP, PTR,
@@ -4224,7 +4225,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.search_input.setMinimumWidth(140)
         self.search_input.setPlaceholderText("Locate PID, app, IP, port, org, alert...")
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.textChanged.connect(self._on_search_changed)
+        self._search_debounce = bind_debounced_search(
+            self.search_input, lambda: self._on_search_changed(self.search_input.text()), delay_ms=150
+        )
         self.search_input.returnPressed.connect(self._jump_to_first_match)
         row2.addWidget(self.search_input, stretch=1)
         cmd_lay.addLayout(row2)
@@ -4538,9 +4541,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.trace_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10.5px;")
         hdr = self.trace_table.horizontalHeader()
         if hdr:
-            hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-            hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+            hdr.resizeSection(0, 34)
+            hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+            hdr.resizeSection(1, 118)
+            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+            hdr.resizeSection(2, 62)
             hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.trace_table.cellDoubleClicked.connect(self._on_trace_hop_double_clicked)
         self.trace_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -4578,7 +4584,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.geo_search_input = QLineEdit()
         self.geo_search_input.setPlaceholderText("Filter country, code, region...")
         self.geo_search_input.setClearButtonEnabled(True)
-        self.geo_search_input.textChanged.connect(lambda _: self._populate_geo_blocker_table())
+        self._geo_search_debounce = bind_debounced_search(
+            self.geo_search_input, self._populate_geo_blocker_table, delay_ms=150
+        )
         flt_row.addWidget(self.geo_search_input, stretch=1)
 
         self.combo_geo_filter = QComboBox()
@@ -4608,10 +4616,13 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.geo_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10.5px;")
         ghdr = self.geo_table.horizontalHeader()
         if ghdr:
-            ghdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            ghdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+            ghdr.resizeSection(0, 74)
             ghdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-            ghdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-            ghdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+            ghdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+            ghdr.resizeSection(2, 78)
+            ghdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+            ghdr.resizeSection(3, 84)
         self.geo_table.itemSelectionChanged.connect(self._on_geo_row_selected)
         self.geo_table.cellDoubleClicked.connect(lambda r, _c: self._pin_geo_row_to_world_map(r, allow_network=False))
         bl_lay.addWidget(self.geo_table, stretch=1)
@@ -4728,9 +4739,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.attack_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10.5px;")
         ahdr = self.attack_table.horizontalHeader()
         if ahdr:
-            ahdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-            ahdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-            ahdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            ahdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+            ahdr.resizeSection(0, 145)
+            ahdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+            ahdr.resizeSection(1, 78)
+            ahdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+            ahdr.resizeSection(2, 48)
             ahdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.attack_table.itemSelectionChanged.connect(self._on_attack_row_selected)
         self.attack_table.cellDoubleClicked.connect(lambda r, _c: self._inspect_attack_row_in_world_map(r, allow_network=False))
@@ -4845,6 +4859,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 self.packet_widget.stop_capture()
             except Exception:
                 pass
+        try:
+            ex = getattr(self, "_snapshot_executor", None)
+            if ex is not None:
+                ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
         if getattr(self, "_packet_dialog", None) is not None:
             try:
                 self._packet_dialog.close()
@@ -5481,6 +5501,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         def _worker():
             snap = None
             geo_payload = None
+            cached_rep = None
             try:
                 if force_poll and hasattr(self.main_win, "monitor") and hasattr(self.main_win.monitor, "refresh_now"):
                     try:
@@ -5490,6 +5511,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                             self.main_win.monitor.refresh_now()
                     except Exception:
                         pass
+                if self._last_attack_report is None:
+                    cached_rep = build_attack_report_from_cache(fw_core=getattr(self.main_win, "fw_core", None))
                 snap = self.telemetry.build_snapshot()
                 geo_payload = self._compute_geo_ranking(snap=snap)
             except Exception:
@@ -5497,12 +5520,22 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             finally:
                 with self._refresh_lock:
                     self._pending_geo_payload = geo_payload
+                    if cached_rep is not None:
+                        self._pending_cached_attack_rep = cached_rep
                 try:
                     self.snapshot_ready.emit(snap)
                 except RuntimeError:
                     pass
 
-        threading.Thread(target=_worker, daemon=True, name="gibson_snapshot_worker").start()
+        ex = getattr(self, "_snapshot_executor", None)
+        if ex is not None:
+            try:
+                ex.submit(_worker)
+                return
+            except RuntimeError:
+                pass
+        with self._refresh_lock:
+            self._refresh_in_flight = False
 
     def _on_snapshot_ready(self, snap: Optional[CyberCitySnapshot]):
         with self._refresh_lock:
@@ -5511,7 +5544,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self._queued_force_poll = False
             geo_payload = self._pending_geo_payload
             self._pending_geo_payload = None
+            cached_rep = self._pending_cached_attack_rep
+            self._pending_cached_attack_rep = None
 
+        if cached_rep is not None and self._last_attack_report is None:
+            self._last_attack_report = cached_rep
+            self._populate_attack_table(cached_rep)
         if snap is not None:
             self._apply_snapshot(snap, geo_payload=geo_payload)
         if rerun:
@@ -5531,15 +5569,17 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         in_cnt = st.get("inbound_flows", 0)
         in_drop = st.get("inbound_blocked_flows", 0)
         in_lbl = f"{in_cnt} ({in_drop} Drop)" if in_drop else f"{in_cnt}"
-        self.lbl_hud_stats.setText(
+        set_text_if_changed(
+            self.lbl_hud_stats,
             f"Profile: {snap.active_profile} | EAPM: {eapm_pct}% | "
             f"OUT: {st.get('outbound_flows', 0)} | IN: {in_lbl} | "
             f"INSIDE: {st.get('internal_flows', 0)} | BLOCKED: {st.get('blocked_flows', 0)} | "
-            f"BW ↓{snap.bandwidth_rx_kbps:.1f} ↑{snap.bandwidth_tx_kbps:.1f} KB/s"
+            f"BW ↓{snap.bandwidth_rx_kbps:.1f} ↑{snap.bandwidth_tx_kbps:.1f} KB/s",
         )
         if hasattr(self, "lens_buttons") and "INBOUND" in self.lens_buttons:
-            self.lens_buttons["INBOUND"].setText(f"↙ In ({in_cnt})" if in_cnt else "↙ In")
-        if hasattr(self, "btn_bastion"):
+            set_text_if_changed(self.lens_buttons["INBOUND"], f"↙ In ({in_cnt})" if in_cnt else "↙ In")
+        if hasattr(self, "btn_bastion") and getattr(self, "_last_bastion_hud", None) != bastion:
+            self._last_bastion_hud = bastion
             self.btn_bastion.setText("🟢 Bastion" if bastion else "🛡️ Bastion")
             repolish_widget(self.btn_bastion, "suggested-action" if bastion else "")
 
@@ -5694,10 +5734,14 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         hide_blk = bool(getattr(self.canvas, "hide_blocked_ips", False))
         hide_tel = bool(getattr(self.canvas, "hide_telemetry_ips", False))
         hide_win = str(getattr(self.canvas, "hide_ip_window", "none") or "none")
-        visible_nodes = [
-            n for n in snap.nodes
-            if not self.canvas._is_node_hidden_by_ip_filter(n, ref_now=snap.timestamp)
-        ]
+        hidden_ids = getattr(self.canvas, "_hidden_node_ids", None)
+        if isinstance(hidden_ids, set):
+            visible_nodes = [n for n in snap.nodes if n.node_id not in hidden_ids]
+        else:
+            visible_nodes = [
+                n for n in snap.nodes
+                if not self.canvas._is_node_hidden_by_ip_filter(n, ref_now=snap.timestamp)
+            ]
         ranked = sorted(
             visible_nodes,
             key=lambda n: (
@@ -5720,20 +5764,24 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self._render_sigs["entities"] = ent_sig
             vbar = self.list_entities.verticalScrollBar()
             spos = vbar.value() if vbar else 0
-            self.list_entities.clear()
-            for n in ranked:
-                zone_tag = "IN" if n.zone in ("CORE", "INSIDE") else ("WALL" if n.zone == "PERIMETER" else "OUT")
-                has_in = int(n.metadata.get("inbound_count", 0) or 0) > 0
-                if n.color_role == "geo_attack":
-                    badge = "☣️"
-                elif n.color_role == "infected":
-                    badge = "🔴"
-                else:
-                    badge = "🚨" if n.risk_score >= 0.8 else ("⚠️" if n.risk_score >= 0.45 else ("↙️" if has_in else ("🍯" if n.kind == "decoy_tower" else "💠")))
-                in_tag = f" [↙{n.metadata['inbound_count']}]" if has_in else ""
-                item = QListWidgetItem(f"{badge} [{zone_tag}] {n.label}{in_tag} — {n.subtitle}")
-                item.setData(Qt.ItemDataRole.UserRole, n.node_id)
-                self.list_entities.addItem(item)
+            self.list_entities.setUpdatesEnabled(False)
+            try:
+                self.list_entities.clear()
+                for n in ranked:
+                    zone_tag = "IN" if n.zone in ("CORE", "INSIDE") else ("WALL" if n.zone == "PERIMETER" else "OUT")
+                    has_in = int(n.metadata.get("inbound_count", 0) or 0) > 0
+                    if n.color_role == "geo_attack":
+                        badge = "☣️"
+                    elif n.color_role == "infected":
+                        badge = "🔴"
+                    else:
+                        badge = "🚨" if n.risk_score >= 0.8 else ("⚠️" if n.risk_score >= 0.45 else ("↙️" if has_in else ("🍯" if n.kind == "decoy_tower" else "💠")))
+                    in_tag = f" [↙{n.metadata['inbound_count']}]" if has_in else ""
+                    item = QListWidgetItem(f"{badge} [{zone_tag}] {n.label}{in_tag} — {n.subtitle}")
+                    item.setData(Qt.ItemDataRole.UserRole, n.node_id)
+                    self.list_entities.addItem(item)
+            finally:
+                self.list_entities.setUpdatesEnabled(True)
             if vbar:
                 vbar.setValue(min(spos, vbar.maximum()))
 
@@ -5742,17 +5790,21 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self._render_sigs["events"] = ev_sig
             vbar_e = self.list_events.verticalScrollBar()
             spos_e = vbar_e.value() if vbar_e else 0
-            self.list_events.clear()
-            if not snap.recent_events:
-                self.list_events.addItem("✓ No critical incidents logged.")
-            else:
-                for ev in snap.recent_events[:18]:
-                    t_str = format_time_only_local(ev.get("timestamp", ""), assume_utc_for_naive=True)
-                    sev = str(ev.get("severity", "")).upper()
-                    icon = "🔴" if sev == "CRITICAL" else ("🟡" if sev == "WARNING" else "🔵")
-                    ev_item = QListWidgetItem(f"{icon} [{t_str}] {ev.get('message', '')}")
-                    ev_item.setData(Qt.ItemDataRole.UserRole, ev)
-                    self.list_events.addItem(ev_item)
+            self.list_events.setUpdatesEnabled(False)
+            try:
+                self.list_events.clear()
+                if not snap.recent_events:
+                    self.list_events.addItem("✓ No critical incidents logged.")
+                else:
+                    for ev in snap.recent_events[:18]:
+                        t_str = format_time_only_local(ev.get("timestamp", ""), assume_utc_for_naive=True)
+                        sev = str(ev.get("severity", "")).upper()
+                        icon = "🔴" if sev == "CRITICAL" else ("🟡" if sev == "WARNING" else "🔵")
+                        ev_item = QListWidgetItem(f"{icon} [{t_str}] {ev.get('message', '')}")
+                        ev_item.setData(Qt.ItemDataRole.UserRole, ev)
+                        self.list_events.addItem(ev_item)
+            finally:
+                self.list_events.setUpdatesEnabled(True)
             if vbar_e:
                 vbar_e.setValue(min(spos_e, vbar_e.maximum()))
 
@@ -7771,35 +7823,36 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         if not HAS_PYQT6 or not hasattr(self, "attack_table"):
             return
         self.attack_table.setUpdatesEnabled(False)
-        self.attack_table.setRowCount(0)
-        for row in rep.countries:
-            r_idx = self.attack_table.rowCount()
-            self.attack_table.insertRow(r_idx)
+        try:
+            self.attack_table.setRowCount(len(rep.countries))
+            c_red = QColor("#fb7185")
+            c_amb = QColor("#fbbf24")
+            for r_idx, row in enumerate(rep.countries):
+                it_geo = QTableWidgetItem(f"{row.country_code} • {row.country_name}")
+                it_atk = QTableWidgetItem(f"{row.total_attacks:,}" + (f" (L:{row.local_hits})" if row.local_hits else ""))
+                it_ips = QTableWidgetItem(str(row.unique_attacker_ips))
+                vec_txt = " | ".join(row.targeted_networks[:2]) or ", ".join(row.sources_matched[:2])
+                it_vec = QTableWidgetItem(vec_txt)
 
-            it_geo = QTableWidgetItem(f"{row.country_code} • {row.country_name}")
-            it_atk = QTableWidgetItem(f"{row.total_attacks:,}" + (f" (L:{row.local_hits})" if row.local_hits else ""))
-            it_ips = QTableWidgetItem(str(row.unique_attacker_ips))
-            vec_txt = " | ".join(row.targeted_networks[:2]) or ", ".join(row.sources_matched[:2])
-            it_vec = QTableWidgetItem(vec_txt)
+                it_geo.setData(Qt.ItemDataRole.UserRole, row.country_code)
+                if row.local_hits > 0 or row.danger_score >= 80:
+                    it_geo.setForeground(c_red)
+                    it_atk.setForeground(c_red)
+                elif row.danger_score >= 62:
+                    it_geo.setForeground(c_amb)
 
-            it_geo.setData(Qt.ItemDataRole.UserRole, row.country_code)
-            if row.local_hits > 0 or row.danger_score >= 80:
-                it_geo.setForeground(QColor("#fb7185"))
-                it_atk.setForeground(QColor("#fb7185"))
-            elif row.danger_score >= 62:
-                it_geo.setForeground(QColor("#fbbf24"))
-
-            tip = (
-                f"{row.country_code} — {row.country_name} ({row.region})\n"
-                f"Total Attacks: {row.total_attacks:,} (Local Host: {row.local_hits}, Global Nets: {row.global_hits:,})\n"
-                f"Unique Attacking IPs: {row.unique_attacker_ips} • Danger: {row.danger_score}/100 ({row.danger_tier})\n"
-                f"Sources: {', '.join(row.sources_matched)}\n"
-                f"Targeted Nets: {', '.join(row.targeted_networks)}"
-            )
-            for c_idx, it in enumerate((it_geo, it_atk, it_ips, it_vec)):
-                it.setToolTip(tip)
-                self.attack_table.setItem(r_idx, c_idx, it)
-        self.attack_table.setUpdatesEnabled(True)
+                tip = (
+                    f"{row.country_code} — {row.country_name} ({row.region})\n"
+                    f"Total Attacks: {row.total_attacks:,} (Local Host: {row.local_hits}, Global Nets: {row.global_hits:,})\n"
+                    f"Unique Attacking IPs: {row.unique_attacker_ips} • Danger: {row.danger_score}/100 ({row.danger_tier})\n"
+                    f"Sources: {', '.join(row.sources_matched)}\n"
+                    f"Targeted Nets: {', '.join(row.targeted_networks)}"
+                )
+                for c_idx, it in enumerate((it_geo, it_atk, it_ips, it_vec)):
+                    it.setToolTip(tip)
+                    self.attack_table.setItem(r_idx, c_idx, it)
+        finally:
+            self.attack_table.setUpdatesEnabled(True)
 
         if rep.countries:
             self.attack_table.selectRow(0)

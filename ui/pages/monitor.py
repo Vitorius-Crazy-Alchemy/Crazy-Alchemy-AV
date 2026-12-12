@@ -48,7 +48,13 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         hbar = table.horizontalScrollBar() if hasattr(table, "horizontalScrollBar") else None
         vpos = vbar.value() if vbar else 0
         hpos = hbar.value() if hbar else 0
-        populate_fn()
+        if hasattr(table, "setUpdatesEnabled"):
+            table.setUpdatesEnabled(False)
+        try:
+            populate_fn()
+        finally:
+            if hasattr(table, "setUpdatesEnabled"):
+                table.setUpdatesEnabled(True)
         if vbar:
             vbar.setValue(min(vpos, vbar.maximum()))
         if hbar:
@@ -72,7 +78,9 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         top_bar = QHBoxLayout()
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Filter connections by program name, IP, or port...")
-        self.search_input.textChanged.connect(lambda *_: self._refresh_sockets(force_poll=False))
+        self._search_debounce = bind_debounced_search(
+            self.search_input, lambda: self._refresh_sockets(force_poll=False)
+        )
         top_bar.addWidget(self.search_input, stretch=1)
 
         self.proto_combo = QComboBox()
@@ -111,17 +119,22 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
 
         self.table_sockets = QTableWidget(0, 7)
         self.table_sockets.setHorizontalHeaderLabels(["Proto", "Dir", "Program / PID", "Local Address:Port", "Remote Address:Port", "State", "Action"])
-        self.table_sockets.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_sockets.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_sockets.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.table_sockets.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        self.table_sockets.horizontalHeader().resizeSection(3, 155)
-        self.table_sockets.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        self.table_sockets.horizontalHeader().resizeSection(4, 155)
-        self.table_sockets.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_sockets.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
-        self.table_sockets.horizontalHeader().resizeSection(6, 225)
-        self.table_sockets.horizontalHeader().setMinimumSectionSize(65)
+        shdr = self.table_sockets.horizontalHeader()
+        shdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        shdr.resizeSection(0, 58)
+        shdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        shdr.resizeSection(1, 108)
+        shdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        shdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        shdr.resizeSection(3, 155)
+        shdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        shdr.resizeSection(4, 155)
+        shdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        shdr.resizeSection(5, 105)
+        shdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+        shdr.resizeSection(6, 225)
+        shdr.setMinimumSectionSize(55)
+        self.table_sockets.verticalHeader().setDefaultSectionSize(36)
         ts_lay.addWidget(self.table_sockets)
 
         self.lbl_socket_stats = QLabel("Loading socket diagnostics...")
@@ -1843,24 +1856,29 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         if self._should_render("sockets", sig):
             def _populate():
                 self.table_sockets.setRowCount(len(rows_with_blk))
+                c_drop = QColor("#f87171")
+                c_in = QColor("#fb923c")
+                c_out = QColor("#38bdf8")
+                c_lst = QColor("#94a3b8")
+                c_int = QColor("#34d399")
                 for row, (r, ip_blocked) in enumerate(rows_with_blk):
                     self.table_sockets.setItem(row, 0, QTableWidgetItem(r["protocol"]))
 
                     if r["is_dropped"]:
                         dir_lbl = "🚫 DROP IN"
-                        dir_col = QColor("#f87171")
+                        dir_col = c_drop
                     elif r["direction"] == "INBOUND":
                         dir_lbl = "↙ INBOUND"
-                        dir_col = QColor("#fb923c")
+                        dir_col = c_in
                     elif r["direction"] == "OUTBOUND":
                         dir_lbl = "↗ OUTBOUND"
-                        dir_col = QColor("#38bdf8")
+                        dir_col = c_out
                     elif r["direction"] == "LISTEN":
                         dir_lbl = "👂 LISTEN"
-                        dir_col = QColor("#94a3b8")
+                        dir_col = c_lst
                     else:
                         dir_lbl = "🔁 INTERNAL"
-                        dir_col = QColor("#34d399")
+                        dir_col = c_int
                     dir_item = QTableWidgetItem(dir_lbl)
                     dir_item.setForeground(dir_col)
                     self.table_sockets.setItem(row, 1, dir_item)
@@ -1872,7 +1890,6 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                     self.table_sockets.setItem(row, 3, QTableWidgetItem(f"{r['local_ip']}:{r['local_port']}"))
                     self.table_sockets.setItem(row, 4, QTableWidgetItem(f"{r['remote_ip']}:{r['remote_port']}"))
                     self.table_sockets.setItem(row, 5, QTableWidgetItem(r["state"]))
-                    self.table_sockets.setRowHeight(row, 36)
 
                     act_cell = QWidget()
                     act_lay = QHBoxLayout(act_cell)
@@ -1918,8 +1935,9 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         out_cnt = sum(1 for r in unified_rows if r["direction"] == "OUTBOUND")
         listen_cnt = sum(1 for r in unified_rows if r["direction"] == "LISTEN")
         trap_note = f" • {hidden_trap_count} TrapNet decoys hidden" if hidden_trap_count > 0 else ""
-        self.lbl_socket_stats.setText(
-            f"Sockets: {len(conns)} live (↙ {in_cnt} Inbound / {drop_cnt} FW Drop • ↗ {out_cnt} Outbound • 👂 {listen_cnt} Listen){trap_note} • Down: {total_rx:.1f} KB/s • Up: {total_tx:.1f} KB/s"
+        set_text_if_changed(
+            self.lbl_socket_stats,
+            f"Sockets: {len(conns)} live (↙ {in_cnt} Inbound / {drop_cnt} FW Drop • ↗ {out_cnt} Outbound • 👂 {listen_cnt} Listen){trap_note} • Down: {total_rx:.1f} KB/s • Up: {total_tx:.1f} KB/s",
         )
 
     def _quick_toggle_ip_block(self, ip: str, block: bool):
@@ -2692,8 +2710,9 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         if tripped_cnt > 0:
             canary_status_str += f" (⚠️ {tripped_cnt} TRIPPED!)"
 
-        self.lbl_trap_stats.setText(
-            f"Active Decoys: {active_cnt} • Intruders Banned: {banned_cnt} • 24h Probes: {traps_24h} • HoneyTokens: {canary_status_str}"
+        set_text_if_changed(
+            self.lbl_trap_stats,
+            f"Active Decoys: {active_cnt} • Intruders Banned: {banned_cnt} • 24h Probes: {traps_24h} • HoneyTokens: {canary_status_str}",
         )
 
         # 1. Update Intercepted Intruders Table
@@ -2861,11 +2880,12 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         stats = cg.get_stats()
         if hasattr(self, "lbl_cg_stats"):
             status_word = "Active" if stats.get("is_running", True) else "Stopped"
-            self.lbl_cg_stats.setText(
+            set_text_if_changed(
+                self.lbl_cg_stats,
                 f"Status: {status_word} • Scans: {stats.get('total_scans', 0):,} • "
                 f"Active Suspicious: {stats.get('active_suspicious_count', 0)} • "
                 f"Historical Events: {stats.get('total_historical_events', 0)} • "
-                f"Whitelisted: {stats.get('whitelisted_count', 0)}"
+                f"Whitelisted: {stats.get('whitelisted_count', 0)}",
             )
 
         raw_chains = cg.get_suspicious_chains()
@@ -3000,12 +3020,13 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
         ap = self.main_win.appprint_engine
         stats = ap.get_stats()
         if hasattr(self, "lbl_ap_stats"):
-            self.lbl_ap_stats.setText(
+            set_text_if_changed(
+                self.lbl_ap_stats,
                 f"Apps Profiled: {stats.get('total_apps_profiled', 0)} • "
                 f"Learned: {stats.get('trained_apps_count', 0)} • "
                 f"Training: {stats.get('training_in_progress', 0)} • "
                 f"Anomalies: {stats.get('total_anomalies_detected', 0)} "
-                f"(24h Critical: {stats.get('critical_anomalies_24h', 0)})"
+                f"(24h Critical: {stats.get('critical_anomalies_24h', 0)})",
             )
 
         fps = ap.get_fingerprints()
@@ -3285,11 +3306,14 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                 f"Total Leaked Records: {total_breaches} • "
                 f"Last Feed Sync: {last_sync}"
             )
-            self.lbl_dw_stats.setText(status_text)
-            if compromised > 0:
-                self.lbl_dw_stats.setStyleSheet("color: #F85149; font-size: 11px; font-weight: bold;")
-            else:
-                self.lbl_dw_stats.setStyleSheet("color: #388bfd; font-size: 11px; font-weight: bold;")
+            set_text_if_changed(self.lbl_dw_stats, status_text)
+            comp_flag = (compromised > 0)
+            if getattr(self, "_last_dw_comp_flag", None) != comp_flag:
+                self._last_dw_comp_flag = comp_flag
+                if comp_flag:
+                    self.lbl_dw_stats.setStyleSheet("color: #F85149; font-size: 11px; font-weight: bold;")
+                else:
+                    self.lbl_dw_stats.setStyleSheet("color: #388bfd; font-size: 11px; font-weight: bold;")
 
         # Populate Monitored Accounts table
         emails = monitor.get_monitored_emails()

@@ -290,7 +290,7 @@ class PluginsPage(QWidget if HAS_PYQT6 else object):
         runtime_note = "" if plugins_enabled else " • Runtime: Disabled"
         self.lbl_summary.setText(
             f"Plugin API v{st.get('plugin_api_version', PLUGIN_API_VERSION)} • "
-            f"Host App v{st.get('app_version', '3.6.3')} • "
+            f"Host App v{st.get('app_version', '3.6.4')} • "
             f"Installed: {st.get('total', 0)} • Active: {st.get('loaded', 0)}{runtime_note} • "
             f"Store: {st.get('plugins_dir', '')}"
         )

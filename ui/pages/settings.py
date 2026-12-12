@@ -6,14 +6,25 @@ from ui.pages.common import *
 
 class SettingsPage(QScrollArea if HAS_PYQT6 else object):
     abuse_sync_finished = pyqtSignal(bool, str, int, int) if HAS_PYQT6 else None
+    _browsers_detected = pyqtSignal(object) if HAS_PYQT6 else None
 
     def __init__(self, main_win):
         if HAS_PYQT6:
             super().__init__()
         self.main_win = main_win
         self.profiles = main_win.profiles
+        self._browsers_loaded = False
+        self._browsers_detect_inflight = False
+        self._browser_icon_provider = None
+        self._browser_icon_cache = {}
+        self._last_defender_label_ts = 0.0
+        self._last_guest_lock_ts = 0.0
+        self._cached_guest_lock = False
+        self._last_controls_sig = None
         if HAS_PYQT6 and self.abuse_sync_finished:
             self.abuse_sync_finished.connect(self._on_abuse_sync_finished)
+        if HAS_PYQT6 and self._browsers_detected:
+            self._browsers_detected.connect(self._apply_detected_browsers)
         self._init_ui()
 
     def _init_ui(self):
@@ -476,7 +487,9 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         self.browser_list_lay.setSpacing(6)
         c_browser_lay.addWidget(self.browser_list_frame)
 
-        self._populate_browser_rows()
+        lbl_loading_browsers = QLabel("⏳ Detecting installed browsers...")
+        lbl_loading_browsers.setProperty("class", "subtitle-text")
+        self.browser_list_lay.addWidget(lbl_loading_browsers)
 
         layout.addWidget(c_browser)
 
@@ -666,11 +679,10 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
                     pm.shutdown_all()
             except Exception as exc:
                 logger.debug(f"Plugin runtime toggle notice: {exc}")
-        if hasattr(self.main_win, "pages") and isinstance(self.main_win.pages, dict):
-            pg = self.main_win.pages.get("plugins")
-            if pg and hasattr(pg, "refresh"):
-                pg._render_sig = None
-                pg.refresh()
+        pg = get_loaded_page(self.main_win, "plugins")
+        if pg and hasattr(pg, "refresh"):
+            pg._render_sig = None
+            pg.refresh()
         self.refresh()
 
     def _on_setting_changed(self, key: str, val: Any) -> bool:
@@ -1638,160 +1650,101 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         if not HAS_PYQT6:
             return
 
-        # Block signals temporarily to prevent event loops while loading state
-        self.combo_theme.blockSignals(True)
-        self.chk_shield.blockSignals(True)
-        self.chk_sig_autoupdate.blockSignals(True)
-        self.combo_sig_interval.blockSignals(True)
-        self.chk_email_shield.blockSignals(True)
-        self.chk_exploit_shield.blockSignals(True)
-        self.combo_defender_mode.blockSignals(True)
-        self.chk_os_sync.blockSignals(True)
-        self.chk_trapnet.blockSignals(True)
-        self.chk_trapnet_autostart.blockSignals(True)
-        self.chk_trapnet_no_loopback.blockSignals(True)
-        self.chk_trapnet_pause_scans.blockSignals(True)
-        self.chk_chainguard.blockSignals(True)
-        self.chk_appprint.blockSignals(True)
-        self.chk_aegismind.blockSignals(True)
-        self.chk_aegismind_contain.blockSignals(True)
-        self.chk_aegismind_autolearn.blockSignals(True)
-        self.chk_aegismind_training.blockSignals(True)
-        self.chk_aegismind_stackwalk.blockSignals(True)
-        self.chk_aegismind_decoy.blockSignals(True)
-        self.chk_darkweb.blockSignals(True)
-        self.chk_icmp.blockSignals(True)
-        self.chk_guest_lock.blockSignals(True)
-        self.chk_start_system.blockSignals(True)
-        self.chk_start_minimized.blockSignals(True)
-        self.chk_close_tray.blockSignals(True)
-        self.chk_autorefresh.blockSignals(True)
-        self.chk_plugins_enabled.blockSignals(True)
-        self.chk_plugins_autoload.blockSignals(True)
+        now_m = time.monotonic()
+        if not self._browsers_loaded and not self._browsers_detect_inflight:
+            self._populate_browser_rows_async()
+
+        def _set_combo_if_needed(combo, target_val):
+            if combo.currentData() != target_val:
+                combo.blockSignals(True)
+                for i in range(combo.count()):
+                    if combo.itemData(i) == target_val:
+                        combo.setCurrentIndex(i)
+                        break
+                combo.blockSignals(False)
+
+        def _set_chk_if_needed(chk, state: bool):
+            b = bool(state)
+            if chk.isChecked() != b:
+                chk.blockSignals(True)
+                chk.setChecked(b)
+                chk.blockSignals(False)
 
         cur_theme = self.profiles.get_setting("theme", "dark")
-        for i in range(self.combo_theme.count()):
-            if self.combo_theme.itemData(i) == cur_theme:
-                self.combo_theme.setCurrentIndex(i)
-                break
+        _set_combo_if_needed(self.combo_theme, cur_theme)
 
         is_sig_auto = self.profiles.get_setting("signature_auto_update", True)
         sig_int = self.profiles.get_setting("signature_update_interval_hours", 12)
         if sig_int not in [2, 5, 12, 24]:
             sig_int = 12
 
-        self.chk_shield.setChecked(self.profiles.get_setting("realtime_antivirus", True))
-        self.chk_sig_autoupdate.setChecked(is_sig_auto)
-        for i in range(self.combo_sig_interval.count()):
-            if self.combo_sig_interval.itemData(i) == sig_int:
-                self.combo_sig_interval.setCurrentIndex(i)
-                break
+        _set_chk_if_needed(self.chk_shield, self.profiles.get_setting("realtime_antivirus", True))
+        _set_chk_if_needed(self.chk_sig_autoupdate, is_sig_auto)
+        _set_combo_if_needed(self.combo_sig_interval, sig_int)
 
-        self.chk_email_shield.setChecked(self.profiles.get_setting("email_shield_enabled", True))
-        self.chk_exploit_shield.setChecked(self.profiles.get_setting("anti_exploit_enabled", True))
+        _set_chk_if_needed(self.chk_email_shield, self.profiles.get_setting("email_shield_enabled", True))
+        _set_chk_if_needed(self.chk_exploit_shield, self.profiles.get_setting("anti_exploit_enabled", True))
 
         def_mode = self.profiles.get_setting("defender_coexistence_mode", "passive_secondary")
-        for i in range(self.combo_defender_mode.count()):
-            if self.combo_defender_mode.itemData(i) == def_mode:
-                self.combo_defender_mode.setCurrentIndex(i)
-                break
-        self.chk_os_sync.setChecked(self.profiles.get_setting("sync_settings_with_windows", True))
-        self._update_defender_status_label()
+        _set_combo_if_needed(self.combo_defender_mode, def_mode)
+        _set_chk_if_needed(self.chk_os_sync, self.profiles.get_setting("sync_settings_with_windows", True))
+        if (now_m - self._last_defender_label_ts) >= 8.0 or self._last_controls_sig is None:
+            self._last_defender_label_ts = now_m
+            self._update_defender_status_label()
 
         hp = getattr(self.main_win, 'honeypot_mgr', None)
         trapnet_active = hp.is_running() if hp else self.profiles.get_setting("honeypot_enabled", False)
-        self.chk_trapnet.setChecked(bool(trapnet_active))
-        self.chk_trapnet_autostart.setChecked(bool(self.profiles.get_setting("honeypot_autostart", False)))
-        self.chk_trapnet_no_loopback.setChecked(self.profiles.get_setting("honeypot_exclude_loopback", True))
-        self.chk_trapnet_pause_scans.setChecked(self.profiles.get_setting("honeypot_pause_during_scans", True))
-        self.chk_chainguard.setChecked(self.profiles.get_setting("chainguard_enabled", True))
-        self.chk_appprint.setChecked(self.profiles.get_setting("appprint_enabled", True))
-        self.chk_aegismind.setChecked(self.profiles.get_setting("aegismind_enabled", True))
-        self.chk_aegismind_contain.setChecked(self.profiles.get_setting("aegismind_auto_contain", True))
-        self.chk_aegismind_autolearn.setChecked(self.profiles.get_setting("aegismind_auto_learn", True))
-        self.chk_aegismind_training.setChecked(self.profiles.get_setting("aegismind_training_mode", False))
-        self.chk_aegismind_stackwalk.setChecked(self.profiles.get_setting("aegismind_stackwalk_enabled", True))
-        self.chk_aegismind_decoy.setChecked(self.profiles.get_setting("aegismind_localhost_decoy", True))
-        self.chk_darkweb.setChecked(self.profiles.get_setting("darkweb_monitoring_enabled", True))
+        _set_chk_if_needed(self.chk_trapnet, trapnet_active)
+        _set_chk_if_needed(self.chk_trapnet_autostart, self.profiles.get_setting("honeypot_autostart", False))
+        _set_chk_if_needed(self.chk_trapnet_no_loopback, self.profiles.get_setting("honeypot_exclude_loopback", True))
+        _set_chk_if_needed(self.chk_trapnet_pause_scans, self.profiles.get_setting("honeypot_pause_during_scans", True))
+        _set_chk_if_needed(self.chk_chainguard, self.profiles.get_setting("chainguard_enabled", True))
+        _set_chk_if_needed(self.chk_appprint, self.profiles.get_setting("appprint_enabled", True))
+        _set_chk_if_needed(self.chk_aegismind, self.profiles.get_setting("aegismind_enabled", True))
+        _set_chk_if_needed(self.chk_aegismind_contain, self.profiles.get_setting("aegismind_auto_contain", True))
+        _set_chk_if_needed(self.chk_aegismind_autolearn, self.profiles.get_setting("aegismind_auto_learn", True))
+        _set_chk_if_needed(self.chk_aegismind_training, self.profiles.get_setting("aegismind_training_mode", False))
+        _set_chk_if_needed(self.chk_aegismind_stackwalk, self.profiles.get_setting("aegismind_stackwalk_enabled", True))
+        _set_chk_if_needed(self.chk_aegismind_decoy, self.profiles.get_setting("aegismind_localhost_decoy", True))
+        _set_chk_if_needed(self.chk_darkweb, self.profiles.get_setting("darkweb_monitoring_enabled", True))
         active_prof_data = self.profiles.get_profile(self.profiles.get_active_profile()) or {}
-        self.chk_icmp.setChecked(bool(active_prof_data.get("icmp_block", self.profiles.get_setting("block_icmp", False))))
-        try:
-            from backend.admin_auth import is_all_users_guest_lock_enabled
-            self.chk_guest_lock.setChecked(is_all_users_guest_lock_enabled())
-        except Exception:
-            self.chk_guest_lock.setChecked(False)
-        self.chk_start_system.setChecked(self.profiles.get_setting("start_with_system", True))
+        _set_chk_if_needed(self.chk_icmp, active_prof_data.get("icmp_block", self.profiles.get_setting("block_icmp", False)))
+        if (now_m - self._last_guest_lock_ts) >= 8.0 or self._last_controls_sig is None:
+            self._last_guest_lock_ts = now_m
+            try:
+                from backend.admin_auth import is_all_users_guest_lock_enabled
+                self._cached_guest_lock = bool(is_all_users_guest_lock_enabled())
+            except Exception:
+                self._cached_guest_lock = False
+        _set_chk_if_needed(self.chk_guest_lock, self._cached_guest_lock)
+        _set_chk_if_needed(self.chk_start_system, self.profiles.get_setting("start_with_system", True))
         self._update_autostart_status_label()
-        self.chk_start_minimized.setChecked(self.profiles.get_setting("start_minimized", False))
-        self.chk_close_tray.setChecked(self.profiles.get_setting("close_to_tray", True))
-        self.chk_autorefresh.setChecked(self.profiles.get_setting("auto_refresh", True))
+        _set_chk_if_needed(self.chk_start_minimized, self.profiles.get_setting("start_minimized", False))
+        _set_chk_if_needed(self.chk_close_tray, self.profiles.get_setting("close_to_tray", True))
+        _set_chk_if_needed(self.chk_autorefresh, self.profiles.get_setting("auto_refresh", True))
         plugins_on = bool(self.profiles.get_setting("plugins_enabled", True))
-        self.chk_plugins_enabled.setChecked(plugins_on)
-        self.chk_plugins_autoload.setChecked(bool(self.profiles.get_setting("plugins_auto_load", True)))
-        self.chk_plugins_autoload.setEnabled(plugins_on)
-
-        self.combo_theme.blockSignals(False)
-        self.chk_shield.blockSignals(False)
-        self.chk_sig_autoupdate.blockSignals(False)
-        self.combo_sig_interval.blockSignals(False)
-        self.chk_email_shield.blockSignals(False)
-        self.chk_exploit_shield.blockSignals(False)
-        self.combo_defender_mode.blockSignals(False)
-        self.chk_os_sync.blockSignals(False)
-        self.chk_trapnet.blockSignals(False)
-        self.chk_trapnet_autostart.blockSignals(False)
-        self.chk_trapnet_no_loopback.blockSignals(False)
-        self.chk_trapnet_pause_scans.blockSignals(False)
-        self.chk_chainguard.blockSignals(False)
-        self.chk_appprint.blockSignals(False)
-        self.chk_aegismind.blockSignals(False)
-        self.chk_aegismind_contain.blockSignals(False)
-        self.chk_aegismind_autolearn.blockSignals(False)
-        self.chk_aegismind_training.blockSignals(False)
-        self.chk_aegismind_stackwalk.blockSignals(False)
-        self.chk_aegismind_decoy.blockSignals(False)
-        self.chk_darkweb.blockSignals(False)
-        self.chk_icmp.blockSignals(False)
-        self.chk_guest_lock.blockSignals(False)
-        self.chk_start_system.blockSignals(False)
-        self.chk_start_minimized.blockSignals(False)
-        self.chk_close_tray.blockSignals(False)
-        self.chk_autorefresh.blockSignals(False)
-        self.chk_plugins_enabled.blockSignals(False)
-        self.chk_plugins_autoload.blockSignals(False)
+        _set_chk_if_needed(self.chk_plugins_enabled, plugins_on)
+        _set_chk_if_needed(self.chk_plugins_autoload, self.profiles.get_setting("plugins_auto_load", True))
+        if self.chk_plugins_autoload.isEnabled() != plugins_on:
+            self.chk_plugins_autoload.setEnabled(plugins_on)
+        self._last_controls_sig = True
 
         # Web Browser Shield & Crazy-Style AdBlock
         if hasattr(self, 'chk_browser_malware'):
-            self.chk_browser_malware.blockSignals(True)
-            self.chk_browser_adblock.blockSignals(True)
-            self.chk_browser_miner.blockSignals(True)
+            _set_chk_if_needed(self.chk_browser_malware, self.profiles.get_setting("browser_malware_protection", True))
+            _set_chk_if_needed(self.chk_browser_adblock, self.profiles.get_setting("browser_adblock", True))
+            _set_chk_if_needed(self.chk_browser_miner, self.profiles.get_setting("browser_miner_block", True))
             if hasattr(self, 'chk_browser_abuse_ch'):
-                self.chk_browser_abuse_ch.blockSignals(True)
+                _set_chk_if_needed(self.chk_browser_abuse_ch, self.profiles.get_setting("browser_abuse_ch_domain_block", True))
             if hasattr(self, 'chk_telemetry_protection'):
-                self.chk_telemetry_protection.blockSignals(True)
-
-            self.chk_browser_malware.setChecked(self.profiles.get_setting("browser_malware_protection", True))
-            self.chk_browser_adblock.setChecked(self.profiles.get_setting("browser_adblock", True))
-            self.chk_browser_miner.setChecked(self.profiles.get_setting("browser_miner_block", True))
-            if hasattr(self, 'chk_browser_abuse_ch'):
-                self.chk_browser_abuse_ch.setChecked(self.profiles.get_setting("browser_abuse_ch_domain_block", True))
-            if hasattr(self, 'chk_telemetry_protection'):
-                self.chk_telemetry_protection.setChecked(self.profiles.get_setting("telemetry_protection_enabled", True))
-
-            self.chk_browser_malware.blockSignals(False)
-            self.chk_browser_adblock.blockSignals(False)
-            self.chk_browser_miner.blockSignals(False)
-            if hasattr(self, 'chk_browser_abuse_ch'):
-                self.chk_browser_abuse_ch.blockSignals(False)
-            if hasattr(self, 'chk_telemetry_protection'):
-                self.chk_telemetry_protection.blockSignals(False)
+                _set_chk_if_needed(self.chk_telemetry_protection, self.profiles.get_setting("telemetry_protection_enabled", True))
 
         if hasattr(self, 'lbl_browser_bridge_status') and hasattr(self.main_win, "browser_shield") and self.main_win.browser_shield:
             bs = self.main_win.browser_shield
             port = getattr(bs, "port", 49211)
             is_run = bool(getattr(bs, "is_running", False))
             status_text = f"🟢 Companion Bridge: Active on 127.0.0.1:{port}" if is_run else "🔴 Companion Bridge: Offline"
-            self.lbl_browser_bridge_status.setText(status_text)
+            set_text_if_changed(self.lbl_browser_bridge_status, status_text)
             try:
                 t_count = int(getattr(bs, "threats_blocked", 0))
             except Exception:
@@ -1804,8 +1757,9 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
                 d_count = int(bs.get_domain_count()) if hasattr(bs, "get_domain_count") else 0
             except Exception:
                 d_count = 0
-            self.lbl_browser_stats.setText(
-                f"🛡️ Threats: {t_count:,} | 🚫 Ads Neutralized: {a_count:,} | 🌐 Abuse.ch Domains: {d_count:,}"
+            set_text_if_changed(
+                self.lbl_browser_stats,
+                f"🛡️ Threats: {t_count:,} | 🚫 Ads Neutralized: {a_count:,} | 🌐 Abuse.ch Domains: {d_count:,}",
             )
 
     def _get_browser_icon_pixmap(self, browser_id: str, info: Dict[str, Any], size: int = 32) -> Any:
@@ -1815,15 +1769,21 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         2. Fallback to bundled high-res browser icons in data/icons/browsers/<icon_file>.
         3. If not installed, renders with subtle opacity so installed browsers clearly stand out.
         """
+        cache_key = (browser_id, size, info.get("path", ""), bool(info.get("installed")))
+        cached_pix = self._browser_icon_cache.get(cache_key)
+        if cached_pix is not None:
+            return cached_pix
+
         pix = None
-        # 1. Native Windows executable icon extraction
+        # 1. Native Windows executable icon extraction (reusing single QFileIconProvider)
         if info.get("installed") and info.get("path"):
             exe_p = info["path"]
             try:
                 from PyQt6.QtWidgets import QFileIconProvider
                 from PyQt6.QtCore import QFileInfo, QSize
-                provider = QFileIconProvider()
-                q_icon = provider.icon(QFileInfo(exe_p))
+                if self._browser_icon_provider is None:
+                    self._browser_icon_provider = QFileIconProvider()
+                q_icon = self._browser_icon_provider.icon(QFileInfo(exe_p))
                 if not q_icon.isNull():
                     pix = q_icon.pixmap(QSize(size, size))
             except Exception:
@@ -1866,16 +1826,41 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             except Exception:
                 pass
 
+        if pix is not None:
+            self._browser_icon_cache[cache_key] = pix
         return pix
 
+    def _populate_browser_rows_async(self):
+        if self._browsers_detect_inflight:
+            return
+        self._browsers_detect_inflight = True
+
+        def _worker():
+            try:
+                browsers = BrowserDetector.detect_all()
+            except Exception:
+                browsers = {}
+            try:
+                if HAS_PYQT6 and self._browsers_detected:
+                    self._browsers_detected.emit(browsers)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="settings-browser-detect").start()
+
     def _populate_browser_rows(self):
+        browsers = BrowserDetector.detect_all()
+        self._apply_detected_browsers(browsers)
+
+    def _apply_detected_browsers(self, browsers: Dict[str, Any]):
+        self._browsers_detect_inflight = False
+        self._browsers_loaded = True
         while self.browser_list_lay.count():
             item = self.browser_list_lay.takeAt(0)
             w = item.widget()
             if w:
                 w.deleteLater()
 
-        browsers = BrowserDetector.detect_all()
         order = ["brave", "edge", "chrome", "firefox", "opera", "operagx", "vivaldi"]
 
         # Sort so installed browsers are presented clearly first, followed by others in order
@@ -2011,8 +1996,8 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
                 "telemetry_protection": self.profiles.get_setting("telemetry_protection_enabled", True),
             }
             self.main_win.browser_shield.update_config(bs_cfg)
-        if key == "telemetry_protection_enabled" and hasattr(self.main_win, "pages"):
-            audit_pg = self.main_win.pages.get("audit")
+        if key == "telemetry_protection_enabled":
+            audit_pg = get_loaded_page(self.main_win, "audit")
             if audit_pg and hasattr(audit_pg, "chk_tel_enabled"):
                 audit_pg.chk_tel_enabled.blockSignals(True)
                 audit_pg.chk_tel_enabled.setChecked(bool(val))

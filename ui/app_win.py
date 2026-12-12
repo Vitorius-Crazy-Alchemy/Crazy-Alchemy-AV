@@ -6,6 +6,9 @@ and stacked page views replicating the Linux workflow 1:1.
 
 import sys
 import os
+import time
+import importlib
+import concurrent.futures
 import logging
 import threading
 from pathlib import Path
@@ -38,6 +41,89 @@ from ui.taskbar_win import (
     set_window_app_user_model_properties,
     APP_USER_MODEL_ID,
 )
+
+
+_LAZY_PAGE_SPECS = (
+    ("dashboard", "ui.pages.dashboard", "DashboardPage"),
+    ("cybermap", "ui.pages.cyber_map", "CyberMapPage"),
+    ("antivirus", "ui.pages.antivirus", "AntivirusPage"),
+    ("rules", "ui.pages.rules", "RulesPage"),
+    ("monitor", "ui.pages.monitor", "MonitorPage"),
+    ("apps", "ui.pages.apps", "AppsPage"),
+    ("profiles", "ui.pages.profiles", "ProfilesPage"),
+    ("audit", "ui.pages.audit_enterprise", "AuditEnterprisePage"),
+    ("plugins", "ui.pages.plugins", "PluginsPage"),
+    ("logs", "ui.pages.logs", "LogsPage"),
+    ("settings", "ui.pages.settings", "SettingsPage"),
+)
+
+
+class _LazyPageRegistry(dict):
+    """
+    Dict-compatible page container that instantiates heavy UI pages on first access
+    while keeping `isinstance(win.pages, dict)` and `win.pages[key]` seamless.
+    """
+
+    def __init__(self, main_win, stack):
+        super().__init__()
+        self._main_win = main_win
+        self._stack = stack
+        self._specs = {p_id: (mod_path, cls_name) for p_id, mod_path, cls_name in _LAZY_PAGE_SPECS}
+        self._placeholders = {}
+
+    def register_placeholder(self, p_id: str, placeholder) -> None:
+        self._placeholders[p_id] = placeholder
+
+    def is_loaded(self, p_id: str) -> bool:
+        return dict.__contains__(self, p_id)
+
+    def get_if_loaded(self, p_id: str, default=None):
+        return dict.get(self, p_id, default)
+
+    def loaded_items(self):
+        return list(dict.items(self))
+
+    def _materialize(self, p_id: str):
+        if dict.__contains__(self, p_id):
+            return dict.__getitem__(self, p_id)
+        spec = self._specs.get(p_id)
+        if spec is None:
+            raise KeyError(p_id)
+        mod_path, cls_name = spec
+        mod = importlib.import_module(mod_path)
+        widget = getattr(mod, cls_name)(self._main_win)
+        dict.__setitem__(self, p_id, widget)
+        ph = self._placeholders.pop(p_id, None)
+        if self._stack is not None:
+            if ph is not None:
+                idx = self._stack.indexOf(ph)
+                was_current = (self._stack.currentWidget() is ph)
+                self._stack.removeWidget(ph)
+                ph.deleteLater()
+                if idx >= 0:
+                    self._stack.insertWidget(idx, widget)
+                else:
+                    self._stack.addWidget(widget)
+                if was_current:
+                    self._stack.setCurrentWidget(widget)
+            else:
+                self._stack.addWidget(widget)
+        return widget
+
+    def __contains__(self, key):
+        return dict.__contains__(self, key) or key in self._specs
+
+    def __getitem__(self, key):
+        if dict.__contains__(self, key):
+            return dict.__getitem__(self, key)
+        return self._materialize(key)
+
+    def get(self, key, default=None):
+        if dict.__contains__(self, key):
+            return dict.__getitem__(self, key)
+        if key in self._specs:
+            return self._materialize(key)
+        return default
 
 
 class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
@@ -256,6 +342,11 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self._prewarm_lock = threading.Lock()
         self._prewarm_in_flight = False
         self._prewarm_seq = 0
+        self._prewarm_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ui-cache-prewarm"
+        )
+        self._applied_theme_qss: Optional[str] = None
+        self._last_page_refresh_ts: float = 0.0
         self._init_ui()
 
         # Initialize System Tray
@@ -445,29 +536,13 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
 
         c_layout.addWidget(self.header_frame)
 
-        # Stacked Pages
+        # Stacked Pages (eagerly build only the landing DashboardPage; defer other heavy pages until first visit)
         self.stack = QStackedWidget()
-        from ui.pages import (
-            DashboardPage, CyberMapPage, AntivirusPage, RulesPage, MonitorPage,
-            AppsPage, ProfilesPage, AuditEnterprisePage, PluginsPage, LogsPage, SettingsPage
-        )
-
-        self.pages = {
-            "dashboard": DashboardPage(self),
-            "cybermap": CyberMapPage(self),
-            "antivirus": AntivirusPage(self),
-            "rules": RulesPage(self),
-            "monitor": MonitorPage(self),
-            "apps": AppsPage(self),
-            "profiles": ProfilesPage(self),
-            "audit": AuditEnterprisePage(self),
-            "plugins": PluginsPage(self),
-            "logs": LogsPage(self),
-            "settings": SettingsPage(self),
-        }
-
-        for p_id, widget in self.pages.items():
-            self.stack.addWidget(widget)
+        self.pages = _LazyPageRegistry(self, self.stack)
+        for p_id, _mod_path, _cls_name in _LAZY_PAGE_SPECS:
+            ph = QWidget()
+            self.stack.addWidget(ph)
+            self.pages.register_placeholder(p_id, ph)
 
         c_layout.addWidget(self.stack)
         main_layout.addWidget(content_box, stretch=1)
@@ -476,10 +551,8 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self.nav_list.blockSignals(True)
         self.nav_list.setCurrentRow(0)
         self.nav_list.blockSignals(False)
-        cmap = self.pages.get("cybermap")
-        if cmap and hasattr(cmap, "set_animation_active"):
-            cmap.set_animation_active(False)
-        self.stack.setCurrentWidget(self.pages.get("dashboard"))
+        dash_widget = self.pages["dashboard"]
+        self.stack.setCurrentWidget(dash_widget)
 
     def _on_nav_changed(self, row: int):
         if not HAS_PYQT6 or row < 0:
@@ -487,7 +560,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         item = self.nav_list.item(row)
         p_id = item.data(Qt.ItemDataRole.UserRole)
         widget = self.pages.get(p_id)
-        cmap = self.pages.get("cybermap")
+        cmap = self.pages.get_if_loaded("cybermap")
         if cmap and hasattr(cmap, "set_animation_active"):
             cmap.set_animation_active(p_id == "cybermap")
         if widget:
@@ -498,6 +571,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                     widget.refresh(force_poll=True)
                 else:
                     widget.refresh()
+                self._last_page_refresh_ts = time.monotonic()
 
     def focus_on_cyber_map(self, query: str = "", lens: Optional[str] = None):
         """Navigates to the Gibson 3D Cyber Map and focuses on a specific target."""
@@ -586,19 +660,25 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
 
         self.current_theme = theme_name
         qss = get_theme_stylesheet(theme_name)
-        self.setStyleSheet(qss)
         app = QApplication.instance()
-        if app:
-            app.setStyleSheet(qss)
+        if qss != self._applied_theme_qss:
+            self._applied_theme_qss = qss
+            if app:
+                if self.styleSheet():
+                    self.setStyleSheet("")
+                app.setStyleSheet(qss)
+            else:
+                self.setStyleSheet(qss)
 
         if save_preference:
             self.profiles.update_settings({"theme": theme_name})
             self.fw_logger.log_event("theme_changed", "info", f"Theme switched to: {theme_name}")
             self.dispatch_plugin_hook("on_config_changed", {"theme": theme_name})
 
-        # Propagate theme notification to pages if supported
+        # Propagate theme notification only to already-instantiated pages
         if hasattr(self, "pages") and isinstance(self.pages, dict):
-            for p_id, page in self.pages.items():
+            iter_fn = getattr(self.pages, "loaded_items", self.pages.items)
+            for p_id, page in iter_fn():
                 if hasattr(page, "on_theme_changed"):
                     try:
                         page.on_theme_changed(theme_name)
@@ -614,7 +694,8 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             self.btn_panic.setEnabled(enabled)
         if hasattr(self, "_shortcut_panic") and self._shortcut_panic:
             self._shortcut_panic.setEnabled(enabled)
-        dash = self.pages.get("dashboard") if hasattr(self, "pages") and isinstance(self.pages, dict) else None
+        get_loaded = getattr(self.pages, "get_if_loaded", self.pages.get) if hasattr(self, "pages") and isinstance(self.pages, dict) else None
+        dash = get_loaded("dashboard") if get_loaded else None
         if dash is not None:
             if hasattr(dash, "btn_quick_panic") and dash.btn_quick_panic:
                 dash.btn_quick_panic.setEnabled(enabled)
@@ -698,7 +779,8 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         """Refreshes the dashboard and active page after a panic state change."""
         if not HAS_PYQT6:
             return
-        dash = self.pages.get("dashboard") if hasattr(self, "pages") and isinstance(self.pages, dict) else None
+        get_loaded = getattr(self.pages, "get_if_loaded", self.pages.get) if hasattr(self, "pages") and isinstance(self.pages, dict) else None
+        dash = get_loaded("dashboard") if get_loaded else None
         current_page = self.stack.currentWidget() if hasattr(self, "stack") and self.stack else None
         if dash is not None and dash is not current_page and hasattr(dash, "refresh"):
             dash.refresh()
@@ -746,10 +828,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v3.6.3 LadyZi</h2>"
+            "<h2>Crazy Alchemy v3.6.4 LadyZi</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
             "<p>Featuring AegisMind™ AI Guard, Versioned Plugins, ALCHEMAP™ Gibson 3D Map, 167 Forensics, Audit Enterprise, Telemetry Shield, TrapNet Deception, ChainGuard Ancestry, and AppPrint DNA.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.6.3 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.6.4 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
@@ -895,7 +977,8 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         try:
             from backend.factory_reset import factory_reset_application
 
-            cmap = self.pages.get("cybermap") if hasattr(self, "pages") and isinstance(self.pages, dict) else None
+            get_loaded = getattr(self.pages, "get_if_loaded", self.pages.get) if hasattr(self, "pages") and isinstance(self.pages, dict) else None
+            cmap = get_loaded("cybermap") if get_loaded else None
             if cmap and hasattr(cmap, "stop_traceroute"):
                 try:
                     cmap.stop_traceroute(quiet=True)
@@ -953,7 +1036,8 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                     cmap._update_geo_attack_alarm([])
 
             if HAS_PYQT6 and hasattr(self, "pages") and isinstance(self.pages, dict):
-                for p_id, page in self.pages.items():
+                iter_fn = getattr(self.pages, "loaded_items", self.pages.items)
+                for p_id, page in iter_fn():
                     if p_id == "cybermap":
                         continue
                     if page is not None and hasattr(page, "refresh"):
@@ -991,7 +1075,9 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                     self.refresh_timer.stop()
 
     def _on_scheduled_timer_tick(self):
-        """Pre-warms firewall and subsystem caches in a daemon thread before GUI refresh."""
+        """Pre-warms firewall and active-page subsystem caches in a persistent background worker."""
+        if getattr(self, "_force_quit", False):
+            return
         with self._prewarm_lock:
             if self._prewarm_in_flight:
                 return
@@ -1001,19 +1087,45 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
 
         cur_widget = self.stack.currentWidget() if HAS_PYQT6 and hasattr(self, "stack") else None
         is_vis = bool(self.isVisible() and not self.isMinimized()) if HAS_PYQT6 else False
+        get_loaded = getattr(self.pages, "get_if_loaded", self.pages.get) if hasattr(self, "pages") else (lambda _k: None)
 
         def _prewarm_worker():
             try:
-                if self.fw_core is not None:
-                    if hasattr(self.fw_core, "get_panic_mode"):
-                        self.fw_core.get_panic_mode()
-                    if is_vis and cur_widget is self.pages.get("dashboard"):
-                        if hasattr(self.fw_core, "get_summary"):
+                if self.fw_core is not None and hasattr(self.fw_core, "get_panic_mode"):
+                    self.fw_core.get_panic_mode()
+                if is_vis and cur_widget is not None:
+                    if cur_widget is get_loaded("dashboard"):
+                        if self.fw_core is not None and hasattr(self.fw_core, "get_summary"):
                             self.fw_core.get_summary()
                         if hasattr(self, "honeypot_mgr") and self.honeypot_mgr:
                             self.honeypot_mgr.get_trap_stats()
-                    elif is_vis and cur_widget is self.pages.get("rules"):
-                        self.fw_core.list_all_rules(vitorius_only=False)
+                        if hasattr(self, "chainguard_engine") and self.chainguard_engine:
+                            self.chainguard_engine.get_stats()
+                        if hasattr(self, "appprint_engine") and self.appprint_engine:
+                            self.appprint_engine.get_stats()
+                        if hasattr(self, "darkweb_monitor") and self.darkweb_monitor:
+                            self.darkweb_monitor.get_stats()
+                        if hasattr(self, "aegismind_engine") and self.aegismind_engine:
+                            self.aegismind_engine.get_stats()
+                    elif cur_widget is get_loaded("rules"):
+                        if self.fw_core is not None:
+                            self.fw_core.list_all_rules(vitorius_only=False)
+                    elif cur_widget is get_loaded("apps"):
+                        if hasattr(self, "scanner") and self.scanner and hasattr(self.scanner, "sync_blocked_states"):
+                            self.scanner.sync_blocked_states(self.fw_core)
+                    elif cur_widget is get_loaded("antivirus"):
+                        if hasattr(self, "av_updater") and self.av_updater:
+                            self.av_updater.get_stats()
+                    elif cur_widget is get_loaded("audit"):
+                        if hasattr(self, "enterprise_audit") and self.enterprise_audit:
+                            self.enterprise_audit.get_enterprise_summary()
+                    elif cur_widget is get_loaded("monitor"):
+                        if hasattr(self, "chainguard_engine") and self.chainguard_engine:
+                            self.chainguard_engine.get_stats()
+                        if hasattr(self, "appprint_engine") and self.appprint_engine:
+                            self.appprint_engine.get_stats()
+                        if hasattr(self, "darkweb_monitor") and self.darkweb_monitor:
+                            self.darkweb_monitor.get_stats()
             except Exception:
                 pass
             finally:
@@ -1024,7 +1136,15 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                 except RuntimeError:
                     pass
 
-        threading.Thread(target=_prewarm_worker, daemon=True, name="ui-cache-prewarm").start()
+        ex = getattr(self, "_prewarm_executor", None)
+        if ex is not None:
+            try:
+                ex.submit(_prewarm_worker)
+                return
+            except RuntimeError:
+                pass
+        with self._prewarm_lock:
+            self._prewarm_in_flight = False
 
     def _on_timer_prewarm_ready(self, _seq: int):
         self._on_timer_tick()
@@ -1036,6 +1156,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         current_page = self.stack.currentWidget()
         if hasattr(current_page, 'refresh'):
             current_page.refresh()
+            self._last_page_refresh_ts = time.monotonic()
 
     def start_quick_scan(self):
         """Starts quick threat scan from tray or shortcut."""
@@ -1072,9 +1193,12 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                     pass
 
             if hasattr(self, 'stack'):
-                current_page = self.stack.currentWidget()
-                if current_page and hasattr(current_page, 'refresh'):
-                    QTimer.singleShot(0, current_page.refresh)
+                now_m = time.monotonic()
+                if (now_m - getattr(self, '_last_page_refresh_ts', 0.0)) >= 1.2:
+                    current_page = self.stack.currentWidget()
+                    if current_page and hasattr(current_page, 'refresh'):
+                        self._last_page_refresh_ts = now_m
+                        QTimer.singleShot(0, current_page.refresh)
 
             if not hasattr(self, '_checked_offline_results'):
                 self._checked_offline_results = True
@@ -1135,8 +1259,9 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         """Refreshes UI counters and labels when background signature update completes."""
         try:
             if hasattr(self, "pages"):
+                get_loaded = getattr(self.pages, "get_if_loaded", self.pages.get)
                 for p_name in ("antivirus", "dashboard"):
-                    pg = self.pages.get(p_name)
+                    pg = get_loaded(p_name)
                     if pg and hasattr(pg, "refresh"):
                         pg.refresh()
         except Exception as exc:
@@ -1172,12 +1297,25 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
 
         # 2. Stop all active background monitors and threads
         if hasattr(self, 'pages') and isinstance(self.pages, dict):
-            cmap = self.pages.get('cybermap')
+            get_loaded = getattr(self.pages, 'get_if_loaded', self.pages.get)
+            cmap = get_loaded('cybermap')
             if cmap and hasattr(cmap, '_cleanup_on_quit'):
                 try:
                     cmap._cleanup_on_quit()
                 except Exception:
                     pass
+        try:
+            ex = getattr(self, '_prewarm_executor', None)
+            if ex is not None:
+                ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        try:
+            ip_hist = getattr(self.fw_core, 'ip_history', None) if getattr(self, 'fw_core', None) else None
+            if ip_hist is not None and hasattr(ip_hist, 'flush'):
+                ip_hist.flush()
+        except Exception:
+            pass
         try:
             self.monitor.stop()
         except Exception:

@@ -285,31 +285,31 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
         summary = self.app_core.get_summary()
         active_prof = self.profiles.get_active_profile()
 
-        self.card_zone_val.setText(summary.get('default_zone', 'Private'))
-        self.card_profile_val.setText(active_prof or "Home")
+        set_text_if_changed(self.card_zone_val, summary.get('default_zone', 'Private'))
+        set_text_if_changed(self.card_profile_val, active_prof or "Home")
 
         stats = self.monitor.get_connection_stats()
-        self.card_conns_val.setText(str(stats.get('total', 0)))
+        set_text_if_changed(self.card_conns_val, str(stats.get('total', 0)))
 
         q_items = self.av_engine.quarantine.list_quarantined()
-        self.card_threats_val.setText(str(len(q_items)))
+        set_text_if_changed(self.card_threats_val, str(len(q_items)))
 
         # Update novel stats
         if hasattr(self.main_win, 'honeypot_mgr') and self.main_win.honeypot_mgr:
             h_stats = self.main_win.honeypot_mgr.get_trap_stats()
-            self.card_trapnet_val.setText(f"{h_stats.get('total_traps', 0)} Trapped ({h_stats.get('auto_blocked_count', 0)} Banned)")
+            set_text_if_changed(self.card_trapnet_val, f"{h_stats.get('total_traps', 0)} Trapped ({h_stats.get('auto_blocked_count', 0)} Banned)")
 
         if hasattr(self.main_win, 'chainguard_engine') and self.main_win.chainguard_engine:
             cg_stats = self.main_win.chainguard_engine.get_stats()
-            self.card_chainguard_val.setText(f"{cg_stats.get('active_suspicious_count', 0)} Active ({cg_stats.get('total_historical_events', 0)} Total)")
+            set_text_if_changed(self.card_chainguard_val, f"{cg_stats.get('active_suspicious_count', 0)} Active ({cg_stats.get('total_historical_events', 0)} Total)")
 
         if hasattr(self.main_win, 'appprint_engine') and self.main_win.appprint_engine:
             ap_stats = self.main_win.appprint_engine.get_stats()
-            self.card_appprint_val.setText(f"{ap_stats.get('total_anomalies_detected', 0)} Alerts ({ap_stats.get('total_apps_profiled', 0)} Apps)")
+            set_text_if_changed(self.card_appprint_val, f"{ap_stats.get('total_anomalies_detected', 0)} Alerts ({ap_stats.get('total_apps_profiled', 0)} Apps)")
 
         if hasattr(self.main_win, 'darkweb_monitor') and self.main_win.darkweb_monitor:
             dw_stats = self.main_win.darkweb_monitor.get_stats()
-            self.card_darkweb_val.setText(f"{dw_stats.get('compromised_accounts', 0)} Breached ({dw_stats.get('total_monitored', 0)}/{dw_stats.get('max_allowed', 999)})")
+            set_text_if_changed(self.card_darkweb_val, f"{dw_stats.get('compromised_accounts', 0)} Breached ({dw_stats.get('total_monitored', 0)}/{dw_stats.get('max_allowed', 999)})")
 
         if hasattr(self.main_win, 'aegismind_engine') and self.main_win.aegismind_engine:
             am_stats = self.main_win.aegismind_engine.get_stats()
@@ -320,7 +320,7 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
                 "Sandbox" if (am_stats.get('is_enabled', True) and am_stats.get('is_running', False) and am_stats.get('training_mode', False))
                 else ("Active" if (am_stats.get('is_enabled', True) and am_stats.get('is_running', False)) else ("Paused" if not am_stats.get('is_enabled', True) else "Standby"))
             )
-            self.card_aegismind_val.setText(f"{am_elev} Threats ({am_cont} Contained • {am_concepts} Learned • {am_state})")
+            set_text_if_changed(self.card_aegismind_val, f"{am_elev} Threats ({am_cont} Contained • {am_concepts} Learned • {am_state})")
 
         # Update banner & panic controls
         is_panic_active = self.app_core.get_panic_mode()

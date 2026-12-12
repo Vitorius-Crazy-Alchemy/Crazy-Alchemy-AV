@@ -228,7 +228,11 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
         self.filter_input = QLineEdit()
         self.filter_input.setPlaceholderText("Filter: tls || dns, !dns, port 443, entropy > 7.5, ja3, anomaly, contains \"api\"...")
         self.filter_input.setClearButtonEnabled(True)
-        self.filter_input.textChanged.connect(self._on_filter_text_changed)
+        self._filter_debounce = bind_debounced_search(
+            self.filter_input,
+            lambda: self._on_filter_text_changed(self.filter_input.text()),
+            delay_ms=140,
+        )
         flt_row.addWidget(self.filter_input, stretch=1)
         root.addLayout(flt_row)
 
@@ -271,12 +275,18 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
         self.pkt_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10px;")
         phdr = self.pkt_table.horizontalHeader()
         if phdr:
-            phdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-            phdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-            phdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-            phdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-            phdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-            phdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+            phdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+            phdr.resizeSection(0, 56)
+            phdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+            phdr.resizeSection(1, 74)
+            phdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+            phdr.resizeSection(2, 66)
+            phdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+            phdr.resizeSection(3, 150)
+            phdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+            phdr.resizeSection(4, 68)
+            phdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+            phdr.resizeSection(5, 56)
             phdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         self.pkt_table.itemSelectionChanged.connect(self._on_packet_selected)
         self.pkt_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -598,9 +608,15 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
             pkt.info,
         ]
         bg_rgba, fg_hex = _SEVERITY_ROW_TINTS.get(pkt.severity, _SEVERITY_ROW_TINTS["normal"])
-        # Parse rgba(...) safely for QColor
-        bg_col = self._rgba_qcolor(bg_rgba)
-        fg_accent = QColor(fg_hex)
+        sev_cache = getattr(self, "_severity_qcolor_cache", None)
+        if sev_cache is None:
+            sev_cache = {}
+            self._severity_qcolor_cache = sev_cache
+        pair = sev_cache.get(pkt.severity)
+        if pair is None:
+            pair = (self._rgba_qcolor(bg_rgba), QColor(fg_hex))
+            sev_cache[pkt.severity] = pair
+        bg_col, fg_accent = pair
 
         for col, txt in enumerate(vals):
             item = QTableWidgetItem(txt)
@@ -645,6 +661,10 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
                         trim = total_after - max_rows
                         if trim >= self.pkt_table.rowCount():
                             self.pkt_table.setRowCount(0)
+                        elif trim >= 120:
+                            # Rebuild directly from filtered tail when trimming large bursts
+                            self._rebuild_filtered_table()
+                            matched = []
                         else:
                             for _ in range(trim):
                                 self.pkt_table.removeRow(0)
@@ -672,21 +692,25 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
         state_dot = "⏸ PAUSED" if s["paused"] else ("● LIVE" if s["running"] else ("📂 PCAP" if s["capture_mode"] == "pcap_offline" else "⏹ STOPPED"))
         alerts_n = int(s.get("forensic_alert_count", 0) or 0)
         alert_str = f" | 🚨 {alerts_n} Alerts" if alerts_n else ""
-        self.lbl_summary_top.setText(
+        set_text_if_changed(
+            self.lbl_summary_top,
             f"{state_dot} {s['target_ip']} | ↓ {_format_bytes_human(s['bytes_in'])} ({s['packets_in']} pkts, {s['rx_kbps']:.1f} KB/s) | "
-            f"↑ {_format_bytes_human(s['bytes_out'])} ({s['packets_out']} pkts, {s['tx_kbps']:.1f} KB/s) | {s['pps']} pkt/s{alert_str}"
+            f"↑ {_format_bytes_human(s['bytes_out'])} ({s['packets_out']} pkts, {s['tx_kbps']:.1f} KB/s) | {s['pps']} pkt/s{alert_str}",
         )
         apps_txt = ", ".join(f"{k}" for k, _ in s["apps"]) or "—"
         total_p = max(1, s["total_packets"])
         proto_txt = ", ".join(f"{p} {int(round(cnt * 100.0 / total_p))}%" for p, cnt in s["protocols"]) or "—"
         dom_txt = ", ".join(d for d, _ in s["domains"]) or "—"
-        self.lbl_summary_detail.setText(
-            f"Apps: {apps_txt} | Protocols: {proto_txt} | Hosts/SNI: {dom_txt}"
+        set_text_if_changed(
+            self.lbl_summary_detail,
+            f"Apps: {apps_txt} | Protocols: {proto_txt} | Hosts/SNI: {dom_txt}",
         )
         if hasattr(self, "payload_tabs") and self.payload_tabs.count() >= 4:
-            self.payload_tabs.setTabText(3, f"🧠 Wire Forensics ({alerts_n})" if alerts_n else "🧠 Wire Forensics")
+            tab_txt = f"🧠 Wire Forensics ({alerts_n})" if alerts_n else "🧠 Wire Forensics"
+            if self.payload_tabs.tabText(3) != tab_txt:
+                self.payload_tabs.setTabText(3, tab_txt)
         if hasattr(self, "_chip_buttons") and "ANOMALY" in self._chip_buttons:
-            self._chip_buttons["ANOMALY"].setText(f"🧠 Alerts ({alerts_n})" if alerts_n else "🧠 Alerts")
+            set_text_if_changed(self._chip_buttons["ANOMALY"], f"🧠 Alerts ({alerts_n})" if alerts_n else "🧠 Alerts")
         if self.summary_updated:
             self.summary_updated.emit(s)
 

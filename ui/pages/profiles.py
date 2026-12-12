@@ -124,13 +124,20 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
         self.table_leases.setHorizontalHeaderLabels([
             "Lease ID", "Port / Protocol", "Process Name", "Granted At", "Time Remaining", "Action"
         ])
-        self.table_leases.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_leases.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_leases.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.table_leases.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_leases.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_leases.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_leases.horizontalHeader().setMinimumSectionSize(80)
+        lhdr = self.table_leases.horizontalHeader()
+        lhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        lhdr.resizeSection(0, 115)
+        lhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        lhdr.resizeSection(1, 115)
+        lhdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        lhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        lhdr.resizeSection(3, 95)
+        lhdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        lhdr.resizeSection(4, 110)
+        lhdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        lhdr.resizeSection(5, 95)
+        lhdr.setMinimumSectionSize(80)
+        self.table_leases.verticalHeader().setDefaultSectionSize(34)
         self.table_leases.setMaximumHeight(130)
         dev_box.addWidget(self.table_leases)
         ac_lay.addLayout(dev_box)
@@ -788,46 +795,74 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
         st = self.profiles.adaptive.get_stats()
         pct = st.get("eapm_pct", 5)
         tier = st.get("tier_name", "Tier 1: Baseline Guard")
-        self.eapm_bar.setValue(pct)
+        if self.eapm_bar.value() != pct:
+            self.eapm_bar.setValue(pct)
 
         if pct < 25:
-            self.eapm_bar.setStyleSheet("QProgressBar::chunk { background-color: #2ea043; border-radius: 4px; }")
+            bar_bucket = 0
+            bar_style = "QProgressBar::chunk { background-color: #2ea043; border-radius: 4px; }"
         elif pct < 60:
-            self.eapm_bar.setStyleSheet("QProgressBar::chunk { background-color: #388bfd; border-radius: 4px; }")
+            bar_bucket = 1
+            bar_style = "QProgressBar::chunk { background-color: #388bfd; border-radius: 4px; }"
         elif pct < 85:
-            self.eapm_bar.setStyleSheet("QProgressBar::chunk { background-color: #d29922; border-radius: 4px; }")
+            bar_bucket = 2
+            bar_style = "QProgressBar::chunk { background-color: #d29922; border-radius: 4px; }"
         else:
-            self.eapm_bar.setStyleSheet("QProgressBar::chunk { background-color: #f85149; border-radius: 4px; }")
+            bar_bucket = 3
+            bar_style = "QProgressBar::chunk { background-color: #f85149; border-radius: 4px; }"
+        if getattr(self, "_last_eapm_bar_bucket", None) != bar_bucket:
+            self._last_eapm_bar_bucket = bar_bucket
+            self.eapm_bar.setStyleSheet(bar_style)
 
-        self.lbl_eapm_status.setText(
+        set_text_if_changed(
+            self.lbl_eapm_status,
             f"Adversary Pressure: {pct}% • {tier} • Wi-Fi Risk: {st.get('wifi_pressure', 0):.2f} • "
-            f"TrapNet Probes: {st.get('trapnet_pressure', 0):.2f} • Ancestry: {st.get('ancestry_pressure', 0):.2f}"
+            f"TrapNet Probes: {st.get('trapnet_pressure', 0):.2f} • Ancestry: {st.get('ancestry_pressure', 0):.2f}",
         )
 
-        is_bastion = st.get("financial_bastion_active", False)
-        if is_bastion:
-            self.btn_financial_bastion.setText("🛡️ Financial Bastion ENGAGED (Click to Disengage)")
-            self.btn_financial_bastion.setStyleSheet("background-color: #8957e5; color: white; font-weight: bold;")
-        else:
-            self.btn_financial_bastion.setText("🛡️ Engage Financial Bastion (Zero-Trust Banking Mode)")
-            self.btn_financial_bastion.setStyleSheet("")
+        is_bastion = bool(st.get("financial_bastion_active", False))
+        if getattr(self, "_last_bastion_ui_state", None) != is_bastion:
+            self._last_bastion_ui_state = is_bastion
+            if is_bastion:
+                self.btn_financial_bastion.setText("🛡️ Financial Bastion ENGAGED (Click to Disengage)")
+                self.btn_financial_bastion.setStyleSheet("background-color: #8957e5; color: white; font-weight: bold;")
+            else:
+                self.btn_financial_bastion.setText("🛡️ Engage Financial Bastion (Zero-Trust Banking Mode)")
+                self.btn_financial_bastion.setStyleSheet("")
 
-        # Update Leases Table
+        # Update Leases Table only when lease rows actually changed
         leases = self.profiles.adaptive.get_active_leases()
-        self.table_leases.setRowCount(len(leases))
-        for r, l in enumerate(leases):
-            rem = l.get("remaining_sec", 0)
-            mins = rem // 60
-            secs = rem % 60
-            self.table_leases.setItem(r, 0, QTableWidgetItem(str(l.get("lease_id", ""))))
-            self.table_leases.setItem(r, 1, QTableWidgetItem(f"{l.get('port')}/{l.get('protocol')}"))
-            self.table_leases.setItem(r, 2, QTableWidgetItem(str(l.get("process_name", ""))))
-            self.table_leases.setItem(r, 3, QTableWidgetItem(time.strftime("%H:%M:%S", time.localtime(l.get("granted_at", 0)))))
-            self.table_leases.setItem(r, 4, QTableWidgetItem(f"{mins:02d}:{secs:02d}"))
-            self.table_leases.setRowHeight(r, 34)
+        leases_sig = tuple(
+            (
+                str(l.get("lease_id", "")),
+                l.get("port"),
+                l.get("protocol"),
+                str(l.get("process_name", "")),
+                int(l.get("remaining_sec", 0)),
+            )
+            for l in leases
+        )
+        if getattr(self, "_last_leases_sig", None) == leases_sig and self.table_leases.rowCount() == len(leases):
+            return
+        self._last_leases_sig = leases_sig
 
-            btn_rev = QPushButton("Revoke")
-            btn_rev.setProperty("class", "destructive-action table-action")
-            lid = l.get("lease_id")
-            btn_rev.clicked.connect(lambda _, x=lid: self._revoke_dev_lease(x))
-            self.table_leases.setCellWidget(r, 5, btn_rev)
+        self.table_leases.setUpdatesEnabled(False)
+        try:
+            self.table_leases.setRowCount(len(leases))
+            for r, l in enumerate(leases):
+                rem = l.get("remaining_sec", 0)
+                mins = rem // 60
+                secs = rem % 60
+                self.table_leases.setItem(r, 0, QTableWidgetItem(str(l.get("lease_id", ""))))
+                self.table_leases.setItem(r, 1, QTableWidgetItem(f"{l.get('port')}/{l.get('protocol')}"))
+                self.table_leases.setItem(r, 2, QTableWidgetItem(str(l.get("process_name", ""))))
+                self.table_leases.setItem(r, 3, QTableWidgetItem(time.strftime("%H:%M:%S", time.localtime(l.get("granted_at", 0)))))
+                self.table_leases.setItem(r, 4, QTableWidgetItem(f"{mins:02d}:{secs:02d}"))
+
+                btn_rev = QPushButton("Revoke")
+                btn_rev.setProperty("class", "destructive-action table-action")
+                lid = l.get("lease_id")
+                btn_rev.clicked.connect(lambda _, x=lid: self._revoke_dev_lease(x))
+                self.table_leases.setCellWidget(r, 5, btn_rev)
+        finally:
+            self.table_leases.setUpdatesEnabled(True)

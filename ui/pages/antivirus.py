@@ -470,14 +470,22 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         self.table_q.setHorizontalHeaderLabels([
             "Select", "Threat Name", "Original Path", "Severity", "Digital Signature", "Quarantined At", "Action"
         ])
-        self.table_q.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_q.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self.table_q.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.table_q.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_q.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_q.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_q.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_q.horizontalHeader().setMinimumSectionSize(90)
+        qh = self.table_q.horizontalHeader()
+        qh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        qh.resizeSection(0, 64)
+        qh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        qh.resizeSection(1, 200)
+        qh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        qh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        qh.resizeSection(3, 86)
+        qh.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        qh.resizeSection(4, 145)
+        qh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        qh.resizeSection(5, 155)
+        qh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        qh.resizeSection(6, 105)
+        qh.setMinimumSectionSize(60)
+        self.table_q.verticalHeader().setDefaultSectionSize(36)
         self.table_q.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table_q.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.table_q.setMaximumHeight(16777215)
@@ -1315,7 +1323,7 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         if not HAS_PYQT6:
             return []
         items = self.av_engine.quarantine.list_quarantined()
-        current_ids = [itm.get('id') for itm in items]
+        current_ids = [(itm.get('id'), itm.get('removal_status'), itm.get('original_path')) for itm in items]
         if not force and getattr(self, '_last_quarantine_ids', None) == current_ids and self.table_q.rowCount() == len(items):
             return items
 
@@ -1327,64 +1335,67 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
                 checked_ids.add(chk.data(Qt.ItemDataRole.UserRole))
 
         self._last_quarantine_ids = current_ids
-        self.table_q.setRowCount(len(items))
-        for row, itm in enumerate(items):
-            item_id = itm.get('id')
+        self.table_q.setUpdatesEnabled(False)
+        try:
+            self.table_q.setRowCount(len(items))
+            for row, itm in enumerate(items):
+                item_id = itm.get('id')
 
-            # Column 0: Checkbox
-            chk_item = QTableWidgetItem()
-            chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-            chk_item.setCheckState(Qt.CheckState.Checked if item_id in checked_ids else Qt.CheckState.Unchecked)
-            chk_item.setData(Qt.ItemDataRole.UserRole, item_id)
-            chk_item.setToolTip(f"Click to select threat #{item_id} for restore or deletion")
-            self.table_q.setItem(row, 0, chk_item)
+                # Column 0: Checkbox
+                chk_item = QTableWidgetItem()
+                chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                chk_item.setCheckState(Qt.CheckState.Checked if item_id in checked_ids else Qt.CheckState.Unchecked)
+                chk_item.setData(Qt.ItemDataRole.UserRole, item_id)
+                chk_item.setToolTip(f"Click to select threat #{item_id} for restore or deletion")
+                self.table_q.setItem(row, 0, chk_item)
 
-            # Column 1: Threat Name
-            rem_status = str(itm.get('removal_status') or 'isolated')
-            t_disp = str(itm.get('threat_name', 'Unknown Threat'))
-            if rem_status == 'pending_reboot':
-                t_disp = f"{t_disp} (Reboot Pending)"
-            name_item = QTableWidgetItem(t_disp)
-            name_item.setData(Qt.ItemDataRole.UserRole, item_id)
-            name_item.setToolTip(f"ID: {item_id}\nStatus: {rem_status}\nSHA-256: {itm.get('sha256', 'N/A')}")
-            self.table_q.setItem(row, 1, name_item)
+                # Column 1: Threat Name
+                rem_status = str(itm.get('removal_status') or 'isolated')
+                t_disp = str(itm.get('threat_name', 'Unknown Threat'))
+                if rem_status == 'pending_reboot':
+                    t_disp = f"{t_disp} (Reboot Pending)"
+                name_item = QTableWidgetItem(t_disp)
+                name_item.setData(Qt.ItemDataRole.UserRole, item_id)
+                name_item.setToolTip(f"ID: {item_id}\nStatus: {rem_status}\nSHA-256: {itm.get('sha256', 'N/A')}")
+                self.table_q.setItem(row, 1, name_item)
 
-            # Column 2: Original Path
-            path_item = QTableWidgetItem(str(itm.get('original_path', '')))
-            path_item.setToolTip(str(itm.get('original_path', '')))
-            self.table_q.setItem(row, 2, path_item)
+                # Column 2: Original Path
+                path_item = QTableWidgetItem(str(itm.get('original_path', '')))
+                path_item.setToolTip(str(itm.get('original_path', '')))
+                self.table_q.setItem(row, 2, path_item)
 
-            # Column 3: Severity
-            sev_str = str(itm.get('severity', 'high')).upper()
-            sev_item = QTableWidgetItem(sev_str)
-            self.table_q.setItem(row, 3, sev_item)
+                # Column 3: Severity
+                sev_str = str(itm.get('severity', 'high')).upper()
+                sev_item = QTableWidgetItem(sev_str)
+                self.table_q.setItem(row, 3, sev_item)
 
-            # Column 4: Digital Signature Status
-            sig_status = str(itm.get('signature_status') or 'Unsigned')
-            sig_item = QTableWidgetItem(sig_status)
-            if "Valid" in sig_status:
-                sig_item.setForeground(QColor("#3fb950"))
-            else:
-                sig_item.setForeground(QColor("#f85149"))
-            self.table_q.setItem(row, 4, sig_item)
+                # Column 4: Digital Signature Status
+                sig_status = str(itm.get('signature_status') or 'Unsigned')
+                sig_item = QTableWidgetItem(sig_status)
+                if "Valid" in sig_status:
+                    sig_item.setForeground(QColor("#3fb950"))
+                else:
+                    sig_item.setForeground(QColor("#f85149"))
+                self.table_q.setItem(row, 4, sig_item)
 
-            # Column 5: Quarantined At
-            q_at_disp = format_timestamp_local(itm.get('quarantined_at', ''), assume_utc_for_naive=True)
-            time_item = QTableWidgetItem(q_at_disp)
-            self.table_q.setItem(row, 5, time_item)
+                # Column 5: Quarantined At
+                q_at_disp = format_timestamp_local(itm.get('quarantined_at', ''), assume_utc_for_naive=True)
+                time_item = QTableWidgetItem(q_at_disp)
+                self.table_q.setItem(row, 5, time_item)
 
-            self.table_q.setRowHeight(row, 36)
-
-            # Column 6: Action (Single row restore button next to threat)
-            btn_row_restore = QPushButton("🔄 Restore")
-            btn_row_restore.setProperty("class", "suggested-action table-action")
-            btn_row_restore.setToolTip(f"Restore '{itm.get('threat_name')}' to original path and whitelist it against re-quarantine")
-            t_name = str(itm.get('threat_name', 'Unknown Threat'))
-            orig_p = str(itm.get('original_path', ''))
-            btn_row_restore.clicked.connect(
-                lambda _, qid=item_id, qname=t_name, qpath=orig_p: self._restore_single(qid, qname, qpath)
-            )
-            self.table_q.setCellWidget(row, 6, btn_row_restore)
+                # Column 6: Action (Single row restore button next to threat)
+                btn_row_restore = QPushButton("🔄 Restore")
+                btn_row_restore.setProperty("class", "suggested-action table-action")
+                btn_row_restore.setToolTip(f"Restore '{itm.get('threat_name')}' to original path and whitelist it against re-quarantine")
+                t_name = str(itm.get('threat_name', 'Unknown Threat'))
+                orig_p = str(itm.get('original_path', ''))
+                btn_row_restore.clicked.connect(
+                    lambda _, qid=item_id, qname=t_name, qpath=orig_p: self._restore_single(qid, qname, qpath)
+                )
+                self.table_q.setCellWidget(row, 6, btn_row_restore)
+        finally:
+            self.table_q.setUpdatesEnabled(True)
+        return items
 
     def _restore_single(self, item_id: int, threat_name: str, orig_path: str):
         if not HAS_PYQT6:
@@ -1422,11 +1433,10 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
                 self.lbl_scan_file.setStyleSheet("color: #d29922; font-size: 11px; font-weight: bold;")
 
             # Synchronize Dashboard and Logs windows
-            if hasattr(self.main_win, 'pages'):
-                if "dashboard" in self.main_win.pages:
-                    self.main_win.pages["dashboard"].refresh()
-                if "logs" in self.main_win.pages:
-                    self.main_win.pages["logs"].refresh()
+            for p_name in ("dashboard", "logs"):
+                pg = get_loaded_page(self.main_win, p_name)
+                if pg and hasattr(pg, "refresh"):
+                    pg.refresh()
 
             QMessageBox.information(
                 self,
@@ -1524,11 +1534,10 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             self.lbl_scan_file.setStyleSheet("color: #d29922; font-size: 11px; font-weight: bold;")
 
         # Synchronize Dashboard and Logs windows
-        if hasattr(self.main_win, 'pages'):
-            if "dashboard" in self.main_win.pages:
-                self.main_win.pages["dashboard"].refresh()
-            if "logs" in self.main_win.pages:
-                self.main_win.pages["logs"].refresh()
+        for p_name in ("dashboard", "logs"):
+            pg = get_loaded_page(self.main_win, p_name)
+            if pg and hasattr(pg, "refresh"):
+                pg.refresh()
 
         if restored_names and not failed_entries:
             QMessageBox.information(
@@ -1623,11 +1632,10 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             self.lbl_scan_file.setText(f"Deleted selected threats. {remaining} threat(s) remain in Quarantine Vault.")
 
         # Synchronize Dashboard and Logs windows
-        if hasattr(self.main_win, 'pages'):
-            if "dashboard" in self.main_win.pages:
-                self.main_win.pages["dashboard"].refresh()
-            if "logs" in self.main_win.pages:
-                self.main_win.pages["logs"].refresh()
+        for p_name in ("dashboard", "logs"):
+            pg = get_loaded_page(self.main_win, p_name)
+            if pg and hasattr(pg, "refresh"):
+                pg.refresh()
 
         QMessageBox.information(
             self,
@@ -1812,39 +1820,50 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             repolish_widget(self.banner, banner_state[3])
 
         if not is_updating:
-            if stats.get("sync_in_progress"):
-                self.lbl_av_sub.setText(f"Signatures Database: {total_sigs:,} threat hashes loaded • Background synchronization active...")
-            else:
-                self.lbl_av_sub.setText(f"Signatures Database: {total_sigs:,} threat hashes loaded • Last sync: {last_sync}")
+            sub_txt = (
+                f"Signatures Database: {total_sigs:,} threat hashes loaded • Background synchronization active..."
+                if stats.get("sync_in_progress")
+                else f"Signatures Database: {total_sigs:,} threat hashes loaded • Last sync: {last_sync}"
+            )
+            set_text_if_changed(self.lbl_av_sub, sub_txt)
         email_status = "Active" if (hasattr(self.main_win, 'email_shield') and self.main_win.email_shield and self.main_win.email_shield.is_running()) else "Disabled"
         exploit_status = "Active" if (hasattr(self.main_win, 'exploit_shield') and self.main_win.exploit_shield and self.main_win.exploit_shield.is_running()) else "Disabled"
-        self.lbl_av_pills.setText(f"🛡️ Tri-Engine Active  •  📊 {total_sigs:,} Hashes  •  📧 Mail: {email_status}  •  💥 Anti-Exploit: {exploit_status}  •  🔄 Auto-Update: Every {cur_int}h")
+        set_text_if_changed(
+            self.lbl_av_pills,
+            f"🛡️ Tri-Engine Active  •  📊 {total_sigs:,} Hashes  •  📧 Mail: {email_status}  •  💥 Anti-Exploit: {exploit_status}  •  🔄 Auto-Update: Every {cur_int}h",
+        )
 
-        self.chk_auto_update.blockSignals(True)
-        self.combo_update_interval.blockSignals(True)
-        self.chk_auto_update.setChecked(is_auto)
-        for i in range(self.combo_update_interval.count()):
-            if self.combo_update_interval.itemData(i) == int_hours:
-                self.combo_update_interval.setCurrentIndex(i)
-                break
-        self.chk_auto_update.blockSignals(False)
-        self.combo_update_interval.blockSignals(False)
+        if self.chk_auto_update.isChecked() != bool(is_auto):
+            self.chk_auto_update.blockSignals(True)
+            self.chk_auto_update.setChecked(is_auto)
+            self.chk_auto_update.blockSignals(False)
+        if self.combo_update_interval.currentData() != int_hours:
+            self.combo_update_interval.blockSignals(True)
+            for i in range(self.combo_update_interval.count()):
+                if self.combo_update_interval.itemData(i) == int_hours:
+                    self.combo_update_interval.setCurrentIndex(i)
+                    break
+            self.combo_update_interval.blockSignals(False)
 
         if hasattr(self.main_win, 'offline_scanner') and self.main_win.offline_scanner:
-            self.lbl_offline_alert.setVisible(self.main_win.offline_scanner.is_pending())
+            pend = bool(self.main_win.offline_scanner.is_pending())
+            if self.lbl_offline_alert.isVisible() != pend:
+                self.lbl_offline_alert.setVisible(pend)
 
         # Update ChronoVault & GhostGate live telemetry
         if hasattr(self.av_engine, "chronovault") and hasattr(self, "lbl_cv_status"):
             cv_s = self.av_engine.chronovault.get_stats()
-            self.lbl_cv_status.setText(
+            set_text_if_changed(
+                self.lbl_cv_status,
                 f"Zero-Loss Buffer: {cv_s.get('total_rollbacks', 0)} rollbacks ({cv_s.get('total_bytes_saved', 0):,} B saved) • "
-                f"{cv_s.get('buffered_ram_mb', 0)} MB RAM pool • {cv_s.get('blackholed_pids_count', 0)} Blackholed"
+                f"{cv_s.get('buffered_ram_mb', 0)} MB RAM pool • {cv_s.get('blackholed_pids_count', 0)} Blackholed",
             )
         if hasattr(self.av_engine, "ghostgate") and hasattr(self, "lbl_gg_status"):
             gg_s = self.av_engine.ghostgate.get_stats()
-            self.lbl_gg_status.setText(
+            set_text_if_changed(
+                self.lbl_gg_status,
                 f"RIP-Telemetry: {gg_s.get('total_audited_threads', 0)} threads audited • "
-                f"{gg_s.get('high_severity_count', 0)} unbacked callers detected"
+                f"{gg_s.get('high_severity_count', 0)} unbacked callers detected",
             )
 
     def _toggle_chronovault(self, checked: bool):

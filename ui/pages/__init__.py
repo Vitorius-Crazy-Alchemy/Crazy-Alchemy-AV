@@ -1,17 +1,37 @@
-"""Modularized UI pages for Crazy Alchemy."""
+"""Modularized UI pages for Crazy Alchemy (lazy-imported for fast startup)."""
+
+import importlib
 
 from ui.pages.common import HAS_PYQT6, create_antivirus_option_row
-from ui.pages.dashboard import DashboardPage
-from ui.pages.cyber_map import CyberMapPage
-from ui.pages.antivirus import AntivirusPage
-from ui.pages.rules import RulesPage
-from ui.pages.monitor import MonitorPage
-from ui.pages.apps import AppsPage
-from ui.pages.profiles import ProfilesPage
-from ui.pages.logs import LogsPage
-from ui.pages.settings import SettingsPage
-from ui.pages.audit_enterprise import AuditEnterprisePage
-from ui.pages.plugins import PluginsPage
+
+_LAZY_PAGE_MODULES = {
+    'DashboardPage': 'ui.pages.dashboard',
+    'CyberMapPage': 'ui.pages.cyber_map',
+    'AntivirusPage': 'ui.pages.antivirus',
+    'RulesPage': 'ui.pages.rules',
+    'MonitorPage': 'ui.pages.monitor',
+    'AppsPage': 'ui.pages.apps',
+    'ProfilesPage': 'ui.pages.profiles',
+    'LogsPage': 'ui.pages.logs',
+    'SettingsPage': 'ui.pages.settings',
+    'AuditEnterprisePage': 'ui.pages.audit_enterprise',
+    'PluginsPage': 'ui.pages.plugins',
+}
+
+
+def __getattr__(name: str):
+    mod_path = _LAZY_PAGE_MODULES.get(name)
+    if mod_path:
+        mod = importlib.import_module(mod_path)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module 'ui.pages' has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(__all__)
+
 
 __all__ = [
     'HAS_PYQT6',

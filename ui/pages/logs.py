@@ -48,7 +48,7 @@ class LogsPage(QWidget if HAS_PYQT6 else object):
         filter_bar = QHBoxLayout()
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Filter audit events by keyword, process, IP, or threat...")
-        self.search_input.textChanged.connect(self.refresh)
+        self._search_debounce = bind_debounced_search(self.search_input, self.refresh)
         filter_bar.addWidget(self.search_input, stretch=1)
 
         self.sev_combo = QComboBox()
@@ -62,11 +62,16 @@ class LogsPage(QWidget if HAS_PYQT6 else object):
         # Table
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["Timestamp", "Severity", "Event", "Message"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setMinimumSectionSize(80)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        hdr.resizeSection(0, 175)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        hdr.resizeSection(1, 95)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        hdr.resizeSection(2, 195)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hdr.setMinimumSectionSize(80)
+        self.table.verticalHeader().setDefaultSectionSize(28)
         layout.addWidget(self.table)
 
     def _export_csv(self):
@@ -137,6 +142,5 @@ class LogsPage(QWidget if HAS_PYQT6 else object):
                 self.table.setItem(row, 1, QTableWidgetItem(e.get('severity', '').upper()))
                 self.table.setItem(row, 2, QTableWidgetItem(e.get('event_type', '')))
                 self.table.setItem(row, 3, QTableWidgetItem(e.get('message', '')))
-                self.table.setRowHeight(row, 28)
         finally:
             self.table.setUpdatesEnabled(True)

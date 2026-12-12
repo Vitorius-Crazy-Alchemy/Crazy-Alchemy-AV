@@ -168,7 +168,7 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         self.ip_search_input = QLineEdit()
         self.ip_search_input.setPlaceholderText("Filter by IP, hostname/SNI, process name, telemetry vendor, or service...")
         self.ip_search_input.setClearButtonEnabled(True)
-        self.ip_search_input.textChanged.connect(lambda _: self._refresh_ips_table())
+        self._ip_search_debounce = bind_debounced_search(self.ip_search_input, self._refresh_ips_table)
         flt.addWidget(self.ip_search_input, stretch=1)
 
         self.combo_ip_scope = QComboBox()
@@ -209,10 +209,11 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
             vh.setDefaultSectionSize(24)
         hdr = self.ip_table.horizontalHeader()
         if hdr:
-            for idx in (0, 1, 3, 5, 6, 7, 8):
-                hdr.setSectionResizeMode(idx, QHeaderView.ResizeMode.ResizeToContents)
+            ip_widths = {0: 132, 1: 68, 3: 118, 4: 175, 5: 155, 6: 74, 7: 112, 8: 130}
+            for idx, col_w in ip_widths.items():
+                hdr.setSectionResizeMode(idx, QHeaderView.ResizeMode.Interactive if idx in (0, 3, 4, 5) else QHeaderView.ResizeMode.Fixed)
+                hdr.resizeSection(idx, col_w)
             hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-            hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self.ip_table.itemSelectionChanged.connect(self._on_ip_row_selected)
         self.ip_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.ip_table.customContextMenuRequested.connect(self._on_ip_table_context_menu)
@@ -265,7 +266,7 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         self.pf_search_input = QLineEdit()
         self.pf_search_input.setPlaceholderText("Search process name, file path, sensitive category, IP, or exe path...")
         self.pf_search_input.setClearButtonEnabled(True)
-        self.pf_search_input.textChanged.connect(lambda _: self._refresh_process_files_tab())
+        self._pf_search_debounce = bind_debounced_search(self.pf_search_input, self._refresh_process_files_tab)
         flt.addWidget(self.pf_search_input, stretch=1)
 
         self.chk_only_sensitive_files = QCheckBox("Show Sensitive Files Only (CRITICAL / HIGH / MEDIUM)")
@@ -296,10 +297,15 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         self.proc_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
         self.proc_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.proc_table.customContextMenuRequested.connect(self._on_proc_table_context_menu)
-        if self.proc_table.horizontalHeader():
-            for idx in (0, 1, 2, 3, 4, 5, 6, 8):
-                self.proc_table.horizontalHeader().setSectionResizeMode(idx, QHeaderView.ResizeMode.ResizeToContents)
-            self.proc_table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        phdr = self.proc_table.horizontalHeader()
+        if phdr:
+            p_widths = {0: 140, 1: 64, 2: 92, 3: 128, 4: 74, 5: 105, 6: 105, 8: 125}
+            for idx, col_w in p_widths.items():
+                phdr.setSectionResizeMode(idx, QHeaderView.ResizeMode.Interactive if idx in (0, 3, 6) else QHeaderView.ResizeMode.Fixed)
+                phdr.resizeSection(idx, col_w)
+            phdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        if self.proc_table.verticalHeader():
+            self.proc_table.verticalHeader().setDefaultSectionSize(24)
         split.addWidget(self.proc_table)
 
         # Sensitive file accesses + watchlist section
@@ -319,11 +325,15 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         self.files_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.files_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.files_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
-        if self.files_table.horizontalHeader():
-            for idx in (0, 1, 2, 4, 6, 7):
-                self.files_table.horizontalHeader().setSectionResizeMode(idx, QHeaderView.ResizeMode.ResizeToContents)
-            self.files_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-            self.files_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        fhdr = self.files_table.horizontalHeader()
+        if fhdr:
+            f_widths = {0: 88, 1: 145, 2: 140, 4: 95, 5: 155, 6: 54, 7: 125}
+            for idx, col_w in f_widths.items():
+                fhdr.setSectionResizeMode(idx, QHeaderView.ResizeMode.Interactive if idx in (1, 2, 5) else QHeaderView.ResizeMode.Fixed)
+                fhdr.resizeSection(idx, col_w)
+            fhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        if self.files_table.verticalHeader():
+            self.files_table.verticalHeader().setDefaultSectionSize(24)
         b_lay.addWidget(self.files_table, stretch=1)
 
         watch_row = QHBoxLayout()
@@ -438,11 +448,15 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         self.tel_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
         self.tel_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tel_table.customContextMenuRequested.connect(self._on_tel_table_context_menu)
-        if self.tel_table.horizontalHeader():
-            for idx in (0, 1, 2, 3, 5, 6):
-                self.tel_table.horizontalHeader().setSectionResizeMode(idx, QHeaderView.ResizeMode.ResizeToContents)
-            self.tel_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-            self.tel_table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        thdr = self.tel_table.horizontalHeader()
+        if thdr:
+            t_widths = {0: 130, 1: 86, 2: 135, 3: 115, 4: 175, 5: 125, 6: 145}
+            for idx, col_w in t_widths.items():
+                thdr.setSectionResizeMode(idx, QHeaderView.ResizeMode.Interactive if idx in (2, 3, 4, 5, 6) else QHeaderView.ResizeMode.Fixed)
+                thdr.resizeSection(idx, col_w)
+            thdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        if self.tel_table.verticalHeader():
+            self.tel_table.verticalHeader().setDefaultSectionSize(24)
         lay.addWidget(self.tel_table, stretch=1)
         return w
 
@@ -488,10 +502,15 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         self.inc_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.inc_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.inc_table.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
-        if self.inc_table.horizontalHeader():
-            for idx in (0, 1, 2, 3, 4, 6):
-                self.inc_table.horizontalHeader().setSectionResizeMode(idx, QHeaderView.ResizeMode.ResizeToContents)
-            self.inc_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        ihdr = self.inc_table.horizontalHeader()
+        if ihdr:
+            i_widths = {0: 76, 1: 145, 2: 96, 3: 145, 4: 125, 6: 125}
+            for idx, col_w in i_widths.items():
+                ihdr.setSectionResizeMode(idx, QHeaderView.ResizeMode.Interactive if idx in (1, 3, 4) else QHeaderView.ResizeMode.Fixed)
+                ihdr.resizeSection(idx, col_w)
+            ihdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        if self.inc_table.verticalHeader():
+            self.inc_table.verticalHeader().setDefaultSectionSize(24)
         i_lay.addWidget(self.inc_table, stretch=1)
         split.addWidget(inc_box)
 
@@ -564,22 +583,36 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
             return
         self._last_refresh_sig = sig
 
-        self.lbl_kpi_ips.setText(f"{summary['total_ips']} ({summary['wan_ips']} WAN)")
-        self.lbl_kpi_procs.setText(str(summary["total_processes"]))
-        self.lbl_kpi_sens.setText(str(summary["sensitive_file_accesses"]))
-        self.lbl_kpi_tel.setText(
-            f"{summary['privacy_score_pct']}% ({summary['telemetry_blocked_ips']}/{summary['telemetry_ips']} Blk)"
+        set_text_if_changed(self.lbl_kpi_ips, f"{summary['total_ips']} ({summary['wan_ips']} WAN)")
+        set_text_if_changed(self.lbl_kpi_procs, str(summary["total_processes"]))
+        set_text_if_changed(self.lbl_kpi_sens, str(summary["sensitive_file_accesses"]))
+        set_text_if_changed(
+            self.lbl_kpi_tel,
+            f"{summary['privacy_score_pct']}% ({summary['telemetry_blocked_ips']}/{summary['telemetry_ips']} Blk)",
         )
-        self.lbl_kpi_inc.setText(f"{summary['open_incidents']} ({summary['toxic_combos']} Exfil)")
+        set_text_if_changed(self.lbl_kpi_inc, f"{summary['open_incidents']} ({summary['toxic_combos']} Exfil)")
 
         cur_tab = self.tabs.currentIndex() if hasattr(self, "tabs") else 0
-        if cur_tab == 0 or force:
+        if force:
+            self._dirty_tabs = {0, 1, 2, 3}
+        else:
+            dirty = getattr(self, "_dirty_tabs", None)
+            if dirty is None:
+                dirty = set()
+                self._dirty_tabs = dirty
+            dirty.add(cur_tab)
+
+        if cur_tab == 0 and 0 in self._dirty_tabs:
+            self._dirty_tabs.discard(0)
             self._refresh_ips_table()
-        if cur_tab == 1 or force:
+        elif cur_tab == 1 and 1 in self._dirty_tabs:
+            self._dirty_tabs.discard(1)
             self._refresh_process_files_tab()
-        if cur_tab == 2 or force:
+        elif cur_tab == 2 and 2 in self._dirty_tabs:
+            self._dirty_tabs.discard(2)
             self._refresh_telemetry_tab()
-        if cur_tab == 3 or force:
+        elif cur_tab == 3 and 3 in self._dirty_tabs:
+            self._dirty_tabs.discard(3)
             self._refresh_exfil_drift_tab()
 
     def _refresh_ips_table(self):
@@ -684,27 +717,31 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         q = self.pf_search_input.text()
         links = self.audit_engine.query_process_activity(search=q, limit=300)
         self.proc_table.setUpdatesEnabled(False)
-        self.proc_table.setRowCount(len(links))
-        for r_idx, lk in enumerate(links):
-            vals = [
-                lk["process_name"],
-                str(lk["pid_last"]),
-                lk["trust_status"],
-                lk["ip"],
-                lk["direction"],
-                f"{lk['protocol']}:{lk['remote_port'] or lk['local_port']}",
-                lk["service"] or "—",
-                lk["telemetry_tag"] or "—",
-                _fmt_ts(lk["last_seen"]),
-            ]
-            for c_idx, txt in enumerate(vals):
-                it = QTableWidgetItem(str(txt))
-                if c_idx == 0:
-                    it.setData(Qt.ItemDataRole.UserRole, lk)
-                if lk.get("sensitive_flag"):
-                    it.setForeground(QColor("#f87171"))
-                self.proc_table.setItem(r_idx, c_idx, it)
-        self.proc_table.setUpdatesEnabled(True)
+        try:
+            self.proc_table.setRowCount(len(links))
+            c_red = QColor("#f87171")
+            for r_idx, lk in enumerate(links):
+                vals = [
+                    lk["process_name"],
+                    str(lk["pid_last"]),
+                    lk["trust_status"],
+                    lk["ip"],
+                    lk["direction"],
+                    f"{lk['protocol']}:{lk['remote_port'] or lk['local_port']}",
+                    lk["service"] or "—",
+                    lk["telemetry_tag"] or "—",
+                    _fmt_ts(lk["last_seen"]),
+                ]
+                is_sens = bool(lk.get("sensitive_flag"))
+                for c_idx, txt in enumerate(vals):
+                    it = QTableWidgetItem(str(txt))
+                    if c_idx == 0:
+                        it.setData(Qt.ItemDataRole.UserRole, lk)
+                    if is_sens:
+                        it.setForeground(c_red)
+                    self.proc_table.setItem(r_idx, c_idx, it)
+        finally:
+            self.proc_table.setUpdatesEnabled(True)
 
         files = self.audit_engine.query_file_accesses(
             search=q,
@@ -712,30 +749,34 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
             limit=300,
         )
         self.files_table.setUpdatesEnabled(False)
-        self.files_table.setRowCount(len(files))
-        for r_idx, fa in enumerate(files):
-            try:
-                ips_str = ", ".join(json.loads(fa.get("remote_ips_json") or "[]")[:4]) or "None"
-            except Exception:
-                ips_str = "None"
-            vals = [
-                fa["sensitivity_level"],
-                f"{fa['process_name']} ({fa['pid']})",
-                fa["file_category"],
-                fa["file_path"],
-                fa["access_source"],
-                ips_str,
-                str(fa["hit_count"]),
-                _fmt_ts(fa["last_seen"]),
-            ]
-            for c_idx, txt in enumerate(vals):
-                it = QTableWidgetItem(str(txt))
-                if fa["sensitivity_level"] == "CRITICAL":
-                    it.setForeground(QColor("#f87171"))
-                elif fa["sensitivity_level"] == "HIGH":
-                    it.setForeground(QColor("#fbbf24"))
-                self.files_table.setItem(r_idx, c_idx, it)
-        self.files_table.setUpdatesEnabled(True)
+        try:
+            self.files_table.setRowCount(len(files))
+            c_red = QColor("#f87171")
+            c_amb = QColor("#fbbf24")
+            for r_idx, fa in enumerate(files):
+                try:
+                    ips_str = ", ".join(json.loads(fa.get("remote_ips_json") or "[]")[:4]) or "None"
+                except Exception:
+                    ips_str = "None"
+                vals = [
+                    fa["sensitivity_level"],
+                    f"{fa['process_name']} ({fa['pid']})",
+                    fa["file_category"],
+                    fa["file_path"],
+                    fa["access_source"],
+                    ips_str,
+                    str(fa["hit_count"]),
+                    _fmt_ts(fa["last_seen"]),
+                ]
+                sev = fa["sensitivity_level"]
+                fg_c = c_red if sev == "CRITICAL" else (c_amb if sev == "HIGH" else None)
+                for c_idx, txt in enumerate(vals):
+                    it = QTableWidgetItem(str(txt))
+                    if fg_c is not None:
+                        it.setForeground(fg_c)
+                    self.files_table.setItem(r_idx, c_idx, it)
+        finally:
+            self.files_table.setUpdatesEnabled(True)
 
         wps = self.audit_engine.get_watch_paths()
         self.lbl_watchlist.setText(
@@ -761,53 +802,61 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
 
         evs = self.audit_engine.query_telemetry_events(limit=250)
         self.tel_table.setUpdatesEnabled(False)
-        self.tel_table.setRowCount(len(evs))
-        for r_idx, ev in enumerate(evs):
-            vals = [
-                _fmt_ts(ev["timestamp"]),
-                ev["action"],
-                ev["vendor"],
-                ev["category"],
-                ev["hostname"] or "—",
-                ev["ip"] or "—",
-                f"{ev['process_name']} ({ev['pid']})",
-                ev["details"],
-            ]
-            for c_idx, txt in enumerate(vals):
-                it = QTableWidgetItem(str(txt))
-                if c_idx == 0:
-                    it.setData(Qt.ItemDataRole.UserRole, ev)
-                if ev["action"] == "BLOCKED":
-                    it.setForeground(QColor("#3fb950"))
-                elif ev["action"] == "EXPOSED":
-                    it.setForeground(QColor("#f87171"))
-                self.tel_table.setItem(r_idx, c_idx, it)
-        self.tel_table.setUpdatesEnabled(True)
+        try:
+            self.tel_table.setRowCount(len(evs))
+            c_grn = QColor("#3fb950")
+            c_red = QColor("#f87171")
+            for r_idx, ev in enumerate(evs):
+                vals = [
+                    _fmt_ts(ev["timestamp"]),
+                    ev["action"],
+                    ev["vendor"],
+                    ev["category"],
+                    ev["hostname"] or "—",
+                    ev["ip"] or "—",
+                    f"{ev['process_name']} ({ev['pid']})",
+                    ev["details"],
+                ]
+                act = ev["action"]
+                fg_c = c_grn if act == "BLOCKED" else (c_red if act == "EXPOSED" else None)
+                for c_idx, txt in enumerate(vals):
+                    it = QTableWidgetItem(str(txt))
+                    if c_idx == 0:
+                        it.setData(Qt.ItemDataRole.UserRole, ev)
+                    if fg_c is not None:
+                        it.setForeground(fg_c)
+                    self.tel_table.setItem(r_idx, c_idx, it)
+        finally:
+            self.tel_table.setUpdatesEnabled(True)
 
     def _refresh_exfil_drift_tab(self):
         incs = self.audit_engine.query_incidents(limit=200)
         self.inc_table.setUpdatesEnabled(False)
-        self.inc_table.setRowCount(len(incs))
-        for r_idx, inc in enumerate(incs):
-            vals = [
-                f"{inc['risk_score']}/100",
-                inc["incident_type"],
-                inc["status"],
-                f"{inc['process_name']} ({inc['pid']})",
-                inc["remote_ip"] or "—",
-                inc["summary"],
-                _fmt_ts(inc["last_seen"]),
-            ]
-            for c_idx, txt in enumerate(vals):
-                it = QTableWidgetItem(str(txt))
-                if c_idx == 0:
-                    it.setData(Qt.ItemDataRole.UserRole, inc)
-                if inc["status"] == "OPEN" and inc["risk_score"] >= 80:
-                    it.setForeground(QColor("#f87171"))
-                elif inc["status"] == "CONTAINED":
-                    it.setForeground(QColor("#3fb950"))
-                self.inc_table.setItem(r_idx, c_idx, it)
-        self.inc_table.setUpdatesEnabled(True)
+        try:
+            self.inc_table.setRowCount(len(incs))
+            c_red = QColor("#f87171")
+            c_grn = QColor("#3fb950")
+            for r_idx, inc in enumerate(incs):
+                vals = [
+                    f"{inc['risk_score']}/100",
+                    inc["incident_type"],
+                    inc["status"],
+                    f"{inc['process_name']} ({inc['pid']})",
+                    inc["remote_ip"] or "—",
+                    inc["summary"],
+                    _fmt_ts(inc["last_seen"]),
+                ]
+                st_val = inc["status"]
+                fg_c = c_red if (st_val == "OPEN" and inc["risk_score"] >= 80) else (c_grn if st_val == "CONTAINED" else None)
+                for c_idx, txt in enumerate(vals):
+                    it = QTableWidgetItem(str(txt))
+                    if c_idx == 0:
+                        it.setData(Qt.ItemDataRole.UserRole, inc)
+                    if fg_c is not None:
+                        it.setForeground(fg_c)
+                    self.inc_table.setItem(r_idx, c_idx, it)
+        finally:
+            self.inc_table.setUpdatesEnabled(True)
 
         bases = self.audit_engine.list_baselines(limit=15)
         prev_bid = self.combo_baseline.currentData()

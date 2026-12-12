@@ -96,3 +96,38 @@ def create_antivirus_option_row(icon_text: str, title: str, subtitle: str, contr
         lay.addWidget(control_widget)
 
     return row
+
+
+def set_text_if_changed(widget, text: str) -> bool:
+    """Updates widget text only when changed to avoid unnecessary relayout/repaint."""
+    if not HAS_PYQT6 or widget is None:
+        return False
+    if widget.text() == text:
+        return False
+    widget.setText(text)
+    return True
+
+
+def bind_debounced_search(line_edit, callback, delay_ms: int = 160):
+    """Connects a search input textChanged signal through a single-shot debounce timer."""
+    if not HAS_PYQT6 or line_edit is None:
+        return None
+    timer = QTimer(line_edit)
+    timer.setSingleShot(True)
+    timer.setInterval(max(40, int(delay_ms)))
+    timer.timeout.connect(lambda: callback())
+    line_edit.textChanged.connect(lambda _txt="": timer.start())
+    if hasattr(line_edit, "returnPressed"):
+        line_edit.returnPressed.connect(lambda: (timer.stop(), callback()))
+    return timer
+
+
+def get_loaded_page(main_win, page_id: str):
+    """Returns page widget only if already instantiated in a lazy/dict page registry."""
+    pages = getattr(main_win, "pages", None) if main_win is not None else None
+    if not isinstance(pages, dict):
+        return None
+    getter = getattr(pages, "get_if_loaded", None)
+    if callable(getter):
+        return getter(page_id)
+    return pages.get(page_id)

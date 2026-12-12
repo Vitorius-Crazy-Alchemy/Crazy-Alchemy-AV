@@ -69,7 +69,7 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
         filter_row = QHBoxLayout()
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Filter rules by name, port, protocol, or program...")
-        self.search_input.textChanged.connect(self.refresh)
+        self._search_debounce = bind_debounced_search(self.search_input, self.refresh)
         filter_row.addWidget(self.search_input, stretch=1)
 
         self.rule_filter_combo = QComboBox()
@@ -307,8 +307,10 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
         rules = self.app_core.list_all_rules(vitorius_only=vitorius_only)
         if hasattr(self, "btn_block_icmp") and self.btn_block_icmp:
             icmp_blocked = self._is_icmp_blocked(rules)
-            self.btn_block_icmp.setText("Allow Ping (ICMP)" if icmp_blocked else "Block Ping (ICMP)")
-            repolish_widget(self.btn_block_icmp, "suggested-action" if icmp_blocked else "")
+            if getattr(self, "_last_icmp_blocked_ui", None) != icmp_blocked:
+                self._last_icmp_blocked_ui = icmp_blocked
+                self.btn_block_icmp.setText("Allow Ping (ICMP)" if icmp_blocked else "Block Ping (ICMP)")
+                repolish_widget(self.btn_block_icmp, "suggested-action" if icmp_blocked else "")
 
         filtered = []
         for r in rules:
@@ -407,6 +409,7 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
 
         if vbar:
             vbar.setValue(scroll_pos)
-        self.lbl_rule_count.setText(
-            f"Firewall Rules ({len(filtered)} displayed: {active_cnt} Active, {disabled_cnt} Disabled • {len(rules)} total)"
+        set_text_if_changed(
+            self.lbl_rule_count,
+            f"Firewall Rules ({len(filtered)} displayed: {active_cnt} Active, {disabled_cnt} Disabled • {len(rules)} total)",
         )
