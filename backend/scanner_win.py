@@ -101,24 +101,45 @@ class WindowsServiceAppScanner:
 
     def __init__(self):
         self._cached_items: List[ScannedItem] = []
+        self._item_cand_cache: Dict[Tuple[str, str], Tuple[str, Tuple[str, ...]]] = {}
+        self._sync_cache_key: Optional[Tuple[int, int, int]] = None
 
     def get_cached_items(self) -> List[ScannedItem]:
         return list(self._cached_items)
 
+    def _get_item_match_keys(self, name: str, exec_path: str) -> Tuple[str, Tuple[str, ...]]:
+        """Returns cached (normcase_exec_path, block_candidate_rule_names) for fast state sync."""
+        key = (name, exec_path)
+        cached = self._item_cand_cache.get(key)
+        if cached is not None:
+            return cached
+        norm_path = _normalize_exec_path(exec_path)
+        norm_case = os.path.normcase(norm_path) if norm_path else ""
+        block_cands, _ = _app_rule_candidate_names(name, norm_path)
+        res = (norm_case, tuple(block_cands))
+        if len(self._item_cand_cache) > 4096:
+            self._item_cand_cache.clear()
+        self._item_cand_cache[key] = res
+        return res
+
     @staticmethod
-    def _collect_active_block_rules(fw_core) -> Tuple[List[Dict[str, Any]], Set[str]]:
-        """Extracts active VitoriusFW block rules and their rule names."""
-        blocked_rules: List[Dict[str, Any]] = []
+    def _collect_active_block_rules(fw_core) -> Tuple[Set[str], Set[str]]:
+        """Extracts active VitoriusFW blocked program paths (normcase) and rule names in one pass."""
+        blocked_programs: Set[str] = set()
         blocked_names: Set[str] = set()
         if fw_core and hasattr(fw_core, "list_vitorius_rules"):
             try:
                 for r in fw_core.list_vitorius_rules():
                     if r.get("action") == "block" and r.get("enabled", True):
-                        blocked_rules.append(r)
-                        blocked_names.add(r.get("name", ""))
+                        rname = r.get("name", "")
+                        if rname:
+                            blocked_names.add(rname)
+                        prog = (r.get("program", "") or "").strip().strip('"')
+                        if prog and prog.lower() not in ("any", "*"):
+                            blocked_programs.add(os.path.normcase(_normalize_exec_path(prog)))
             except Exception:
                 pass
-        return blocked_rules, blocked_names
+        return blocked_programs, blocked_names
 
     @staticmethod
     def _is_item_blocked(
@@ -126,34 +147,54 @@ class WindowsServiceAppScanner:
         name: str,
         exec_path: str,
         ports: List[Tuple[str, str]],
-        blocked_rules: List[Dict[str, Any]],
+        blocked_programs: Any,
         blocked_names: Set[str],
+        match_keys: Optional[Tuple[str, Tuple[str, ...]]] = None,
     ) -> bool:
         """Determines whether an app or service is blocked by name, stem, port, or binary path."""
         if category == "service" and ports:
             if any(f"VitoriusFW_Port_{p}_{proto.upper()}_IN" in blocked_names for p, proto in ports):
                 return True
 
-        norm_path = _normalize_exec_path(exec_path)
-        block_cands, _ = _app_rule_candidate_names(name, norm_path)
+        if match_keys is not None:
+            norm_case, block_cands = match_keys
+        else:
+            norm_path = _normalize_exec_path(exec_path)
+            norm_case = os.path.normcase(norm_path) if norm_path else ""
+            block_cands, _ = _app_rule_candidate_names(name, norm_path)
+
         if any(cand in blocked_names for cand in block_cands):
             return True
 
-        if norm_path:
-            for r in blocked_rules:
-                if _is_same_program(r.get("program", ""), norm_path):
+        if norm_case:
+            if isinstance(blocked_programs, set):
+                if norm_case in blocked_programs:
                     return True
+            else:
+                for r in blocked_programs:
+                    if _is_same_program(r.get("program", ""), norm_case):
+                        return True
         return False
 
-    def sync_blocked_states(self, fw_core) -> None:
+    def sync_blocked_states(self, fw_core, force: bool = False) -> None:
         """Synchronizes cached items' is_enabled state with live Windows Firewall rules."""
         if not self._cached_items or not fw_core:
             return
-        blocked_rules, blocked_names = self._collect_active_block_rules(fw_core)
+        fw_epoch = getattr(fw_core, "_cache_epoch", None)
+        first_id = self._cached_items[0].id
+        last_id = self._cached_items[-1].id
+        sync_key = (id(fw_core), int(fw_epoch), len(self._cached_items), first_id, last_id) if fw_epoch is not None else None
+        if not force and sync_key is not None and self._sync_cache_key == sync_key:
+            return
+        blocked_programs, blocked_names = self._collect_active_block_rules(fw_core)
+        get_keys = self._get_item_match_keys
         for itm in self._cached_items:
+            keys = get_keys(itm.name, itm.exec_path)
             itm.is_enabled = not self._is_item_blocked(
-                itm.category, itm.name, itm.exec_path, itm.ports, blocked_rules, blocked_names
+                itm.category, itm.name, itm.exec_path, itm.ports,
+                blocked_programs, blocked_names, match_keys=keys,
             )
+        self._sync_cache_key = sync_key
 
     def scan_registry_installed_apps(self) -> List[ScannedItem]:
         """Scans Windows Registry uninstall keys to enumerate installed software inventory."""

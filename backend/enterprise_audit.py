@@ -130,6 +130,17 @@ _LEGIT_BROWSER_EXES = frozenset({
 })
 
 
+def _fast_basename_ext(path_str: str) -> Tuple[str, str]:
+    """Fast string-only basename + extension extraction avoiding Path allocation."""
+    if not path_str:
+        return "", ""
+    s = path_str.replace("/", "\\").rstrip("\\")
+    base = s.rsplit("\\", 1)[-1]
+    dot = base.rfind(".")
+    ext = base[dot:].lower() if dot > 0 else ""
+    return base.lower(), ext
+
+
 def classify_file_sensitivity(
     file_path: str,
     watch_paths: Iterable[str] = (),
@@ -146,8 +157,7 @@ def classify_file_sensitivity(
         return "IGNORE", ""
 
     norm = raw.replace("/", "\\").lower()
-    base = Path(raw).name.lower()
-    ext = Path(raw).suffix.lower()
+    base, ext = _fast_basename_ext(norm)
 
     # Check user-defined Confidential Watchlist FIRST (overrides noise suppression!)
     for wp in watch_paths or ():
@@ -161,12 +171,15 @@ def classify_file_sensitivity(
             return "IGNORE", ""
 
     # Exception: wallet.dat / Login Data / Cookies etc. even with .dat/.db
+    proc_base = ""
     for pat, cat in _CRITICAL_PATH_PATTERNS:
         if pat in norm or (pat.startswith(".") and norm.endswith(pat)):
             # Legitimate browser reading its own User Data is still logged only as MEDIUM telemetry/context;
             # a NON-browser process reading browser credentials is CRITICAL exfiltration signal!
             if "browser" in cat.lower() or "firefox" in cat.lower():
-                if Path(process_name or "").name.lower() in _LEGIT_BROWSER_EXES:
+                if not proc_base and process_name:
+                    proc_base, _ = _fast_basename_ext(process_name)
+                if proc_base in _LEGIT_BROWSER_EXES:
                     return "LOW", f"{cat} (Browser Native)"
                 return "CRITICAL", f"{cat} (Cross-App Access!)"
             return "CRITICAL", cat
@@ -236,6 +249,7 @@ class EnterpriseAuditEngine:
 
         # Rate-limit SQLite writes for hot repeating sockets/handles
         self._ip_write_cache: Dict[str, float] = {}
+        self._ip_state_cache: Dict[str, Tuple[int, str]] = {}
         self._link_write_cache: Dict[Tuple[str, str, str, int, int, str], float] = {}
         self._file_write_cache: Dict[Tuple[int, str, str], float] = {}
         self._pid_sample_ts: Dict[int, float] = {}
@@ -243,6 +257,8 @@ class EnterpriseAuditEngine:
         self._active_pid_meta: Dict[int, Tuple[str, str]] = {}  # pid -> (program, exe_path)
         self._watch_paths_cache: List[str] = []
         self._wal_configured: bool = False
+        self._db_write_gen: int = 0
+        self._summary_cache: Optional[Tuple[int, bool, str, int, Dict[str, Any]]] = None
 
         self._init_db()
         self._reload_watchlist_cache()
@@ -257,12 +273,15 @@ class EnterpriseAuditEngine:
         """Wipes all recorded IPs, process bindings, file accesses, incidents, baselines, and watchlists."""
         with self._lock:
             self._ip_write_cache.clear()
+            self._ip_state_cache.clear()
             self._link_write_cache.clear()
             self._file_write_cache.clear()
             self._pid_sample_ts.clear()
             self._active_pid_ips.clear()
             self._active_pid_meta.clear()
             self._watch_paths_cache.clear()
+            self._db_write_gen += 1
+            self._summary_cache = None
             try:
                 with closing(self._connect()) as conn:
                     with conn:
@@ -377,6 +396,7 @@ class EnterpriseAuditEngine:
                     cur.execute("CREATE INDEX IF NOT EXISTS idx_files_last ON audit_file_accesses(last_seen DESC)")
                     cur.execute("CREATE INDEX IF NOT EXISTS idx_files_sev ON audit_file_accesses(sensitivity_level)")
                     cur.execute("CREATE INDEX IF NOT EXISTS idx_files_proc ON audit_file_accesses(process_name)")
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_files_pid_proc_path ON audit_file_accesses(pid, process_name, file_path)")
 
                     cur.execute("""
                         CREATE TABLE IF NOT EXISTS audit_incidents (
@@ -584,8 +604,12 @@ class EnterpriseAuditEngine:
             risk = max(verdict.risk_score if tel_flag else 0, 20 if scope == "WAN" and in_inc else 5)
 
             last_ip_w = self._ip_write_cache.get(norm_ip, 0.0)
-            if (ts - last_ip_w) >= 10.0 or tel_flag or is_blk:
+            state_key = (tel_flag, block_state)
+            state_changed = self._ip_state_cache.get(norm_ip) != state_key
+            ip_interval = 4.0 if (tel_flag or is_blk) else 10.0
+            if (ts - last_ip_w) >= ip_interval or state_changed:
                 self._ip_write_cache[norm_ip] = ts
+                self._ip_state_cache[norm_ip] = state_key
                 ip_rows.append((
                     norm_ip, scope, ts, ts, 1, out_inc, in_inc, int_inc,
                     r_port, l_port, proto, svc, eff_host,
@@ -605,11 +629,24 @@ class EnterpriseAuditEngine:
                     pid, exe, "", svc, ts, ts, 1, tel_tag, trust_st,
                 ))
 
+        if len(self._ip_write_cache) > 4096:
+            cutoff = ts - 300.0
+            self._ip_write_cache = {k: v for k, v in self._ip_write_cache.items() if v >= cutoff}
+            self._ip_state_cache = {k: v for k, v in self._ip_state_cache.items() if k in self._ip_write_cache}
+        if len(self._link_write_cache) > 8192:
+            cutoff = ts - 300.0
+            self._link_write_cache = {k: v for k, v in self._link_write_cache.items() if v >= cutoff}
+        if len(self._file_write_cache) > 4096:
+            cutoff = ts - 300.0
+            self._file_write_cache = {k: v for k, v in self._file_write_cache.items() if v >= cutoff}
+
         with self._lock:
             self._active_pid_ips = new_pid_ips
             self._active_pid_meta = new_pid_meta
             if not ip_rows and not link_rows:
                 return 0
+            self._db_write_gen += 1
+            self._summary_cache = None
             with closing(self._connect()) as conn:
                 with conn:
                     cur = conn.cursor()
@@ -666,6 +703,9 @@ class EnterpriseAuditEngine:
         state = ("BLOCKED_TELEMETRY" if tel_block else "BLOCKED_FW") if blocked else "UNBLOCKED"
         with self._lock:
             self._ip_write_cache.pop(norm_ip, None)
+            self._ip_state_cache.pop(norm_ip, None)
+            self._db_write_gen += 1
+            self._summary_cache = None
             with closing(self._connect()) as conn:
                 with conn:
                     conn.execute("""
@@ -704,6 +744,8 @@ class EnterpriseAuditEngine:
         severity = str(getattr(ev, "severity", "medium") or "medium")
 
         with self._lock:
+            self._db_write_gen += 1
+            self._summary_cache = None
             with closing(self._connect()) as conn:
                 with conn:
                     conn.execute("""
@@ -830,6 +872,8 @@ class EnterpriseAuditEngine:
                 with closing(self._connect()) as local_conn:
                     with local_conn:
                         _write_ops(local_conn)
+            self._db_write_gen += 1
+            self._summary_cache = None
 
         return {
             "pid": int(pid or 0),
@@ -1195,46 +1239,58 @@ class EnterpriseAuditEngine:
             params.extend([q, q, q, q, q])
 
         sql = f"""
-            SELECT i.*,
-                   COALESCE((SELECT GROUP_CONCAT(DISTINCT p.process_name) FROM audit_proc_ips p WHERE p.ip = i.ip), '') AS proc_list,
-                   COALESCE((SELECT COUNT(DISTINCT p.process_name) FROM audit_proc_ips p WHERE p.ip = i.ip), 0) AS proc_count
+            SELECT i.*
             FROM audit_ips i
             WHERE {' AND '.join(clauses)}
             ORDER BY i.risk_score DESC, i.last_seen DESC
             LIMIT ?
         """
         params.append(int(limit))
-        with self._lock:
-            with closing(self._connect()) as conn:
-                conn.row_factory = sqlite3.Row
-                rows = conn.execute(sql, params).fetchall()
-        return [dict(r) for r in rows]
+        with closing(self._connect()) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+            if rows:
+                ips = [r["ip"] for r in rows if r.get("ip")]
+                proc_map: Dict[str, Tuple[str, int]] = {}
+                for i in range(0, len(ips), 400):
+                    chunk = ips[i:i + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    p_rows = conn.execute(
+                        f"SELECT ip, COALESCE(GROUP_CONCAT(DISTINCT process_name), ''), COUNT(DISTINCT process_name) FROM audit_proc_ips WHERE ip IN ({ph}) GROUP BY ip",
+                        chunk,
+                    ).fetchall()
+                    for pr in p_rows:
+                        proc_map[pr[0]] = (pr[1] or "", int(pr[2] or 0))
+                for r in rows:
+                    pl, pc = proc_map.get(r["ip"], ("", 0))
+                    r["proc_list"] = pl
+                    r["proc_count"] = pc
+        return rows
 
     def get_ip_dossier(self, raw_ip: str) -> Dict[str, Any]:
         norm_ip = normalize_history_ip(raw_ip)
         if not norm_ip:
             return {}
-        with self._lock:
-            with closing(self._connect()) as conn:
-                conn.row_factory = sqlite3.Row
-                ip_row = conn.execute("SELECT * FROM audit_ips WHERE ip = ?", (norm_ip,)).fetchone()
-                links = conn.execute(
-                    "SELECT * FROM audit_proc_ips WHERE ip = ? ORDER BY last_seen DESC LIMIT 100",
-                    (norm_ip,),
+        with closing(self._connect()) as conn:
+            conn.row_factory = sqlite3.Row
+            ip_row = conn.execute("SELECT * FROM audit_ips WHERE ip = ?", (norm_ip,)).fetchone()
+            links = conn.execute(
+                "SELECT * FROM audit_proc_ips WHERE ip = ? ORDER BY last_seen DESC LIMIT 100",
+                (norm_ip,),
+            ).fetchall()
+            proc_names = sorted({r["process_name"] for r in links if r["process_name"]})
+            files: List[Dict[str, Any]] = []
+            if proc_names:
+                ph = ",".join("?" for _ in proc_names)
+                f_rows = conn.execute(
+                    f"SELECT * FROM audit_file_accesses WHERE process_name IN ({ph}) ORDER BY last_seen DESC LIMIT 100",
+                    proc_names,
                 ).fetchall()
-                proc_names = sorted({r["process_name"] for r in links if r["process_name"]})
-                files: List[Dict[str, Any]] = []
-                if proc_names:
-                    ph = ",".join("?" for _ in proc_names)
-                    f_rows = conn.execute(
-                        f"SELECT * FROM audit_file_accesses WHERE process_name IN ({ph}) ORDER BY last_seen DESC LIMIT 100",
-                        proc_names,
-                    ).fetchall()
-                    files = [dict(fr) for fr in f_rows]
-                tel_evs = conn.execute(
-                    "SELECT * FROM audit_telemetry_events WHERE ip = ? ORDER BY timestamp DESC LIMIT 50",
-                    (norm_ip,),
-                ).fetchall()
+                files = [dict(fr) for fr in f_rows]
+            tel_evs = conn.execute(
+                "SELECT * FROM audit_telemetry_events WHERE ip = ? ORDER BY timestamp DESC LIMIT 50",
+                (norm_ip,),
+            ).fetchall()
         return {
             "ip": norm_ip,
             "summary": dict(ip_row) if ip_row else {},
@@ -1257,10 +1313,9 @@ class EnterpriseAuditEngine:
             LIMIT ?
         """
         params.append(int(limit))
-        with self._lock:
-            with closing(self._connect()) as conn:
-                conn.row_factory = sqlite3.Row
-                rows = conn.execute(sql, params).fetchall()
+        with closing(self._connect()) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
     def query_file_accesses(
@@ -1287,48 +1342,67 @@ class EnterpriseAuditEngine:
             LIMIT ?
         """
         params.append(int(limit))
-        with self._lock:
-            with closing(self._connect()) as conn:
-                conn.row_factory = sqlite3.Row
-                rows = conn.execute(sql, params).fetchall()
+        with closing(self._connect()) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
     def query_incidents(self, include_contained: bool = True, limit: int = 200) -> List[Dict[str, Any]]:
         clause = "1=1" if include_contained else "status = 'OPEN'"
-        with self._lock:
-            with closing(self._connect()) as conn:
-                conn.row_factory = sqlite3.Row
-                rows = conn.execute(
-                    f"SELECT * FROM audit_incidents WHERE {clause} ORDER BY risk_score DESC, last_seen DESC LIMIT ?",
-                    (int(limit),),
-                ).fetchall()
+        with closing(self._connect()) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                f"SELECT * FROM audit_incidents WHERE {clause} ORDER BY risk_score DESC, last_seen DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def query_telemetry_events(self, limit: int = 250) -> List[Dict[str, Any]]:
-        with self._lock:
-            with closing(self._connect()) as conn:
-                conn.row_factory = sqlite3.Row
-                rows = conn.execute(
-                    "SELECT * FROM audit_telemetry_events ORDER BY timestamp DESC LIMIT ?",
-                    (int(limit),),
-                ).fetchall()
+        with closing(self._connect()) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT * FROM audit_telemetry_events ORDER BY timestamp DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def get_enterprise_summary(self) -> Dict[str, Any]:
-        with self._lock:
-            with closing(self._connect()) as conn:
-                total_ips = conn.execute("SELECT COUNT(*) FROM audit_ips").fetchone()[0]
-                wan_ips = conn.execute("SELECT COUNT(*) FROM audit_ips WHERE scope = 'WAN'").fetchone()[0]
-                blocked_ips = conn.execute("SELECT COUNT(*) FROM audit_ips WHERE block_state LIKE 'BLOCKED%'").fetchone()[0]
-                tel_ips = conn.execute("SELECT COUNT(*) FROM audit_ips WHERE telemetry_flag = 1").fetchone()[0]
-                tel_blocked_ips = conn.execute("SELECT COUNT(*) FROM audit_ips WHERE telemetry_flag = 1 AND block_state LIKE 'BLOCKED%'").fetchone()[0]
-                total_procs = conn.execute("SELECT COUNT(DISTINCT lower(process_name)) FROM audit_proc_ips").fetchone()[0]
-                sens_accesses = conn.execute("SELECT COUNT(*) FROM audit_file_accesses WHERE sensitivity_level IN ('CRITICAL','HIGH')").fetchone()[0]
-                open_incidents = conn.execute("SELECT COUNT(*) FROM audit_incidents WHERE status = 'OPEN'").fetchone()[0]
-                toxic_combos = conn.execute("SELECT COUNT(*) FROM audit_incidents WHERE incident_type = 'EXFIL_TOXIC_COMBO' AND status = 'OPEN'").fetchone()[0]
-
         posture = self.telemetry_shield.get_privacy_posture(include_os_audit=False)
-        return {
+        tel_enabled = bool(posture["enabled"])
+        tel_mode = str(posture["mode"])
+        privacy_pct = int(posture["privacy_score_pct"])
+        with self._lock:
+            gen = self._db_write_gen
+            cached = self._summary_cache
+            if cached is not None and cached[:4] == (gen, tel_enabled, tel_mode, privacy_pct):
+                return dict(cached[4])
+
+        with closing(self._connect()) as conn:
+            ip_row = conn.execute("""
+                SELECT COUNT(*),
+                       SUM(CASE WHEN scope = 'WAN' THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN block_state LIKE 'BLOCKED%' THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN telemetry_flag = 1 THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN telemetry_flag = 1 AND block_state LIKE 'BLOCKED%' THEN 1 ELSE 0 END)
+                FROM audit_ips
+            """).fetchone()
+            total_ips = int(ip_row[0] or 0) if ip_row else 0
+            wan_ips = int(ip_row[1] or 0) if ip_row else 0
+            blocked_ips = int(ip_row[2] or 0) if ip_row else 0
+            tel_ips = int(ip_row[3] or 0) if ip_row else 0
+            tel_blocked_ips = int(ip_row[4] or 0) if ip_row else 0
+            total_procs = conn.execute("SELECT COUNT(DISTINCT lower(process_name)) FROM audit_proc_ips").fetchone()[0]
+            sens_accesses = conn.execute("SELECT COUNT(*) FROM audit_file_accesses WHERE sensitivity_level IN ('CRITICAL','HIGH')").fetchone()[0]
+            inc_row = conn.execute("""
+                SELECT COUNT(*),
+                       SUM(CASE WHEN incident_type = 'EXFIL_TOXIC_COMBO' THEN 1 ELSE 0 END)
+                FROM audit_incidents
+                WHERE status = 'OPEN'
+            """).fetchone()
+            open_incidents = int(inc_row[0] or 0) if inc_row else 0
+            toxic_combos = int(inc_row[1] or 0) if inc_row else 0
+
+        summary = {
             "total_ips": total_ips,
             "wan_ips": wan_ips,
             "blocked_ips": blocked_ips,
@@ -1338,10 +1412,14 @@ class EnterpriseAuditEngine:
             "sensitive_file_accesses": sens_accesses,
             "open_incidents": open_incidents,
             "toxic_combos": toxic_combos,
-            "privacy_score_pct": posture["privacy_score_pct"],
-            "telemetry_mode": posture["mode"],
-            "telemetry_enabled": posture["enabled"],
+            "privacy_score_pct": privacy_pct,
+            "telemetry_mode": tel_mode,
+            "telemetry_enabled": tel_enabled,
         }
+        with self._lock:
+            if self._db_write_gen == gen:
+                self._summary_cache = (gen, tel_enabled, tel_mode, privacy_pct, summary)
+        return dict(summary)
 
     def get_telemetry_ips(self) -> Set[str]:
         """Returns all normalized IPs flagged as telemetry in the Audit Enterprise ledger."""
@@ -1392,6 +1470,8 @@ class EnterpriseAuditEngine:
                 pass
 
         with self._lock:
+            self._db_write_gen += 1
+            self._summary_cache = None
             with closing(self._connect()) as conn:
                 with conn:
                     conn.execute("UPDATE audit_incidents SET status = 'CONTAINED' WHERE incident_key = ?", (incident_key,))
@@ -1406,6 +1486,8 @@ class EnterpriseAuditEngine:
 
     def acknowledge_incident(self, incident_key: str) -> bool:
         with self._lock:
+            self._db_write_gen += 1
+            self._summary_cache = None
             with closing(self._connect()) as conn:
                 with conn:
                     cur = conn.execute(
@@ -1427,7 +1509,7 @@ class EnterpriseAuditEngine:
 
         dossier = {
             "generated_at": local_now_iso(timespec="seconds"),
-            "app": "Crazy Alchemy Audit Enterprise v3.6.3 LadyZi",
+            "app": "Crazy Alchemy Audit Enterprise v3.6.4 LadyZi",
             "summary": summary,
             "telemetry_posture": self.telemetry_shield.get_privacy_posture(include_os_audit=False),
             "baseline_drift": drift,

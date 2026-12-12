@@ -13,6 +13,8 @@ import logging
 import socket
 import threading
 import time
+from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -101,11 +103,8 @@ PORT_SERVICE_MAP: Dict[int, str] = {
 }
 
 
-def normalize_history_ip(raw_ip: str) -> str:
-    """Normalizes an IPv4/IPv6/CIDR string cleanly; returns '' if blank or invalid."""
-    clean = str(raw_ip or "").strip().strip("[]")
-    if "%" in clean and "/" not in clean:
-        clean = clean.split("%", 1)[0].strip()
+@lru_cache(maxsize=4096)
+def _normalize_history_ip_cached(clean: str) -> str:
     if not clean or clean in ("*", "any"):
         return ""
     if "/" in clean:
@@ -128,6 +127,15 @@ def normalize_history_ip(raw_ip: str) -> str:
         return ""
 
 
+def normalize_history_ip(raw_ip: str) -> str:
+    """Normalizes an IPv4/IPv6/CIDR string cleanly; returns '' if blank or invalid."""
+    clean = str(raw_ip or "").strip().strip("[]")
+    if "%" in clean and "/" not in clean:
+        clean = clean.split("%", 1)[0].strip()
+    return _normalize_history_ip_cached(clean)
+
+
+@lru_cache(maxsize=2048)
 def _is_ignored_ip(norm_ip: str) -> bool:
     if not norm_ip or norm_ip in ("0.0.0.0", "::", "127.0.0.1", "::1") or norm_ip.startswith("127."):
         return True
@@ -138,6 +146,16 @@ def _is_ignored_ip(norm_ip: str) -> bool:
         except ValueError:
             return False
     return False
+
+
+@lru_cache(maxsize=4096)
+def _lookup_servbyport_cached(port: int, proto_lower: str) -> str:
+    """Cached winsock/services lookup so unregistered ephemeral ports miss only once."""
+    try:
+        svc = socket.getservbyport(port, proto_lower)
+        return svc.upper() if svc else ""
+    except OSError:
+        return ""
 
 
 def resolve_service_name(
@@ -189,12 +207,9 @@ def resolve_service_name(
         if known:
             return known
         if proto_u in ("TCP", "UDP"):
-            try:
-                svc = socket.getservbyport(p_int, proto_u.lower())
-                if svc:
-                    return svc.upper()
-            except OSError:
-                pass
+            svc = _lookup_servbyport_cached(p_int, proto_u.lower())
+            if svc:
+                return svc
         return f"Port {p_int}/{proto_u}"
 
     if proto_u in ("ICMP", "ICMPV4", "ICMPV6"):
@@ -228,7 +243,7 @@ class IPConnectionHistoryStore:
 
         # ip -> {rec_key_str: record_dict}
         self._live_records: Dict[str, Dict[Tuple[str, str, int, int, str], Dict[str, Any]]] = {}
-        self._live_last_seen: Dict[str, float] = {}
+        self._live_last_seen: OrderedDict[str, float] = OrderedDict()
         # ip -> {"blocked_at": float, "unblocked_at": Optional[float], "block_reason": str, "records": {key_str: dict}}
         self._blocked_entries: Dict[str, Dict[str, Any]] = {}
         self._last_unblocked_at: Dict[str, float] = {}
@@ -412,13 +427,13 @@ class IPConnectionHistoryStore:
         with self._lock:
             bucket = self._live_records.get(norm_ip)
             if bucket is None:
-                if len(self._live_records) >= self._max_live_ips:
-                    oldest_ip = min(self._live_last_seen.items(), key=lambda kv: kv[1])[0]
+                while len(self._live_records) >= self._max_live_ips and self._live_last_seen:
+                    oldest_ip, _ = self._live_last_seen.popitem(last=False)
                     self._live_records.pop(oldest_ip, None)
-                    self._live_last_seen.pop(oldest_ip, None)
                 bucket = {}
                 self._live_records[norm_ip] = bucket
             self._live_last_seen[norm_ip] = now
+            self._live_last_seen.move_to_end(norm_ip)
 
             existing_live = bucket.get(rec_key)
             if existing_live is not None and not increment:

@@ -638,10 +638,22 @@ def _build_baseline_keys(
     return keys, primary, display
 
 
+_SHA256_CACHE_LOCK = threading.Lock()
+_SHA256_FILE_CACHE: Dict[Tuple[str, int, int], str] = {}
+
+
 def _sha256_file(path: Path) -> str:
     try:
-        if not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
+        if not path.is_file():
             return ""
+        st = path.stat()
+        if st.st_size > 8 * 1024 * 1024:
+            return ""
+        key = (os.path.normcase(os.path.abspath(str(path))), int(st.st_mtime_ns), int(st.st_size))
+        with _SHA256_CACHE_LOCK:
+            cached = _SHA256_FILE_CACHE.get(key)
+            if cached is not None:
+                return cached
         h = hashlib.sha256()
         with open(path, "rb") as fh:
             while True:
@@ -649,7 +661,13 @@ def _sha256_file(path: Path) -> str:
                 if not chunk:
                     break
                 h.update(chunk)
-        return h.hexdigest()
+        digest = h.hexdigest()
+        with _SHA256_CACHE_LOCK:
+            if len(_SHA256_FILE_CACHE) > 512:
+                for old_k in list(_SHA256_FILE_CACHE)[:128]:
+                    _SHA256_FILE_CACHE.pop(old_k, None)
+            _SHA256_FILE_CACHE[key] = digest
+        return digest
     except OSError:
         return ""
 
@@ -1399,7 +1417,7 @@ class AegisMindEngine:
     ) -> Optional[Dict[str, Any]]:
         if not baseline_key:
             return None
-        self._load_baselines_locked(force=True)
+        self._load_baselines_locked(force=False)
         now = time.time()
         existing = self._baselines.get(baseline_key)
         merged_sigs: List[str] = list(existing.get("learned_signals") or ()) if existing else []

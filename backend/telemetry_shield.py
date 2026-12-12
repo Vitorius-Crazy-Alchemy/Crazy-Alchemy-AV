@@ -628,6 +628,8 @@ class TelemetryShieldEngine:
         self._allowlisted_domains: Set[str] = set()
         self._synced_ips: Dict[str, Tuple[str, str, str]] = {}
         self._synced_domains: Dict[str, Tuple[str, str, str, str]] = {}
+        self._synced_domains_snap: Dict[str, Tuple[str, str, str, str]] = {}
+        self._os_posture_cache: Optional[Tuple[float, Dict[str, Any]]] = None
         self._last_online_sync_ts: float = 0.0
         self._last_online_sync_summary: str = ""
 
@@ -684,6 +686,7 @@ class TelemetryShieldEngine:
                                 str(meta_v[0]), str(meta_v[1]), str(meta_v[2]), str(meta_v[3])
                             )
                     self._synced_domains = loaded_s_doms
+                    self._synced_domains_snap = dict(loaded_s_doms)
                 try:
                     self._last_online_sync_ts = float(raw.get("last_online_sync_ts") or 0.0)
                 except (TypeError, ValueError):
@@ -770,6 +773,8 @@ class TelemetryShieldEngine:
             self._allowlisted_domains.clear()
             self._synced_ips.clear()
             self._synced_domains.clear()
+            self._synced_domains_snap = {}
+            self._os_posture_cache = None
             self._last_online_sync_ts = 0.0
             self._last_online_sync_summary = ""
             self._events.clear()
@@ -936,9 +941,9 @@ class TelemetryShieldEngine:
         # Exact or suffix catalog lookup (built-in + online-synced)
         cat_match = self._lookup_domain_catalog(host)
         if cat_match is None:
-            with self._lock:
-                synced_doms_snap = dict(self._synced_domains)
-            cat_match = self._lookup_domain_map(host, synced_doms_snap)
+            synced_doms_snap = self._synced_domains_snap
+            if synced_doms_snap:
+                cat_match = self._lookup_domain_map(host, synced_doms_snap)
         if cat_match is not None:
             cat, vendor, desc, sev = cat_match
             return TelemetryVerdict(
@@ -1019,7 +1024,8 @@ class TelemetryShieldEngine:
             verdict = self.classify_domain_or_url(eff_host)
 
         # 2. Telemetry Process signal
-        p_name = Path(str(program or exe_path or "")).name.strip().lower()
+        raw_p = str(program or exe_path or "").strip()
+        p_name = raw_p.replace("/", "\\").rsplit("\\", 1)[-1].lower() if raw_p else ""
         if not verdict.is_telemetry and p_name:
             with self._lock:
                 is_custom_proc = p_name in self._custom_processes
@@ -1421,7 +1427,7 @@ class TelemetryShieldEngine:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "CrazyAlchemy-TelemetryShield/3.6.3 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-TelemetryShield/3.6.4 (Windows 11 x64)",
                 "Accept": "text/plain, */*",
             },
         )
@@ -1729,6 +1735,7 @@ class TelemetryShieldEngine:
                 if dom_k not in self._synced_domains and dom_k not in TELEMETRY_DOMAIN_CATALOG:
                     newly_added_doms += 1
                 self._synced_domains[dom_k] = meta
+            self._synced_domains_snap = dict(self._synced_domains)
             if sources_ok:
                 self._last_online_sync_ts = now_ts
                 self._last_online_sync_summary = (
@@ -1765,8 +1772,11 @@ class TelemetryShieldEngine:
             "matched_results": matched[:500],
         }
 
-    def audit_os_telemetry_posture(self) -> Dict[str, Any]:
-        """Reads Windows OS telemetry & advertising privacy registry/service settings (read-only)."""
+    def audit_os_telemetry_posture(self, force: bool = False) -> Dict[str, Any]:
+        """Reads Windows OS telemetry & advertising privacy registry/service settings (read-only, cached)."""
+        now_m = time.monotonic()
+        if not force and self._os_posture_cache is not None and (now_m - self._os_posture_cache[0]) < 15.0:
+            return dict(self._os_posture_cache[1])
         posture: Dict[str, Any] = {
             "platform": sys.platform,
             "allow_telemetry_policy": None,  # 0 = Security/Off
@@ -1815,23 +1825,33 @@ class TelemetryShieldEngine:
 
         if sys.platform == "win32":
             for svc, field_key in (("DiagTrack", "diagtrack_status"), ("dmwappushservice", "dmwappush_status")):
+                resolved = False
                 try:
-                    res = subprocess.run(
-                        ["sc", "query", svc],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=3,
-                        creationflags=0x08000000,
-                    )
-                    out = (res.stdout or "").upper()
-                    if "RUNNING" in out:
-                        posture[field_key] = "RUNNING"
-                    elif "STOPPED" in out:
-                        posture[field_key] = "STOPPED"
+                    import psutil as _psutil
+                    st = str(_psutil.win_service_get(svc).status() or "").strip().upper()
+                    if st in ("RUNNING", "STOPPED"):
+                        posture[field_key] = st
+                        resolved = True
                 except Exception:
                     pass
+                if not resolved:
+                    try:
+                        res = subprocess.run(
+                            ["sc", "query", svc],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=3,
+                            creationflags=0x08000000,
+                        )
+                        out = (res.stdout or "").upper()
+                        if "RUNNING" in out:
+                            posture[field_key] = "RUNNING"
+                        elif "STOPPED" in out:
+                            posture[field_key] = "STOPPED"
+                    except Exception:
+                        pass
 
         hardened = 0
         if posture["allow_telemetry_policy"] in (0, 1):
@@ -1844,6 +1864,7 @@ class TelemetryShieldEngine:
             hardened += 1
         posture["hardened_controls"] = hardened
         posture["privacy_os_score"] = int(round((hardened / 4.0) * 100))
+        self._os_posture_cache = (time.monotonic(), dict(posture))
         return posture
 
     def harden_windows_telemetry(self, enable: bool = True, *, dry_run: bool = False) -> Tuple[bool, str]:
@@ -1906,6 +1927,7 @@ class TelemetryShieldEngine:
                     except Exception as exc:
                         errors.append(f"{label} ({exc})")
                 self._save_state()
+                self._os_posture_cache = None
                 if self.profiles and hasattr(self.profiles, "set_setting"):
                     self.profiles.set_setting("telemetry_harden_windows_os", True)
                 if applied_any:
@@ -1939,6 +1961,7 @@ class TelemetryShieldEngine:
                         errors.append(f"{label} ({exc})")
                 self._os_backup.clear()
                 self._save_state()
+                self._os_posture_cache = None
                 if self.profiles and hasattr(self.profiles, "set_setting"):
                     self.profiles.set_setting("telemetry_harden_windows_os", False)
                 return (

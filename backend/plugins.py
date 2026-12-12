@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 logger = logging.getLogger("crazyalchemy.plugins")
 
 PLUGIN_API_VERSION = 1
-DEFAULT_APP_VERSION = "3.6.3"
+DEFAULT_APP_VERSION = "3.6.4"
 
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 SEMVER_RE = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
@@ -57,7 +57,7 @@ IGNORED_HASH_SUFFIXES = (".pyc", ".pyo")
 
 
 def _parse_semver(ver_str: str) -> Tuple[int, int, int]:
-    """Extracts (major, minor, patch) integers from version strings like '3.6.3 LadyZi'."""
+    """Extracts (major, minor, patch) integers from version strings like '3.6.4 LadyZi'."""
     m = SEMVER_RE.search(str(ver_str or "").strip())
     if not m:
         return (0, 0, 0)

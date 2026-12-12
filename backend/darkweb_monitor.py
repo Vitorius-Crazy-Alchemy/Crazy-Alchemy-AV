@@ -61,13 +61,16 @@ class DarkWebMonitor:
         self.check_interval_sec = max(3600, check_interval_hours * 3600)
         self.alert_callback = alert_callback
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._sync_lock = threading.Lock()
         self._sync_in_progress = False
         self._last_check_status: Dict[str, Any] = {}
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._breach_catalog_cache: Dict[str, Dict[str, Any]] = {}
+        self._db_gen: int = 0
+        self._emails_cache: Optional[Tuple[int, List[Dict[str, Any]]]] = None
+        self._stats_cache: Optional[Tuple[int, Dict[str, Any]]] = None
 
         self._init_db()
 
@@ -79,10 +82,30 @@ class DarkWebMonitor:
         with self._lock:
             return dict(self._last_check_status)
 
+    def _open_db(self, timeout: float = 10.0) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=timeout)
+        try:
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+        except Exception:
+            pass
+        return conn
+
+    def _invalidate_read_cache(self) -> None:
+        self._db_gen += 1
+        self._emails_cache = None
+        self._stats_cache = None
+
     def _init_db(self):
         """Initializes SQLite database schemas for dark web monitoring."""
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA busy_timeout=5000")
+            except Exception:
+                pass
             cur = conn.cursor()
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS monitored_emails (
@@ -118,6 +141,8 @@ class DarkWebMonitor:
             """)
             conn.commit()
             conn.close()
+            with self._lock:
+                self._invalidate_read_cache()
         except Exception as e:
             logger.error(f"Failed to initialize dark web database: {e}")
 
@@ -138,7 +163,7 @@ class DarkWebMonitor:
                 return False, f"Maximum limit of {MAX_MONITORED_EMAILS} monitored emails reached. Please remove an email first."
 
             try:
-                conn = sqlite3.connect(str(self.db_path))
+                conn = self._open_db()
                 cur = conn.cursor()
                 now_iso = local_now_iso()
                 cur.execute(
@@ -147,6 +172,7 @@ class DarkWebMonitor:
                 )
                 conn.commit()
                 conn.close()
+                self._invalidate_read_cache()
 
                 self.fw_logger.log_event(
                     "darkweb_email_added", "info",
@@ -163,12 +189,13 @@ class DarkWebMonitor:
         clean_email = email.strip().lower()
         with self._lock:
             try:
-                conn = sqlite3.connect(str(self.db_path))
+                conn = self._open_db()
                 cur = conn.cursor()
                 cur.execute("DELETE FROM monitored_emails WHERE email = ?", (clean_email,))
                 cur.execute("DELETE FROM breach_records WHERE email = ?", (clean_email,))
                 conn.commit()
                 conn.close()
+                self._invalidate_read_cache()
 
                 self.fw_logger.log_event("darkweb_email_removed", "info", f"Removed email from DarkWeb monitoring: {clean_email}")
                 return True, f"Removed '{clean_email}' from DarkWeb monitoring."
@@ -178,8 +205,13 @@ class DarkWebMonitor:
 
     def get_monitored_emails(self) -> List[Dict[str, Any]]:
         """Returns all monitored emails (at most MAX_MONITORED_EMAILS)."""
+        with self._lock:
+            gen = self._db_gen
+            cached = self._emails_cache
+            if cached is not None and cached[0] == gen:
+                return [dict(r) for r in cached[1]]
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = self._open_db()
             cur = conn.cursor()
             cur.execute("SELECT email, added_at, last_checked, breach_count, is_compromised FROM monitored_emails ORDER BY added_at DESC")
             rows = cur.fetchall()
@@ -194,6 +226,9 @@ class DarkWebMonitor:
                     "breach_count": r[3] or 0,
                     "is_compromised": bool(r[4])
                 })
+            with self._lock:
+                if self._db_gen == gen:
+                    self._emails_cache = (gen, [dict(r) for r in results])
             return results
         except Exception as e:
             logger.error(f"Failed to query monitored emails: {e}")
@@ -203,7 +238,7 @@ class DarkWebMonitor:
         """Returns all recorded breach instances for a specific email."""
         clean_email = email.strip().lower()
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = self._open_db()
             cur = conn.cursor()
             cur.execute("""
                 SELECT breach_name, breach_date, domain, leaked_data, description, detected_at
@@ -232,7 +267,7 @@ class DarkWebMonitor:
     def get_all_breaches(self) -> List[Dict[str, Any]]:
         """Returns all recorded breach instances across all monitored accounts."""
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = self._open_db()
             cur = conn.cursor()
             cur.execute("""
                 SELECT email, breach_name, breach_date, domain, leaked_data, description, detected_at
@@ -260,6 +295,11 @@ class DarkWebMonitor:
 
     def get_stats(self) -> Dict[str, Any]:
         """Returns overview statistics for the dark web monitoring page."""
+        with self._lock:
+            gen = self._db_gen
+            cached = self._stats_cache
+            if cached is not None and cached[0] == gen:
+                return dict(cached[1])
         emails = self.get_monitored_emails()
         compromised = sum(1 for e in emails if e["is_compromised"])
         total_breaches = sum(e["breach_count"] for e in emails)
@@ -269,20 +309,24 @@ class DarkWebMonitor:
         if checked_dates:
             last_sync = max(checked_dates)
 
-        return {
+        stats = {
             "total_monitored": len(emails),
             "max_allowed": MAX_MONITORED_EMAILS,
             "compromised_accounts": compromised,
             "total_breaches_found": total_breaches,
             "last_sync": last_sync
         }
+        with self._lock:
+            if self._db_gen == gen:
+                self._stats_cache = (gen, stats)
+        return dict(stats)
 
     def _sync_breach_catalog(self, timeout: int = 10):
         """Fetches and caches updated breach definitions and leaked data classes."""
         try:
             req = urllib.request.Request(
                 XPOSEDORNOT_BREACHES_API,
-                headers={"User-Agent": "Crazy-Alchemy-Enterprise/3.6.3"}
+                headers={"User-Agent": "Crazy-Alchemy-Enterprise/3.6.4"}
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
@@ -341,7 +385,7 @@ class DarkWebMonitor:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Crazy-Alchemy-Enterprise/3.6.3",
+                "User-Agent": "Crazy-Alchemy-Enterprise/3.6.4",
                 "Accept": "application/json"
             }
         )
@@ -438,6 +482,8 @@ class DarkWebMonitor:
 
             conn.commit()
             conn.close()
+            with self._lock:
+                self._invalidate_read_cache()
 
             if new_breaches_count > 0:
                 self.fw_logger.log_event(
@@ -513,6 +559,12 @@ class DarkWebMonitor:
 
     def _monitor_loop(self):
         """Continuous background thread periodically querying updated threat feeds."""
+        # Stagger initial remote sync slightly so app startup & UI painting finish smoothly first.
+        for _ in range(5):
+            with self._lock:
+                if not self._running:
+                    return
+            time.sleep(2)
         while True:
             with self._lock:
                 if not self._running:

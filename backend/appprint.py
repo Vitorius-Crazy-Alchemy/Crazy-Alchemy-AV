@@ -101,9 +101,11 @@ class AppPrintEngine:
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._fingerprints: Dict[str, AppFingerprint] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._recent_anomalies: List[AnomalyAlert] = []
         self._last_fp_save_ts: Dict[str, float] = {}
+        self._anom_db_gen: int = 0
+        self._stats_cache: Optional[Tuple[int, int, int, int, Dict]] = None
 
         if db_path is None:
             from backend.paths import get_runtime_data_dir
@@ -119,16 +121,21 @@ class AppPrintEngine:
     def _open_db(self, timeout: float = 15.0) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=timeout)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=10000")
+            conn.execute("PRAGMA busy_timeout=5000")
         except Exception:
             pass
         return conn
 
     def _init_db(self):
         try:
-            conn = self._open_db()
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA busy_timeout=5000")
+            except Exception:
+                pass
             cur = conn.cursor()
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS fingerprints (
@@ -450,6 +457,8 @@ class AppPrintEngine:
             ))
             conn.commit()
             conn.close()
+            with self._lock:
+                self._anom_db_gen += 1
         except Exception as e:
             logger.error(f"Error persisting anomaly: {e}")
 
@@ -485,11 +494,14 @@ class AppPrintEngine:
         with self._lock:
             self._recent_anomalies.clear()
         try:
-            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+            conn = self._open_db()
             cur = conn.cursor()
             cur.execute("DELETE FROM anomalies")
             conn.commit()
             conn.close()
+            with self._lock:
+                self._anom_db_gen += 1
+                self._stats_cache = None
             return True
         except Exception as e:
             logger.error(f"Error clearing anomalies: {e}")
@@ -517,7 +529,7 @@ class AppPrintEngine:
 
     def get_anomalies(self, limit: int = 50) -> List[Dict]:
         try:
-            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+            conn = self._open_db()
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             rows = cur.execute("SELECT * FROM anomalies ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
@@ -530,18 +542,24 @@ class AppPrintEngine:
                 return [a.to_dict() for a in reversed(self._recent_anomalies[-limit:])]
 
     def get_stats(self) -> Dict:
+        now_bucket = int(time.monotonic() // 10)
         with self._lock:
             total_apps = len(self._fingerprints)
             trained_apps = sum(1 for fp in self._fingerprints.values() if fp.confidence_score >= 0.5)
+            anom_gen = self._anom_db_gen
+            cached = self._stats_cache
+            if cached is not None and cached[:4] == (anom_gen, total_apps, trained_apps, now_bucket):
+                return dict(cached[4])
 
         try:
-            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+            conn = self._open_db()
             cur = conn.cursor()
-            total_anomalies = cur.execute("SELECT COUNT(*) FROM anomalies").fetchone()[0]
-            critical_24h = cur.execute(
-                "SELECT COUNT(*) FROM anomalies WHERE severity = 'critical' AND detected_at >= ?",
-                (time.time() - 86400,)
-            ).fetchone()[0]
+            row = cur.execute(
+                "SELECT COUNT(*), SUM(CASE WHEN severity = 'critical' AND detected_at >= ? THEN 1 ELSE 0 END) FROM anomalies",
+                (time.time() - 86400,),
+            ).fetchone()
+            total_anomalies = int(row[0] or 0) if row else 0
+            critical_24h = int(row[1] or 0) if row else 0
             conn.close()
         except Exception:
             with self._lock:
@@ -552,10 +570,13 @@ class AppPrintEngine:
                     if a.severity == 'critical' and a.detected_at >= cutoff_24h
                 )
 
-        return {
+        out = {
             "total_apps_profiled": total_apps,
             "trained_apps_count": trained_apps,
             "training_in_progress": total_apps - trained_apps,
             "total_anomalies_detected": total_anomalies,
             "critical_anomalies_24h": critical_24h
         }
+        with self._lock:
+            self._stats_cache = (anom_gen, total_apps, trained_apps, now_bucket, out)
+        return dict(out)

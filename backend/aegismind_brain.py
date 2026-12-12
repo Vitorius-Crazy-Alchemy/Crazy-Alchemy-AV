@@ -33,6 +33,7 @@ import os
 import re
 import sqlite3
 import threading
+from collections import OrderedDict
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -346,7 +347,7 @@ class AegisCognitiveBrain:
         self._dirty_actions: Set[Tuple[str, str]] = set()
 
         # Script inspection memo cache: norm_path -> (mtime_ns, size, ScriptInspectionResult)
-        self._script_cache: Dict[str, Tuple[int, int, ScriptInspectionResult]] = {}
+        self._script_cache: OrderedDict[str, Tuple[int, int, ScriptInspectionResult]] = OrderedDict()
 
         # Cumulative metrics
         self._total_assessments: int = 0
@@ -1002,6 +1003,7 @@ class AegisCognitiveBrain:
         with self._lock:
             cached = self._script_cache.get(norm_key)
             if cached and cached[0] == sig[0] and cached[1] == sig[1]:
+                self._script_cache.move_to_end(norm_key)
                 return cached[2]
 
         try:
@@ -1081,9 +1083,10 @@ class AegisCognitiveBrain:
         )
 
         with self._lock:
-            if len(self._script_cache) >= 512:
-                self._script_cache.clear()
+            while len(self._script_cache) >= 512:
+                self._script_cache.popitem(last=False)
             self._script_cache[norm_key] = (sig[0], sig[1], res)
+            self._script_cache.move_to_end(norm_key)
         return res
 
     # ── Feature Extraction ───────────────────────────────────────────

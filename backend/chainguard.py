@@ -94,8 +94,10 @@ class ChainGuardEngine:
         self._suspicious_active: Dict[int, ProcessChain] = {}
         self._seen_chain_alerts: Set[str] = set()
         self._whitelisted_hashes: Set[str] = set()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._total_scans = 0
+        self._db_gen = 0
+        self._stats_cache: Optional[Tuple[int, int, int, int, bool, int, Dict]] = None
 
         # Database initialization
         if db_path is None:
@@ -109,9 +111,24 @@ class ChainGuardEngine:
         self._init_db()
         self._load_whitelist()
 
+    def _open_db(self, timeout: float = 10.0) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=timeout)
+        try:
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+        except Exception:
+            pass
+        return conn
+
     def _init_db(self):
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA busy_timeout=5000")
+            except Exception:
+                pass
             cur = conn.cursor()
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS ancestry_events (
@@ -485,7 +502,7 @@ class ChainGuardEngine:
 
     def _record_event(self, chain: ProcessChain):
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            conn = self._open_db()
             cur = conn.cursor()
             cur.execute("""
                 INSERT INTO ancestry_events
@@ -505,6 +522,8 @@ class ChainGuardEngine:
             ))
             conn.commit()
             conn.close()
+            with self._lock:
+                self._db_gen += 1
         except Exception as e:
             logger.error(f"Failed to store ChainGuard event in DB: {e}")
 
@@ -515,25 +534,34 @@ class ChainGuardEngine:
 
     def get_stats(self) -> Dict:
         """Returns statistical telemetry for dashboard and monitor."""
+        now_bucket = int(time.monotonic() // 10)
         with self._lock:
             active_suspicious_count = len(self._suspicious_active)
             total_scans = self._total_scans
             whitelisted_count = len(self._whitelisted_hashes)
             is_running = self._running
+            db_gen = self._db_gen
+            cached = self._stats_cache
+            if cached is not None and cached[:6] == (db_gen, active_suspicious_count, total_scans, whitelisted_count, is_running, now_bucket):
+                return dict(cached[6])
 
         try:
-            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+            conn = self._open_db()
             cur = conn.cursor()
-            total_events = cur.execute("SELECT COUNT(*) FROM ancestry_events").fetchone()[0]
-            unique_chains = cur.execute("SELECT COUNT(DISTINCT chain_hash) FROM ancestry_events").fetchone()[0]
             day_ago = time.time() - 86400
-            events_24h = cur.execute("SELECT COUNT(*) FROM ancestry_events WHERE timestamp >= ?", (day_ago,)).fetchone()[0]
+            row = cur.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT chain_hash), SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) FROM ancestry_events",
+                (day_ago,),
+            ).fetchone()
+            total_events = int(row[0] or 0) if row else 0
+            unique_chains = int(row[1] or 0) if row else 0
+            events_24h = int(row[2] or 0) if row else 0
             top_culprits = cur.execute("""
                 SELECT process_name, COUNT(*) as cnt FROM ancestry_events GROUP BY process_name ORDER BY cnt DESC LIMIT 5
             """).fetchall()
             conn.close()
 
-            return {
+            out = {
                 "is_running": is_running,
                 "active_suspicious_count": active_suspicious_count,
                 "anomalies_detected": active_suspicious_count,
@@ -545,6 +573,9 @@ class ChainGuardEngine:
                 "whitelisted_count": whitelisted_count,
                 "top_culprits": [{"process": r[0], "count": r[1]} for r in top_culprits]
             }
+            with self._lock:
+                self._stats_cache = (db_gen, active_suspicious_count, total_scans, whitelisted_count, is_running, now_bucket, out)
+            return dict(out)
         except Exception as e:
             logger.error(f"Error querying ChainGuard stats: {e}")
             return {
@@ -565,11 +596,14 @@ class ChainGuardEngine:
         with self._lock:
             self._seen_chain_alerts.clear()
         try:
-            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+            conn = self._open_db()
             cur = conn.cursor()
             cur.execute("DELETE FROM ancestry_events")
             conn.commit()
             conn.close()
+            with self._lock:
+                self._db_gen += 1
+                self._stats_cache = None
             return True
         except Exception as e:
             logger.error(f"Failed to clear ChainGuard events: {e}")
@@ -578,7 +612,7 @@ class ChainGuardEngine:
     def get_recent_events(self, limit: int = 50) -> List[Dict]:
         """Fetches historical anomaly logs."""
         try:
-            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+            conn = self._open_db()
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             rows = cur.execute("SELECT * FROM ancestry_events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()

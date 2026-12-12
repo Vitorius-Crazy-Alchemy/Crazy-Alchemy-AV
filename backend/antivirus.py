@@ -279,7 +279,8 @@ def verify_file_signature(file_path: str) -> Tuple[bool, str]:
     def _cache_return(res: Tuple[bool, str]) -> Tuple[bool, str]:
         with _SIG_VERIFY_CACHE_LOCK:
             if len(_SIG_VERIFY_CACHE) > 4096:
-                _SIG_VERIFY_CACHE.clear()
+                for old_k in list(_SIG_VERIFY_CACHE)[:1024]:
+                    _SIG_VERIFY_CACHE.pop(old_k, None)
             _SIG_VERIFY_CACHE[cache_key] = res
         return res
 
@@ -860,6 +861,10 @@ def _normalize_trusted_prefixes(pf: str, pf86: str, pd: str, sr: str, la: str) -
     return tuple(prefixes)
 
 
+_AV_PROG_CACHE_LOCK = threading.Lock()
+_AV_PROG_CACHE: Dict[Tuple[str, int], bool] = {}
+
+
 def is_antivirus_program_file(file_path: Any) -> bool:
     """
     Determines whether a file or directory is part of the authorized Crazy Alchemy /
@@ -876,6 +881,27 @@ def is_antivirus_program_file(file_path: Any) -> bool:
         # 1. Signature and rule definition assets are always protected
         if is_signature_or_rule_file(file_path):
             return True
+
+        roots_ver = len(_CACHED_AV_ROOTS_STR or ())
+        cache_key = (orig_norm, roots_ver)
+        with _AV_PROG_CACHE_LOCK:
+            cached = _AV_PROG_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+
+        res = _is_antivirus_program_file_uncached(file_path, orig_norm)
+        with _AV_PROG_CACHE_LOCK:
+            if len(_AV_PROG_CACHE) > 4096:
+                for old_k in list(_AV_PROG_CACHE)[:1024]:
+                    _AV_PROG_CACHE.pop(old_k, None)
+            _AV_PROG_CACHE[cache_key] = res
+        return res
+    except Exception:
+        return False
+
+
+def _is_antivirus_program_file_uncached(file_path: Any, orig_norm: str) -> bool:
+    try:
 
         # 2. Registered antivirus / runtime data roots (Program Files, LocalAppData, Project dir, etc.)
         in_av_root = _is_inside_av_roots(orig_norm)
@@ -1107,6 +1133,8 @@ class QuarantineManager:
         self.excluded_hashes: Set[str] = set()
         self._excl_db_sig: Optional[tuple] = None
         self._last_excl_sync_ts: float = 0.0
+        self._wal_configured: bool = False
+        self._norm_quarantine_dir: str = _normalize_av_path(self.quarantine_dir)
         self._init_db()
         self._load_exclusions()
         self._cleanup_stale_tombs()
@@ -1114,7 +1142,10 @@ class QuarantineManager:
     def _connect_db(self, timeout: float = 15.0) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=timeout)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
+            if not self._wal_configured:
+                conn.execute("PRAGMA journal_mode=WAL")
+                self._wal_configured = True
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=10000")
         except Exception:
             pass
@@ -1392,7 +1423,7 @@ class QuarantineManager:
         """Reloads exclusions from SQLite when another process (e.g., GUI vs Service) modifies the DB."""
         now = time.monotonic()
         with self._lock:
-            if (now - self._last_excl_sync_ts) < 0.5:
+            if (now - self._last_excl_sync_ts) < 2.0:
                 return
             self._last_excl_sync_ts = now
             cur_sig = self._get_excl_db_sig()
@@ -1419,17 +1450,26 @@ class QuarantineManager:
             except Exception as e:
                 logger.error(f"Failed to persist exclusion for {original_path}: {e}")
 
-    def is_excluded(self, file_path: str, sha256: Optional[str] = None) -> bool:
+    def is_hash_excluded(self, sha256: str) -> bool:
+        """Fast SHA-256 exclusion check without repeating path/realpath traversal."""
+        clean_sha = (sha256 or "").strip().lower()
+        if not clean_sha:
+            return False
+        self._sync_exclusions_if_needed()
+        with self._lock:
+            return clean_sha in self.excluded_hashes
+
+    def is_excluded(self, file_path: str, sha256: Optional[str] = None, *, _skip_program_check: bool = False) -> bool:
         if not file_path:
             return False
         try:
             norm_check = _normalize_av_path(file_path)
-            q_root = _normalize_av_path(self.quarantine_dir)
+            q_root = self._norm_quarantine_dir or _normalize_av_path(self.quarantine_dir)
             if norm_check and q_root and (norm_check == q_root or norm_check.startswith(q_root + "\\")):
                 return True
         except Exception:
             pass
-        if is_antivirus_program_file(file_path):
+        if not _skip_program_check and is_antivirus_program_file(file_path):
             return True
         clean_sha = (sha256 or "").strip().lower()
         if not clean_sha:
@@ -2178,42 +2218,71 @@ class AntivirusEngine:
                 pass
         self._db_pool_conns.clear()
 
+    def _begin_hash_pool_session(self) -> None:
+        with self._db_pool_lock:
+            self._active_dir_scans += 1
+
+    def _end_hash_pool_session(self) -> None:
+        with self._db_pool_lock:
+            self._active_dir_scans = max(0, self._active_dir_scans - 1)
+            if self._active_dir_scans == 0:
+                self._close_pooled_hash_dbs_locked()
+
     def _query_hash_cursor(self, cur, sha_q: str, md5_q: str, schema_holder: Optional[list] = None, include_source: bool = False) -> Optional[tuple]:
         mode = schema_holder[0] if schema_holder else None
         if mode == "legacy":
             cols = "signature, category, severity, source" if include_source else "signature, category, severity"
-            cur.execute(
-                f"SELECT {cols} FROM signatures "
-                "WHERE (? != '' AND sha256 = ?) "
-                "OR (? != '' AND md5 = ? AND (? = '' OR sha256 IS NULL OR sha256 = '' OR sha256 LIKE 'md5:%' OR length(sha256) != 64)) "
-                "LIMIT 1",
-                (sha_q, sha_q, md5_q, md5_q, sha_q)
-            )
-            return cur.fetchone()
+            if sha_q:
+                cur.execute(f"SELECT {cols} FROM signatures WHERE sha256 = ? LIMIT 1", (sha_q,))
+                row = cur.fetchone()
+                if row is not None:
+                    return row
+            if md5_q:
+                cur.execute(
+                    f"SELECT {cols} FROM signatures WHERE md5 = ? "
+                    "AND (? = '' OR sha256 IS NULL OR sha256 = '' OR sha256 LIKE 'md5:%' OR length(sha256) != 64) LIMIT 1",
+                    (md5_q, sha_q),
+                )
+                return cur.fetchone()
+            return None
         try:
             cols = "malware_family, threat_category, severity, source" if include_source else "malware_family, threat_category, severity"
-            cur.execute(
-                f"SELECT {cols} FROM signatures "
-                "WHERE (? != '' AND hash_sha256 = ?) "
-                "OR (? != '' AND hash_md5 = ? AND (? = '' OR hash_sha256 IS NULL OR hash_sha256 = '' OR hash_sha256 LIKE 'md5:%' OR length(hash_sha256) != 64)) "
-                "LIMIT 1",
-                (sha_q, sha_q, md5_q, md5_q, sha_q)
-            )
+            if sha_q:
+                cur.execute(f"SELECT {cols} FROM signatures WHERE hash_sha256 = ? LIMIT 1", (sha_q,))
+                row = cur.fetchone()
+                if row is not None:
+                    if schema_holder is not None and mode is None:
+                        schema_holder[0] = "modern"
+                    return row
+            if md5_q:
+                cur.execute(
+                    f"SELECT {cols} FROM signatures WHERE hash_md5 = ? "
+                    "AND (? = '' OR hash_sha256 IS NULL OR hash_sha256 = '' OR hash_sha256 LIKE 'md5:%' OR length(hash_sha256) != 64) LIMIT 1",
+                    (md5_q, sha_q),
+                )
+                row = cur.fetchone()
+                if schema_holder is not None and mode is None:
+                    schema_holder[0] = "modern"
+                return row
             if schema_holder is not None and mode is None:
                 schema_holder[0] = "modern"
-            return cur.fetchone()
+            return None
         except sqlite3.OperationalError:
             cols = "signature, category, severity, source" if include_source else "signature, category, severity"
-            cur.execute(
-                f"SELECT {cols} FROM signatures "
-                "WHERE (? != '' AND sha256 = ?) "
-                "OR (? != '' AND md5 = ? AND (? = '' OR sha256 IS NULL OR sha256 = '' OR sha256 LIKE 'md5:%' OR length(sha256) != 64)) "
-                "LIMIT 1",
-                (sha_q, sha_q, md5_q, md5_q, sha_q)
-            )
+            row = None
+            if sha_q:
+                cur.execute(f"SELECT {cols} FROM signatures WHERE sha256 = ? LIMIT 1", (sha_q,))
+                row = cur.fetchone()
+            if row is None and md5_q:
+                cur.execute(
+                    f"SELECT {cols} FROM signatures WHERE md5 = ? "
+                    "AND (? = '' OR sha256 IS NULL OR sha256 = '' OR sha256 LIKE 'md5:%' OR length(sha256) != 64) LIMIT 1",
+                    (md5_q, sha_q),
+                )
+                row = cur.fetchone()
             if schema_holder is not None:
                 schema_holder[0] = "legacy"
-            return cur.fetchone()
+            return row
 
     def _lookup_hash_record(self, sha256: str, md5: str, include_source: bool = False) -> Optional[tuple]:
         """Internal indexed hash lookup with optional source column."""
@@ -2331,7 +2400,7 @@ class AntivirusEngine:
             pass
         if is_antivirus_program_file(file_path):
             return True
-        return self.quarantine.is_excluded(file_path, sha256)
+        return self.quarantine.is_excluded(file_path, sha256, _skip_program_check=True)
 
     def verify_file_signature(self, file_path: str) -> Tuple[bool, str]:
         """Validates Authenticode or Windows Catalog signature."""
@@ -2345,7 +2414,7 @@ class AntivirusEngine:
         """Returns (is_valid, signature_description)."""
         return verify_file_signature(file_path)
 
-    def scan_file(self, file_path: str) -> Optional[ThreatDetection]:
+    def scan_file(self, file_path: str, *, _prechecked_path_excl: bool = False) -> Optional[ThreatDetection]:
         """Scan a single file against hash database and YARA rules."""
         try:
             p = Path(file_path)
@@ -2358,10 +2427,11 @@ class AntivirusEngine:
                 return None
 
             # Never scan signature databases, YARA rules, or files in antivirus suite / build / install folders
-            if self.is_excluded(file_path):
+            if not _prechecked_path_excl and self.is_excluded(file_path):
                 return None
 
-            # Single-pass file read for files <= 16 MB so hash, YARA, and heuristics share one read
+            ext_lower = p.suffix.lower()
+            # Single-pass file read for files <= 16 MB; for 16-50 MB stream hashes and optionally buffer scannable files cleanly
             file_data: Optional[bytes] = None
             if file_size <= 16 * 1024 * 1024:
                 with _open_read_shared(file_path) as f_in:
@@ -2376,7 +2446,19 @@ class AntivirusEngine:
                 md5_h = hashlib.md5()
                 header_chunks = []
                 header_remaining = 1048576
+                yara_chunks: Optional[List[bytes]] = None
                 with _open_read_shared(file_path) as f_in:
+                    first_chunk = f_in.read(65536)
+                    if not first_chunk:
+                        return None
+                    sha256_h.update(first_chunk)
+                    md5_h.update(first_chunk)
+                    header_chunks.append(first_chunk)
+                    header_remaining -= len(first_chunk)
+                    if file_size <= 50 * 1024 * 1024 and self._yara_rules:
+                        _pe0, _scan0, _note0 = _classify_scan_target(file_path, ext_lower, first_chunk)
+                        if _scan0 or _note0:
+                            yara_chunks = [first_chunk]
                     while chunk := f_in.read(65536):
                         sha256_h.update(chunk)
                         md5_h.update(chunk)
@@ -2384,16 +2466,19 @@ class AntivirusEngine:
                             part = chunk[:header_remaining]
                             header_chunks.append(part)
                             header_remaining -= len(part)
+                        if yara_chunks is not None:
+                            yara_chunks.append(chunk)
                 sha256 = sha256_h.hexdigest().lower()
                 md5 = md5_h.hexdigest().lower()
                 header = b"".join(header_chunks)
+                if yara_chunks is not None:
+                    file_data = b"".join(yara_chunks)
 
-            # Check if hash is in exclusions
-            if self.is_excluded(file_path, sha256):
+            # Check if hash is in exclusions without re-running path traversal
+            if self.quarantine.is_hash_excluded(sha256):
                 return None
 
             # Engine 1: Hash database matching
-            ext_lower = p.suffix.lower()
             match = self._lookup_hash_record(sha256, md5, include_source=True)
             if match:
                 fam, cat, sev, src = match[0], match[1], match[2], (match[3] or "")
@@ -2722,7 +2807,7 @@ class AntivirusEngine:
             if cancel_event and cancel_event.is_set():
                 return None
             try:
-                threat = self.scan_file(file_path)
+                threat = self.scan_file(file_path, _prechecked_path_excl=True)
             except Exception as e:
                 logger.debug(f"Scan error on {file_path}: {e}")
                 threat = None
@@ -2743,8 +2828,7 @@ class AntivirusEngine:
                     threat_cb(threat)
             return threat
 
-        with self._db_pool_lock:
-            self._active_dir_scans += 1
+        self._begin_hash_pool_session()
         try:
             if total <= 10:
                 for f_path in all_files:
@@ -2752,23 +2836,24 @@ class AntivirusEngine:
                         break
                     scan_worker(f_path)
             else:
-                chunk_size = 1000
+                max_pending = max(64, max_workers * 16)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    for start_idx in range(0, total, chunk_size):
+                    pending: Set[concurrent.futures.Future] = set()
+                    for fp in all_files:
                         if cancel_event and cancel_event.is_set():
                             break
-                        chunk = all_files[start_idx:start_idx + chunk_size]
-                        futures = [executor.submit(scan_worker, fp) for fp in chunk]
-                        for future in concurrent.futures.as_completed(futures):
-                            if cancel_event and cancel_event.is_set():
-                                for f in futures:
-                                    f.cancel()
-                                break
+                        pending.add(executor.submit(scan_worker, fp))
+                        if len(pending) >= max_pending:
+                            done_futs, pending = concurrent.futures.wait(
+                                pending, return_when=concurrent.futures.FIRST_COMPLETED
+                            )
+                    if cancel_event and cancel_event.is_set():
+                        for f in pending:
+                            f.cancel()
+                    elif pending:
+                        concurrent.futures.wait(pending)
         finally:
-            with self._db_pool_lock:
-                self._active_dir_scans = max(0, self._active_dir_scans - 1)
-                if self._active_dir_scans == 0:
-                    self._close_pooled_hash_dbs_locked()
+            self._end_hash_pool_session()
 
         if progress_cb and not (cancel_event and cancel_event.is_set()):
             progress_cb(total, total, "Scan complete")
@@ -2936,33 +3021,46 @@ class AntivirusEngine:
             procs = []
 
         total = len(procs)
-        for i, p in enumerate(procs):
-            if cancel_event and cancel_event.is_set():
-                break
-            try:
-                name = p.info.get('name') or "Process"
-                exe = p.info.get('exe')
-                if progress_cb:
-                    progress_cb(i + 1, total, f"{name} (PID {p.pid})")
+        scanned_exe_cache: Dict[str, Optional[ThreatDetection]] = {}
+        self._begin_hash_pool_session()
+        try:
+            for i, p in enumerate(procs):
+                if cancel_event and cancel_event.is_set():
+                    break
+                try:
+                    name = p.info.get('name') or "Process"
+                    exe = p.info.get('exe')
+                    if progress_cb:
+                        progress_cb(i + 1, total, f"{name} (PID {p.pid})")
 
-                # Whitelist all antivirus program processes and binaries
-                if is_antivirus_process(p):
-                    continue
-
-                threat = None
-                if exe and os.path.isfile(exe):
-                    if is_antivirus_program_file(exe):
+                    # Whitelist all antivirus program processes and binaries
+                    if is_antivirus_process(p):
                         continue
-                    threat = self.scan_file(exe)
-                if not threat:
-                    threat = self._scan_process_memory(p.pid, name)
-                if threat:
-                    threat.pid = p.pid
-                    detected.append(threat)
-                    if threat_cb:
-                        threat_cb(threat)
-            except Exception:
-                continue
+
+                    threat = None
+                    if exe:
+                        exe_norm = os.path.normcase(os.path.normpath(exe))
+                        if exe_norm in scanned_exe_cache:
+                            cached_th = scanned_exe_cache[exe_norm]
+                            if cached_th is not None:
+                                threat = ThreatDetection(**asdict(cached_th))
+                        elif os.path.isfile(exe):
+                            if is_antivirus_program_file(exe):
+                                scanned_exe_cache[exe_norm] = None
+                                continue
+                            threat = self.scan_file(exe, _prechecked_path_excl=True)
+                            scanned_exe_cache[exe_norm] = threat
+                    if not threat:
+                        threat = self._scan_process_memory(p.pid, name)
+                    if threat:
+                        threat.pid = p.pid
+                        detected.append(threat)
+                        if threat_cb:
+                            threat_cb(threat)
+                except Exception:
+                    continue
+        finally:
+            self._end_hash_pool_session()
 
         if progress_cb:
             progress_cb(total, total, "Process binary & memory scan complete")
@@ -3064,7 +3162,7 @@ class AntivirusEngine:
         try:
             mb_data = f"query=get_info&hash={clean}".encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.6.3 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.6.4 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -3097,7 +3195,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.6.3 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.6.4 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -3131,7 +3229,7 @@ class AntivirusEngine:
         try:
             uh_payload = f"sha256_hash={clean}".encode('utf-8') if len(clean) == 64 else f"md5_hash={clean}".encode('utf-8')
             uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.6.3 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.6.4 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -3600,31 +3698,70 @@ class AntivirusEngine:
                             if f_size < 32 or f_size > 100 * 1024 * 1024:
                                 continue
 
-                            with _open_read_shared(f) as fp:
-                                data = fp.read()
-
                             f_lower = f.name.lower()
                             overlay = b""
-
-                            if f_lower.endswith(".png"):
-                                iend_idx = data.rfind(b"IEND\xaeB`\x82")
-                                if iend_idx != -1 and (iend_idx + 8) < len(data):
-                                    overlay = data[iend_idx + 8:]
-                            elif f_lower.endswith((".jpg", ".jpeg")):
-                                eoi_idx = data.rfind(b"\xff\xd9")
-                                if eoi_idx != -1 and (eoi_idx + 2) < len(data):
-                                    overlay = data[eoi_idx + 2:]
-                            elif f_lower.endswith(".pdf"):
-                                eof_idx = data.rfind(b"%%EOF")
-                                if eof_idx != -1 and (eof_idx + 5) < len(data):
-                                    overlay = data[eof_idx + 5:].lstrip(b"\r\n\t \x00")
-                            elif f_lower.endswith(".zip"):
-                                eocd_idx = data.rfind(b"PK\x05\x06")
-                                if eocd_idx != -1 and eocd_idx + 22 <= len(data):
-                                    comment_len = int.from_bytes(data[eocd_idx + 20:eocd_idx + 22], "little")
-                                    eocd_end = eocd_idx + 22 + comment_len
-                                    if eocd_end < len(data):
-                                        overlay = data[eocd_end:]
+                            if f_size <= 2 * 1024 * 1024:
+                                with _open_read_shared(f) as fp:
+                                    data = fp.read()
+                                if f_lower.endswith(".png"):
+                                    iend_idx = data.rfind(b"IEND\xaeB`\x82")
+                                    if iend_idx != -1 and (iend_idx + 8) < len(data):
+                                        overlay = data[iend_idx + 8:]
+                                elif f_lower.endswith((".jpg", ".jpeg")):
+                                    eoi_idx = data.rfind(b"\xff\xd9")
+                                    if eoi_idx != -1 and (eoi_idx + 2) < len(data):
+                                        overlay = data[eoi_idx + 2:]
+                                elif f_lower.endswith(".pdf"):
+                                    eof_idx = data.rfind(b"%%EOF")
+                                    if eof_idx != -1 and (eof_idx + 5) < len(data):
+                                        overlay = data[eof_idx + 5:].lstrip(b"\r\n\t \x00")
+                                elif f_lower.endswith(".zip"):
+                                    eocd_idx = data.rfind(b"PK\x05\x06")
+                                    if eocd_idx != -1 and eocd_idx + 22 <= len(data):
+                                        comment_len = int.from_bytes(data[eocd_idx + 20:eocd_idx + 22], "little")
+                                        eocd_end = eocd_idx + 22 + comment_len
+                                        if eocd_end < len(data):
+                                            overlay = data[eocd_end:]
+                            else:
+                                # Stream large media/PDF/ZIP files in 256 KB chunks to avoid up to 100 MB RAM allocations
+                                marker = (
+                                    b"IEND\xaeB`\x82" if f_lower.endswith(".png")
+                                    else (b"\xff\xd9" if f_lower.endswith((".jpg", ".jpeg"))
+                                          else (b"%%EOF" if f_lower.endswith(".pdf") else b"PK\x05\x06"))
+                                )
+                                last_pos = -1
+                                last_comment_len = 0
+                                with _open_read_shared(f) as fp:
+                                    offset = 0
+                                    tail = b""
+                                    while True:
+                                        chunk = fp.read(262144)
+                                        if not chunk:
+                                            break
+                                        buf = tail + chunk
+                                        base_off = offset - len(tail)
+                                        idx = buf.rfind(marker)
+                                        if idx != -1:
+                                            if f_lower.endswith(".zip"):
+                                                if idx + 22 <= len(buf):
+                                                    last_pos = base_off + idx
+                                                    last_comment_len = int.from_bytes(buf[idx + 20:idx + 22], "little")
+                                            else:
+                                                last_pos = base_off + idx
+                                        offset += len(chunk)
+                                        overlap = 24 if f_lower.endswith(".zip") else (len(marker) - 1)
+                                        tail = buf[-overlap:] if overlap > 0 and len(buf) > overlap else (buf if overlap > 0 else b"")
+                                    if last_pos != -1:
+                                        tail_start = (
+                                            last_pos + 22 + last_comment_len
+                                            if f_lower.endswith(".zip")
+                                            else last_pos + len(marker)
+                                        )
+                                        if tail_start < f_size:
+                                            fp.seek(tail_start)
+                                            overlay = fp.read(8 * 1024 * 1024)
+                                            if f_lower.endswith(".pdf"):
+                                                overlay = overlay.lstrip(b"\r\n\t \x00")
 
                             has_stego_pe = False
                             if len(overlay) >= 64:

@@ -242,12 +242,15 @@ class _PfirewallLogTailer:
             self.log_path = Path(sys_root) / "System32" / "LogFiles" / "Firewall" / "pfirewall.log"
         self._offset: Optional[int] = None
         self._fields: List[str] = list(self.DEFAULT_FIELDS)
+        self._perm_backoff_until: float = 0.0
 
     def poll_new_inbound(self, local_nic_ips: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
-        if not self.log_path.is_file():
+        if time.monotonic() < self._perm_backoff_until:
             return []
         events: List[Dict[str, Any]] = []
         try:
+            if not self.log_path.is_file():
+                return []
             st = self.log_path.stat()
             size = int(st.st_size)
             if self._offset is None:
@@ -317,7 +320,9 @@ class _PfirewallLogTailer:
                     "state": "FW DROPPED" if action == "DROP" else "FW ALLOWED",
                     "source": "fw_log",
                 })
-        except (OSError, PermissionError):
+        except PermissionError:
+            self._perm_backoff_until = time.monotonic() + 60.0
+        except OSError:
             pass
         except Exception as exc:
             logger.debug(f"pfirewall.log tail notice: {exc}")
@@ -408,6 +413,10 @@ class WindowsNetworkMonitor:
         self._inbound_lock = threading.Lock()
         self._fw_tailer = _PfirewallLogTailer()
         self._probe_rate_window: Deque[float] = deque(maxlen=256)
+        self._nic_ips_cache: Set[str] = set()
+        self._nic_ips_cache_ts: float = 0.0
+        self._conn_seq: int = 0
+        self._conn_stats_cache: Optional[Tuple[int, Dict[str, int]]] = None
 
     def start(self):
         if self._running:
@@ -445,7 +454,10 @@ class WindowsNetworkMonitor:
                 pt.join(timeout=1.0)
         self._probe_threads = []
 
-    def _gather_local_nic_ips(self) -> Set[str]:
+    def _gather_local_nic_ips(self, force: bool = False) -> Set[str]:
+        now = time.monotonic()
+        if not force and self._nic_ips_cache and (now - self._nic_ips_cache_ts) < 15.0:
+            return set(self._nic_ips_cache)
         ips: Set[str] = set()
         if HAS_PSUTIL:
             try:
@@ -457,6 +469,11 @@ class WindowsNetworkMonitor:
                                 ips.add(norm)
             except Exception:
                 pass
+        if ips:
+            self._nic_ips_cache = set(ips)
+            self._nic_ips_cache_ts = now
+        elif self._nic_ips_cache:
+            return set(self._nic_ips_cache)
         return ips
 
     def _record_inbound_event(
@@ -752,11 +769,7 @@ class WindowsNetworkMonitor:
             return f"PID {pid}", ""
         now = time.time()
         cached = self._pid_name_cache.get(pid)
-        if cached and isinstance(cached, tuple) and (now - cached[1]) < 15.0:
-            if pid > 4 and not psutil.pid_exists(pid):
-                self._pid_name_cache.pop(pid, None)
-                self._pid_exe_cache.pop(pid, None)
-                return "Unknown", ""
+        if cached and isinstance(cached, tuple) and (now - cached[1]) < 10.0:
             return cached[0], self._pid_exe_cache.get(pid, "")
         try:
             p = psutil.Process(pid)
@@ -1006,6 +1019,7 @@ class WindowsNetworkMonitor:
             self._bandwidth.update()
             with self._lock:
                 self._connections = conns
+                self._conn_seq += 1
             return list(conns)
 
     def _monitor_loop(self):
@@ -1022,22 +1036,39 @@ class WindowsNetworkMonitor:
 
     def get_connection_stats(self) -> Dict[str, int]:
         with self._lock:
-            total = len(self._connections)
-            established = sum(1 for c in self._connections if c.state == 'ESTABLISHED')
-            listening = sum(1 for c in self._connections if c.state == 'LISTEN')
-            inbound = sum(1 for c in self._connections if getattr(c, 'direction', '') == 'INBOUND')
-            outbound = sum(1 for c in self._connections if getattr(c, 'direction', '') == 'OUTBOUND')
-            tcp_count = sum(1 for c in self._connections if c.protocol == 'TCP')
-            udp_count = total - tcp_count
-            return {
+            if self._conn_stats_cache is not None and self._conn_stats_cache[0] == self._conn_seq:
+                return dict(self._conn_stats_cache[1])
+            conns = self._connections
+            total = len(conns)
+            established = 0
+            listening = 0
+            inbound = 0
+            outbound = 0
+            tcp_count = 0
+            for c in conns:
+                st = c.state
+                if st == 'ESTABLISHED':
+                    established += 1
+                elif st == 'LISTEN':
+                    listening += 1
+                d = getattr(c, 'direction', '')
+                if d == 'INBOUND':
+                    inbound += 1
+                elif d == 'OUTBOUND':
+                    outbound += 1
+                if c.protocol == 'TCP':
+                    tcp_count += 1
+            stats = {
                 'total': total,
                 'established': established,
                 'listening': listening,
                 'inbound': inbound,
                 'outbound': outbound,
                 'tcp': tcp_count,
-                'udp': udp_count,
+                'udp': total - tcp_count,
             }
+            self._conn_stats_cache = (self._conn_seq, stats)
+            return dict(stats)
 
     def get_bandwidth(self) -> dict:
         return self._bandwidth.update()

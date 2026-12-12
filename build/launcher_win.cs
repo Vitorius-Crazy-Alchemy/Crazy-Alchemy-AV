@@ -1,4 +1,4 @@
-// Crazy Alchemy v3.6.3 LadyZi - Native Windows Launcher
+// Crazy Alchemy v3.6.4 LadyZi - Native Windows Launcher
 // Enables direct taskbar drag-and-drop, right-click "Pin to taskbar",
 // embedded crazyalchemy.ico application icon, and zero-console Python launch.
 
@@ -13,18 +13,18 @@ using System.Text;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Crazy Alchemy")]
-[assembly: AssemblyDescription("Crazy Alchemy v3.6.3 LadyZi - Enterprise Firewall & Antivirus")]
+[assembly: AssemblyDescription("Crazy Alchemy v3.6.4 LadyZi - Enterprise Firewall & Antivirus")]
 [assembly: AssemblyProduct("Crazy Alchemy")]
 [assembly: AssemblyCompany("Vitorius")]
 [assembly: AssemblyCopyright("MIT License - Vitorius")]
-[assembly: AssemblyVersion("3.6.3.0")]
-[assembly: AssemblyFileVersion("3.6.3.0")]
+[assembly: AssemblyVersion("3.6.4.0")]
+[assembly: AssemblyFileVersion("3.6.4.0")]
 
 namespace CrazyAlchemyLauncher
 {
     internal static class Program
     {
-        private const string AppUserModelId = "CrazyAlchemy.SecuritySuite.3.6.3";
+        private const string AppUserModelId = "CrazyAlchemy.SecuritySuite.3.6.4";
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);

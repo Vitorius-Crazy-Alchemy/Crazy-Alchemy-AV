@@ -2098,8 +2098,11 @@ class WindowsFirewallCore:
             "blocked_app_names": blocked_app_names,
             "icmp_blocked": icmp_blocked,
             "port_rules": port_rules,
+            "vitorius_rules_count": len(rules),
         }
         with self._lock:
+            cached_all = self._cache.get("rules_False")
+            index["total_rules_count"] = len(cached_all) if cached_all is not None else len(rules)
             self._stale_rule_index = index
             if self._cache_epoch == epoch:
                 self._cache["rule_index"] = index

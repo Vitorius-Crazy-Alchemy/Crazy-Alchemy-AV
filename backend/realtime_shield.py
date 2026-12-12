@@ -33,7 +33,7 @@ class ShieldEventHandler:
         self.on_threat_cb = on_threat_cb
         self._recently_scanned = {}
         self._lock = threading.Lock()
-        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="rt-shield")
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="rt-shield")
 
     def shutdown(self):
         with self._lock:
@@ -45,13 +45,20 @@ class ShieldEventHandler:
     def process_path(self, file_path: str):
         if not file_path:
             return
+        # Fast-path exclusion filters before hitting filesystem stat() or submitting worker tasks
+        if is_antivirus_program_file(file_path) or is_signature_or_rule_file(file_path):
+            return
+        if hasattr(self.av_engine, "is_excluded") and self.av_engine.is_excluded(file_path):
+            return
 
         # Deduplicate rapid events ONLY when neither mtime nor size has changed (prevents create->write TOCTOU)
         try:
             st = os.stat(file_path)
             sig = (st.st_mtime_ns, st.st_size)
+            mtime_age = time.time() - st.st_mtime
         except OSError:
             sig = None
+            mtime_age = 0.0
 
         now = time.time()
         with self._lock:
@@ -68,35 +75,21 @@ class ShieldEventHandler:
                 }
             ex = self._executor
             if ex is None:
-                ex = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="rt-shield")
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="rt-shield")
                 self._executor = ex
 
         try:
-            ex.submit(self._scan_worker, file_path)
+            ex.submit(self._scan_worker, file_path, mtime_age)
         except RuntimeError:
             pass
 
-    def _scan_worker(self, file_path: str):
+    def _scan_worker(self, file_path: str, mtime_age: float = 0.0):
         if not os.path.isfile(file_path):
             return
 
-        # Skip antivirus program files, build artifacts, and installation directory files
-        if is_antivirus_program_file(file_path):
-            logger.debug(f"Real-Time Shield skipping antivirus program file: {file_path}")
-            return
-
-        # Skip security signature definition folders and rule files
-        if is_signature_or_rule_file(file_path):
-            logger.debug(f"Real-Time Shield skipping signature/rule definition file: {file_path}")
-            return
-
-        # Skip excluded / restored whitelist files to avoid re-quarantine loops
-        if hasattr(self.av_engine, "is_excluded") and self.av_engine.is_excluded(file_path):
-            logger.debug(f"Real-Time Shield skipping whitelisted file: {file_path}")
-            return
-
-        # Brief delay to allow the writing process to release file lock
-        time.sleep(0.3)
+        # Brief delay only when the file was modified in the last 250ms so finished files scan immediately
+        if mtime_age < 0.25:
+            time.sleep(max(0.05, 0.25 - max(0.0, mtime_age)))
 
         # Retry once if file was temporarily locked by Windows (ERROR_SHARING_VIOLATION)
         for attempt in range(2):
@@ -123,7 +116,7 @@ class ShieldEventHandler:
                             self.on_threat_cb(t)
                         break
 
-                threat = self.av_engine.scan_file(file_path)
+                threat = self.av_engine.scan_file(file_path, _prechecked_path_excl=True)
                 if threat:
                     logger.critical(f"REAL-TIME SHIELD TRIGGERED: {threat.threat_name} in {file_path}")
                     # Auto quarantine
