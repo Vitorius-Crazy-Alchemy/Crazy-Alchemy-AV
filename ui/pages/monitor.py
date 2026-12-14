@@ -3587,7 +3587,7 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             ("MandatoryASLR", "Mandatory ASLR", "System Mitigation", bool(sys_mits.get("MandatoryASLR", False)), "Force-relocates images without dynamic base flags"),
             ("BottomUpASLR", "Bottom-Up ASLR", "System Mitigation", bool(sys_mits.get("BottomUpASLR", False)), "Randomizes base virtual addresses of memory allocations"),
             ("HighEntropyASLR", "High-Entropy ASLR", "System Mitigation", bool(sys_mits.get("HighEntropyASLR", False)), "Enables 64-bit high entropy memory address randomization"),
-            ("CFG", "Control Flow Guard (CFG)", "System Mitigation", bool(sys_mits.get("CFG", False)), "Verifies call targets for indirect call instructions"),
+            ("CFG", "Control Flow Guard (CFG)", "System Mitigation", bool(sys_mits.get("CFG", False)), "Verifies call targets for indirect calls (opt-in; may break overlays/DRM/legacy apps)"),
             ("SEHOP", "SEHOP (Structured Exception Overwrite)", "System Mitigation", bool(sys_mits.get("SEHOP", False)), "Validates structured exception handler chains on stack"),
             ("StrictHandleCheck", "Strict Handle Checks", "System Mitigation", bool(sys_mits.get("StrictHandleCheck", False)), "Terminates processes attempting invalid handle operations"),
             ("HVCI_MemoryIntegrity", "HVCI / Memory Integrity", "Core Isolation", bool(core_iso.get("HVCI_MemoryIntegrity", False)), "Hypervisor-protected kernel code integrity via VBS"),
