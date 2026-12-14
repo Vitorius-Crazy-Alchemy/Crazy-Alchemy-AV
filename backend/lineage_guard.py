@@ -288,7 +288,7 @@ class LineageGuardEngine:
         ]
         ntdll.NtQueryInformationThread.restype = ctypes.c_long
 
-        _clr_webview_markers = ("clr.dll", "coreclr.dll", "mscorwks.dll", "msedgewebview2", "embeddedbrowserwebview.dll")
+        from backend.network_safeguards import has_dynamic_jit_or_game_module
         h_proc = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
         if not h_proc:
             return False, ""
@@ -296,14 +296,9 @@ class LineageGuardEngine:
         try:
             import psutil
             p = psutil.Process(pid)
-            try:
-                # Skip Windows 11 host processes actively running .NET CLR or WebView2 JIT engines
-                for mm in p.memory_maps(grouped=True):
-                    mp = (mm.path or "").lower()
-                    if any(marker in mp for marker in _clr_webview_markers):
-                        return False, ""
-            except Exception:
-                pass
+            # Skip Windows hosts actively running .NET CLR, WebView2, JIT engines, or game/overlay hooks
+            if has_dynamic_jit_or_game_module(p):
+                return False, ""
 
             for t in p.threads()[:12]:
                 h_thread = kernel32.OpenThread(THREAD_QUERY_INFORMATION, False, t.id)

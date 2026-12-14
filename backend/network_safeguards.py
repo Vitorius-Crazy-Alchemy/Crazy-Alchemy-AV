@@ -40,6 +40,11 @@ GAMING_PROCESS_SUFFIXES: Tuple[str, ...] = (
     "-win64-shipping.exe",
     "-win32-shipping.exe",
     "-win64-test.exe",
+    "-shipping.exe",
+    "_shipping.exe",
+    "-win64-dx12.exe",
+    "-win64-vk.exe",
+    ".bin.x86_64.exe",
     "_be.exe",
     "_eos.exe",
 )
@@ -97,6 +102,12 @@ TRUSTED_GAMING_AND_VOICE_PROCESSES: Set[str] = {
     "rtss.exe", "rtsshooksloader64.exe", "msiafterburner.exe",
     "overwolf.exe", "overwolfbrowser.exe", "blitz.exe", "porofessor.exe",
     "medal.exe", "medalencoder.exe", "outplayed.exe",
+    "losslessscaling.exe", "specialk32.exe", "specialk64.exe",
+    "presentmon.exe", "capframex.exe", "hwinfo64.exe", "hwinfo32.exe",
+    "openhardwaremonitor.exe", "librehardwaremonitor.exe", "fancontrol.exe",
+    "modorganizer.exe", "vortex.exe", "redprelauncher.exe",
+    "skse64_loader.exe", "f4se_loader.exe", "sfse_loader.exe", "nvse_loader.exe", "obse_loader.exe",
+    "hoyolauncher.exe", "wegame.exe", "tgp_daemon.exe",
     "steelseriesgg.exe", "lghub.exe", "lghub_agent.exe", "razer synapse 3.exe", "icue.exe",
     "gameinputsvc.exe", "gamingtcui.exe", "xboxappservices.exe",
     # OS, Security, & Developer Tools
@@ -130,6 +141,9 @@ GAMING_PROCESS_PREFIXES: Tuple[str, ...] = (
     "overwolf",
     "curseforge",
     "prismlauncher",
+    "specialk",
+    "reshade",
+    "hoyolauncher",
 )
 
 GAMING_INSTALL_PATH_MARKERS: Tuple[str, ...] = (
@@ -137,6 +151,7 @@ GAMING_INSTALL_PATH_MARKERS: Tuple[str, ...] = (
     "\\steamlibrary\\",
     "\\steam\\",
     "\\epic games\\",
+    "\\epic\\",
     "\\riot games\\",
     "\\riot vanguard\\",
     "\\ea games\\",
@@ -165,9 +180,16 @@ GAMING_INSTALL_PATH_MARKERS: Tuple[str, ...] = (
     "\\wargaming",
     "\\gaijin\\",
     "\\hoyoverse\\",
+    "\\hoyogame\\",
     "\\mihoyo\\",
+    "\\kuro game\\",
+    "\\wuthering waves\\",
+    "\\battlestate games\\",
+    "\\robertsspaceindustries\\",
     "\\bethesda.net launcher\\",
     "\\games\\",
+    "\\modorganizer\\",
+    "\\vortex\\",
 )
 
 # Legitimate web browsers whose multi-tab / multi-CDN traffic, file uploads/downloads,
@@ -193,6 +215,38 @@ JIT_AND_DYNAMIC_CODE_PROCESSES: Set[str] = TRUSTED_WEB_BROWSER_PROCESSES | {
     "zoom.exe", "notion.exe", "obsidian.exe", "figma.exe", "postman.exe",
     "telegram.exe", "whatsapp.exe", "signal.exe",
 }
+
+# Shared DLL substring markers identifying legitimate JIT/CLR/WebView/game-engine/overlay
+# runtimes loaded inside host processes that legitimately execute dynamic private/mapped pages.
+DYNAMIC_JIT_AND_OVERLAY_MODULE_MARKERS: Tuple[str, ...] = (
+    "clr.dll", "coreclr.dll", "mscorwks.dll", "libcef.dll",
+    "embeddedbrowserwebview.dll", "msedgewebview2", "qt5qml.dll",
+    "qt6qml.dll", "qt5webengine", "qt6webengine", "qtwebenginecore.dll",
+    "chrome.dll", "msedge.dll", "opera_browser.dll", "v8.dll", "v8_libbase.dll",
+    "python3", "node.dll", "jvm.dll", "chakra.dll", "chakrahost.dll",
+    "jscript9.dll", "xul.dll", "mozjs", "mono-2.0", "unityplayer.dll",
+    "gameassembly.dll", "luajit", "xlua", "tolua", "slua",
+    "steam_api.dll", "steam_api64.dll", "gameoverlayrenderer.dll", "gameoverlayrenderer64.dll",
+    "eossdk-", "eosovh-", "discord_game_sdk.dll", "easyanticheat", "battleye",
+    "reshade32.dll", "reshade64.dll", "specialk32.dll", "specialk64.dll",
+    "rtsshooks", "nvspcap", "amdow.dll", "oo2core_", "fmod.dll", "fmodstudio.dll",
+    "bink2w64.dll", "binkw64.dll",
+)
+
+
+def has_dynamic_jit_or_game_module(proc_obj: Any) -> bool:
+    """Returns True if `proc_obj` maps an embedded JIT, WebView, game engine, or overlay DLL."""
+    if proc_obj is None:
+        return False
+    try:
+        for mm in proc_obj.memory_maps(grouped=True):
+            mp = (getattr(mm, "path", None) or "").lower()
+            if mp and any(marker in mp for marker in DYNAMIC_JIT_AND_OVERLAY_MODULE_MARKERS):
+                return True
+    except Exception:
+        return False
+    return False
+
 
 UNTRUSTED_STAGING_MARKERS: Tuple[str, ...] = (
     "\\temp\\",

@@ -68,7 +68,9 @@ from backend.aegismind_brain import (
     CognitiveAssessment,
 )
 from backend.network_safeguards import (
+    DYNAMIC_JIT_AND_OVERLAY_MODULE_MARKERS,
     TRUSTED_WEB_BROWSER_PROCESSES,
+    has_dynamic_jit_or_game_module,
     is_gaming_or_anticheat_process,
     is_gaming_profile_active,
     is_jit_or_dynamic_runtime_process,
@@ -186,14 +188,7 @@ _INTERPRETER_BOILERPLATE_TOKENS: Set[str] = {
     "node", "node.exe", "-e",
 }
 
-_DYNAMIC_JIT_MODULE_MARKERS: Tuple[str, ...] = (
-    "clr.dll", "coreclr.dll", "mscorwks.dll", "libcef.dll",
-    "embeddedbrowserwebview.dll", "msedgewebview2", "qt5qml.dll",
-    "qt6qml.dll", "qt5webengine", "qt6webengine", "qtwebenginecore.dll",
-    "chrome.dll", "msedge.dll", "opera_browser.dll", "v8.dll", "v8_libbase.dll",
-    "python3", "node.dll", "jvm.dll", "chakra.dll", "chakrahost.dll",
-    "jscript9.dll", "xul.dll", "mozjs", "mono-2.0", "unityplayer.dll", "luajit",
-)
+_DYNAMIC_JIT_MODULE_MARKERS: Tuple[str, ...] = DYNAMIC_JIT_AND_OVERLAY_MODULE_MARKERS
 
 _SUITE_CHILD_ADMIN_TOOLS: Set[str] = {
     "powershell.exe", "pwsh.exe", "cmd.exe", "netsh.exe", "sc.exe",
@@ -1262,21 +1257,24 @@ class AegisMindEngine:
 
     def _cleanup_stale_false_positive_fw_rules(self) -> Dict[str, int]:
         """
-        One-time v2 healing: unblocks web browsers and stale AegisMind auto-seal IPs
-        created by false-positive soft signals in earlier builds, leaving manual and
-        user-confirmed threat blocks untouched.
+        One-time v2/v3 healing: unblocks web browsers, gaming/overlay binaries, and stale
+        AegisMind auto-seal IPs created by false-positive soft signals in earlier builds,
+        leaving manual and user-confirmed threat blocks untouched.
         """
         summary = {"unblocked_ips": 0, "unblocked_apps": 0}
         if self.fw_core is None:
             return summary
 
         conn: Optional[sqlite3.Connection] = None
+        v2_done = False
         try:
             conn = self.brain._connect()
-            row = conn.execute(
-                "SELECT meta_val FROM brain_meta WHERE meta_key = 'fw_fp_cleaned_v2'"
-            ).fetchone()
-            if row and str(row["meta_val"] or "") == "1":
+            rows = conn.execute(
+                "SELECT meta_key, meta_val FROM brain_meta WHERE meta_key IN ('fw_fp_cleaned_v2', 'fw_fp_cleaned_v3')"
+            ).fetchall()
+            meta_map = {str(r["meta_key"]): str(r["meta_val"] or "") for r in rows}
+            v2_done = meta_map.get("fw_fp_cleaned_v2") == "1"
+            if meta_map.get("fw_fp_cleaned_v3") == "1":
                 return summary
         except Exception:
             pass
@@ -1297,7 +1295,7 @@ class AegisMindEngine:
 
         # 1. Remove stale AegisMind auto-seal IP blocks triggered solely by false-positive soft signals
         ip_hist = getattr(self.fw_core, "ip_history", None)
-        if ip_hist is not None and hasattr(ip_hist, "get_tracked_blocked_ips"):
+        if not v2_done and ip_hist is not None and hasattr(ip_hist, "get_tracked_blocked_ips"):
             try:
                 for rip in ip_hist.get_tracked_blocked_ips(active_only=True):
                     hist = ip_hist.get_ip_history(rip)
@@ -1312,7 +1310,7 @@ class AegisMindEngine:
             except Exception as exc:
                 logger.debug(f"AegisMind IP firewall heal notice: {exc}")
 
-        # 2. Remove stale Vitorius App Block rules targeting trusted web browsers
+        # 2. Remove stale Vitorius App Block rules targeting trusted web browsers or gaming/anti-cheat binaries
         if hasattr(self.fw_core, "list_vitorius_rules"):
             try:
                 seen_programs: Set[str] = set()
@@ -1327,7 +1325,10 @@ class AegisMindEngine:
                     norm_prog = prog.lower()
                     if norm_prog in seen_programs:
                         continue
-                    if is_trusted_web_browser_process(exe_path=prog):
+                    if (
+                        is_trusted_web_browser_process(exe_path=prog)
+                        or is_gaming_or_anticheat_process(exe_path=prog)
+                    ):
                         seen_programs.add(norm_prog)
                         try:
                             if self.fw_core.unblock_app(os.path.basename(prog), prog):
@@ -1335,7 +1336,7 @@ class AegisMindEngine:
                         except Exception:
                             pass
             except Exception as exc:
-                logger.debug(f"AegisMind browser firewall heal notice: {exc}")
+                logger.debug(f"AegisMind firewall app heal notice: {exc}")
 
         conn2: Optional[sqlite3.Connection] = None
         try:
@@ -1343,6 +1344,9 @@ class AegisMindEngine:
             with conn2:
                 conn2.execute(
                     "INSERT OR REPLACE INTO brain_meta (meta_key, meta_val) VALUES ('fw_fp_cleaned_v2', '1')"
+                )
+                conn2.execute(
+                    "INSERT OR REPLACE INTO brain_meta (meta_key, meta_val) VALUES ('fw_fp_cleaned_v3', '1')"
                 )
         except Exception:
             pass
@@ -2335,10 +2339,22 @@ class AegisMindEngine:
 
         findings_notes: List[str] = []
 
-        # 1. Immediate Stackwalk
-        if self._enable_stackwalk:
+        # 1. Immediate Stackwalk (skip during Gaming posture and skip automatic SuspendThread on signed non-LOLBins without strong corroboration)
+        if self._enable_stackwalk and (force or not is_gaming_profile_active(self.profiles)):
             for pid, pname, pexe in pids_snap[:4]:
-                if is_jit_or_dynamic_runtime_process(pname, pexe):
+                if (
+                    is_jit_or_dynamic_runtime_process(pname, pexe)
+                    or is_gaming_or_anticheat_process(pname, pexe)
+                    or is_trusted_web_browser_process(pname, pexe)
+                ):
+                    continue
+                if (
+                    not force
+                    and pexe
+                    and not _is_extended_staging(pexe)
+                    and (pname or "").strip().lower() not in DYNAMIC_SCRIPT_AND_LOLBINS
+                    and is_trusted_signed_binary_cached(pexe)
+                ):
                     continue
                 hits = self.audit_process_call_stack(pid, pname, pexe)
                 for h_msg in hits[:2]:
@@ -2545,7 +2561,11 @@ class AegisMindEngine:
         ):
             return False
         base = os.path.basename(target_path).lower()
-        if base in SHARED_SYSTEM_INTERPRETERS or _is_protected_os_or_suite_process(base, target_path, 0):
+        if (
+            base in SHARED_SYSTEM_INTERPRETERS
+            or _is_protected_os_or_suite_process(base, target_path, 0)
+            or is_gaming_or_anticheat_process(base, target_path)
+        ):
             return False
         try:
             from backend.antivirus import ThreatDetection
@@ -4077,14 +4097,9 @@ class AegisMindEngine:
             resolved_exe = exe_path or (proc_obj.exe() or "")
             if is_jit_or_dynamic_runtime_process(process_name, resolved_exe):
                 return []
-            # Skip processes hosting .NET CLR, WebView2, CEF, JVM, Python, Node, or QML JIT engines
-            try:
-                for mm in proc_obj.memory_maps(grouped=True):
-                    mp = (mm.path or "").lower()
-                    if any(marker in mp for marker in _DYNAMIC_JIT_MODULE_MARKERS):
-                        return []
-            except Exception:
-                pass
+            # Skip processes hosting .NET CLR, WebView2, CEF, JVM, Python, Node, QML, game engines, or overlays
+            if has_dynamic_jit_or_game_module(proc_obj):
+                return []
             threads = proc_obj.threads()[:24]
         except Exception:
             return []
@@ -4172,15 +4187,16 @@ class AegisMindEngine:
                     rsp = 0
                     stack_bytes = b""
                     if target_is_wow64:
-                        wow_buf = (ctypes.c_ubyte * 716)()
-                        ctypes.c_uint32.from_address(ctypes.addressof(wow_buf)).value = 0x00010001  # WOW64_CONTEXT_CONTROL
+                        # WOW64_CONTEXT (716 bytes) requires 16-byte alignment just like x64 CONTEXT
+                        raw_w = (ctypes.c_ubyte * (716 + 16))()
+                        aligned_w = (ctypes.addressof(raw_w) + 15) & ~15
+                        ctypes.c_uint32.from_address(aligned_w).value = 0x00010001  # WOW64_CONTEXT_CONTROL
                         if wow64_suspend(h_th) == 0xFFFFFFFF:
                             continue
                         try:
-                            if wow64_get_ctx(h_th, ctypes.byref(wow_buf)):
-                                base_w = ctypes.addressof(wow_buf)
-                                rip = int(ctypes.c_uint32.from_address(base_w + 0xB8).value)
-                                rsp = int(ctypes.c_uint32.from_address(base_w + 0xC4).value)
+                            if wow64_get_ctx(h_th, ctypes.c_void_p(aligned_w)):
+                                rip = int(ctypes.c_uint32.from_address(aligned_w + 0xB8).value)
+                                rsp = int(ctypes.c_uint32.from_address(aligned_w + 0xC4).value)
                                 if rsp > 0x10000:
                                     sbuf = (ctypes.c_ubyte * 96)()
                                     nread = ctypes.c_size_t(0)
@@ -4225,7 +4241,9 @@ class AegisMindEngine:
 
                     # Indirect Syscall / Stack-Spoof Detection:
                     # RIP is in MEM_IMAGE (e.g. ntdll syscall stub), yet top return pointer on [RSP] sits in MEM_PRIVATE!
-                    if rip_mtype == MEM_IMAGE and stack_bytes and len(stack_bytes) >= ptr_step:
+                    # Skip JIT targets and signed non-interpreter desktop/game binaries (which legitimately use ATL/WRL/GPU/overlay thunks).
+                    is_native_signed_app = is_signed_host and p_low_name not in DYNAMIC_SCRIPT_AND_LOLBINS
+                    if rip_mtype == MEM_IMAGE and stack_bytes and len(stack_bytes) >= ptr_step and not is_jit_target and not is_native_signed_app:
                         scan_limit = min(len(stack_bytes), 8 * ptr_step)
                         for off in range(0, scan_limit - (ptr_step - 1), ptr_step):
                             ret_ptr = int.from_bytes(stack_bytes[off: off + ptr_step], "little")
@@ -4246,21 +4264,37 @@ class AegisMindEngine:
 
     def _poll_elevated_cluster_stacks(self, now: float) -> None:
         """
-        Audits call stacks of PIDs in already-suspicious clusters (closing JIT blind spots
-        for script hosts actively exhibiting Phase 1/2/3 behavior).
+        Audits call stacks of PIDs in genuinely escalating clusters without periodically
+        suspending threads on active games, browsers, or signed benign applications.
         """
+        if is_gaming_profile_active(self.profiles):
+            return
+
         candidates: List[Tuple[int, str, str]] = []
         with self._lock:
             for cl in self._clusters.values():
                 if cl.contained:
                     continue
-                if sum(1 for p in ALL_PHASES if cl.phase_scores.get(p, 0.0) >= 0.15) == 0:
+                decayed = cl.decayed_phase_scores(now)
+                conv_score, active_phase_cnt = cl.convergence_score(now)
+                strong_non_mem = any(
+                    p != PHASE_P4_EVASION_MEM and float(decayed.get(p, 0.0)) >= 0.50
+                    for p in ALL_PHASES
+                )
+                multi_phase = (active_phase_cnt >= 2 and conv_score >= 0.70)
+                if not (cl.active_high_confidence(now) or multi_phase or strong_non_mem):
                     continue
                 for pid in cl.pids:
                     if (now - self._audited_stack_pids.get(pid, 0.0)) < 12.0:
                         continue
                     pname = cl.process_names.get(pid, "")
                     pexe = cl.exe_paths.get(pid, "")
+                    if (
+                        is_gaming_or_anticheat_process(pname, pexe)
+                        or is_trusted_web_browser_process(pname, pexe)
+                        or is_jit_or_dynamic_runtime_process(pname, pexe)
+                    ):
+                        continue
                     candidates.append((pid, pname, pexe))
                     if len(candidates) >= 8:
                         break
@@ -4270,9 +4304,27 @@ class AegisMindEngine:
         for pid, pname, pexe in candidates:
             with self._lock:
                 self._audited_stack_pids[pid] = now
-            # Avoid false positives from normal Python/Node/CLR/WebView2 JIT code
-            if is_jit_or_dynamic_runtime_process(pname, pexe):
-                continue
+            # Do not periodically SuspendThread ordinary non-script signed binaries on background ticks
+            # unless multi-phase/high-confidence exploit evidence already exists.
+            p_low = (pname or "").strip().lower()
+            if (
+                pexe
+                and not _is_extended_staging(pexe)
+                and p_low not in DYNAMIC_SCRIPT_AND_LOLBINS
+                and is_trusted_signed_binary_cached(pexe)
+            ):
+                with self._lock:
+                    cid = self._pid_to_cluster.get(pid)
+                    cl_ref = self._clusters.get(cid) if cid else None
+                    has_strong_corrob = bool(
+                        cl_ref
+                        and (
+                            cl_ref.active_high_confidence(now)
+                            or cl_ref.convergence_score(now)[1] >= 2
+                        )
+                    )
+                if not has_strong_corrob:
+                    continue
 
             hits = self.audit_process_call_stack(pid, pname, pexe)
             for h_msg in hits[:2]:
@@ -4376,7 +4428,10 @@ class AegisMindEngine:
                 for pid in cl.pids:
                     pname = cl.process_names.get(pid, "")
                     pexe = cl.exe_paths.get(pid, "")
-                    if not _is_protected_os_or_suite_process(pname, pexe, pid):
+                    if (
+                        not _is_protected_os_or_suite_process(pname, pexe, pid)
+                        and not is_gaming_or_anticheat_process(pname, pexe)
+                    ):
                         target_pids.append((pid, pname, pexe))
                         seen_pid_set.add(pid)
                     if len(target_pids) >= 10:

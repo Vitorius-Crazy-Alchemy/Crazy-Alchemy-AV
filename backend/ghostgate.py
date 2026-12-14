@@ -18,7 +18,9 @@ from typing import Dict, List, Optional, Tuple, Any, Set
 from dataclasses import dataclass, field
 
 from backend.network_safeguards import (
+    DYNAMIC_JIT_AND_OVERLAY_MODULE_MARKERS,
     JIT_AND_DYNAMIC_CODE_PROCESSES,
+    has_dynamic_jit_or_game_module,
     is_gaming_or_anticheat_process,
     is_jit_or_dynamic_runtime_process,
     is_trusted_signed_binary_cached,
@@ -59,15 +61,8 @@ CORE_SYSTEM_PROCESSES: Set[str] = {
 
 JIT_RUNTIME_PROCESSES: Set[str] = set(JIT_AND_DYNAMIC_CODE_PROCESSES)
 
-# Mapped DLL markers identifying embedded JIT/CLR/WebView/QML engines in arbitrary host EXEs
-_DYNAMIC_JIT_MODULE_MARKERS: Tuple[str, ...] = (
-    "clr.dll", "coreclr.dll", "mscorwks.dll", "libcef.dll",
-    "embeddedbrowserwebview.dll", "msedgewebview2", "qt5qml.dll",
-    "qt6qml.dll", "qt5webengine", "qt6webengine", "qtwebenginecore.dll",
-    "chrome.dll", "msedge.dll", "opera_browser.dll", "v8.dll", "v8_libbase.dll",
-    "python3", "node.dll", "jvm.dll", "chakra.dll", "chakrahost.dll",
-    "jscript9.dll", "xul.dll", "mozjs", "mono-2.0", "unityplayer.dll", "luajit",
-)
+# Mapped DLL markers identifying embedded JIT/CLR/WebView/QML/game/overlay engines in arbitrary host EXEs
+_DYNAMIC_JIT_MODULE_MARKERS: Tuple[str, ...] = DYNAMIC_JIT_AND_OVERLAY_MODULE_MARKERS
 
 
 @dataclass
@@ -227,14 +222,9 @@ class GhostGateEngine:
                 or is_gaming_or_anticheat_process(process_name, resolved_exe)
             ):
                 return []
-            # Skip processes hosting .NET CLR, WebView2, CEF, JVM, or QML JIT DLLs
-            try:
-                for mm in p.memory_maps(grouped=True):
-                    mp = (mm.path or "").lower()
-                    if any(marker in mp for marker in _DYNAMIC_JIT_MODULE_MARKERS):
-                        return []
-            except Exception:
-                pass
+            # Skip processes hosting .NET CLR, WebView2, CEF, JVM, QML, game engines, or overlays
+            if has_dynamic_jit_or_game_module(p):
+                return []
             threads = p.threads()
         except Exception:
             return []

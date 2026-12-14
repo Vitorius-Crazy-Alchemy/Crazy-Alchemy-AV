@@ -371,22 +371,35 @@ class ChronoVaultEngine:
                 if pid > 4:
                     try:
                         from backend.network_safeguards import (
+                            has_dynamic_jit_or_game_module,
                             is_gaming_or_anticheat_process,
                             is_gaming_profile_active,
+                            is_path_in_untrusted_staging_dir,
                             is_trusted_signed_binary_cached,
+                            is_trusted_web_browser_process,
                         )
                         pname = process_name or ""
                         pexe = ""
+                        p_obj = None
                         try:
                             import psutil
-                            p = psutil.Process(pid)
-                            pname = p.name() or pname
-                            pexe = p.exe() or ""
+                            p_obj = psutil.Process(pid)
+                            pname = p_obj.name() or pname
+                            pexe = p_obj.exe() or ""
                         except Exception:
                             pass
-                        if is_gaming_or_anticheat_process(pname, pexe):
+                        if (
+                            is_gaming_or_anticheat_process(pname, pexe)
+                            or is_trusted_web_browser_process(pname, pexe)
+                            or has_dynamic_jit_or_game_module(p_obj)
+                        ):
                             skip_freeze = True
-                        elif is_gaming_profile_active() and pexe and is_trusted_signed_binary_cached(pexe):
+                        elif (
+                            pexe
+                            and not is_path_in_untrusted_staging_dir(pexe)
+                            and is_trusted_signed_binary_cached(pexe)
+                            and (is_gaming_profile_active() or not magic_corrupted)
+                        ):
                             skip_freeze = True
                     except Exception:
                         pass

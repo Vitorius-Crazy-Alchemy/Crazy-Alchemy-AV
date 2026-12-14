@@ -43,11 +43,19 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 try:
     from backend.network_safeguards import (
         TRUSTED_WEB_BROWSER_PROCESSES,
+        is_gaming_or_anticheat_process,
+        is_jit_or_dynamic_runtime_process,
         is_path_in_untrusted_staging_dir,
         is_trusted_web_browser_process,
     )
 except Exception:
     TRUSTED_WEB_BROWSER_PROCESSES = set()
+
+    def is_gaming_or_anticheat_process(_process_name: str = "", _exe_path: str = "") -> bool:
+        return False
+
+    def is_jit_or_dynamic_runtime_process(_process_name: str = "", _exe_path: str = "") -> bool:
+        return False
 
     def is_path_in_untrusted_staging_dir(_path: str = "") -> bool:
         return False
@@ -581,13 +589,13 @@ class AegisCognitiveBrain:
 
     def _migrate_poisoned_state_if_needed(self) -> None:
         """
-        One-time v2 self-healing migration:
-        - Refreshes recalibrated prior weights when not explicitly overridden by user feedback.
-        - Purges synthetic zero-variance passive entity_dna rows and stale browser DNA records.
-        - Purges false-positive auto-learned soft-signal / browser threat_episodes from older builds.
+        One-time v2/v3 self-healing migration:
+        - v2: Refreshes recalibrated priors and purges synthetic/browser DNA and soft-signal episodes.
+        - v3: Purges non-user-confirmed threat episodes erroneously recorded against games, overlays, or JIT runtimes.
         """
-        if self._schema_migration_version >= 2:
+        if self._schema_migration_version >= 3:
             return
+        run_v2 = self._schema_migration_version < 2
 
         hard_critical_motifs = set(_GLOBAL_THREAT_FLOOR_MOTIFS) | {
             "motif:office_spawns_shell",
@@ -618,62 +626,63 @@ class AegisCognitiveBrain:
 
         with self._lock:
             now = time.time()
-            # 1. Refresh recalibrated prior weights
-            for fkey, prior_w in _SEEDED_THREAT_PRIORS.items():
-                rec = self._concepts.get(fkey)
-                if rec is None or rec.get("source") in ("prior", "auto_learned", "learned", ""):
-                    self._concepts[fkey] = {
-                        "threat_w": float(prior_w),
-                        "safe_w": 0.0,
-                        "hit_count": 1,
-                        "last_seen": now,
-                        "source": "prior",
-                    }
-                    self._dirty_concepts.add(fkey)
-            for fkey, safe_prior in _SEEDED_SAFE_PRIORS.items():
-                rec = self._concepts.get(fkey)
-                if rec is None or rec.get("source") in ("prior", "auto_learned", "learned", ""):
-                    self._concepts[fkey] = {
-                        "threat_w": 0.0,
-                        "safe_w": abs(float(safe_prior)),
-                        "hit_count": 1,
-                        "last_seen": now,
-                        "source": "prior",
-                    }
-                    self._dirty_concepts.add(fkey)
+            if run_v2:
+                # 1. Refresh recalibrated prior weights
+                for fkey, prior_w in _SEEDED_THREAT_PRIORS.items():
+                    rec = self._concepts.get(fkey)
+                    if rec is None or rec.get("source") in ("prior", "auto_learned", "learned", ""):
+                        self._concepts[fkey] = {
+                            "threat_w": float(prior_w),
+                            "safe_w": 0.0,
+                            "hit_count": 1,
+                            "last_seen": now,
+                            "source": "prior",
+                        }
+                        self._dirty_concepts.add(fkey)
+                for fkey, safe_prior in _SEEDED_SAFE_PRIORS.items():
+                    rec = self._concepts.get(fkey)
+                    if rec is None or rec.get("source") in ("prior", "auto_learned", "learned", ""):
+                        self._concepts[fkey] = {
+                            "threat_w": 0.0,
+                            "safe_w": abs(float(safe_prior)),
+                            "hit_count": 1,
+                            "last_seen": now,
+                            "source": "prior",
+                        }
+                        self._dirty_concepts.add(fkey)
 
-            # Reset false-positive auto-inflated soft signal concepts
-            for skey in soft_signal_concept_keys:
-                rec = self._concepts.get(skey)
-                if rec and rec.get("source") not in ("user_confirmed", "av_confirmed"):
-                    rec["threat_w"] = min(float(rec.get("threat_w", 0.0)), 0.35)
-                    self._dirty_concepts.add(skey)
+                # Reset false-positive auto-inflated soft signal concepts
+                for skey in soft_signal_concept_keys:
+                    rec = self._concepts.get(skey)
+                    if rec and rec.get("source") not in ("user_confirmed", "av_confirmed"):
+                        rec["threat_w"] = min(float(rec.get("threat_w", 0.0)), 0.35)
+                        self._dirty_concepts.add(skey)
 
-            # 2. Identify poisoned synthetic or browser entity_dna entries
-            for ek, prof in list(self._dna_profiles.items()):
-                disp_low = str(prof.get("display_name", "")).strip().lower()
-                ek_low = ek.strip().lower()
-                tail = ek_low.split(":")[-1]
-                is_browser_dna = (
-                    disp_low in TRUSTED_WEB_BROWSER_PROCESSES
-                    or tail in TRUSTED_WEB_BROWSER_PROCESSES
-                    or any(b in ek_low for b in ("brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe"))
-                )
-                cnt = int(prof.get("sample_count", 0))
-                is_synthetic_zero = (
-                    cnt >= 1
-                    and float(prof.get("spawn_m2", 0.0)) <= 1e-6
-                    and float(prof.get("ent_m2", 0.0)) <= 1e-6
-                    and float(prof.get("len_m2", 0.0)) <= 1e-6
-                    and float(prof.get("net_m2", 0.0)) <= 1e-6
-                    and float(prof.get("spawn_mean", 0.0)) == 0.0
-                    and float(prof.get("net_mean", 0.0)) == 0.0
-                    and abs(float(prof.get("ent_mean", 0.0)) - 3.4) <= 0.05
-                )
-                if is_browser_dna or is_synthetic_zero:
-                    dna_to_delete.append(ek)
-                    self._dna_profiles.pop(ek, None)
-                    self._dirty_dna.discard(ek)
+                # 2. Identify poisoned synthetic or browser entity_dna entries
+                for ek, prof in list(self._dna_profiles.items()):
+                    disp_low = str(prof.get("display_name", "")).strip().lower()
+                    ek_low = ek.strip().lower()
+                    tail = ek_low.split(":")[-1]
+                    is_browser_dna = (
+                        disp_low in TRUSTED_WEB_BROWSER_PROCESSES
+                        or tail in TRUSTED_WEB_BROWSER_PROCESSES
+                        or any(b in ek_low for b in ("brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe"))
+                    )
+                    cnt = int(prof.get("sample_count", 0))
+                    is_synthetic_zero = (
+                        cnt >= 1
+                        and float(prof.get("spawn_m2", 0.0)) <= 1e-6
+                        and float(prof.get("ent_m2", 0.0)) <= 1e-6
+                        and float(prof.get("len_m2", 0.0)) <= 1e-6
+                        and float(prof.get("net_m2", 0.0)) <= 1e-6
+                        and float(prof.get("spawn_mean", 0.0)) == 0.0
+                        and float(prof.get("net_mean", 0.0)) == 0.0
+                        and abs(float(prof.get("ent_mean", 0.0)) - 3.4) <= 0.05
+                    )
+                    if is_browser_dna or is_synthetic_zero:
+                        dna_to_delete.append(ek)
+                        self._dna_profiles.pop(ek, None)
+                        self._dirty_dna.discard(ek)
 
             # 3. Identify false-positive auto-learned threat episodes
             for ep_id, ep in list(self._episodes.items()):
@@ -691,10 +700,14 @@ class AegisCognitiveBrain:
                     if rexe
                     else (rname in TRUSTED_WEB_BROWSER_PROCESSES)
                 )
+                is_gaming_or_jit_ep = (
+                    is_gaming_or_anticheat_process(rname, rexe)
+                    or is_jit_or_dynamic_runtime_process(rname, rexe)
+                )
                 is_soft_only = bool(sigs) and all(
                     any(s.startswith(pref) for pref in soft_only_signal_prefixes) for s in sigs
                 )
-                if (is_browser_ep and not has_hard) or (is_soft_only and not has_hard):
+                if (run_v2 and ((is_browser_ep and not has_hard) or (is_soft_only and not has_hard))) or is_gaming_or_jit_ep:
                     ep_to_delete.append(ep_id)
                     self._episodes.pop(ep_id, None)
 
@@ -705,7 +718,7 @@ class AegisCognitiveBrain:
                     if ep.get("file_sha256") and ep.get("label") == "threat"
                 }
 
-            self._schema_migration_version = 2
+            self._schema_migration_version = 3
 
         conn: Optional[sqlite3.Connection] = None
         try:
@@ -717,10 +730,10 @@ class AegisCognitiveBrain:
                     conn.executemany("DELETE FROM threat_episodes WHERE episode_id = ?", [(eid,) for eid in ep_to_delete])
                 conn.execute(
                     "INSERT OR REPLACE INTO brain_meta (meta_key, meta_val) VALUES (?, ?)",
-                    ("schema_migration_version", "2"),
+                    ("schema_migration_version", "3"),
                 )
         except Exception as exc:
-            logger.debug(f"AegisCognitiveBrain v2 migration notice: {exc}")
+            logger.debug(f"AegisCognitiveBrain v3 migration notice: {exc}")
         finally:
             if conn is not None:
                 try:
@@ -730,7 +743,7 @@ class AegisCognitiveBrain:
         self.flush(force=True)
         if dna_to_delete or ep_to_delete:
             logger.info(
-                f"AegisCognitiveBrain v2 migration cleaned {len(dna_to_delete)} synthetic/browser DNA profiles "
+                f"AegisCognitiveBrain v3 migration cleaned {len(dna_to_delete)} stale DNA profiles "
                 f"and {len(ep_to_delete)} false-positive episodes"
             )
 
@@ -1915,14 +1928,17 @@ class AegisCognitiveBrain:
             return ACTION_OBSERVE, round(1.0 - eff_prob, 2)
 
         # Active Defense Graduated Escalation Ladder
+        # Ordinary signed non-staging, non-interpreter applications require multi-phase or cross-engine
+        # corroboration before process-tree suspension to avoid freezing legitimate software on single heuristics.
+        signed_app_protected = is_signed and not is_staging and not is_shared_interpreter
         severe_confirmed = (
             (active_phase_count >= 3 and convergence_score >= 0.90)
             or (active_phase_count >= 2 and convergence_score >= 1.15 and has_hard_critical)
-            or (convergence_score >= 1.55 and has_hard_critical)
+            or (convergence_score >= 1.55 and has_hard_critical and (not signed_app_protected or active_phase_count >= 2 or has_cross_engine))
             or (
                 eff_prob >= 0.88
                 and (
-                    has_hard_critical
+                    (has_hard_critical and (not signed_app_protected or active_phase_count >= 2 or has_cross_engine or has_deception))
                     or ((has_cross_engine or recalled_threat) and (not is_signed or active_phase_count >= 2))
                 )
             )

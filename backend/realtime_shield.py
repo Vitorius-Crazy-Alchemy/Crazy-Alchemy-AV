@@ -118,6 +118,10 @@ class ShieldEventHandler:
 
                 threat = self.av_engine.scan_file(file_path, _prechecked_path_excl=True)
                 if threat:
+                    # Entropy-only heuristic hits on unpacked/installer helpers must not delete live files or kill processes
+                    if getattr(threat, "detection_engine", "") == "heuristic_entropy":
+                        logger.warning(f"REAL-TIME SHIELD advisory (no auto-quarantine): {threat.threat_name} in {file_path}")
+                        break
                     logger.critical(f"REAL-TIME SHIELD TRIGGERED: {threat.threat_name} in {file_path}")
                     # Auto quarantine
                     q_ok = self.av_engine.quarantine.quarantine_file(file_path, threat)

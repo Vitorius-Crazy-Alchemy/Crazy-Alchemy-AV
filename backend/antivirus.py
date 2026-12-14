@@ -1595,12 +1595,24 @@ class QuarantineManager:
         candidate_pids.update(self._find_locking_pids_restart_manager(file_path))
 
         # 2. psutil inspection for matching exe, mapped DLLs, open file handles, or script cmdline
-        from backend.network_safeguards import is_gaming_or_anticheat_process
+        from backend.network_safeguards import (
+            is_gaming_or_anticheat_process,
+            is_trusted_signed_binary_cached,
+            is_trusted_web_browser_process,
+        )
+        image_matched_pids: Set[int] = set()
+        if target_pid and int(target_pid) > 4:
+            image_matched_pids.add(int(target_pid))
         for proc in psutil.process_iter(['pid', 'name', 'exe']):
             if is_antivirus_process(proc):
                 continue
             try:
-                if is_gaming_or_anticheat_process(proc.info.get('name') or '', proc.info.get('exe') or ''):
+                p_name_chk = proc.info.get('name') or ''
+                p_exe_chk = proc.info.get('exe') or ''
+                if (
+                    is_gaming_or_anticheat_process(p_name_chk, p_exe_chk)
+                    or is_trusted_web_browser_process(p_name_chk, p_exe_chk)
+                ):
                     continue
             except Exception:
                 pass
@@ -1613,24 +1625,25 @@ class QuarantineManager:
                     continue
 
                 matched = pid in candidate_pids
-                if not matched:
-                    exe = proc.info.get('exe') or ''
-                    if exe:
-                        exe_abs = os.path.normcase(os.path.abspath(exe))
-                        if exe_abs in target_norms:
-                            matched = True
+                exe = proc.info.get('exe') or ''
+                if not matched and exe:
+                    exe_abs = os.path.normcase(os.path.abspath(exe))
+                    if exe_abs in target_norms:
+                        matched = True
+                        image_matched_pids.add(pid)
                 if not matched:
                     try:
-                        for of in proc.open_files():
-                            if os.path.normcase(os.path.abspath(of.path)) in target_norms:
+                        for mm in proc.memory_maps():
+                            if mm.path and os.path.normcase(os.path.abspath(mm.path)) in target_norms:
                                 matched = True
+                                image_matched_pids.add(pid)
                                 break
                     except Exception:
                         pass
                 if not matched:
                     try:
-                        for mm in proc.memory_maps():
-                            if mm.path and os.path.normcase(os.path.abspath(mm.path)) in target_norms:
+                        for of in proc.open_files():
+                            if os.path.normcase(os.path.abspath(of.path)) in target_norms:
                                 matched = True
                                 break
                     except Exception:
@@ -1650,7 +1663,6 @@ class QuarantineManager:
             except Exception:
                 continue
 
-        from backend.network_safeguards import is_gaming_or_anticheat_process
         for pid in list(candidate_pids):
             try:
                 p = psutil.Process(pid)
@@ -1663,7 +1675,17 @@ class QuarantineManager:
                     p_exe = p.exe() or ""
                 except Exception:
                     p_exe = ""
-                if is_gaming_or_anticheat_process(p_name, p_exe):
+                if (
+                    is_gaming_or_anticheat_process(p_name, p_exe)
+                    or is_trusted_web_browser_process(p_name, p_exe)
+                ):
+                    continue
+                # Never kill a validly signed non-browser app/installer merely for holding a data handle
+                if (
+                    pid not in image_matched_pids
+                    and p_exe
+                    and is_trusted_signed_binary_cached(p_exe, allow_staging=True)
+                ):
                     continue
                 for child in p.children(recursive=True):
                     c_name = child.name() or ""
@@ -1674,6 +1696,7 @@ class QuarantineManager:
                     if (
                         not is_antivirus_process(child)
                         and not is_gaming_or_anticheat_process(c_name, c_exe)
+                        and not is_trusted_web_browser_process(c_name, c_exe)
                         and c_name.lower() not in protected_os_names
                     ):
                         try:
@@ -1727,7 +1750,9 @@ class QuarantineManager:
             return True, "deleted"
 
         # 2. Terminate locking processes (exe, DLL maps, open handles, Restart Manager) and retry
-        self._terminate_locking_process(str(src), getattr(threat, "pid", None))
+        # Skip aggressive process kills on entropy-only heuristics; fall back cleanly to MoveFileEx if locked.
+        if getattr(threat, "detection_engine", "") != "heuristic_entropy":
+            self._terminate_locking_process(str(src), getattr(threat, "pid", None))
         for delay in (0.1, 0.2, 0.25, 0.35):
             time.sleep(delay)
             self._clear_windows_attributes(src)
@@ -2366,7 +2391,7 @@ class AntivirusEngine:
                 chars = struct.unpack_from("<I", buf, off + 36)[0]
                 if not (chars & IMAGE_SCN_MEM_EXECUTE) or raw_size < 4096:
                     continue
-                if sec_name in (b".rsrc", b".reloc"):
+                if sec_name in (b".rsrc", b".reloc", b".pdata", b".rdata"):
                     continue
                 if raw_ptr >= len(buf):
                     continue
@@ -2375,9 +2400,9 @@ class AntivirusEngine:
                 if len(sec_slice) < 4096:
                     continue
                 ent = calculate_entropy(sec_slice)
-                if (chars & IMAGE_SCN_MEM_WRITE) and ent > 7.45:
+                if (chars & IMAGE_SCN_MEM_WRITE) and ent > 7.80:
                     return True
-                if len(sec_slice) >= 32768 and ent > 7.72:
+                if len(sec_slice) >= 65536 and ent > 7.92:
                     return True
         except Exception:
             return False
@@ -3162,7 +3187,7 @@ class AntivirusEngine:
         try:
             mb_data = f"query=get_info&hash={clean}".encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.6.4 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.6.5 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -3195,7 +3220,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.6.4 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.6.5 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -3229,7 +3254,7 @@ class AntivirusEngine:
         try:
             uh_payload = f"sha256_hash={clean}".encode('utf-8') if len(clean) == 64 else f"md5_hash={clean}".encode('utf-8')
             uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.6.4 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.6.5 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
