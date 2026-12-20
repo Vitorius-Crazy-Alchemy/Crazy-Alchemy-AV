@@ -785,6 +785,28 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
 
     def _refresh_telemetry_tab(self):
         posture = self.telemetry_shield.get_privacy_posture(include_os_audit=True)
+        # Keep Telemetry control checkboxes/combo in sync with persisted settings
+        tel_en = bool(self.profiles.get_setting("telemetry_protection_enabled", True))
+        tel_mode = str(posture.get("mode") or self.profiles.get_setting("telemetry_mode", "block") or "block").lower()
+        for w, checked in (
+            (getattr(self, "chk_tel_enabled", None), tel_en),
+            (getattr(self, "chk_tel_os", None), bool(self.profiles.get_setting("telemetry_block_windows_os", True))),
+            (getattr(self, "chk_tel_vendor", None), bool(self.profiles.get_setting("telemetry_block_vendor_sdks", True))),
+            (getattr(self, "chk_tel_browser", None), bool(self.profiles.get_setting("telemetry_block_browser_beacons", True))),
+        ):
+            if w is not None and w.isChecked() != checked:
+                w.blockSignals(True)
+                w.setChecked(checked)
+                w.blockSignals(False)
+        cmb = getattr(self, "combo_tel_mode", None)
+        if cmb is not None:
+            for idx in range(cmb.count()):
+                if str(cmb.itemData(idx) or cmb.itemText(idx)).strip().lower() == tel_mode:
+                    if cmb.currentIndex() != idx:
+                        cmb.blockSignals(True)
+                        cmb.setCurrentIndex(idx)
+                        cmb.blockSignals(False)
+                    break
         self.lbl_tel_posture.setText(
             f"Telemetry Shield Posture: {posture['privacy_score_pct']}% | "
             f"Mode={posture['mode'].upper()} | "
@@ -886,10 +908,13 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
     def _jump_to_gibson(self, ip_val: str):
         if not ip_val or not hasattr(self.main_win, "navigate_to"):
             return
+        if hasattr(self.main_win, "focus_on_cyber_map"):
+            self.main_win.focus_on_cyber_map(ip_val)
+            return
         self.main_win.navigate_to("cybermap")
         cmap = self.main_win.pages.get("cybermap")
-        if cmap is not None and hasattr(cmap, "focus_ip"):
-            cmap.focus_ip(ip_val)
+        if cmap is not None and hasattr(cmap, "focus_query"):
+            cmap.focus_query(ip_val)
 
     def _on_ip_table_context_menu(self, pos):
         item = self.ip_table.itemAt(pos)

@@ -15,7 +15,10 @@ import json
 from pathlib import Path
 from typing import Dict, Optional
 
-# Add project root to sys.path
+# Add project root to sys.path BEFORE importing backend modules
+_BOOTSTRAP_DIR = Path(__file__).resolve().parent.parent
+if str(_BOOTSTRAP_DIR) not in sys.path:
+    sys.path.insert(0, str(_BOOTSTRAP_DIR))
 from backend.paths import get_resource_dir, ensure_seeded_data
 PROJECT_DIR = get_resource_dir()
 if str(PROJECT_DIR) not in sys.path:
@@ -201,29 +204,44 @@ class CoreServiceDaemon:
         return wait_res == win32event.WAIT_OBJECT_0 and self.running
 
     def _overlapped_read(self, pipe, max_bytes: int = 64 * 1024) -> Optional[bytes]:
-        """Reads a message from a FILE_FLAG_OVERLAPPED named pipe handle."""
+        """Reads a complete message from a FILE_FLAG_OVERLAPPED pipe handle without truncation or dangling I/O."""
         import pywintypes
         import winerror
 
         ev = win32event.CreateEvent(None, 1, 0, None)
+        chunks = []
+        total = 0
         try:
-            ol = pywintypes.OVERLAPPED()
-            ol.hEvent = ev
-            buf = win32file.AllocateReadBuffer(max_bytes)
-            try:
-                hr, _ = win32file.ReadFile(pipe, buf, ol)
-            except pywintypes.error as e:
-                if e.winerror == winerror.ERROR_IO_PENDING:
-                    hr = winerror.ERROR_IO_PENDING
-                elif e.winerror == winerror.ERROR_MORE_DATA:
-                    nbytes = win32file.GetOverlappedResult(pipe, ol, True)
-                    return bytes(buf[:nbytes])
-                else:
-                    raise
-            if hr == winerror.ERROR_IO_PENDING and not self._overlapped_wait(ev):
-                return None
-            nbytes = win32file.GetOverlappedResult(pipe, ol, True)
-            return bytes(buf[:nbytes])
+            while total < max_bytes:
+                win32event.ResetEvent(ev)
+                ol = pywintypes.OVERLAPPED()
+                ol.hEvent = ev
+                buf = win32file.AllocateReadBuffer(min(65536, max_bytes - total))
+                more = False
+                try:
+                    hr, _ = win32file.ReadFile(pipe, buf, ol)
+                except pywintypes.error as e:
+                    if e.winerror == winerror.ERROR_IO_PENDING:
+                        hr = winerror.ERROR_IO_PENDING
+                    elif e.winerror == winerror.ERROR_MORE_DATA:
+                        hr = winerror.ERROR_MORE_DATA
+                        more = True
+                    else:
+                        raise
+                if hr == winerror.ERROR_IO_PENDING:
+                    if not self._overlapped_wait(ev):
+                        try:
+                            win32file.CancelIo(pipe)
+                            win32file.GetOverlappedResult(pipe, ol, True)
+                        except Exception:
+                            pass
+                        return None
+                nbytes = win32file.GetOverlappedResult(pipe, ol, True)
+                chunks.append(bytes(buf[:nbytes]))
+                total += nbytes
+                if not more:
+                    break
+            return b"".join(chunks)
         finally:
             try:
                 win32file.CloseHandle(ev)
@@ -231,7 +249,7 @@ class CoreServiceDaemon:
                 pass
 
     def _overlapped_write(self, pipe, payload: bytes) -> bool:
-        """Writes a full payload to a FILE_FLAG_OVERLAPPED named pipe handle."""
+        """Writes a full payload to a FILE_FLAG_OVERLAPPED named pipe handle safely."""
         import pywintypes
         import winerror
 
@@ -247,6 +265,11 @@ class CoreServiceDaemon:
                 else:
                     raise
             if hr == winerror.ERROR_IO_PENDING and not self._overlapped_wait(ev):
+                try:
+                    win32file.CancelIo(pipe)
+                    win32file.GetOverlappedResult(pipe, ol, True)
+                except Exception:
+                    pass
                 return False
             win32file.GetOverlappedResult(pipe, ol, True)
             return True

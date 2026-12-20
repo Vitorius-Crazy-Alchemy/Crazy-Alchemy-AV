@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.6.5 LadyZi
+# ⚡ Crazy Alchemy v3.6.6 LadyZi
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,28 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.6.5 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ Super-Learning AI Intelligence & Unknown-Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v3.6.6 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ Super-Learning AI Intelligence & Unknown-Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station or older dual-core workstation requiring responsive low-overhead protection, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without stalling the desktop UI.
 
 ---
 
-## 🚀 What's New in Version 3.6.5 LadyZi
+## 🚀 What's New in Version 3.6.6 LadyZi
+
+- 🔄 **MalwareBazaar & Abuse.ch Signature Update Overhaul ([`backend/antivirus_updater.py`](backend/antivirus_updater.py), [`backend/antivirus.py`](backend/antivirus.py), [`ui/pages/antivirus.py`](ui/pages/antivirus.py))**:
+  - **Quota-Safe Single-Attempt Full Exports & Cooldowns:** Respects Abuse.ch's **4×/day full-export quota** and mandatory Auth-Key requirement by limiting `full` exports to 1 attempt, disabling unsafe `Range` resumes on full archives, sending `Accept-Encoding: identity` for `.zip`, parsing numeric & HTTP-date `Retry-After` headers, and persisting `mb_full_retry_after` / `tf_full_retry_after` cooldowns (plus HTTP `401`/`403` cooldowns). Changing the API key with `wake=True` clears stored cooldowns automatically.
+  - **Cross-Host Redirect Auth Protection & Archive Hardening:** Added `_SafeCrossHostRedirectHandler` to strip `Auth-Key`, `API-KEY`, and `Authorization` headers across redirect hosts; decompressed HTTP `Content-Encoding: gzip`/`deflate` (including raw deflate) **before** archive magic inspection; added HTTP `416` range reset, GitHub Tree API `truncated` checks, and `sync_meta` `updated_at` schema migration.
+  - **Accurate Row Parsing & ThreatFox Lookup Fixes:** Guarded MalwareBazaar and ThreatFox CSV parsers against misclassifying data rows containing `sha256_hash` or `ioc_type` as headers, fixed ThreatFox `search_hash` parsing/hex validation/`urlencode`, and surfaced partial/`401`/`429`/quota status warnings in the Antivirus UI.
+- 🛡️ **Antivirus, YARA & Browser Shield Hardening ([`backend/antivirus.py`](backend/antivirus.py), [`backend/browser_shield.py`](backend/browser_shield.py), [`data/signatures/rules/ransomware.yar`](data/signatures/rules/ransomware.yar), [`data/signatures/seed_hashes.py`](data/signatures/seed_hashes.py), [`data/browser_extension/manifest.json`](data/browser_extension/manifest.json))**:
+  - **Quarantine, Catalog & YARA Fixes:** Fixed Windows catalog signature verification (`CryptCATCatalogInfoFromContext` + `WinVerifyTrust`), atomic `.vault.key` protection (refusing to overwrite an unreadable existing key), streaming `VFWQ2` decrypt and atomic `restore_file()`, `*.yara` loading with per-file fallback, PNG/JPEG structure scanning, `nicehash.com` domain reversal typo, `ascii wide` + tightened `$benign_oldest` YARA rules, and removed 2 fabricated BYOVD seed rows.
+  - **Split MV3 Rulesets & Extension Reliability:** Separated `_TELEMETRY_ONLY_DOMAINS` from tracker domains, split Declarative Net Request rules into `malware_rules.json` / `miner_rules.json` / `rules.json`, added MAIN-world `miner_block.js` and CSP-safe `blocked.js`, hardened `background.js`/`popup.js` state hydration and HTTP 403 rollback, and fixed `sync_feeds()` line handling.
+- 🧠 **Full-Suite Bug Fixes, Security Hardening & Packaging ([`main_win.py`](main_win.py), [`backend/aegismind_brain.py`](backend/aegismind_brain.py), [`backend/honeypot.py`](backend/honeypot.py), [`backend/core_win.py`](backend/core_win.py), [`backend/exploit_shield.py`](backend/exploit_shield.py), [`backend/defender_manager.py`](backend/defender_manager.py), [`backend/updater.py`](backend/updater.py), [`backend/uninstaller.py`](backend/uninstaller.py), [`service/vitorius_service.py`](service/vitorius_service.py), [`build/build_setup_exe.spec`](build/build_setup_exe.spec), [`build/installer.iss`](build/installer.iss))**:
+  - **Startup, AegisMind & Deception Fixes:** Fixed missing `typing` imports in `main_win.py`, `etw`/`network` motif collision, `mpair:` feature emission, side-effect-free `observe_entity_dna(learn_update=False)`, DNA deep-copy `flush()`, `"Train Safe"` episode cleanup, `honeypot.py` canary `alert_callback(event)` dispatch (and HTTP/MySQL/SMTP handlers + CSV escaping), and missing `os`/`hashlib` imports in `ip_history.py`/`scanner_win.py`.
+  - **Network, OS Shield & Service Safety:** Hardened supernet and IPv4-mapped CIDR guards (`0.0.0.0/0`, `::/0`, `126.0.0.0/7`, `224.0.0.0/3`), legacy `VFW_` prefix matching, binary-mode pfirewall tailing, WHOIS SSRF guards, strict UUID regex validation on ASR baseline GUIDs, removal of bare `os.getcwd()` from Defender/ASR exclusions, `TamperProtection` detection (`in (1, 5)`), non-recursive updater rollback staging, `PassiveMode` uninstall cleanup, named-pipe `ERROR_MORE_DATA`/`CancelIo` handling, and `build_setup_exe.spec` full payload bundling.
+  - **Package & Version Alignment (`v3.6.6 LadyZi`):** Bumped app metadata, launcher resources, MV3 extension, Inno Setup installer, and baseline signature DB (`3.6.6`).
+
+<details>
+<summary>📋 Earlier Highlights from v3.6.5 LadyZi</summary>
 
 - 🎮 **Crash-Free App & Game Compatibility ([`backend/exploit_shield.py`](backend/exploit_shield.py), [`backend/network_safeguards.py`](backend/network_safeguards.py), [`ui/pages/monitor.py`](ui/pages/monitor.py))**:
   - **Safe System Mitigations (No Auto System-Wide CFG):** Removed automatic system-wide **Control Flow Guard (`CFG`)** enforcement from `Recommended`, `Strict`, and `Audit` profiles in `apply_hardening_profile()` (keeping `CFG`, `MandatoryASLR`, `SEHOP`, and `StrictHandleCheck` opt-in) and added automatic startup revert of leftover system-wide `CFG` to eliminate indirect-call crashes in overlays, DRM packers, and legacy third-party DLLs.
@@ -31,6 +46,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
   - **Tuned PE Entropy Heuristic:** Raised `AntivirusEngine._inspect_pe_high_entropy()` section thresholds (`> 7.80` RWX, `> 7.92` `>= 64 KB` RX, skipping `.pdata`/`.rdata`) and made `RealtimeShield` log `heuristic_entropy` hits as advisories without deleting files or triggering AegisMind containment.
   - **Safer Lock Cleanup:** Prevented `QuarantineManager._terminate_locking_process()` from killing browsers, gaming processes, or validly signed holders only referencing a quarantined file via open handles or command-line arguments, and skipped process termination for `heuristic_entropy` detections.
   - **Package & Version Alignment (`v3.6.5 LadyZi`):** Updated application metadata, `CrazyAlchemy.exe` native launcher resources, Manifest V3 Web Shield extension, Inno Setup installer, and baseline signature DB (`3.6.5`).
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v3.6.4 LadyZi</summary>
@@ -557,7 +574,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_3_6_5/
+CrazyAlchemy_3_6_6/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -579,7 +596,7 @@ CrazyAlchemy_3_6_5/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_6_5`).
+1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_6_6`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 4. To upgrade an older installation in-place without losing settings, profiles, quarantine vaults, or signature databases, double-click `update.bat` or run `python main_win.py --update`.
@@ -587,7 +604,7 @@ CrazyAlchemy_3_6_5/
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd G:\Vitorius\CrazyAlchemy_3_6_5
+cd G:\Vitorius\CrazyAlchemy_3_6_6
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -595,7 +612,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.6.5 LadyZi
+# 4. Launch Crazy Alchemy v3.6.6 LadyZi
 python main_win.py
 ```
 
@@ -624,5 +641,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.6.5
+- **Edition:** Crazy Alchemy v3.6.6
 - **License:** Released under the [MIT License](LICENSE).

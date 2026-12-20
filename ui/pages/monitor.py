@@ -2324,7 +2324,9 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                         ["RAW (Standard Banner)", "HTTP (Interactive 401 Web Challenge)", "FTP (Interactive Credential Capture)", "TELNET (Terminal Login Prompt)", "REDIS (Key-Value Engine)", "MYSQL (Database Handshake)"],
                         0, False
                     )
-                    p_mode = proto.split()[0].lower() if ok3 else "raw"
+                    if not ok3:
+                        return
+                    p_mode = proto.split()[0].lower()
                     if self.main_win.honeypot_mgr.add_trap_port(p, service_name.strip() or "Custom", protocol=p_mode):
                         self.main_win.fw_logger.log_event("trap_added", "info", f"Armed TrapNet decoy port: {p} ({service_name}) [Mode: {p_mode}]")
                         QMessageBox.information(self, "Decoy Armed", f"Successfully armed decoy listener on port {p} ({p_mode.upper()} mode).")
@@ -2629,24 +2631,45 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
 
         p = Path(active["file_path"])
         p.parent.mkdir(parents=True, exist_ok=True)
+        write_ok = False
+        write_err = ""
         try:
             with open(p, "ab") as f:
                 f.write(b"\n# SIMULATED_INFOSTEALER_ACCESS_TEST\n")
+            write_ok = True
         except Exception as e:
+            write_err = str(e)
             logger.debug(f"Canary test touch notice: {e}")
 
         mgr.check_canaries()
         self._refresh_trapnet()
 
-        QMessageBox.information(
-            self,
-            "🧪 Tripwire Test Successful!",
-            f"TrapNet HoneyToken Tripwire triggered successfully!\n\n"
-            f"Breached Canary: {active['token_name']}\n"
-            f"Location: {active['file_path']}\n"
-            f"Status: TRIPPED (Intruder Alert Logged)\n\n"
-            f"TrapNet caught the unauthorized file access immediately before real user files were touched!"
-        )
+        updated_status = ""
+        try:
+            for c_item in mgr.get_canaries():
+                if c_item.get("file_path") == active["file_path"]:
+                    updated_status = str(c_item.get("status") or "").upper()
+                    break
+        except Exception:
+            pass
+
+        if write_ok and updated_status == "TRIPPED":
+            QMessageBox.information(
+                self,
+                "🧪 Tripwire Test Successful!",
+                f"TrapNet HoneyToken Tripwire triggered successfully!\n\n"
+                f"Breached Canary: {active['token_name']}\n"
+                f"Location: {active['file_path']}\n"
+                f"Status: TRIPPED (Intruder Alert Logged)\n\n"
+                f"TrapNet caught the unauthorized file access immediately before real user files were touched!"
+            )
+        else:
+            detail = f"Write error: {write_err}" if not write_ok else f"Canary status remained '{updated_status or 'UNKNOWN'}'."
+            QMessageBox.warning(
+                self,
+                "Tripwire Test Incomplete",
+                f"HoneyToken tripwire did not transition to TRIPPED.\n\n{detail}"
+            )
 
     def _dialog_export_trapnet_forensics(self):
         if not hasattr(self.main_win, 'honeypot_mgr') or not self.main_win.honeypot_mgr:

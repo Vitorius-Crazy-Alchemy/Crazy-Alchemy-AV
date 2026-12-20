@@ -4,7 +4,7 @@ title Crazy Alchemy - Local Uninstaller
 color 0C
 
 echo ===============================================================================
-echo   Crazy Alchemy v3.6.5 LadyZi - Local Uninstaller
+echo   Crazy Alchemy v3.6.6 LadyZi - Local Uninstaller
 echo   Cleanly Remove Windows Service, Firewall Rules, Taskbar Pins, and Traces
 echo ===============================================================================
 echo.
@@ -172,8 +172,8 @@ if "!UNINST_SUCCESS!"=="0" (
 
     echo [*] [3/6] Reverting Windows Firewall and Defender policies to defaults...
     if defined TARGET_INSTALL_DIR (
-        netsh advfirewall firewall delete rule name=all dir=in profile=any program="!TARGET_INSTALL_DIR!\CrazyAlchemy.exe" >nul 2>&1
-        netsh advfirewall firewall delete rule name=all dir=in profile=any program="!TARGET_INSTALL_DIR!\VitoriusFirewallWin.exe" >nul 2>&1
+        netsh advfirewall firewall delete rule name=all profile=any program="!TARGET_INSTALL_DIR!\CrazyAlchemy.exe" >nul 2>&1
+        netsh advfirewall firewall delete rule name=all profile=any program="!TARGET_INSTALL_DIR!\VitoriusFirewallWin.exe" >nul 2>&1
     )
     for %%R in (VitoriusFW_PANIC_IN VitoriusFW_PANIC_OUT VFW_PANIC_IN VFW_PANIC_OUT CrazyAlchemy_Service CrazyAlchemy_UI VitoriusFirewallService VitoriusFirewallCoreSvc) do (
         netsh advfirewall firewall delete rule name="%%R" >nul 2>&1
@@ -249,6 +249,7 @@ if "!UNINST_SUCCESS!"=="0" (
         reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\%%~K.exe" /f >nul 2>&1
         reg delete "HKCR\Applications\%%~K.exe" /f >nul 2>&1
     )
+    reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.3.6.6" /f >nul 2>&1
     reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.3.6.5" /f >nul 2>&1
     reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.3.6.4" /f >nul 2>&1
     reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.3.6.3" /f >nul 2>&1
@@ -358,7 +359,7 @@ cd /d "%TEMP%"
 
 if defined TARGET_INSTALL_DIR if exist "!TARGET_INSTALL_DIR!" if "!IS_DEV_WORKSPACE!"=="0" (
     set "CA_RM_DIR=!TARGET_INSTALL_DIR!"
-    powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "Start-Sleep -Seconds 2; Remove-Item -LiteralPath $env:CA_RM_DIR -Recurse -Force -ErrorAction SilentlyContinue" >nul 2>&1
+    start "" /b powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "Start-Sleep -Seconds 2; Remove-Item -LiteralPath $env:CA_RM_DIR -Recurse -Force -ErrorAction SilentlyContinue" >nul 2>&1
 )
 
 exit /b 0

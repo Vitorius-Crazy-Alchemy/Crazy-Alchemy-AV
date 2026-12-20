@@ -89,8 +89,7 @@ CORE_BASELINE_THREATS = [
     ("9a4569e54d3f572837bc28581023a1a45749f7e5ec0d0757c2df473523f46f45", "73b43c683b5442fcf55694c98031d244", "XMRig", "Cryptominer", "high", "ClamAV"),
     ("f6a1926fb379c02ff5901844b25cb97216a85f4039ec11bb58d7950c436b72a0", "e739cb5026ff8310ba094528135cc429", "XMRig.SilentMiner", "Cryptominer", "high", "MalwareBazaar"),
     # Vulnerable BYOVD Kernel Drivers & Rootkits
-    ("9e32f0567e9f3b5a1b028ef70417ffb2a95c479427e1f4094a61c3132717a61d", "a0129cf6537b80f12440b852934ff051", "Rootkit.Kernel.BYOVD.mhyprot2", "Rootkit", "critical", "MalwareBazaar"),
-    ("5703f848f0761a0eb1b4b9b9c9f8072044ee7890ecb1d034fa9b4226d70cb9a4", "b643a0889cf5127022e499fa518290cc", "Rootkit.Kernel.BYOVD.RTCore64", "Rootkit", "critical", "MalwareBazaar"),
+    # (Placeholder copy-pasted digests removed; authentic hashes are synced via Abuse.ch feeds.)
     # Standard EICAR Antivirus Test File
     ("275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f", "44d88612fea8a8f36de82e1278abb02f", "EICAR-Test-File", "Test.Signature", "medium", "EICAR"),
 ]
@@ -110,7 +109,7 @@ def init_database(db_file: Path = DB_PATH):
         )
 
     cur.execute(
-        "INSERT OR REPLACE INTO sync_meta VALUES ('version', '3.6.5', ?)",
+        "INSERT OR REPLACE INTO sync_meta VALUES ('version', '3.6.6', ?)",
         (now_iso,)
     )
     cur.execute(

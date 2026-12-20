@@ -4,7 +4,7 @@ title Crazy Alchemy - Setup.exe Builder
 color 0B
 
 echo ===============================================================================
-echo   Crazy Alchemy v3.6.5 LadyZi - 1-Click Setup.exe Compiler
+echo   Crazy Alchemy v3.6.6 LadyZi - 1-Click Setup.exe Compiler
 echo   Builds standalone native Windows installer (setup.exe)
 echo ===============================================================================
 echo.
@@ -51,14 +51,30 @@ if not defined PYTHON_EXE (
     exit /b 1
 )
 
-echo [*] Phase 1/3: Ensuring prerequisites & PyInstaller (!PYTHON_EXE!)...
+echo [*] Phase 1/3: Ensuring prerequisites ^& PyInstaller (!PYTHON_EXE!)...
 if exist "%SCRIPT_DIR%prerequisites\install_prerequisites.bat" (
     call "%SCRIPT_DIR%prerequisites\install_prerequisites.bat"
+    if !errorlevel! neq 0 (
+        echo [ERROR] Prerequisite installation failed.
+        pause
+        exit /b 1
+    )
+    "!PYTHON_EXE!" -m pip install -r "%SCRIPT_DIR%requirements-build.txt"
+    if !errorlevel! neq 0 (
+        echo [ERROR] Build requirements installation failed.
+        pause
+        exit /b 1
+    )
 ) else (
     if exist "%SCRIPT_DIR%prerequisites\wheels\*.whl" (
         "!PYTHON_EXE!" -m pip install --no-index --find-links "%SCRIPT_DIR%prerequisites\wheels" -r "%SCRIPT_DIR%requirements.txt" -r "%SCRIPT_DIR%requirements-build.txt"
     ) else (
         "!PYTHON_EXE!" -m pip install -r "%SCRIPT_DIR%requirements.txt" -r "%SCRIPT_DIR%requirements-build.txt"
+    )
+    if !errorlevel! neq 0 (
+        echo [ERROR] Dependency installation failed.
+        pause
+        exit /b 1
     )
 )
 

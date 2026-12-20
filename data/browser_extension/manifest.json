@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Crazy Alchemy Web Shield & Crazy AdBlock",
-  "version": "3.6.5",
+  "version": "3.6.6",
   "description": "Real-time malware, phishing, and crypto-drainer defense powered by Crazy Alchemy Desktop Antivirus, with Crazy-style ultra-fast Ad & Tracker blocking.",
   "permissions": [
     "declarativeNetRequest",
@@ -13,7 +13,10 @@
     "<all_urls>"
   ],
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "background.js",
+    "scripts": [
+      "background.js"
+    ]
   },
   "content_scripts": [
     {
@@ -25,6 +28,17 @@
       ],
       "run_at": "document_start",
       "all_frames": true
+    },
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "miner_block.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
     }
   ],
   "action": {
@@ -44,6 +58,16 @@
   "declarative_net_request": {
     "rule_resources": [
       {
+        "id": "malware_rules",
+        "enabled": true,
+        "path": "malware_rules.json"
+      },
+      {
+        "id": "miner_rules",
+        "enabled": true,
+        "path": "miner_rules.json"
+      },
+      {
         "id": "adblock_rules",
         "enabled": true,
         "path": "rules.json"
@@ -54,6 +78,7 @@
     {
       "resources": [
         "blocked.html",
+        "blocked.js",
         "icon48.png"
       ],
       "matches": [

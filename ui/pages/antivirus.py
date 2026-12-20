@@ -139,15 +139,34 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
                 self.btn_full_update.setEnabled(True)
 
             if ok:
-                self.lbl_av_sub.setText(f"Signatures updated: {count} new entries. {msg}")
-                self.refresh()
-                QMessageBox.information(
-                    self,
-                    "Database Update Complete",
-                    f"Malware signatures database updated successfully!\n\n"
-                    f"{msg}\n\n"
-                    f"Active threat signatures are armed in real-time."
+                msg_low = msg.lower()
+                is_partial_or_auth = (
+                    "partial full update" in msg_low
+                    or "auth-key rejected" in msg_low
+                    or "quota" in msg_low
+                    or "http 401" in msg_low
+                    or "http 403" in msg_low
+                    or "http 429" in msg_low
                 )
+                if is_partial_or_auth:
+                    self.lbl_av_sub.setText(f"Signature update warning: {msg}")
+                    self.refresh()
+                    QMessageBox.warning(
+                        self,
+                        "Partial Signature Update",
+                        f"{msg}\n\n"
+                        f"Existing local baseline and community threat definitions remain active."
+                    )
+                else:
+                    self.lbl_av_sub.setText(f"Signatures updated: {count} new entries. {msg}")
+                    self.refresh()
+                    QMessageBox.information(
+                        self,
+                        "Database Update Complete",
+                        f"Malware signatures database updated successfully!\n\n"
+                        f"{msg}\n\n"
+                        f"Active threat signatures are armed in real-time."
+                    )
             else:
                 self.lbl_av_sub.setText(f"Signature update: {msg}")
                 self.refresh()
@@ -883,6 +902,7 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         self._scan_detected_count = 0
         self._scan_pending_reboot_count = 0
         self._scan_failed_quarantines = []
+        self.lbl_scan_file.setStyleSheet("")
         if initial_status:
             self.lbl_scan_file.setText(initial_status)
         if hasattr(self.main_win, 'taskbar') and self.main_win.taskbar:
@@ -1144,7 +1164,19 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         )
         if ok and hash_str.strip():
             target = hash_str.strip()
-            curr_key = (self.updater.get_api_key() if self.updater else (self.main_win.profiles.get_setting("malwarebazaar_api_key", "") if hasattr(self.main_win, 'profiles') else "")) or ""
+            curr_key = (
+                (self.updater.get_api_key() if self.updater else "")
+                or (
+                    self.main_win.profiles.get_threat_feed_api_key()
+                    if hasattr(self.main_win, "profiles") and hasattr(self.main_win.profiles, "get_threat_feed_api_key")
+                    else (
+                        self.main_win.profiles.get_setting("malwarebazaar_api_key", "")
+                        or self.main_win.profiles.get_setting("abuse_ch_api_key", "")
+                        if hasattr(self.main_win, "profiles") else ""
+                    )
+                )
+                or ""
+            )
             self.lbl_scan_file.setText(f"Querying threat intelligence for hash {target[:16]}...")
 
             def lookup_worker():
@@ -1222,7 +1254,11 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
                     })
 
             if self.updater:
-                self.updater.set_api_key(clean_key)
+                # Pass wake=False so manual sync started below doesn't race auto-update thread into 2x full.csv.zip downloads
+                try:
+                    self.updater.set_api_key(clean_key, wake=False)
+                except TypeError:
+                    self.updater.set_api_key(clean_key)
             if hasattr(self, 'av_engine') and self.av_engine:
                 self.av_engine.set_api_key(clean_key)
             if hasattr(self.main_win, 'av_engine') and self.main_win.av_engine:
@@ -1311,11 +1347,8 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
 
     def _stop_scan(self):
         self._cancel_scan.set()
-        self._scan_in_progress = False
-        self._set_scan_buttons_enabled(True)
         self.btn_cancel.setEnabled(False)
-        self.lbl_scan_file.setText("Scan cancelled by user.")
-        self.progress_bar.setValue(0)
+        self.lbl_scan_file.setText("Stopping active scan...")
         if hasattr(self.main_win, 'taskbar') and self.main_win.taskbar:
             self.main_win.taskbar.clear()
 
@@ -1644,7 +1677,7 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         )
 
     def _run_online_update(self):
-        if getattr(self, "_is_updating", False):
+        if getattr(self, "_is_updating", False) or not self.updater:
             return
         self._is_updating = True
         self.btn_update.setEnabled(False)
@@ -1667,7 +1700,7 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         threading.Thread(target=worker, daemon=True, name="online-update-worker").start()
 
     def _run_full_update(self):
-        if getattr(self, "_is_updating", False):
+        if getattr(self, "_is_updating", False) or not self.updater:
             return
         self._is_updating = True
         self.btn_update.setEnabled(False)
@@ -1851,6 +1884,12 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
                 self.lbl_offline_alert.setVisible(pend)
 
         # Update ChronoVault & GhostGate live telemetry
+        if hasattr(self.av_engine, "chronovault") and hasattr(self, "chk_chronovault"):
+            cv_on = bool(self.av_engine.chronovault.is_enabled())
+            if self.chk_chronovault.isChecked() != cv_on:
+                self.chk_chronovault.blockSignals(True)
+                self.chk_chronovault.setChecked(cv_on)
+                self.chk_chronovault.blockSignals(False)
         if hasattr(self.av_engine, "chronovault") and hasattr(self, "lbl_cv_status"):
             cv_s = self.av_engine.chronovault.get_stats()
             set_text_if_changed(

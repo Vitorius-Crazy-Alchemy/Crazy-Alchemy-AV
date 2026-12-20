@@ -7644,6 +7644,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         threading.Thread(target=_worker, daemon=True, name="gibson_geo_block_worker").start()
 
     def _on_click_block_geo_observed(self):
+        if getattr(self, "_geo_block_busy", False):
+            return
         row = self._selected_geo_row()
         if row is None:
             self.lbl_geo_status.setText("⚠️ Select a geolocation row first.")
@@ -7679,6 +7681,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             QMessageBox.warning(self, "Geo Block Failed", f"Could not block observed IPs from {row.country_code}. Verify Administrator privileges.")
 
     def _on_click_unblock_geo(self):
+        if getattr(self, "_geo_block_busy", False):
+            return
         row = self._selected_geo_row()
         if row is None:
             return
@@ -7697,6 +7701,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             QMessageBox.warning(self, "Unblock Geo Failed", f"Could not remove Geo-Block rules for {row.country_code}.")
 
     def _on_click_block_top_critical_geos(self):
+        if getattr(self, "_geo_block_busy", False):
+            return
         top_crit = [r for r in self._geo_ranked_rows if r.dynamic_risk >= 82 and not r.is_geo_blocked][:5]
         if not top_crit:
             self.lbl_geo_status.setText("✅ Top critical-danger geolocations are already Geo-Blocked.")

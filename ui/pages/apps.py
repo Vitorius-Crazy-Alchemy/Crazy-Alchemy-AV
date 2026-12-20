@@ -93,6 +93,9 @@ class AppsPage(QScrollArea if HAS_PYQT6 else object):
         self.setWidget(container)
 
     def _run_scan(self):
+        if getattr(self, "_scan_in_flight", False):
+            return
+        self._scan_in_flight = True
         self._initial_scan_started = True
         def worker():
             try:
@@ -109,6 +112,7 @@ class AppsPage(QScrollArea if HAS_PYQT6 else object):
         threading.Thread(target=worker, daemon=True, name="apps-system-scan").start()
 
     def _on_scan_completed(self):
+        self._scan_in_flight = False
         self._last_render_signature = None
         self.refresh()
 

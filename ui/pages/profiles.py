@@ -738,7 +738,7 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
         lay.addLayout(row_p)
 
         row_t = QHBoxLayout()
-        row_t.addWidget(QLabel("Duration (Hours):"))
+        row_t.addWidget(QLabel("Duration:"))
         combo_dur = QComboBox()
         combo_dur.addItem("30 Minutes", 1800)
         combo_dur.addItem("1 Hour", 3600)
@@ -774,13 +774,22 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
             lid = self.profiles.adaptive.grant_dev_port_lease(
                 port=port, protocol=proto, duration_sec=dur, process_name=proc
             )
+            active_lids = {l.get("lease_id") for l in self.profiles.adaptive.get_active_leases()}
             self._refresh_aegis_chameleon()
-            QMessageBox.information(
-                self,
-                "Dev-Port Lease Granted",
-                f"Ephemeral lease active for port {port}/{proto} ({dur // 60} minutes).\n\n"
-                f"Firewall rule opened and timer running. Port will auto-seal when expired."
-            )
+            if lid in active_lids:
+                QMessageBox.information(
+                    self,
+                    "Dev-Port Lease Granted",
+                    f"Ephemeral lease active for port {port}/{proto} ({dur // 60} minutes).\n\n"
+                    f"Firewall rule opened and timer running. Port will auto-seal when expired."
+                )
+            else:
+                QMessageBox.warning(
+                    self,
+                    "Dev-Port Lease Failed",
+                    f"Could not open Windows Firewall rule for port {port}/{proto}.\n\n"
+                    f"Verify Administrator elevation and try again."
+                )
 
     def _revoke_dev_lease(self, lease_id: str):
         if not self.main_win.authorize_admin_change("revoke a dev-port lease"):

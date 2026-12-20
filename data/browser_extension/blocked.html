@@ -77,17 +77,13 @@
     <div class="card">
         <div class="icon">🛡️⚠️</div>
         <h1>Dangerous Website Blocked</h1>
-        <p>Crazy Alchemy Web Shield & Antivirus prevented this connection because the target domain was identified as harboring malware, phishing, or crypto-stealing scripts.</p>
+        <p id="block-reason">Crazy Alchemy Web Shield & Antivirus prevented this connection because the target domain was identified as harboring malware, phishing, or crypto-stealing scripts.</p>
         <div class="url-box" id="target-url">Blocked URL Loading...</div>
         <div class="btn-group">
-            <button class="btn-primary" onclick="history.back()">Back to Safety (Recommended)</button>
-            <button class="btn-secondary" onclick="window.close()">Close Tab</button>
+            <button class="btn-primary" id="btn-back">Back to Safety (Recommended)</button>
+            <button class="btn-secondary" id="btn-close">Close Tab</button>
         </div>
     </div>
-    <script>
-        const params = new URLSearchParams(window.location.search);
-        const url = params.get('url') || 'Unknown URL';
-        document.getElementById('target-url').textContent = url;
-    </script>
+    <script src="blocked.js"></script>
 </body>
 </html>

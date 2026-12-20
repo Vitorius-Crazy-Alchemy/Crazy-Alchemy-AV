@@ -476,7 +476,7 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             "QPushButton { background-color: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 4px; padding: 4px 10px; font-size: 11px; font-weight: bold; }"
             "QPushButton:hover { background-color: #30363d; color: #ffffff; border-color: #8b949e; }"
         )
-        btn_rescan_browsers.clicked.connect(self._populate_browser_rows)
+        btn_rescan_browsers.clicked.connect(self._populate_browser_rows_async)
         b_table_hdr_lay.addWidget(btn_rescan_browsers)
 
         c_browser_lay.addWidget(b_table_hdr_frame)
@@ -1056,16 +1056,18 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         ok = self.profiles.set_autostart(checked)
         self._cached_autostart_reg = checked if ok else self._cached_autostart_reg if hasattr(self, "_cached_autostart_reg") else None
         self._last_autostart_probe = time.time()
-        if checked and not ok:
-            self.profiles.update_settings({"start_with_system": False, "autostart": False})
+        if not ok:
+            revert_val = not checked
+            self.profiles.update_settings({"start_with_system": revert_val, "autostart": revert_val})
             self.chk_start_system.blockSignals(True)
-            self.chk_start_system.setChecked(False)
+            self.chk_start_system.setChecked(revert_val)
             self.chk_start_system.blockSignals(False)
-            self._update_autostart_status_label(registered=False)
+            self._update_autostart_status_label(registered=revert_val)
+            action_str = "register" if checked else "unregister"
             QMessageBox.warning(
                 self,
-                "Windows Autostart Registration Failed",
-                "Could not register Crazy Alchemy in Windows Task Scheduler or HKCU Run Registry.\n"
+                "Windows Autostart Update Failed",
+                f"Could not {action_str} Crazy Alchemy in Windows Task Scheduler or HKCU Run Registry.\n"
                 "Please verify Administrator permissions or group policy settings."
             )
             return
@@ -1124,7 +1126,10 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
                     "abuse_ch_api_key": clean_key
                 })
             if updater:
-                updater.set_api_key(clean_key)
+                try:
+                    updater.set_api_key(clean_key, wake=not (clean_key and not updater.is_auto_update_running()))
+                except TypeError:
+                    updater.set_api_key(clean_key)
             if hasattr(self.main_win, 'av_engine') and self.main_win.av_engine:
                 self.main_win.av_engine.set_api_key(clean_key)
             if hasattr(self.main_win, "browser_shield") and self.main_win.browser_shield:
@@ -1985,7 +1990,8 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             self.browser_list_lay.addWidget(row)
 
     def _on_browser_setting_changed(self, key: str, val: Any):
-        self._on_setting_changed(key, val)
+        if not self._on_setting_changed(key, val):
+            return
         if hasattr(self.main_win, "browser_shield") and self.main_win.browser_shield:
             bs_cfg = {
                 "browser_protection": self.profiles.get_setting("browser_malware_protection", True),

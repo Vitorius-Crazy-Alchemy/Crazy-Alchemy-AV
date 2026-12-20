@@ -4,6 +4,8 @@ Integrates with the Windows Notification Area (Taskbar Tray) with dynamic
 status icons, context menu, and desktop notifications.
 """
 
+from __future__ import annotations
+
 import sys
 import logging
 from pathlib import Path
@@ -115,7 +117,9 @@ class WindowsTrayIndicator(QObject if HAS_PYQT6 else object):
 
     def _on_open_clicked(self):
         if self.app_win:
+            self.app_win.show()
             self.app_win.showNormal()
+            self.app_win.raise_()
             self.app_win.activateWindow()
 
     def _on_quick_scan_clicked(self):
@@ -140,7 +144,9 @@ class WindowsTrayIndicator(QObject if HAS_PYQT6 else object):
 
     def _on_factory_reset_clicked(self):
         if self.app_win:
+            self.app_win.show()
             self.app_win.showNormal()
+            self.app_win.raise_()
             self.app_win.activateWindow()
             if hasattr(self.app_win, 'factory_reset_to_defaults'):
                 self.app_win.factory_reset_to_defaults(confirm=True)

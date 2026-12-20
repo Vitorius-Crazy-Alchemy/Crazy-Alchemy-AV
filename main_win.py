@@ -10,14 +10,15 @@ import sys
 import os
 import subprocess
 from pathlib import Path
+from typing import Any, Dict
 import logging
 
-__version__ = '3.6.5'
+__version__ = '3.6.6'
 __codename__ = 'LadyZi'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.6.5 LadyZi'
+__full_title__ = 'Crazy Alchemy v3.6.6 LadyZi'
 
 if not getattr(sys, "frozen", False):
     _entry_root = str(Path(__file__).resolve().parent)
@@ -835,6 +836,11 @@ def main():
         except Exception:
             pass
         _release_windows_mutex(mutex_handle)
+        try:
+            for _h in logging.getLogger().handlers:
+                _h.flush()
+        except Exception:
+            pass
 
 
 def _report_fatal_startup_error(exc: BaseException):

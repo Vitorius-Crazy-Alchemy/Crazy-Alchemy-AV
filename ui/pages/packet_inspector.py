@@ -809,6 +809,8 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
         remote_ep = pkt.dst_ip if pkt.direction == "OUT" else (pkt.src_ip if pkt.direction == "IN" else "")
         if remote_ep and classify_ip_scope(remote_ep) != "LOOPBACK":
             self._forensics_target_ip = remote_ep
+        else:
+            self._forensics_target_ip = ""
         self._forensics_target_pid = int(pkt.pid or 0)
         self._sync_countermeasure_buttons()
         self._render_forensics_view()

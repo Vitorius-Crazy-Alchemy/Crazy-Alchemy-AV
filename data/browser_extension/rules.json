@@ -6,7 +6,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||2o7.net^",
+      "urlFilter": "||adblade.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -24,7 +24,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||adblade.com^",
+      "urlFilter": "||adjust.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -42,7 +42,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||adjust.com^",
+      "urlFilter": "||adnxs.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -60,7 +60,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||adnxs.com^",
+      "urlFilter": "||adpushup.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -78,7 +78,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||adpushup.com^",
+      "urlFilter": "||adroll.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -96,7 +96,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||adroll.com^",
+      "urlFilter": "||ads.linkedin.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -114,7 +114,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||ads.linkedin.com^",
+      "urlFilter": "||adservice.google.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -132,7 +132,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||adservice.google.com^",
+      "urlFilter": "||amazon-adsystem.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -150,7 +150,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||amazon-adsystem.com^",
+      "urlFilter": "||amplitude.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -168,7 +168,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||amplitude.com^",
+      "urlFilter": "||analytics.google.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -186,7 +186,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||analytics.apple.com^",
+      "urlFilter": "||analytics.tiktok.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -204,7 +204,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||analytics.google.com^",
+      "urlFilter": "||analytics.twitter.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -222,7 +222,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||analytics.mzstatic.com^",
+      "urlFilter": "||appsflyer.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -240,7 +240,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||analytics.tiktok.com^",
+      "urlFilter": "||bat.bing.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -258,7 +258,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||analytics.twitter.com^",
+      "urlFilter": "||bidvertiser.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -276,7 +276,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||app-measurement.com^",
+      "urlFilter": "||branch.io^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -294,7 +294,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||appsflyer.com^",
+      "urlFilter": "||buysellads.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -312,7 +312,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||asimov-win.settings.data.microsoft.com^",
+      "urlFilter": "||clarity.ms^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -330,7 +330,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||asyncrat-c2.net^",
+      "urlFilter": "||connect.facebook.net^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -348,7 +348,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||authedmine.com^",
+      "urlFilter": "||contextweb.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -366,7 +366,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||bam.nr-data.net^",
+      "urlFilter": "||crazyegg.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -384,7 +384,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||bat.bing.com^",
+      "urlFilter": "||criteo.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -402,7 +402,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||bidvertiser.com^",
+      "urlFilter": "||doubleclick.net^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -420,7 +420,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||branch.io^",
+      "urlFilter": "||exoclick.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -438,7 +438,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||browser-intake-datadoghq.com^",
+      "urlFilter": "||exponential.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -456,7 +456,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||browser.events.data.microsoft.com^",
+      "urlFilter": "||fullstory.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -474,7 +474,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||bugsnag.com^",
+      "urlFilter": "||google-analytics.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -492,7 +492,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||buysellads.com^",
+      "urlFilter": "||googleadservices.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -510,7 +510,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||cc-api-data.adobe.io^",
+      "urlFilter": "||googlesyndication.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -528,7 +528,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||ceuswatcab01.blob.core.windows.net^",
+      "urlFilter": "||googletagmanager.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -546,7 +546,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||ceuswatcab02.blob.core.windows.net^",
+      "urlFilter": "||heapanalytics.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -564,7 +564,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||clarity.ms^",
+      "urlFilter": "||hotjar.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -582,7 +582,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||cloudcoins.co^",
+      "urlFilter": "||infolinks.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -600,7 +600,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||coin-have.com^",
+      "urlFilter": "||inspectlet.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -618,7 +618,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||coin-hive.com^",
+      "urlFilter": "||logentries.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -636,7 +636,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||coinhive.com^",
+      "urlFilter": "||mc.yandex.ru^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -654,7 +654,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||connect.facebook.net^",
+      "urlFilter": "||media.net^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -672,7 +672,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||contextweb.com^",
+      "urlFilter": "||metrika.yandex.ru^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -690,7 +690,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||crack-keygen-download.top^",
+      "urlFilter": "||mixpanel.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -708,7 +708,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||crash-reports.mozilla.com^",
+      "urlFilter": "||moatads.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -726,7 +726,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||crash-stats.mozilla.com^",
+      "urlFilter": "||mouseflow.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -744,7 +744,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||crashlytics.com^",
+      "urlFilter": "||onesignal.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -762,7 +762,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||crazyegg.com^",
+      "urlFilter": "||optimizely.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -780,7 +780,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||criteo.com^",
+      "urlFilter": "||outbrain.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -798,7 +798,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||crypto-drainer.click^",
+      "urlFilter": "||pendo.io^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -816,7 +816,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||crypto-loot.com^",
+      "urlFilter": "||pixel.facebook.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -834,7 +834,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||cryptoloot.pro^",
+      "urlFilter": "||popads.net^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -852,7 +852,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||dc.services.visualstudio.com^",
+      "urlFilter": "||propellerads.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -870,7 +870,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||diagnostics.apple.com^",
+      "urlFilter": "||pubmatic.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -888,7 +888,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||diagnostics.support.microsoft.com^",
+      "urlFilter": "||px.ads.linkedin.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -906,7 +906,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||discord-webhook-stealer.xyz^",
+      "urlFilter": "||quantserve.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -924,7 +924,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||doubleclick.net^",
+      "urlFilter": "||revcontent.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -942,7 +942,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||eaus2watcab01.blob.core.windows.net^",
+      "urlFilter": "||rubiconproject.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -960,7 +960,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||eaus2watcab02.blob.core.windows.net^",
+      "urlFilter": "||scorecardresearch.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -978,7 +978,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||eu-v10.events.data.microsoft.com^",
+      "urlFilter": "||script.hotjar.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -996,7 +996,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||events.gfe.nvidia.com^",
+      "urlFilter": "||segment.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1014,7 +1014,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||evil-payload.ru^",
+      "urlFilter": "||segment.io^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1032,7 +1032,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||exoclick.com^",
+      "urlFilter": "||smartlook.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1050,7 +1050,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||exponential.com^",
+      "urlFilter": "||sovrn.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1068,7 +1068,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||fake-captcha-verify.top^",
+      "urlFilter": "||statcounter.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -1086,1500 +1086,6 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||firebase-settings.crashlytics.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 62,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||firebaselogging.googleapis.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 63,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||free-robux-generator.xyz^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 64,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||fullstory.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 65,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||gfe.nvidia.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 66,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||google-analytics.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 67,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||googleadservices.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 68,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||googlesyndication.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 69,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||googletagmanager.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 70,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||hashing.win^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 71,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||heapanalytics.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 72,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||hotjar.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 73,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||http-intake.logs.datadoghq.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 74,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||in.appcenter.ms^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 75,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||incoming.telemetry.mozilla.org^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 76,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||infolinks.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 77,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||infostealer-gate.biz^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 78,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||ingest.sentry.io^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 79,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||inspectlet.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 80,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||jsecoin.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 81,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||lcs-cops.adobe.io^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 82,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||lcs-ro.adobe.io^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 83,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||log.tiktokv.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 84,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||logentries.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 85,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||loggertsa.nvidia.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 86,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||logrocket.io^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 87,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||ls.dtrace.nvidia.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 88,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||lumma-c2-panel.xyz^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 89,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||malware-traffic-analysis.net^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 90,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||mc.yandex.ru^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 91,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||mcs.tiktokv.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 92,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||media.net^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 93,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||metamask-security-update.xyz^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 94,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||metrics.apple.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 95,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||metrics.icloud.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 96,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||metrics.mzstatic.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 97,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||metrika.yandex.ru^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 98,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||minr.pw^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 99,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||mixpanel.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 100,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||moatads.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 101,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||mobile.events.data.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 102,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||monerominer.rocks^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 103,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||mouseflow.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 104,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||nav.smartscreen.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 105,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||newrelic.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 106,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||oca.telemetry.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 107,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||omtrdc.net^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 108,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||onesignal.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 109,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||optimizely.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 110,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||outbrain.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 111,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||paypa1-account-verify.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 112,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||pendo.io^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 113,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||phantom-wallet-airdrop.top^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 114,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||phishing-bank-login.xyz^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 115,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||pipe.aria.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 116,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||pixel.facebook.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 117,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||popads.net^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 118,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||prod.telemetry.ros.rockstargames.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 119,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||propellerads.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 120,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||pubmatic.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 121,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||px.ads.linkedin.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 122,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||quantserve.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 123,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||raygun.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 124,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||redline-stealer.top^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 125,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||revcontent.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 126,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||ris.api.iris.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 127,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||rollbar.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 128,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||rubiconproject.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 129,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||scorecardresearch.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 130,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||script.hotjar.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 131,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||segment.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 132,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||segment.io^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 133,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||self.events.data.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 134,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||sentry.io^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 135,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||services.gfe.nvidia.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 136,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||settings-win.data.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 137,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||smartlook.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 138,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||sovrn.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 139,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||sqm.telemetry.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 140,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||sstats.adobe.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 141,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||statcounter.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 142,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||stealer-c2.top^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 143,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||steamcommuniity.ru^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 144,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
       "urlFilter": "||taboola.com^",
       "resourceTypes": [
         "main_frame",
@@ -2592,493 +1098,7 @@
     }
   },
   {
-    "id": 145,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||telecommand.telemetry.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 146,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||telemetry-incoming.r53.services.mozilla.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 147,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||telemetry.adobe.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 148,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||telemetry.appex.bing.net^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 149,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||telemetry.dropbox.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 150,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||telemetry.gfe.nvidia.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 151,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||telemetry.jetbrains.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 152,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||telemetry.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 153,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||telemetry.mozilla.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 154,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||telemetry.mozilla.org^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 155,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||telemetry.nvidia.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 156,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||telemetry.remoteapp.windowsazure.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 157,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||telemetry.sdk.xboxlive.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 158,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||testmalware.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 159,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||tracking.services.mozilla.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 160,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||us-v10.events.data.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 161,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||v10.events.data.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 162,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||v10c.events.data.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 163,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||v20.events.data.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 164,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||vortex-cy2.data.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 165,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||vortex-win.data.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 166,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||vortex.data.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 167,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||watson.events.data.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 168,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||watson.telemetry.microsoft.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 169,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||webminepool.com^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 170,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||weus2watcab01.blob.core.windows.net^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 171,
-    "priority": 1,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||weus2watcab02.blob.core.windows.net^",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame",
-        "script",
-        "xmlhttprequest",
-        "image",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 172,
+    "id": 62,
     "priority": 1,
     "action": {
       "type": "block"

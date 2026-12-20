@@ -13,15 +13,15 @@ rule Ransomware_ShadowCopy_Deletion
         threat_type = "Ransomware"
 
     strings:
-        $s1 = "vssadmin.exe delete shadows /all /quiet" nocase
-        $s2 = "vssadmin delete shadows" nocase
-        $s3 = "wmic shadowcopy delete" nocase
-        $s4 = "wbadmin delete catalog -quiet" nocase
-        $s5 = "bcdedit /set {default} bootstatuspolicy ignoreallfailures" nocase
-        $s6 = "bcdedit /set {default} recoveryenabled no" nocase
-        $benign_oldest = /\/oldest(\s|$)/ nocase
-        $all_flag = /\/all(\s|$)/ nocase
-        $quiet_flag = /\/quiet(\s|$)/ nocase
+        $s1 = "vssadmin.exe delete shadows /all /quiet" nocase ascii wide
+        $s2 = "vssadmin delete shadows" nocase ascii wide
+        $s3 = "wmic shadowcopy delete" nocase ascii wide
+        $s4 = "wbadmin delete catalog -quiet" nocase ascii wide
+        $s5 = "bcdedit /set {default} bootstatuspolicy ignoreallfailures" nocase ascii wide
+        $s6 = "bcdedit /set {default} recoveryenabled no" nocase ascii wide
+        $benign_oldest = /vssadmin(\.exe)?\s+delete\s+shadows[^\r\n]{0,80}\/oldest(\s|$)/ nocase ascii wide
+        $all_flag = /\/all(\s|$)/ nocase ascii wide
+        $quiet_flag = /\/quiet(\s|$)/ nocase ascii wide
 
     condition:
         (uint16(0) == 0x5A4D or filesize < 5MB) and
@@ -42,14 +42,14 @@ rule Ransomware_Generic_Note_Patterns
         threat_type = "Ransomware"
 
     strings:
-        $e1 = "All your files have been encrypted!" nocase
-        $e2 = "All your important files are encrypted" nocase
-        $e3 = "To decrypt your files, send" nocase
-        $e4 = "Your personal decryption key" nocase
-        $p1 = "TOR browser" nocase
-        $p2 = ".onion" nocase
-        $p3 = "bitcoin wallet" nocase
-        $p4 = "restore-files.txt" nocase
+        $e1 = "All your files have been encrypted!" nocase ascii wide
+        $e2 = "All your important files are encrypted" nocase ascii wide
+        $e3 = "To decrypt your files, send" nocase ascii wide
+        $e4 = "Your personal decryption key" nocase ascii wide
+        $p1 = "TOR browser" nocase ascii wide
+        $p2 = ".onion" nocase ascii wide
+        $p3 = "bitcoin wallet" nocase ascii wide
+        $p4 = "restore-files.txt" nocase ascii wide
 
     condition:
         filesize < 5MB and
