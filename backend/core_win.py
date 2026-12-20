@@ -39,6 +39,7 @@ from backend.network_safeguards import (
 logger = logging.getLogger('vitorius.win.core')
 
 RULE_PREFIX = "VitoriusFW_"
+LEGACY_RULE_PREFIX = "VFW_"
 PANIC_RULE_NAMES: Tuple[str, ...] = (
     f"{RULE_PREFIX}PANIC_IN",
     f"{RULE_PREFIX}PANIC_OUT",
@@ -671,7 +672,7 @@ PROTECTED_DEV_PROCESSES: Set[str] = {
 
 
 def is_protected_ip(ip_str: str) -> bool:
-    """Checks if an IP or CIDR is protected (loopback, link-local, multicast, or unspecified) and must never be blocked."""
+    """Checks if an IP or CIDR is protected (loopback, link-local, multicast, unspecified, or supernet) and must never be blocked."""
     if not ip_str:
         return True
     raw_low = ip_str.strip().lower()
@@ -684,13 +685,34 @@ def is_protected_ip(ip_str: str) -> bool:
         return True
     try:
         ip_obj = ipaddress.ip_network(clean, strict=False)
+        if ip_obj.prefixlen == 0:
+            return True
+        if isinstance(ip_obj, ipaddress.IPv6Network):
+            addr = ip_obj.network_address
+            if getattr(addr, "ipv4_mapped", None) is not None and ip_obj.prefixlen >= 96:
+                v4_prefix = ip_obj.prefixlen - 96
+                v4_net = ipaddress.ip_network(f"{addr.ipv4_mapped}/{v4_prefix}", strict=False)
+                return is_protected_ip(str(v4_net))
+            protected_nets = (
+                ipaddress.ip_network("::1/128"),
+                ipaddress.ip_network("::/128"),
+                ipaddress.ip_network("fe80::/10"),
+                ipaddress.ip_network("ff00::/8"),
+            )
+        else:
+            protected_nets = (
+                ipaddress.ip_network("127.0.0.0/8"),
+                ipaddress.ip_network("0.0.0.0/8"),
+                ipaddress.ip_network("169.254.0.0/16"),
+                ipaddress.ip_network("224.0.0.0/4"),
+                ipaddress.ip_network("255.255.255.255/32"),
+            )
         return (
-            ip_obj.is_loopback or
-            ip_obj.is_link_local or
-            ip_obj.is_multicast or
-            ip_obj.is_unspecified or
-            clean.startswith("127.") or
-            clean == "::1"
+            ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+            or any(ip_obj.overlaps(pn) for pn in protected_nets)
         )
     except Exception:
         return clean.startswith("127.") or clean in ("localhost", "::1")
@@ -2441,8 +2463,18 @@ class WindowsFirewallCore:
                                 f'(netsh advfirewall firewall set rule name="{rn}" new remoteip={rem} >nul 2>&1 || ver>nul)'
                             )
                     if uac_cmds:
-                        for pos in range(0, len(uac_cmds), 16):
-                            _run_cmd_elevated(" & ".join(uac_cmds[pos : pos + 16]), timeout=45)
+                        # Keep each elevated cmd.exe batch well under Windows' 8,191-char limit
+                        batch: List[str] = []
+                        batch_len = 0
+                        for cmd_item in uac_cmds:
+                            if batch and batch_len + len(cmd_item) + 3 > 6000:
+                                _run_cmd_elevated(" & ".join(batch), timeout=45)
+                                batch = []
+                                batch_len = 0
+                            batch.append(cmd_item)
+                            batch_len += len(cmd_item) + 3
+                        if batch:
+                            _run_cmd_elevated(" & ".join(batch), timeout=45)
                         self.invalidate_cache()
                         remaining_rules = self._find_matching_ip_block_rules(clean_ip)
                         if not remaining_rules and not self.is_ip_blocked(clean_ip):
@@ -2461,13 +2493,16 @@ class WindowsFirewallCore:
         removed = 0
         try:
             idx = self._get_rule_index()
-            rule_names = sorted(idx.get("block_ip_names", set()))
+            rule_names = sorted(
+                rn for rn in idx.get("block_ip_names", set())
+                if not rn.startswith(f"{RULE_PREFIX}Block_Tel_")
+            )
             for rn in rule_names:
                 if self.delete_rule_by_name(rn):
                     removed += 1
             for tracked_ip in list(self.ip_history.get_tracked_blocked_ips(active_only=True)):
                 try:
-                    self.ip_history.mark_ip_unblocked(tracked_ip)
+                    self._sync_ip_unblocked_state(tracked_ip)
                 except Exception:
                     pass
             self.invalidate_cache()
@@ -3208,7 +3243,7 @@ class WindowsFirewallCore:
 
         summary = {
             'running': is_run,
-            'active_profile': 'Private (Windows 11)',
+            'active_profile': self._active_profile or 'Private (Windows 11)',
             'profiles': ['Private', 'Public', 'Domain'],
             'total_interfaces': 1,
             'total_services': 12,
@@ -3217,7 +3252,7 @@ class WindowsFirewallCore:
             'panic_mode': is_panic,
             'blocked_ips': blocked_ips // 2 if blocked_ips > 0 else 0,
             # Backward compatibility aliases
-            'default_zone': 'Private (Windows 11)',
+            'default_zone': self._active_profile or 'Private (Windows 11)',
             'active_zones': ['Private', 'Public'],
             'total_rich_rules': blocked_ips,
             'masquerade': False,
@@ -3239,7 +3274,7 @@ class WindowsFirewallCore:
             for r in rules_col:
                 try:
                     name = str(r.Name or "")
-                    is_vit = name.startswith(RULE_PREFIX)
+                    is_vit = name.startswith((RULE_PREFIX, LEGACY_RULE_PREFIX))
                     if vitorius_only and not is_vit:
                         continue
                     direction = "out" if int(r.Direction) == 2 else "in"
@@ -3379,10 +3414,7 @@ class WindowsFirewallCore:
                     if not line or line.startswith("Ok."):
                         continue
                     if line.startswith("---"):
-                        if current_rule and "name" in current_rule:
-                            expect_rule_name = False
-                        else:
-                            expect_rule_name = True
+                        expect_rule_name = True
                         continue
 
                     if ":" in line:
@@ -3390,10 +3422,10 @@ class WindowsFirewallCore:
                         key = key.strip().lower().replace(" ", "_")
                         val = val.strip()
 
-                        is_name_key = (key in RULE_NAME_KEYS or "rule_name" in key or "naziv_pravila" in key)
-                        if is_name_key or (expect_rule_name and not current_rule):
+                        is_name_key = (key in RULE_NAME_KEYS or "rule_name" in key or "naziv_pravila" in key or "regelnaam" in key)
+                        if is_name_key or expect_rule_name:
                             if current_rule and "name" in current_rule:
-                                is_vit = current_rule["name"].startswith(RULE_PREFIX)
+                                is_vit = current_rule["name"].startswith((RULE_PREFIX, LEGACY_RULE_PREFIX))
                                 if not v_flag or is_vit:
                                     rules.append(current_rule)
                             current_rule = {
@@ -3405,7 +3437,7 @@ class WindowsFirewallCore:
                                 "program": "any",
                                 "remote_ip": "any",
                                 "enabled": True,
-                                "is_vitorius": val.startswith(RULE_PREFIX)
+                                "is_vitorius": val.startswith((RULE_PREFIX, LEGACY_RULE_PREFIX))
                             }
                             expect_rule_name = False
                         elif current_rule:

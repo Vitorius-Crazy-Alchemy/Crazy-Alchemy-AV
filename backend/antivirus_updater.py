@@ -13,6 +13,8 @@ import io
 import gzip
 import zlib
 import codecs
+import email.utils
+import re
 import ssl
 import http.client
 import subprocess
@@ -48,12 +50,58 @@ COMMUNITY_SHA256_FEED_PART2_URL = "https://raw.githubusercontent.com/romainmarco
 GITHUB_MALICIOUS_HASH_TREE_API = "https://api.github.com/repos/romainmarcoux/malicious-hash/git/trees/main?recursive=1"
 GITHUB_MALICIOUS_HASH_RAW_BASE = "https://raw.githubusercontent.com/romainmarcoux/malicious-hash/main/"
 
-_USER_AGENT = "CrazyAlchemy-AV/3.6.5 (Windows 11 x64)"
+_USER_AGENT = "CrazyAlchemy-AV/3.6.6 (Windows 11 x64)"
 _HEX_CHARS = frozenset("0123456789abcdef")
 _GENERIC_FAMILIES = frozenset({"", "Trojan.Generic", "Malware", "Malware.Payload"})
 _RETRYABLE_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 _SSL_CTX_LOCK = threading.Lock()
 _CACHED_SSL_CTX: Optional[ssl.SSLContext] = None
+_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9.\-:]+$")
+
+
+def _parse_retry_after(header_val: Optional[str]) -> Optional[float]:
+    """Parses an HTTP Retry-After header (seconds or HTTP-date) into delay seconds."""
+    if not header_val:
+        return None
+    raw = str(header_val).strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        return float(max(0, int(raw)))
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt is not None:
+            return max(0.0, dt.timestamp() - time.time())
+    except Exception:
+        pass
+    return None
+
+
+class _SafeCrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strips sensitive Abuse.ch Auth-Key headers when redirecting to a different host (e.g. CDN/S3)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        try:
+            old_host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
+            new_host = (urllib.parse.urlparse(newurl).hostname or "").lower()
+            if old_host != new_host:
+                for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                    for k in list(hdr_map.keys()):
+                        if k.lower() in ("auth-key", "api-key", "authorization"):
+                            del hdr_map[k]
+        except Exception:
+            pass
+        return new_req
+
+
+def _build_safe_opener(ctx: ssl.SSLContext):
+    return urllib.request.build_opener(
+        _SafeCrossHostRedirectHandler(),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
 
 # Raise CSV field limit safely on 32-bit/64-bit Windows builds so oversized metadata lines never abort bulk CSV imports
 for _csv_limit in (16 * 1024 * 1024, 4 * 1024 * 1024, 1024 * 1024):
@@ -120,9 +168,13 @@ def _warm_windows_aia_origin(url: str) -> None:
         return
     try:
         parsed = urllib.parse.urlparse(url)
-        if parsed.scheme != "https" or not parsed.netloc:
+        host = parsed.hostname or ""
+        if parsed.scheme != "https" or not host or not _HOSTNAME_RE.match(host):
             return
-        origin = f"https://{parsed.netloc}/"
+        netloc = parsed.netloc
+        if "'" in netloc or '"' in netloc or any(ch.isspace() for ch in netloc):
+            return
+        origin = f"https://{netloc}/"
         subprocess.run(
             [
                 "powershell", "-NoProfile", "-Command",
@@ -140,10 +192,11 @@ def urlopen_with_windows_ca(req: urllib.request.Request, timeout: int = 20):
     """
     Executes urllib.request.urlopen using Windows' trusted ROOT and CA stores, automatically
     warming missing AIA intermediate certs once if CERTIFICATE_VERIFY_FAILED occurs on Windows.
+    Strips sensitive Auth-Key headers on cross-host redirects.
     """
     ctx = build_windows_ssl_context()
     try:
-        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        return _build_safe_opener(ctx).open(req, timeout=timeout)
     except TypeError:
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.URLError as err:
@@ -151,7 +204,7 @@ def urlopen_with_windows_ca(req: urllib.request.Request, timeout: int = 20):
             full_url = req.full_url if hasattr(req, "full_url") else str(req)
             _warm_windows_aia_origin(full_url)
             ctx2 = build_windows_ssl_context(force_refresh=True)
-            return urllib.request.urlopen(req, timeout=timeout, context=ctx2)
+            return _build_safe_opener(ctx2).open(req, timeout=timeout)
         raise
 
 
@@ -197,6 +250,7 @@ class SignatureUpdater:
         self._last_attempt: Optional[str] = None
         self._last_status: Optional[str] = None
         self._last_source_errors: Dict[str, str] = {}
+        self._last_source_retry_after: Dict[str, float] = {}
         self._stats_cache: Optional[Tuple[tuple, Dict[str, Any]]] = None
 
     def set_api_key_provider(self, provider: Optional[Callable[[], Optional[str]]]):
@@ -204,19 +258,40 @@ class SignatureUpdater:
         with self._lock:
             self._api_key_provider = provider
 
-    def set_api_key(self, api_key: Optional[str]):
-        """Sets or clears the Abuse.ch / MalwareBazaar Auth-Key and wakes auto-sync if active."""
+    def set_api_key(self, api_key: Optional[str], wake: bool = True):
+        """Sets or clears the Abuse.ch / MalwareBazaar Auth-Key and optionally wakes auto-sync."""
         clean = _normalize_auth_key(api_key)
         changed = False
         with self._lock:
             if clean != self.api_key:
                 changed = True
             self.api_key = clean
-            if clean and changed:
-                self._force_next_full = True
-        if changed and clean and self._running:
+            if changed:
+                self._last_source_retry_after.clear()
+                if clean:
+                    self._force_next_full = True
+        if changed and self.db_path.exists():
+            self._clear_full_export_cooldowns()
+        if wake and changed and clean and self._running:
             self._wake_event.set()
         logger.info("Threat intelligence Auth-Key configured.")
+
+    def _clear_full_export_cooldowns(self) -> None:
+        conn = None
+        try:
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+            conn.execute(
+                "DELETE FROM sync_meta WHERE key IN ('mb_full_retry_after', 'tf_full_retry_after')"
+            )
+            conn.commit()
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def get_api_key(self) -> Optional[str]:
         """Returns the configured Abuse.ch / MalwareBazaar Auth-Key, checking provider and env."""
@@ -315,7 +390,8 @@ class SignatureUpdater:
     def _needs_initial_full_sync(self) -> bool:
         """
         Determines whether the signature DB has never completed a full sync (or still needs
-        an authenticated MalwareBazaar Full export pull since an Auth-Key became active).
+        an authenticated MalwareBazaar Full export pull since an Auth-Key became active,
+        respecting any active Abuse.ch daily-quota / auth cooldown).
         """
         api_key = self.get_api_key()
         if not self.db_path.exists():
@@ -324,16 +400,20 @@ class SignatureUpdater:
         try:
             conn = sqlite3.connect(str(self.db_path), timeout=5.0)
             cur = conn.cursor()
-            cur.execute("SELECT key, value FROM sync_meta WHERE key IN ('full_sync', 'mb_full_sync')")
+            cur.execute(
+                "SELECT key, value FROM sync_meta WHERE key IN ('full_sync', 'mb_full_sync', 'mb_full_retry_after')"
+            )
             meta = {row[0]: row[1] for row in cur.fetchall()}
             if not meta.get("full_sync"):
                 return True
             if api_key and not meta.get("mb_full_sync"):
-                return True
-            # Guard against legacy seeded-only DBs (~35 rows) whose sync_meta lacked full ingestion
-            cur.execute("SELECT COUNT(*) FROM (SELECT 1 FROM signatures LIMIT 501)")
-            cnt_probe = cur.fetchone()[0]
-            if cnt_probe <= 500 and not meta.get("mb_full_sync") and not meta.get("full_sync"):
+                retry_raw = meta.get("mb_full_retry_after")
+                if retry_raw:
+                    try:
+                        if float(retry_raw) > time.time():
+                            return False
+                    except (TypeError, ValueError):
+                        pass
                 return True
             return False
         except sqlite3.OperationalError:
@@ -438,7 +518,7 @@ class SignatureUpdater:
             "last_sync": "Never",
             "full_sync": None,
             "mb_full_sync": None,
-            "version": "3.6.5",
+            "version": "3.6.6",
             "auto_update_enabled": self._running,
             "interval_hours": self.interval_hours,
             "allowed_intervals": list(ALLOWED_UPDATE_INTERVALS),
@@ -547,6 +627,12 @@ class SignatureUpdater:
                 updated_at TEXT
             )
         """)
+        try:
+            sm_cols = [r[1] for r in cur.execute("PRAGMA table_info(sync_meta)").fetchall()]
+            if sm_cols and "updated_at" not in sm_cols:
+                cur.execute("ALTER TABLE sync_meta ADD COLUMN updated_at TEXT")
+        except sqlite3.OperationalError:
+            pass
         cur.execute("""
             CREATE TABLE IF NOT EXISTS feed_state (
                 feed_url TEXT PRIMARY KEY,
@@ -678,7 +764,8 @@ class SignatureUpdater:
             added_new = max(0, cur.fetchone()[0] - changes_before)
 
         # Enrich previously generic mirror records when rich MalwareBazaar/ThreatFox/Seed metadata arrives
-        if modern_schema and rich_updates:
+        # Skip unnecessary UPDATE passes when every single row in this batch was freshly inserted
+        if modern_schema and rich_updates and added_new < len(batch_list):
             for i in range(0, len(rich_updates), chunk_size):
                 r_chunk = rich_updates[i:i + chunk_size]
                 cur.executemany(
@@ -762,9 +849,11 @@ class SignatureUpdater:
         Streams a remote Abuse.ch CSV, .gz, or .zip export with retries, optional HTTP Range resume,
         Content-Length / archive completeness checks, and resilient CSV line decoding.
         """
-        max_attempts = 3
+        max_attempts = 1 if ("full" in label.lower() or "/full." in url.lower()) else 3
+        is_full_export = ("full" in label.lower() or "/full." in url.lower())
         req_timeout = max(timeout, 60 if url.lower().endswith(".zip") else timeout)
         tmp_file = None
+        decoded_tmp = None
 
         try:
             tmp_file = tempfile.TemporaryFile()
@@ -772,13 +861,18 @@ class SignatureUpdater:
             expected_total: Optional[int] = None
             is_zip = url.lower().endswith(".zip")
             is_gzip = url.lower().endswith(".gz")
+            last_content_enc = ""
             archive_ready = False
+            range_reset_done = False
 
             for attempt in range(1, max_attempts + 1):
-                req_headers = {"User-Agent": _USER_AGENT, "Accept-Encoding": "gzip, deflate"}
+                req_headers = {
+                    "User-Agent": _USER_AGENT,
+                    "Accept-Encoding": "identity" if is_zip else "gzip, deflate",
+                }
                 if headers:
                     req_headers.update(headers)
-                if downloaded > 0:
+                if downloaded > 0 and not last_content_enc and not is_full_export:
                     req_headers["Range"] = f"bytes={downloaded}-"
 
                 req = urllib.request.Request(url, headers=req_headers)
@@ -794,7 +888,8 @@ class SignatureUpdater:
                             self._record_source_error(label, f"HTTP {status}")
                             return
 
-                        content_enc = (resp.headers.get("Content-Encoding") or "").lower()
+                        content_enc = (resp.headers.get("Content-Encoding") or "").lower().strip()
+                        last_content_enc = content_enc
                         cl_hdr = resp.headers.get("Content-Length")
                         if status == 200 and cl_hdr and cl_hdr.isdigit():
                             expected_total = int(cl_hdr)
@@ -809,14 +904,14 @@ class SignatureUpdater:
 
                         if downloaded == 0 and first_chunk:
                             peek = first_chunk.lstrip()
-                            if peek.startswith(b"{") or peek.lower().startswith((b"<!doctype", b"<html")):
+                            if not content_enc and (peek.startswith(b"{") or peek.lower().startswith((b"<!doctype", b"<html"))):
                                 err_txt = self._extract_error_snippet(peek[:1024])
                                 self._record_source_error(label, f"Server returned non-CSV response: {err_txt}")
                                 logger.warning(f"{label} returned error payload: {err_txt}")
                                 return
                             if first_chunk.startswith(b"PK"):
                                 is_zip = True
-                            if content_enc == "gzip" or first_chunk.startswith(b"\x1f\x8b"):
+                            if "gzip" in content_enc or first_chunk.startswith(b"\x1f\x8b"):
                                 is_gzip = True
 
                         if first_chunk:
@@ -832,6 +927,37 @@ class SignatureUpdater:
 
                     if expected_total is not None and downloaded < expected_total:
                         raise IOError(f"Truncated transfer ({downloaded}/{expected_total} bytes)")
+
+                    # Decompress HTTP Content-Encoding BEFORE inspecting archive magic (handles gzip/deflate-wrapped .zip/.csv)
+                    if "gzip" in last_content_enc or "deflate" in last_content_enc:
+                        tmp_file.seek(0)
+                        decoded_tmp = tempfile.TemporaryFile()
+                        if "gzip" in last_content_enc:
+                            with gzip.GzipFile(fileobj=tmp_file) as gz_http:
+                                shutil_buf = gz_http.read(262144)
+                                while shutil_buf:
+                                    decoded_tmp.write(shutil_buf)
+                                    shutil_buf = gz_http.read(262144)
+                        else:
+                            raw_deflate = tmp_file.read()
+                            try:
+                                decoded_tmp.write(zlib.decompress(raw_deflate))
+                            except zlib.error:
+                                decoded_tmp.write(zlib.decompress(raw_deflate, -zlib.MAX_WBITS))
+                        tmp_file.close()
+                        tmp_file = decoded_tmp
+                        decoded_tmp = None
+                        tmp_file.seek(0)
+                        magic = tmp_file.read(16)
+                        tmp_file.seek(0)
+                        is_gzip = magic.startswith(b"\x1f\x8b")
+                        is_zip = magic.startswith(b"PK")
+                        peek_dec = magic.lstrip()
+                        if peek_dec.startswith(b"{") or peek_dec.lower().startswith((b"<!doctype", b"<html")):
+                            err_txt = self._extract_error_snippet(tmp_file.read(1024))
+                            self._record_source_error(label, f"Server returned non-CSV response: {err_txt}")
+                            logger.warning(f"{label} returned error payload: {err_txt}")
+                            return
 
                     tmp_file.seek(0)
                     if is_zip:
@@ -852,13 +978,41 @@ class SignatureUpdater:
                             err_detail = f"HTTP {e.code}: {self._extract_error_snippet(body)}"
                     except Exception:
                         pass
+                    if e.code == 416 and downloaded > 0 and not range_reset_done:
+                        range_reset_done = True
+                        tmp_file.seek(0)
+                        tmp_file.truncate(0)
+                        downloaded = 0
+                        expected_total = None
+                        last_content_enc = ""
+                        continue
                     self._record_source_error(label, err_detail)
                     if e.code in (401, 403):
+                        with self._lock:
+                            self._last_source_retry_after[label] = time.time() + 3600.0
                         logger.warning(f"{label} HTTP {e.code}: Invalid or unauthorized Auth-Key.")
                         return
+                    if e.code == 429:
+                        ra_sec = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
+                        if ra_sec is None:
+                            ra_sec = 21600.0 if is_full_export else 30.0
+                        with self._lock:
+                            self._last_source_retry_after[label] = time.time() + max(60.0, ra_sec)
+                        mins = int(round(ra_sec / 60.0))
+                        self._record_source_error(
+                            label,
+                            f"{err_detail} (Abuse.ch quota/rate limit; retry in ~{mins} min)" if ra_sec >= 60 else err_detail,
+                        )
+                        if not is_full_export and ra_sec <= 25 and attempt < max_attempts:
+                            delay = max(1, int(ra_sec))
+                            logger.info(f"{label} HTTP 429; retrying in {delay}s ({attempt}/{max_attempts})...")
+                            time.sleep(delay)
+                            continue
+                        logger.warning(f"{label} HTTP 429 rate-limited/quota exceeded (retry after ~{int(ra_sec)}s).")
+                        return
                     if e.code in _RETRYABLE_HTTP_CODES and attempt < max_attempts:
-                        retry_after = e.headers.get("Retry-After") if e.headers else None
-                        delay = min(25, int(retry_after)) if (retry_after and str(retry_after).isdigit()) else (3 * attempt)
+                        ra_sec = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
+                        delay = min(25, int(ra_sec)) if (ra_sec is not None and ra_sec <= 60) else (3 * attempt)
                         logger.info(f"{label} temporary HTTP {e.code}; retrying in {delay}s ({attempt}/{max_attempts})...")
                         time.sleep(delay)
                         continue
@@ -872,6 +1026,7 @@ class SignatureUpdater:
                         tmp_file.truncate(0)
                         downloaded = 0
                         expected_total = None
+                        last_content_enc = ""
                     if attempt < max_attempts:
                         delay = 3 * attempt
                         logger.info(f"{label} interrupted ({e}); retrying in {delay}s ({attempt}/{max_attempts})...")
@@ -910,6 +1065,11 @@ class SignatureUpdater:
                 text_stream = io.TextIOWrapper(tmp_file, encoding="utf-8", errors="ignore", newline="")
                 yield from self._iter_resilient_csv_stream(text_stream)
         finally:
+            if decoded_tmp is not None:
+                try:
+                    decoded_tmp.close()
+                except Exception:
+                    pass
             if tmp_file is not None:
                 try:
                     tmp_file.close()
@@ -921,16 +1081,18 @@ class SignatureUpdater:
     ) -> Iterator[Tuple[str, str, str, str, str, str]]:
         """Extracts normalized signature tuples from MalwareBazaar CSV export rows."""
         sha_idx, md5_idx, sig_idx, type_idx = 1, 2, 8, 6
+        seen_data_row = False
         for row in rows:
             if not row:
                 continue
             first_cell = row[0].lstrip("\ufeff ")
-            header_line = ",".join(row).lower()
-            if first_cell.startswith("#") or "sha256_hash" in header_line:
-                if "sha256_hash" in header_line:
-                    cols = [c.strip().strip('#"\'\ufeff ').lower() for c in row]
-                    if "sha256_hash" in cols:
-                        sha_idx = cols.index("sha256_hash")
+            cols = [c.strip().strip('#"\'\ufeff ').lower() for c in row]
+            cand_sha = self._clean_cell(row[sha_idx]).lower() if len(row) > sha_idx else ""
+            if first_cell.startswith("#") or (
+                not seen_data_row and "sha256_hash" in cols and not self._is_hex_hash(cand_sha, 64)
+            ):
+                if "sha256_hash" in cols:
+                    sha_idx = cols.index("sha256_hash")
                     if "md5_hash" in cols:
                         md5_idx = cols.index("md5_hash")
                     if "signature" in cols:
@@ -946,6 +1108,7 @@ class SignatureUpdater:
             md5 = self._clean_cell(row[md5_idx]).lower() if len(row) > md5_idx else ""
             if not self._is_hex_hash(sha, 64) and not self._is_hex_hash(md5, 32):
                 continue
+            seen_data_row = True
 
             sig = self._clean_cell(row[sig_idx]) if len(row) > sig_idx else ""
             if sig in ("n/a", "None", "null"):
@@ -959,13 +1122,19 @@ class SignatureUpdater:
     ) -> Iterator[Tuple[str, str, str, str, str, str]]:
         """Extracts SHA-256 and MD5 file hash IOCs from ThreatFox CSV export rows."""
         ioc_idx, type_idx, fam_idx, threat_idx = 2, 3, 7, 4
+        seen_data_row = False
         for row in rows:
             if not row:
                 continue
             first_cell = row[0].lstrip("\ufeff ")
-            header_line = ",".join(row).lower()
-            if first_cell.startswith("#") or "ioc_type" in header_line:
-                cols = [c.strip().strip('#"\'\ufeff ').lower() for c in row]
+            cols = [c.strip().strip('#"\'\ufeff ').lower() for c in row]
+            cand_ioc = self._clean_cell(row[ioc_idx]).lower() if len(row) > ioc_idx else ""
+            if first_cell.startswith("#") or (
+                not seen_data_row
+                and "ioc_type" in cols
+                and not self._is_hex_hash(cand_ioc, 64)
+                and not self._is_hex_hash(cand_ioc, 32)
+            ):
                 if "ioc_value" in cols:
                     ioc_idx = cols.index("ioc_value")
                 elif "ioc" in cols:
@@ -987,8 +1156,10 @@ class SignatureUpdater:
             ttype = (self._clean_cell(row[threat_idx]) if len(row) > threat_idx else "") or "Malware"
 
             if ioc_type in ("sha256_hash", "sha256") and self._is_hex_hash(ioc_val, 64):
+                seen_data_row = True
                 yield (ioc_val, "", fam, ttype, "critical", source_label)
             elif ioc_type in ("md5_hash", "md5") and self._is_hex_hash(ioc_val, 32):
+                seen_data_row = True
                 yield ("", ioc_val, fam, ttype, "critical", source_label)
 
     def _ingest_entry_stream_to_db(
@@ -1220,6 +1391,9 @@ class SignatureUpdater:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8", errors="ignore"))
                     tree = data.get("tree") or []
+                    if data.get("truncated"):
+                        logger.debug("GitHub Tree API response was truncated; falling back to shard probing.")
+                        tree = []
                     source_feeds: List[Dict[str, Optional[str]]] = []
                     sha256_shards: List[Dict[str, Optional[str]]] = []
                     md5_shards: List[Dict[str, Optional[str]]] = []
@@ -1364,7 +1538,14 @@ class SignatureUpdater:
                     if not chunk:
                         break
                     if decomp is not None:
-                        chunk = decomp.decompress(chunk)
+                        try:
+                            chunk = decomp.decompress(chunk)
+                        except zlib.error:
+                            if "deflate" in content_enc:
+                                decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                                chunk = decomp.decompress(chunk)
+                            else:
+                                raise
                     elif carry == "" and chunk.startswith(b"\x1f\x8b"):
                         # Handle gzipped raw payloads even when Content-Encoding header is omitted
                         decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
@@ -1705,11 +1886,11 @@ class SignatureUpdater:
                         network_error = "Threat repositories unreachable" if not api_key else "Threat repositories unreachable or key unauthorized"
                         return False, f"Update server unavailable: {network_error}. Existing threat definitions remain active.", 0
 
-                    cur.execute("INSERT OR REPLACE INTO sync_meta VALUES ('last_sync', ?, ?)", (now_iso, now_iso))
+                    cur.execute("INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('last_sync', ?, ?)", (now_iso, now_iso))
                     cur.execute("SELECT COUNT(*) FROM signatures")
                     row = cur.fetchone()
                     total_count = int(row[0]) if row else 0
-                    cur.execute("INSERT OR REPLACE INTO sync_meta VALUES ('total_signatures_cached', ?, ?)", (str(total_count), now_iso))
+                    cur.execute("INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('total_signatures_cached', ?, ?)", (str(total_count), now_iso))
                     conn.commit()
                     self._invalidate_stats_cache()
                 finally:
@@ -1768,6 +1949,7 @@ class SignatureUpdater:
             mb_full_ok = False
             with self._lock:
                 self._last_source_errors.clear()
+                self._last_source_retry_after.clear()
 
             try:
                 conn = self._open_db(timeout=60.0)
@@ -1776,6 +1958,10 @@ class SignatureUpdater:
                     cols = self._ensure_tables_and_get_cols(cur)
                     cur.execute("SELECT COUNT(*) FROM (SELECT 1 FROM signatures LIMIT 50000)")
                     approx_existing = int(cur.fetchone()[0])
+                    meta_rows = cur.execute(
+                        "SELECT key, value FROM sync_meta WHERE key IN ('mb_full_retry_after', 'tf_full_retry_after')"
+                    ).fetchall()
+                    cooldown_meta = {r[0]: r[1] for r in meta_rows}
                     conn.commit()
 
                     # 1. Ingest Core Baseline Threats Catalog
@@ -1795,20 +1981,51 @@ class SignatureUpdater:
 
                     # 2. Stream Abuse.ch Full Archives FIRST when Auth-Key is configured
                     api_key = self.get_api_key()
+                    now_ts = time.time()
+                    mb_cooldown_until = 0.0
+                    tf_cooldown_until = 0.0
+                    try:
+                        mb_cooldown_until = float(cooldown_meta.get("mb_full_retry_after") or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+                    try:
+                        tf_cooldown_until = float(cooldown_meta.get("tf_full_retry_after") or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+
                     if api_key:
-                        _notify(12, "Streaming MalwareBazaar full database archive (full.csv.zip)...")
-                        mb_fetched, mb_added = self._ingest_entry_stream_to_db(
-                            cur, cols, self._iter_malwarebazaar_export(api_key, timeout=max(timeout, 120), full=True),
-                            now_iso, batch_size=25000, commit_per_batch=True,
-                            on_batch_cb=lambda f, a: _notify(12 + min(28, int(f / 40000)), f"Indexing MalwareBazaar Full ({f:,} hashes)...")
-                        )
-                        if mb_fetched > 0:
-                            mb_full_ok = True
-                            added_count += mb_added
-                            any_network_ok = True
-                            sources_used.append(f"MalwareBazaar Full ({mb_fetched:,})")
+                        if mb_cooldown_until > now_ts:
+                            wait_min = max(1, int(round((mb_cooldown_until - now_ts) / 60.0)))
+                            self._record_source_error(
+                                "MalwareBazaar Full Export",
+                                f"Abuse.ch full export cooldown active (~{wait_min} min remaining); using recent export & API",
+                            )
+                            _notify(25, "MalwareBazaar full export cooling down; fetching recent export...")
                         else:
-                            # Fallback to recent.csv only if full.csv.zip failed and was NOT 401/403 unauthorized
+                            _notify(12, "Streaming MalwareBazaar full database archive (full.csv.zip)...")
+                            mb_fetched, mb_added = self._ingest_entry_stream_to_db(
+                                cur, cols, self._iter_malwarebazaar_export(api_key, timeout=max(timeout, 120), full=True),
+                                now_iso, batch_size=25000, commit_per_batch=True,
+                                on_batch_cb=lambda f, a: _notify(12 + min(28, int(f / 40000)), f"Indexing MalwareBazaar Full ({f:,} hashes)...")
+                            )
+                            if mb_fetched > 0:
+                                mb_full_ok = True
+                                added_count += mb_added
+                                any_network_ok = True
+                                sources_used.append(f"MalwareBazaar Full ({mb_fetched:,})")
+                                cur.execute("DELETE FROM sync_meta WHERE key = 'mb_full_retry_after'")
+                                conn.commit()
+                            else:
+                                with self._lock:
+                                    mb_ra = self._last_source_retry_after.get("MalwareBazaar Full Export")
+                                if mb_ra and mb_ra > time.time():
+                                    cur.execute(
+                                        "INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('mb_full_retry_after', ?, ?)",
+                                        (str(mb_ra), now_iso),
+                                    )
+                                    conn.commit()
+                        if not mb_full_ok:
+                            # Fallback to recent.csv only if full.csv.zip did not succeed and was NOT 401/403 unauthorized
                             with self._lock:
                                 mb_err = self._last_source_errors.get("MalwareBazaar Full Export", "")
                             if "401" not in mb_err and "403" not in mb_err:
@@ -1830,15 +2047,26 @@ class SignatureUpdater:
                             any_network_ok = True
                             sources_used.append("MalwareBazaar API")
 
-                        _notify(50, "Streaming ThreatFox full IOC dataset & URLhaus payloads...")
+                        _notify(50, "Streaming ThreatFox IOC dataset & URLhaus payloads...")
                         tf_fetched, tf_added = self._ingest_entry_stream_to_db(
-                            cur, cols, self._iter_threatfox_hashes(api_key, timeout=max(timeout, 90), prefer_full=True),
+                            cur, cols, self._iter_threatfox_hashes(api_key, timeout=max(timeout, 90), prefer_full=(tf_cooldown_until <= now_ts)),
                             now_iso, batch_size=25000, commit_per_batch=True
                         )
                         if tf_fetched > 0:
                             added_count += tf_added
                             any_network_ok = True
-                            sources_used.append(f"ThreatFox Full ({tf_fetched:,})")
+                            sources_used.append(f"ThreatFox ({tf_fetched:,})")
+                            if tf_cooldown_until <= now_ts:
+                                cur.execute("DELETE FROM sync_meta WHERE key = 'tf_full_retry_after'")
+                                conn.commit()
+                        with self._lock:
+                            tf_ra = self._last_source_retry_after.get("ThreatFox full Export")
+                        if tf_ra and tf_ra > time.time():
+                            cur.execute(
+                                "INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('tf_full_retry_after', ?, ?)",
+                                (str(tf_ra), now_iso),
+                            )
+                            conn.commit()
 
                         uh_hashes = self._fetch_urlhaus_payloads(api_key, timeout=timeout)
                         if uh_hashes:
@@ -1867,14 +2095,14 @@ class SignatureUpdater:
                     cur.execute("SELECT COUNT(*) FROM signatures")
                     row = cur.fetchone()
                     total_count = int(row[0]) if row else 0
-                    cur.execute("INSERT OR REPLACE INTO sync_meta VALUES ('total_signatures_cached', ?, ?)", (str(total_count), now_iso))
+                    cur.execute("INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('total_signatures_cached', ?, ?)", (str(total_count), now_iso))
 
                     if any_network_ok:
-                        cur.execute("INSERT OR REPLACE INTO sync_meta VALUES ('last_sync', ?, ?)", (now_iso, now_iso))
+                        cur.execute("INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('last_sync', ?, ?)", (now_iso, now_iso))
                     if mb_full_ok:
-                        cur.execute("INSERT OR REPLACE INTO sync_meta VALUES ('mb_full_sync', ?, ?)", (now_iso, now_iso))
+                        cur.execute("INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('mb_full_sync', ?, ?)", (now_iso, now_iso))
                     if any_network_ok and (not api_key or mb_full_ok):
-                        cur.execute("INSERT OR REPLACE INTO sync_meta VALUES ('full_sync', ?, ?)", (now_iso, now_iso))
+                        cur.execute("INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('full_sync', ?, ?)", (now_iso, now_iso))
                     conn.commit()
                     self._invalidate_stats_cache()
                 finally:
@@ -1906,11 +2134,16 @@ class SignatureUpdater:
 
                 if api_key and not mb_full_ok:
                     reason = mb_full_err or "MalwareBazaar full dump did not complete (rate limit or network interruption)"
-                    if auth_rejected and c_added == 0 and total_count < 1000:
-                        return False, f"Abuse.ch Auth-Key rejected ({reason}). Verify your key at auth.abuse.ch.", added_count
+                    if auth_rejected:
+                        msg = (
+                            f"Abuse.ch Auth-Key rejected ({reason}). Verify your key at auth.abuse.ch. "
+                            f"Loaded {added_count:,} community signatures ({total_count:,} total via {src_str})."
+                        )
+                        logger.warning(msg)
+                        return (False if c_added == 0 and total_count < 1000 else True), msg, added_count
                     msg = (
                         f"Partial Full Update: Loaded {added_count:,} new signatures ({total_count:,} total via {src_str}), "
-                        f"but Abuse.ch Full Export was incomplete ({reason}). Will retry automatically."
+                        f"but Abuse.ch Full Export was incomplete ({reason})."
                     )
                     logger.warning(msg)
                     return True, msg, added_count

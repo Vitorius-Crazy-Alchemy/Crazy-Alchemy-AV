@@ -294,10 +294,12 @@ class GhostGateEngine:
         is_wow64 = wintypes.BOOL(False)
         if ctypes.sizeof(ctypes.c_void_p) == 8:
             kernel32.IsWow64Process(h_proc, ctypes.byref(is_wow64))
+        else:
+            is_wow64 = wintypes.BOOL(True)
 
         cur_tid = kernel32.GetCurrentThreadId()
         try:
-            for t_info in threads:
+            for t_info in threads[:64]:
                 tid = t_info.id
                 if tid == cur_tid:
                     continue
@@ -337,7 +339,18 @@ class GhostGateEngine:
                         # Thread RIP/EIP is actively executing inside unbacked private/mapped memory
                         if is_executable and is_unbacked and mbi.State == MEM_COMMIT:
                             mem_type_str = "MEM_PRIVATE (Heap/Unbacked)" if mbi.Type == MEM_PRIVATE else "MEM_MAPPED (Dynamic)"
-                            prot_str = "PAGE_EXECUTE_READWRITE (RWX)" if base_prot == PAGE_EXECUTE_READWRITE else "PAGE_EXECUTE_READ (RX)"
+                            if base_prot == PAGE_EXECUTE_READWRITE:
+                                prot_str = "PAGE_EXECUTE_READWRITE (RWX)"
+                                conf_str = "Critical"
+                            elif base_prot == 0x80:
+                                prot_str = "PAGE_EXECUTE_WRITECOPY (WCX)"
+                                conf_str = "Critical"
+                            elif base_prot == 0x10:
+                                prot_str = "PAGE_EXECUTE (X)"
+                                conf_str = "High"
+                            else:
+                                prot_str = "PAGE_EXECUTE_READ (RX)"
+                                conf_str = "High"
 
                             finding = GhostGateFinding(
                                 process_id=pid,
@@ -347,7 +360,7 @@ class GhostGateEngine:
                                 memory_type=mem_type_str,
                                 memory_protection=prot_str,
                                 threat_category="IndirectSyscall.UnbackedExecution",
-                                confidence="Critical" if base_prot == PAGE_EXECUTE_READWRITE else "High",
+                                confidence=conf_str,
                                 detected_at=time.time(),
                                 details={
                                     "base_address": f"0x{(mbi.BaseAddress or 0):016X}",

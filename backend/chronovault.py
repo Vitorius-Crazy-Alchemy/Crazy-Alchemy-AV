@@ -241,9 +241,14 @@ class ChronoVaultEngine:
                     self._evict_oldest_snapshots(len(data))
 
                 if pid > 4:
-                    if pid not in self._process_snapshots:
-                        self._process_snapshots[pid] = deque(maxlen=20)
-                    self._process_snapshots[pid].append(snapshot)
+                    q = self._process_snapshots.get(pid)
+                    if q is None:
+                        q = deque(maxlen=20)
+                        self._process_snapshots[pid] = q
+                    elif q.maxlen is not None and len(q) >= q.maxlen:
+                        dropped = q.popleft()
+                        self._current_buffer_bytes = max(0, self._current_buffer_bytes - len(dropped.original_data_chunk))
+                    q.append(snapshot)
                 else:
                     # Keep bounded path-indexed baseline map for filesystem watcher callbacks
                     path_key = resolved_path.lower()
@@ -487,45 +492,71 @@ class ChronoVaultEngine:
 
     def _suspend_process(self, pid: int) -> bool:
         """Invokes Win32 NtSuspendProcess to freeze all process threads in <1ms."""
-        if sys.platform != "win32" or pid <= 4:
+        if sys.platform != "win32" or pid <= 4 or pid == os.getpid():
             return False
 
+        h_proc = None
         try:
             import ctypes
-            kernel32 = ctypes.windll.kernel32
-            ntdll = ctypes.windll.ntdll
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            ntdll.NtSuspendProcess.argtypes = [wintypes.HANDLE]
+            ntdll.NtSuspendProcess.restype = ctypes.c_long
 
             h_proc = kernel32.OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_QUERY_INFORMATION, False, pid)
             if not h_proc:
                 return False
 
             status = ntdll.NtSuspendProcess(h_proc)
-            kernel32.CloseHandle(h_proc)
             return status == 0
         except Exception as e:
             logger.warning(f"Could not suspend PID {pid}: {e}")
             return False
+        finally:
+            if h_proc:
+                try:
+                    kernel32.CloseHandle(h_proc)
+                except Exception:
+                    pass
 
     def _resume_process(self, pid: int) -> bool:
         """Resumes a process after inspection or when black-holed."""
         if sys.platform != "win32" or pid <= 4:
             return False
 
+        h_proc = None
         try:
             import ctypes
-            kernel32 = ctypes.windll.kernel32
-            ntdll = ctypes.windll.ntdll
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+            ntdll.NtResumeProcess.restype = ctypes.c_long
 
             h_proc = kernel32.OpenProcess(PROCESS_SUSPEND_RESUME, False, pid)
             if not h_proc:
                 return False
 
             status = ntdll.NtResumeProcess(h_proc)
-            kernel32.CloseHandle(h_proc)
             return status == 0
         except Exception as e:
             logger.warning(f"Could not resume PID {pid}: {e}")
             return False
+        finally:
+            if h_proc:
+                try:
+                    kernel32.CloseHandle(h_proc)
+                except Exception:
+                    pass
 
     def _rollback_snapshot_file(self, snap: FileSnapshot) -> List[str]:
         """Restores a single snapshot file back to disk from RAM."""
@@ -541,12 +572,17 @@ class ChronoVaultEngine:
             return []
 
     def _rollback_process_files(self, pid: int) -> List[str]:
-        """Restores all pre-write snapshot files belonging to a PID from RAM ring buffer."""
+        """Restores pre-write snapshot files belonging to a PID, deduplicating by path to keep the newest clean copy."""
         restored: List[str] = []
         with self._lock:
             snapshots = list(self._process_snapshots.get(pid, []))
 
+        seen_paths: Set[str] = set()
         for snap in reversed(snapshots):
+            norm = snap.file_path.lower()
+            if norm in seen_paths:
+                continue
+            seen_paths.add(norm)
             restored.extend(self._rollback_snapshot_file(snap))
 
         return restored
@@ -571,3 +607,5 @@ class ChronoVaultEngine:
             self._current_buffer_bytes = max(0, self._current_buffer_bytes - sz)
             if freed >= needed_bytes:
                 break
+        if not self._process_snapshots and not self._path_snapshots:
+            self._current_buffer_bytes = 0

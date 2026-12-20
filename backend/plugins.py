@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 logger = logging.getLogger("crazyalchemy.plugins")
 
 PLUGIN_API_VERSION = 1
-DEFAULT_APP_VERSION = "3.6.5"
+DEFAULT_APP_VERSION = "3.6.6"
 
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 SEMVER_RE = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
@@ -57,7 +57,7 @@ IGNORED_HASH_SUFFIXES = (".pyc", ".pyo")
 
 
 def _parse_semver(ver_str: str) -> Tuple[int, int, int]:
-    """Extracts (major, minor, patch) integers from version strings like '3.6.5 LadyZi'."""
+    """Extracts (major, minor, patch) integers from version strings like '3.6.6 LadyZi'."""
     m = SEMVER_RE.search(str(ver_str or "").strip())
     if not m:
         return (0, 0, 0)
@@ -785,9 +785,21 @@ class PluginManager:
                         staged_copy,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".git"),
                     )
-                    if target_dir.exists():
-                        shutil.rmtree(target_dir)
-                    shutil.move(str(staged_copy), str(target_dir))
+                    backup_dir: Optional[Path] = None
+                    try:
+                        if target_dir.exists():
+                            backup_dir = staging_root / f"_bak_{manifest.plugin_id}_{int(time.time() * 1000)}"
+                            shutil.move(str(target_dir), str(backup_dir))
+                        shutil.move(str(staged_copy), str(target_dir))
+                    except Exception:
+                        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+                            try:
+                                shutil.move(str(backup_dir), str(target_dir))
+                            except Exception:
+                                pass
+                        raise
+                    if backup_dir is not None and backup_dir.exists():
+                        shutil.rmtree(backup_dir, ignore_errors=True)
             except Exception as exc:
                 return False, f"Failed copying plugin files: {exc}", None
 

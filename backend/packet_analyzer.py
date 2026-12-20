@@ -189,7 +189,7 @@ def compute_shannon_entropy(data: bytes) -> float:
     return round(ent, 2)
 
 
-def classify_payload_content(data: bytes, protocol_hint: str = "") -> Tuple[str, str]:
+def classify_payload_content(data: bytes, protocol_hint: str = "", _depth: int = 0) -> Tuple[str, str]:
     """
     Returns (content_tag, preview_text) summarizing what is transferring inside a payload.
     """
@@ -208,10 +208,10 @@ def classify_payload_content(data: bytes, protocol_hint: str = "") -> Tuple[str,
         return "PNG Image", _ascii_preview(data)
     if data.startswith(b"\xff\xd8\xff"):
         return "JPEG Image", _ascii_preview(data)
-    if data.startswith(b"\x1f\x8b\x08"):
+    if data.startswith(b"\x1f\x8b\x08") and _depth < 3:
         decomp = _safe_decompress_gzip(data[:65536], max_out=262144)
         if decomp is not None:
-            sub_tag, sub_prev = classify_payload_content(decomp, protocol_hint=protocol_hint)
+            sub_tag, sub_prev = classify_payload_content(decomp, protocol_hint=protocol_hint, _depth=_depth + 1)
             return f"GZIP ({sub_tag})", sub_prev
         return "GZIP Compressed Stream", _ascii_preview(data)
 
@@ -1663,20 +1663,22 @@ class _NpcapWrapper:
             os.add_dll_directory(str(npcap_dir))
         self.lib = ctypes.CDLL(str(wpcap_path))
 
-        self._PcapAddr._fields_ = [
-            ("next", ctypes.POINTER(self._PcapAddr)),
-            ("addr", ctypes.POINTER(self._SockAddr)),
-            ("netmask", ctypes.POINTER(self._SockAddr)),
-            ("broadaddr", ctypes.POINTER(self._SockAddr)),
-            ("dstaddr", ctypes.POINTER(self._SockAddr)),
-        ]
-        self._PcapIf._fields_ = [
-            ("next", ctypes.POINTER(self._PcapIf)),
-            ("name", ctypes.c_char_p),
-            ("description", ctypes.c_char_p),
-            ("addresses", ctypes.POINTER(self._PcapAddr)),
-            ("flags", ctypes.c_uint),
-        ]
+        if not hasattr(self._PcapAddr, "_fields_"):
+            self._PcapAddr._fields_ = [
+                ("next", ctypes.POINTER(self._PcapAddr)),
+                ("addr", ctypes.POINTER(self._SockAddr)),
+                ("netmask", ctypes.POINTER(self._SockAddr)),
+                ("broadaddr", ctypes.POINTER(self._SockAddr)),
+                ("dstaddr", ctypes.POINTER(self._SockAddr)),
+            ]
+        if not hasattr(self._PcapIf, "_fields_"):
+            self._PcapIf._fields_ = [
+                ("next", ctypes.POINTER(self._PcapIf)),
+                ("name", ctypes.c_char_p),
+                ("description", ctypes.c_char_p),
+                ("addresses", ctypes.POINTER(self._PcapAddr)),
+                ("flags", ctypes.c_uint),
+            ]
 
         self.lib.pcap_findalldevs.argtypes = [ctypes.POINTER(ctypes.POINTER(self._PcapIf)), ctypes.c_char_p]
         self.lib.pcap_findalldevs.restype = ctypes.c_int
@@ -1744,13 +1746,15 @@ class _NpcapWrapper:
                     while addr_ptr:
                         a = addr_ptr.contents
                         if a.addr:
-                            raw_sa = bytes(ctypes.cast(a.addr, ctypes.POINTER(ctypes.c_ubyte * 28)).contents)
-                            fam = struct.unpack("<H", raw_sa[:2])[0]
+                            # Read 2-byte sa_family first to avoid over-reading 16-byte sockaddr_in
+                            fam = struct.unpack("<H", bytes(ctypes.cast(a.addr, ctypes.POINTER(ctypes.c_ubyte * 2)).contents))[0]
                             ip_str = ""
                             if fam == socket.AF_INET:
+                                raw_sa = bytes(ctypes.cast(a.addr, ctypes.POINTER(ctypes.c_ubyte * 16)).contents)
                                 has_ip = True
                                 ip_str = socket.inet_ntoa(raw_sa[4:8])
                             elif fam == socket.AF_INET6:
+                                raw_sa = bytes(ctypes.cast(a.addr, ctypes.POINTER(ctypes.c_ubyte * 28)).contents)
                                 has_ip = True
                                 ip_str = _norm_ip_fast(socket.inet_ntop(socket.AF_INET6, raw_sa[8:24]))
                             if ip_str and local_ip and ip_str == local_ip:
@@ -1873,10 +1877,16 @@ class PacketCaptureSession:
         key = (transport, local_port)
         with self._lock:
             ts, table = self._proc_cache
-            if (now - ts) < 1.0 and table and key in table:
-                pid_v, name_v = table[key]
-                self._sticky_proc_cache[key] = (now, pid_v, name_v)
-                return pid_v, name_v
+            if (now - ts) < 1.0 and table is not None:
+                if key in table:
+                    pid_v, name_v = table[key]
+                    self._sticky_proc_cache[key] = (now, pid_v, name_v)
+                    return pid_v, name_v
+                # Trust fresh snapshot for misses as well to avoid thrashing net_connections per packet
+                sticky = self._sticky_proc_cache.get(key)
+                if sticky and (now - sticky[0]) < 15.0:
+                    return sticky[1], sticky[2]
+                return 0, ""
 
         new_table: Dict[Tuple[str, int], Tuple[int, str]] = {}
         pid_names: Dict[int, str] = {}
@@ -2277,7 +2287,7 @@ class PacketCaptureSession:
 
         with self._lock:
             self._record_packet_locked(rec)
-        if rec.domain:
+        if rec.domain and rec.protocol not in ("DNS", "MDNS", "LLMNR"):
             try:
                 from backend.telemetry_shield import get_telemetry_shield
                 remote_ep = rec.dst_ip if rec.direction == "OUT" else rec.src_ip
@@ -2289,6 +2299,8 @@ class PacketCaptureSession:
 
     def load_pcap_file(self, path: str | Path) -> Tuple[int, str]:
         """Loads and dissects an offline .pcap capture directly into this session."""
+        if self._running:
+            self.stop()
         link_type, records = read_pcap_file(
             path=path,
             target_ip=self.target_ip,

@@ -254,22 +254,35 @@ class _PfirewallLogTailer:
             st = self.log_path.stat()
             size = int(st.st_size)
             if self._offset is None:
-                # Start near tail (last 32 KB) so first poll catches very recent drops without parsing MBs
-                self._offset = max(0, size - 32768)
+                # Start near tail (last 32 KB) and discard first partial line so fields never misalign
+                seek_pos = max(0, size - 32768)
+                self._offset = seek_pos
+                skip_first_partial = (seek_pos > 0)
             elif size < self._offset:
                 # Log file rotated/truncated
                 self._offset = 0
+                skip_first_partial = False
+            else:
+                skip_first_partial = False
 
             if size == self._offset:
                 return []
 
-            with open(self.log_path, "r", encoding="utf-8", errors="ignore") as fh:
+            with open(self.log_path, "rb") as fh:
                 fh.seek(self._offset)
-                chunk = fh.read(262144)
-                self._offset = fh.tell()
+                raw_chunk = fh.read(262144)
+                last_nl = raw_chunk.rfind(b"\n")
+                if last_nl == -1:
+                    return []
+                complete_bytes = raw_chunk[:last_nl + 1]
+                self._offset += len(complete_bytes)
+            chunk = complete_bytes.decode("utf-8", errors="ignore")
+            raw_lines = chunk.splitlines()
+            if skip_first_partial and raw_lines:
+                raw_lines = raw_lines[1:]
 
             local_set = local_nic_ips or set()
-            for raw_line in chunk.splitlines():
+            for raw_line in raw_lines:
                 line = raw_line.strip()
                 if not line:
                     continue
@@ -978,13 +991,13 @@ class WindowsNetworkMonitor:
                                     remote_ip=r_ip,
                                     remote_port=r_port,
                                     details=(
-                                        f"FFT C2 beacon (~{bs_alert.estimated_beacon_interval_sec:.1f}s, "
+                                        f"FFT C2 beacon (~{bs_alert.estimated_interval_sec:.1f}s, "
                                         f"PSD={bs_alert.spectral_power:.2f}) to {bs_alert.remote_host}"
                                     ),
                                     confirmed_malicious=True,
                                 )
-                    except Exception:
-                        pass
+                    except Exception as bs_err:
+                        logger.debug(f"BeaconShaper AegisMind dispatch notice: {bs_err}")
 
         self._known_conn_tuples = new_conn_tuples
 

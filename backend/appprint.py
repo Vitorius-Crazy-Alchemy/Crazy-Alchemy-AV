@@ -242,14 +242,15 @@ class AppPrintEngine:
     def stop(self):
         with self._lock:
             self._running = False
-            fps_snapshot = list(self._fingerprints.values())
-        if self._thread:
-            self._thread.join(timeout=3)
+            thread = self._thread
             self._thread = None
+            fps_snapshot = list(self._fingerprints.values())
+        if thread:
+            thread.join(timeout=3)
         # Flush all learned fingerprints (including < 10 samples) to disk on shutdown
         for fp in fps_snapshot:
             try:
-                self._save_fingerprint(fp)
+                self._save_fingerprint(fp, force=True)
             except Exception:
                 pass
         logger.info("AppPrint Network DNA Engine stopped.")
@@ -297,13 +298,14 @@ class AppPrintEngine:
 
         # Identify listening server sockets across all PIDs (and well-known server ports)
         # so inbound client connections (including cross-PID System/svchost handoffs) are excluded.
-        listen_ports: Set[Tuple[int, int]] = set()
-        all_listen_ports: Set[int] = set()
+        listen_ports: Set[Tuple[int, int, int]] = set()
+        all_listen_tcp_ports: Set[int] = set()
         for c in conns:
             if c.laddr and (getattr(c, "status", "") == "LISTEN" or (c.type != 1 and not c.raddr)):
-                all_listen_ports.add(c.laddr.port)
+                if c.type == 1:
+                    all_listen_tcp_ports.add(c.laddr.port)
                 if c.pid:
-                    listen_ports.add((c.pid, c.laddr.port))
+                    listen_ports.add((c.pid, c.type, c.laddr.port))
 
         # Group by application
         app_activity: Dict[str, Dict[str, Any]] = {}
@@ -313,7 +315,7 @@ class AppPrintEngine:
                 continue
             if getattr(c, "status", "") == "SYN_RECV":
                 continue
-            if c.laddr and ((c.pid, c.laddr.port) in listen_ports or (c.laddr.port in all_listen_ports and c.raddr.port >= 1024)):
+            if c.laddr and ((c.pid, c.type, c.laddr.port) in listen_ports or (c.type == 1 and c.laddr.port in all_listen_tcp_ports and c.raddr.port >= 1024)):
                 continue
 
             r_ip = c.raddr.ip
@@ -371,9 +373,11 @@ class AppPrintEngine:
                 confidence = fp.confidence_score
 
             # Anomaly Evaluation (noise suppressed on signed/trusted apps, standard ports, and ephemeral ports)
+            anomalous_conns: Set[Tuple[str, int, str]] = set()
             for r_ip, r_port, proto in connections:
                 # Check 1: Known C2 / Trojan / Tor / Stratum Ports on non-trusted binaries
                 if r_port in SUSPICIOUS_OUTBOUND_PORTS and r_port not in known_ports and not is_trusted_app:
+                    anomalous_conns.add((r_ip, r_port, proto))
                     self._raise_anomaly(
                         app_name=app_name,
                         anomaly_type="suspicious_port",
@@ -385,6 +389,7 @@ class AppPrintEngine:
                 # Check 2: Deviating non-ephemeral port after learning phase (skip trusted multi-port browsers/games)
                 if not is_trusted_app and confidence >= 0.65 and r_port not in known_ports:
                     if len(known_ports) > 0 and r_port not in _BENIGN_COMMON_PORTS and r_port < 49152:
+                        anomalous_conns.add((r_ip, r_port, proto))
                         self._raise_anomaly(
                             app_name=app_name,
                             anomaly_type="new_port",
@@ -395,6 +400,7 @@ class AppPrintEngine:
 
                 # Check 3: Unusual protocol (skip trusted dual-stack HTTP/3 browsers & QUIC clients)
                 if not is_trusted_app and confidence >= 0.7 and proto not in known_protos:
+                    anomalous_conns.add((r_ip, r_port, proto))
                     self._raise_anomaly(
                         app_name=app_name,
                         anomaly_type="new_protocol",
@@ -408,6 +414,9 @@ class AppPrintEngine:
                     # Baseline was reset concurrently via reset_fingerprint(); don't re-insert stale object
                     continue
                 for r_ip, r_port, proto in connections:
+                    # Never poison trusted baselines with suspicious/anomalous connections
+                    if (r_ip, r_port, proto) in anomalous_conns or r_port in SUSPICIOUS_OUTBOUND_PORTS:
+                        continue
                     fp.typical_remote_ports.add(r_port)
                     fp.typical_protocols.add(proto)
                     fp.typical_subnets.add(self._get_subnet_prefix(r_ip))

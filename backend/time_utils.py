@@ -34,9 +34,12 @@ def _parse_timestamp(value: Any, assume_utc_for_naive: bool = False) -> Optional
             return None
 
     if isinstance(value, datetime):
-        if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc).astimezone() if assume_utc_for_naive else value.astimezone()
-        return value.astimezone()
+        try:
+            if value.tzinfo is None:
+                return value.replace(tzinfo=timezone.utc).astimezone() if assume_utc_for_naive else value.astimezone()
+            return value.astimezone()
+        except (OSError, OverflowError, ValueError):
+            return None
 
     raw = str(value).strip()
     if not raw or raw.lower() in ("never", "error", "none", "null", "n/a", "unknown"):
@@ -60,9 +63,9 @@ def _parse_timestamp(value: Any, assume_utc_for_naive: bool = False) -> Optional
     try:
         dt = datetime.fromisoformat(iso_cand)
     except ValueError:
-        for pat in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        for pat, slen in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%dT%H:%M:%S", 19), ("%Y-%m-%d %H:%M", 16), ("%Y-%m-%d", 10)):
             try:
-                dt = datetime.strptime(raw[:19], pat)
+                dt = datetime.strptime(raw[:slen], pat)
                 break
             except ValueError:
                 continue
@@ -70,10 +73,12 @@ def _parse_timestamp(value: Any, assume_utc_for_naive: bool = False) -> Optional
     if dt is None:
         return None
 
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc).astimezone() if assume_utc_for_naive else dt.astimezone()
-
-    return dt.astimezone()
+    try:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc).astimezone() if assume_utc_for_naive else dt.astimezone()
+        return dt.astimezone()
+    except (OSError, OverflowError, ValueError):
+        return None
 
 
 def format_timestamp_local(

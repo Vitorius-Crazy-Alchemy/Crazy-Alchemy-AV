@@ -852,7 +852,7 @@ class EnterpriseAuditEngine:
 
                 # Exfil-DNA Toxic-Combo Evaluation: Sensitive File + Non-Loopback Network Socket
                 net_ips = [ip for ip in ips_list if classify_ip_scope(ip) not in ("LOOPBACK", "UNKNOWN", "TIMEOUT")]
-                if sev in ("CRITICAL", "HIGH") and (net_ips or access_source in ("honeytoken", "chronovault")):
+                if sev in ("CRITICAL", "HIGH") and (net_ips or access_source in ("honeytoken", "chronovault", "aegismind")):
                     self._upsert_toxic_combo_locked(
                         conn=c,
                         ts=ts,
@@ -1509,7 +1509,7 @@ class EnterpriseAuditEngine:
 
         dossier = {
             "generated_at": local_now_iso(timespec="seconds"),
-            "app": "Crazy Alchemy Audit Enterprise v3.6.5 LadyZi",
+            "app": "Crazy Alchemy Audit Enterprise v3.6.6 LadyZi",
             "summary": summary,
             "telemetry_posture": self.telemetry_shield.get_privacy_posture(include_os_audit=False),
             "baseline_drift": drift,

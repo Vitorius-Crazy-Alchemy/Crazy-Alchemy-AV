@@ -3,11 +3,11 @@
 ; Generates standalone setup.exe with Desktop Icon and System Tray Startup
 
 #define MyAppName "Crazy Alchemy"
-#define MyAppVersion "3.6.5"
+#define MyAppVersion "3.6.6"
 #define MyAppCodename "LadyZi"
 #define MyAppPublisher "Crazy Alchemy"
 #define MyAppExeName "CrazyAlchemy.exe"
-#define MyAppUserModelID "CrazyAlchemy.SecuritySuite.3.6.5"
+#define MyAppUserModelID "CrazyAlchemy.SecuritySuite.3.6.6"
 
 [Setup]
 AppId={{E72F9A3B-4D1C-4B33-90AE-8B7C2A1E5092}
@@ -41,11 +41,19 @@ Name: "installservice"; Description: "Register Crazy Alchemy Background Service 
 
 [Files]
 ; Dist payload or source files (strictly exclude user/mutable runtime data directories so upgrades never lose data)
-Source: "..\dist\CrazyAlchemy\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\plugins\*,data\signatures\*.db*,data\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json"; Check: DirExists(ExpandConstant('{src}\..\dist\CrazyAlchemy'))
+; Use compile-time preprocessor checks instead of runtime {src} checks (which resolve on end-user PCs)
+#if DirExists("..\dist\CrazyAlchemy")
+Source: "..\dist\CrazyAlchemy\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\plugins\*,data\signatures\*.db*,data\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json"
+#else
 Source: "..\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".git*,.gemini*,dist*,build*,build_setup_exe.bat,download_prerequisites.bat,*.spec,*.pyc,__pycache__,*\_metadata\*,*_metadata,config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\plugins\*,data\signatures\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json,data\*.db*"
+#endif
 ; Baseline signature DBs copied only when absent so existing user-updated ThreatFox/URLhaus DBs are preserved
-Source: "..\data\signatures\malware_hashes.db"; DestDir: "{app}\data\signatures"; Flags: onlyifdoesntexist; Check: FileExists(ExpandConstant('{src}\..\data\signatures\malware_hashes.db'))
-Source: "..\data\signatures\malware_domains.db"; DestDir: "{app}\data\signatures"; Flags: onlyifdoesntexist; Check: FileExists(ExpandConstant('{src}\..\data\signatures\malware_domains.db'))
+#if FileExists("..\data\signatures\malware_hashes.db")
+Source: "..\data\signatures\malware_hashes.db"; DestDir: "{app}\data\signatures"; Flags: onlyifdoesntexist
+#endif
+#if FileExists("..\data\signatures\malware_domains.db")
+Source: "..\data\signatures\malware_domains.db"; DestDir: "{app}\data\signatures"; Flags: onlyifdoesntexist
+#endif
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\data\icons\crazyalchemy.ico"; AppUserModelID: "{#MyAppUserModelID}"
@@ -121,10 +129,9 @@ Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""Remov
 Filename: "netsh"; Parameters: "advfirewall set allprofiles state on"; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound"; Flags: runhidden
 
-; Revert Windows Defender coexistence policies without resetting pre-existing user ASR/system mitigations
+; Revert only Crazy Alchemy's Defender policy value (preserve pre-existing enterprise GPO/user exclusions & policies)
 Filename: "reg"; Parameters: "delete ""HKLM\SOFTWARE\Policies\Microsoft\Windows Advanced Threat Protection"" /v ""ForceDefenderPassiveMode"" /f"; Flags: runhidden
-Filename: "reg"; Parameters: "delete ""HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions"" /f"; Flags: runhidden
-Filename: "reg"; Parameters: "delete ""HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection"" /f"; Flags: runhidden
+Filename: "reg"; Parameters: "delete ""HKLM\SOFTWARE\Microsoft\Windows Defender"" /v ""PassiveMode"" /f"; Flags: runhidden
 Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""$p = (Get-MpPreference).ExclusionPath | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }}; if ($p) {{ Remove-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }}; $pr = (Get-MpPreference).ExclusionProcess | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }}; if ($pr) {{ Remove-MpPreference -ExclusionProcess $pr -ErrorAction SilentlyContinue }}; $asr = (Get-MpPreference).AttackSurfaceReductionOnlyExclusions | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }}; if ($asr) {{ Remove-MpPreference -AttackSurfaceReductionOnlyExclusions $asr -ErrorAction SilentlyContinue }}; $st = Get-MpComputerStatus -ErrorAction SilentlyContinue; if ($st -and -not $st.IsTamperProtected -and -not $st.RealTimeProtectionEnabled) {{ Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue }}"""; Flags: runhidden
 Filename: "ipconfig"; Parameters: "/flushdns"; Flags: runhidden
 Filename: "netsh"; Parameters: "interface ip delete arpcache"; Flags: runhidden

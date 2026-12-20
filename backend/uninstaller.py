@@ -1,5 +1,5 @@
 """
-Crazy Alchemy v3.6.5 LadyZi - Standalone Windows Uninstaller Engine
+Crazy Alchemy v3.6.6 LadyZi - Standalone Windows Uninstaller Engine
 Enterprise-Grade Windows 11 Endpoint Security Suite Uninstaller
 
 Handles comprehensive, clean, and complete uninstallation:
@@ -40,11 +40,11 @@ if not logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.6.5"
+APP_VERSION = "3.6.6"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.6.5"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.6.6"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -57,6 +57,7 @@ _APP_NAME_TOKENS = (
 
 _LNK_TARGET_MARKERS = (
     "crazyalchemy.securitysuite.",
+    "crazyalchemy.securitysuite.3.6.6",
     "crazyalchemy.securitysuite.3.6.5",
     "crazyalchemy.securitysuite.3.6.4",
     "crazyalchemy.securitysuite.3.6.3",
@@ -784,10 +785,11 @@ def terminate_running_instances():
     if sys.platform != "win32":
         return
 
+    my_pid = os.getpid()
     for proc_name in [EXE_NAME, "VitoriusFirewallWin.exe", "vitorius_service.exe", "CrazyAlchemyService.exe"]:
         try:
             subprocess.run(
-                ["taskkill.exe", "/F", "/IM", proc_name, "/T"],
+                ["taskkill.exe", "/F", "/FI", f"PID ne {my_pid}", "/IM", proc_name, "/T"],
                 capture_output=True, creationflags=CREATE_NO_WINDOW
             )
         except Exception:
@@ -815,7 +817,12 @@ def terminate_running_instances():
 
                 if "python" in name:
                     if any(s in cmdline for s in ["main_win.py", "vitorius_service.py"]):
-                        if "--uninstall" not in cmdline and "-u" not in cmdline:
+                        script_idx = next(
+                            (i for i, a in enumerate(cmdline_parts) if a.lower().endswith(("main_win.py", "vitorius_service.py"))),
+                            -1,
+                        )
+                        script_args = [a.lower() for a in cmdline_parts[script_idx + 1:]] if script_idx >= 0 else []
+                        if "--uninstall" not in script_args and "-u" not in script_args:
                             p.kill()
             except Exception:
                 continue
@@ -982,6 +989,15 @@ def revert_windows_default_configuration(target_dir: Optional[Path] = None):
                         winreg.DeleteValue(k, val)
                     except OSError:
                         pass
+        except Exception:
+            pass
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows Defender", 0, winreg.KEY_SET_VALUE | wow64) as k:
+                try:
+                    winreg.DeleteValue(k, "PassiveMode")
+                except OSError:
+                    pass
         except Exception:
             pass
 

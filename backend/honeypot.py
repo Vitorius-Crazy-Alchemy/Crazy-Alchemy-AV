@@ -1053,6 +1053,11 @@ class HoneypotManager:
                 )
         except Exception:
             pass
+        if self.alert_callback:
+            try:
+                self.alert_callback(event)
+            except Exception as cb_err:
+                logger.debug(f"HoneyToken alert_callback notice: {cb_err}")
 
     def is_running(self) -> bool:
         return self._running
@@ -1533,8 +1538,27 @@ class HoneypotManager:
                     pass
             return
 
-        # Ensure Windows Firewall passes inbound packets to the listener
+        # Ensure Windows Firewall passes inbound packets ONLY if still running & trap still active
+        with self._lock:
+            still_armed = self._running and port in self._active_trapped_ports
+        if not still_armed:
+            for s in bound_socks:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+            return
         self._arm_firewall_rule(port)
+        with self._lock:
+            still_armed = self._running and port in self._active_trapped_ports
+        if not still_armed:
+            self._disarm_firewall_rule(port)
+            for s in bound_socks:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+            return
         logger.info(f"TrapNet armed on port {port} ({service_name}) [Mode: {protocol}, Bind: {', '.join(bind_addrs)}]")
 
         try:
@@ -1666,18 +1690,20 @@ class HoneypotManager:
                         client_sock.sendall(resp_head + body)
                         attack_type = "QuantumTarpit Scanner Trap"
                     else:
-                        # Send realistic 401 Unauthorized Challenge
+                        # Send realistic 401 Unauthorized Challenge with exact Content-Length
+                        http_body = (
+                            "<html><head><title>401 Authorization Required</title></head>"
+                            "<body><h1>401 Authorization Required</h1><p>Access denied by policy.</p></body></html>"
+                        ).encode("utf-8")
                         resp = (
                             "HTTP/1.1 401 Unauthorized\r\n"
                             "Server: Apache/2.4.58 (Win64) OpenSSL/1.1.1w\r\n"
                             'WWW-Authenticate: Basic realm="Restricted Corporate Gateway"\r\n'
                             "Content-Type: text/html; charset=UTF-8\r\n"
-                            "Content-Length: 154\r\n"
+                            f"Content-Length: {len(http_body)}\r\n"
                             "Connection: close\r\n\r\n"
-                            "<html><head><title>401 Authorization Required</title></head>"
-                            "<body><h1>401 Authorization Required</h1><p>Access denied by policy.</p></body></html>"
-                        )
-                        client_sock.sendall(resp.encode("utf-8"))
+                        ).encode("utf-8") + http_body
+                        client_sock.sendall(resp)
 
             elif protocol == "ftp":
                 # Interactive FTP Protocol Emulator
@@ -1754,12 +1780,30 @@ class HoneypotManager:
                     client_sock.sendall(b"-NOAUTH Authentication required.\r\n")
                 attack_type = "Redis Database / Crypto-Miner Probe"
 
+            elif protocol == "smtp":
+                # Interactive SMTP Banner & Auth Probe Emulator
+                client_sock.sendall(b"220 mail.corp.local ESMTP Postfix\r\n")
+                ehlo_cmd = client_sock.recv(512).decode("utf-8", errors="replace").strip()
+                if ehlo_cmd:
+                    raw_hex = ehlo_cmd.encode("utf-8")[:64].hex()
+                    preview = f"SMTP Probe: {ehlo_cmd[:64]}"
+                    client_sock.sendall(b"250-mail.corp.local\r\n250 AUTH LOGIN PLAIN\r\n")
+                    auth_cmd = client_sock.recv(512).decode("utf-8", errors="replace").strip()
+                    if auth_cmd:
+                        captured_creds = auth_cmd[:128]
+                        preview = f"SMTP Auth: {captured_creds}"
+                        client_sock.sendall(b"535 5.7.8 Authentication failed\r\n")
+                attack_type = "SMTP Relay / Credential Probe"
+
             elif protocol == "mysql":
-                # Send MySQL 5.7 Server Greeting Handshake Packet
-                greeting = (
-                    b"\x4a\x00\x00\x00\x0a\x35\x2e\x37\x2e\x34\x32\x00\x01\x00\x00\x00"
-                    b"\x44\x51\x32\x27\x52\x3a\x54\x4b\x00\xff\xf7\x08\x02\x00\x7f\x80"
+                # Send MySQL 5.7 Server Greeting Handshake Packet with exact payload length header
+                mysql_payload = (
+                    b"\x0a5.7.42\x00\x01\x00\x00\x00"
+                    b"DQ2'R:TK\x00\xff\xf7\x08\x02\x00\x7f\x80\x15"
+                    + b"\x00" * 10
+                    + b"aB3cD4eF5gH6\x00mysql_native_password\x00"
                 )
+                greeting = len(mysql_payload).to_bytes(3, "little") + b"\x00" + mysql_payload
                 client_sock.sendall(greeting)
                 handshake_resp = client_sock.recv(1024)
                 if handshake_resp:
@@ -1768,13 +1812,22 @@ class HoneypotManager:
                 attack_type = "MySQL Database Scraper Probe"
 
             else:
-                # Raw Banner & Payload Sniffer
-                banner = self.trap_ports.get(trap_port, "Service Ready\r\n")
-                if isinstance(banner, str):
-                    try:
-                        client_sock.sendall(banner.encode("utf-8", errors="replace"))
-                    except Exception:
-                        pass
+                # Raw Banner & Payload Sniffer (use protocol catalog banner when available)
+                with self._lock:
+                    banner = self.trap_ports.get(trap_port, "Service Ready\r\n")
+                cat_entry = DECOY_CATALOG.get(trap_port) if "DECOY_CATALOG" in globals() else None
+                if isinstance(cat_entry, dict) and cat_entry.get("banner"):
+                    banner = cat_entry["banner"]
+                elif protocol == "ssh" and isinstance(banner, str) and not banner.startswith("SSH-"):
+                    banner = f"SSH-2.0-{banner}\r\n"
+                if isinstance(banner, bytes):
+                    send_bytes = banner
+                else:
+                    send_bytes = str(banner).encode("utf-8", errors="replace")
+                try:
+                    client_sock.sendall(send_bytes)
+                except Exception:
+                    pass
                 data = client_sock.recv(1024)
                 if data:
                     raw_hex = data[:64].hex()
@@ -1912,13 +1965,13 @@ class HoneypotManager:
             auto_blocked_count = cur.execute("SELECT COUNT(*) FROM trap_events WHERE auto_blocked = 1").fetchone()[0]
 
             port_breakdown = cur.execute("""
-                SELECT trap_port, trap_service, COUNT(*) as cnt
+                SELECT trap_port, MAX(trap_service), COUNT(*) as cnt
                 FROM trap_events GROUP BY trap_port ORDER BY cnt DESC LIMIT 6
             """).fetchall()
 
             attack_breakdown = cur.execute("""
-                SELECT COALESCE(attack_type, 'Reconnaissance'), COUNT(*) as cnt
-                FROM trap_events GROUP BY attack_type ORDER BY cnt DESC LIMIT 5
+                SELECT COALESCE(attack_type, 'Reconnaissance') AS atype, COUNT(*) as cnt
+                FROM trap_events GROUP BY atype ORDER BY cnt DESC LIMIT 5
             """).fetchall()
 
             canaries_deployed = 0
@@ -1989,12 +2042,17 @@ class HoneypotManager:
             output = io.StringIO()
             writer = csv.writer(output)
             writer.writerow(["ID", "Timestamp", "Source_IP", "Source_Port", "Trap_Port", "Service", "Attack_Type", "Captured_Credentials", "Auto_Blocked"])
+            def _csv_safe(v: Any) -> Any:
+                if isinstance(v, str) and v and v[0] in ("=", "+", "-", "@", "\t", "\r"):
+                    return "'" + v
+                return v
+
             for e in events:
                 t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e.get("timestamp", 0)))
                 writer.writerow([
-                    e.get("id"), t_str, e.get("source_ip"), e.get("source_port"),
-                    e.get("trap_port"), e.get("trap_service"), e.get("attack_type"),
-                    e.get("captured_credentials"), "BANNED" if e.get("auto_blocked") else "LOGGED"
+                    e.get("id"), t_str, _csv_safe(e.get("source_ip")), e.get("source_port"),
+                    e.get("trap_port"), _csv_safe(e.get("trap_service")), _csv_safe(e.get("attack_type")),
+                    _csv_safe(e.get("captured_credentials")), "BANNED" if e.get("auto_blocked") else "LOGGED"
                 ])
             return output.getvalue()
         else:

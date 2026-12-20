@@ -269,6 +269,8 @@ CANARY_TRIPWIRE_ENDPOINT=https://canary.vitorius.io/api/v1/ping/{canary_uuid}
                 triggered_at=time.time()
             )
             self._deanonymized_attackers.append(att)
+            if len(self._deanonymized_attackers) > 500:
+                self._deanonymized_attackers = self._deanonymized_attackers[-500:]
             logger.critical(
                 f"🌍 [CanaryPoison] ATTACKER DE-ANONYMIZED! Stolen token '{token_name}' accessed from "
                 f"IP: {attacker_ip} ({isp}, {geo}). User-Agent: {ua}"
@@ -292,6 +294,8 @@ CANARY_TRIPWIRE_ENDPOINT=https://canary.vitorius.io/api/v1/ping/{canary_uuid}
         safe_next_href = html.escape(next_depth, quote=True)
         safe_parent_href = html.escape(f"{encoded_path}/..", quote=True) if encoded_path else ".."
 
+        cfg_href = f"/{html.escape(encoded_path, quote=True)}/config_backup.tar.gz" if encoded_path else "/config_backup.tar.gz"
+        db_href = f"/{html.escape(encoded_path, quote=True)}/database.sql" if encoded_path else "/database.sql"
         html_body = f"""<!DOCTYPE html>
 <html>
 <head><title>Administrative Configuration Index</title></head>
@@ -300,8 +304,8 @@ CANARY_TRIPWIRE_ENDPOINT=https://canary.vitorius.io/api/v1/ping/{canary_uuid}
 <ul>
   <li><a href="/{safe_parent_href}">Parent Directory</a></li>
   <li><a href="/{safe_next_href}">[DIR] auth_vault_v2/</a></li>
-  <li><a href="/{html.escape(encoded_path, quote=True)}/config_backup.tar.gz">[BIN] config_backup.tar.gz (5.4 GB)</a></li>
-  <li><a href="/{html.escape(encoded_path, quote=True)}/database.sql">[TXT] database.sql (1.2 GB)</a></li>
+  <li><a href="{cfg_href}">[BIN] config_backup.tar.gz (5.4 GB)</a></li>
+  <li><a href="{db_href}">[TXT] database.sql (1.2 GB)</a></li>
 </ul>
 <p>Notice: Secure Administrative Node. Audit active.</p>
 </body>

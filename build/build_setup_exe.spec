@@ -7,11 +7,21 @@ block_cipher = None
 
 _root_dir = Path('..').resolve()
 _datas = [
+    ('../main_win.py', '.'),
+    ('../backend', 'backend'),
+    ('../ui', 'ui'),
+    ('../service', 'service'),
     ('../data/icons/*.ico', 'data/icons'),
     ('../data/icons/*.png', 'data/icons'),
+    ('../data/signatures', 'data/signatures'),
+    ('../data/browser_extension', 'data/browser_extension'),
+    ('../data/default_config_win.json', 'data'),
     ('../requirements.txt', '.'),
     ('../update.bat', '.'),
+    ('../uninstall.bat', '.'),
 ]
+if (_root_dir / 'crazy_alchemy.jpg').exists():
+    _datas.append(('../crazy_alchemy.jpg', '.'))
 if (_root_dir / 'CrazyAlchemy.exe').exists():
     _datas.append(('../CrazyAlchemy.exe', '.'))
 _prereq_dir = _root_dir / 'prerequisites'
@@ -19,6 +29,9 @@ if _prereq_dir.exists():
     for _ext in ('*.py', '*.txt', '*.bat'):
         if any(_prereq_dir.glob(_ext)):
             _datas.append((f'../prerequisites/{_ext}', 'prerequisites'))
+    _wheels_dir = _prereq_dir / 'wheels'
+    if _wheels_dir.exists() and any(_wheels_dir.glob('*.whl')):
+        _datas.append(('../prerequisites/wheels/*.whl', 'prerequisites/wheels'))
 
 a = Analysis(
     ['setup_win.py'],

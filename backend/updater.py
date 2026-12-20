@@ -472,7 +472,9 @@ def _stop_running_app_and_services(plan: UpdatePlan) -> None:
                 pname = (p.info.get("name") or "").lower()
                 pexe = (p.info.get("exe") or "").lower()
                 argv = [str(a).lower() for a in (p.info.get("cmdline") or [])]
-                in_target = bool(pexe and target_norm in os.path.normcase(os.path.normpath(pexe)))
+                pexe_norm = os.path.normcase(os.path.normpath(pexe)) if pexe else ""
+                target_prefix = target_norm.rstrip("\\/") + os.sep
+                in_target = bool(pexe_norm and (pexe_norm == target_norm or pexe_norm.startswith(target_prefix)))
                 is_app_exe = pname in ("crazyalchemy.exe", "vitoriusfirewallwin.exe", "vitorius_service.exe")
                 is_app_py = (
                     "python" in pname
@@ -495,15 +497,16 @@ def _stop_running_app_and_services(plan: UpdatePlan) -> None:
             except Exception:
                 pass
     except ImportError:
+        my_pid = os.getpid()
         for img in ("CrazyAlchemy.exe", "VitoriusFirewallWin.exe", "vitorius_service.exe"):
             try:
-                subprocess.run(["taskkill.exe", "/IM", img, "/T"], capture_output=True, timeout=5, creationflags=CREATE_NO_WINDOW)
+                subprocess.run(["taskkill.exe", "/FI", f"PID ne {my_pid}", "/IM", img, "/T"], capture_output=True, timeout=5, creationflags=CREATE_NO_WINDOW)
             except Exception:
                 pass
         time.sleep(1.5)
         for img in ("CrazyAlchemy.exe", "VitoriusFirewallWin.exe", "vitorius_service.exe"):
             try:
-                subprocess.run(["taskkill.exe", "/F", "/IM", img, "/T"], capture_output=True, timeout=5, creationflags=CREATE_NO_WINDOW)
+                subprocess.run(["taskkill.exe", "/F", "/FI", f"PID ne {my_pid}", "/IM", img, "/T"], capture_output=True, timeout=5, creationflags=CREATE_NO_WINDOW)
             except Exception:
                 pass
     time.sleep(0.4)
@@ -945,12 +948,16 @@ def migrate_and_preserve_data(plan: UpdatePlan) -> Tuple[List[str], Dict[str, in
 def _stage_rollback_copy(plan: UpdatePlan, rollback_dir: Path) -> None:
     """Snapshots existing code/executable files from target_dir so failures can roll back cleanly."""
     rollback_dir.mkdir(parents=True, exist_ok=True)
+    rb_resolved = rollback_dir.resolve()
     for root, dirs, files in os.walk(plan.target_dir):
         root_p = Path(root)
         rel_root = root_p.relative_to(plan.target_dir)
         dirs[:] = [
             d for d in dirs
-            if d != "__pycache__" and not _is_preserved_data_relpath(rel_root / d)
+            if d != "__pycache__"
+            and not d.lower().startswith("pre_update_")
+            and not _is_preserved_data_relpath(rel_root / d)
+            and (root_p / d).resolve() != rb_resolved
         ]
         for fname in files:
             rel_f = rel_root / fname
@@ -964,13 +971,16 @@ def _stage_rollback_copy(plan: UpdatePlan, rollback_dir: Path) -> None:
 def _restore_rollback_copy(plan: UpdatePlan, rollback_dir: Path) -> None:
     if not rollback_dir.is_dir():
         return
+    rb_resolved = rollback_dir.resolve()
     # Remove any newly introduced non-preserved program files that did not exist before update
     for root, dirs, files in os.walk(plan.target_dir):
         root_p = Path(root)
         rel_root = root_p.relative_to(plan.target_dir)
         dirs[:] = [
             d for d in dirs
-            if not _is_preserved_data_relpath(rel_root / d)
+            if not d.lower().startswith("pre_update_")
+            and not _is_preserved_data_relpath(rel_root / d)
+            and (root_p / d).resolve() != rb_resolved
         ]
         for fname in files:
             rel_f = rel_root / fname
@@ -1218,7 +1228,7 @@ def _refresh_windows_integration(plan: UpdatePlan, warnings: List[str], launch_a
         if launch_after:
             try:
                 from backend.elevation_win import dispatch_elevated_bypass_task
-                if not dispatch_elevated_bypass_task("CrazyAlchemy"):
+                if not dispatch_elevated_bypass_task("CrazyAlchemy", expected_dir=str(plan.target_dir)):
                     if target_exe.lower().endswith(".bat"):
                         comspec = os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe")
                         subprocess.Popen([comspec, "/c", target_exe], creationflags=CREATE_NO_WINDOW)

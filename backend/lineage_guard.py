@@ -195,10 +195,12 @@ class LineageGuardEngine:
 
         if has_doc_parent and is_lolbin:
             reason = f"Malicious Macro LOLBin Chain: {' -> '.join(ancestry)} attempting outbound socket to {formatted_target}"
+            with self._lock:
+                auto_blk = self._auto_block
             if self._is_recent_violation(pid, remote_ip, "macro_lolbin"):
-                return True, reason
-            self._record_violation(pid, proc_name, parent_pid, parent_name, ancestry, remote_ip, formatted_target, "macro_lolbin", reason)
-            return True, reason
+                return bool(auto_blk), reason
+            was_blocked = self._record_violation(pid, proc_name, parent_pid, parent_name, ancestry, remote_ip, formatted_target, "macro_lolbin", reason)
+            return was_blocked, reason
 
         # ── Check 2: Legitimate Process Injected Socket Verification ──
         if proc_name in LEGIT_IMAGE_ONLY_PROCESSES and not is_gaming_profile_active():
@@ -345,12 +347,18 @@ class LineageGuardEngine:
         remote_target: str,
         kind: str,
         reason: str
-    ):
+    ) -> bool:
         logger.critical(f"🛑 [LineageGuard] OUTBOUND CONNECTION VIOLATION! {reason}")
+
+        # Reserve dedup entry immediately before invoking firewall callback to prevent TOCTOU duplicate blocks
+        with self._lock:
+            self._recent_violations[(pid, remote_ip, kind)] = time.time()
+            auto_blk = self._auto_block
 
         # Only apply system-wide IP firewall blocks for high-confidence macro->LOLBin chains when auto_block is enabled;
         # otherwise record alert telemetry without blackholing remote IPs.
         action_taken = "DETECTED (Monitor Only)"
+        did_block = False
         from backend.network_safeguards import (
             is_gaming_or_anticheat_process,
             is_gaming_profile_active,
@@ -358,7 +366,7 @@ class LineageGuardEngine:
         )
         _allow_block = (
             kind == "macro_lolbin"
-            and self._auto_block
+            and auto_blk
             and self.firewall_block_cb
             and not is_protected_gaming_ip(remote_ip)
             and not is_gaming_profile_active()
@@ -371,13 +379,14 @@ class LineageGuardEngine:
                     action_taken = "DETECTED (Block Failed)"
                 else:
                     action_taken = "BLOCKED"
+                    did_block = True
             except Exception as e:
                 action_taken = "DETECTED (Block Error)"
                 logger.error(f"Firewall callback error: {e}")
 
         with self._lock:
-            self._recent_violations[(pid, remote_ip, kind)] = time.time()
-            self._blocked_chains_count += 1
+            if did_block:
+                self._blocked_chains_count += 1
             evt = LineageEvent(
                 process_id=pid,
                 process_name=proc_name,

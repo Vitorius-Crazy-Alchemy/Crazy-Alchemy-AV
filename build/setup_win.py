@@ -62,11 +62,11 @@ except (ImportError, AttributeError):
     wintypes = None
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "3.6.5"
+APP_VERSION = "3.6.6"
 APP_CODENAME = "LadyZi"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.6.5"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.3.6.6"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 
 REQUIRED_PREREQUISITES = {
@@ -342,7 +342,7 @@ def ensure_npcap_installed(prereq_dir: Optional[Path] = None, silent: bool = Fal
             target_dl.parent.mkdir(parents=True, exist_ok=True)
             print(f"  [→] Downloading Npcap installer from {NPCAP_DOWNLOAD_URL} ...")
             import urllib.request
-            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy-Setup/3.6.5"})
+            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy-Setup/3.6.6"})
             with urllib.request.urlopen(req, timeout=45) as resp, open(target_dl, "wb") as fh:
                 shutil.copyfileobj(resp, fh)
             if target_dl.is_file() and target_dl.stat().st_size > 100_000:
@@ -1041,16 +1041,33 @@ def revert_windows_default_configuration(target_dir: Optional[Path] = None):
             except Exception:
                 pass
 
-            # Clear Defender Exclusions policy keys
+            # Preserve pre-existing enterprise/user Defender Exclusions policy keys (do not delete wholesale)
             for sub in ["Paths", "Processes", "Extensions"]:
                 try:
-                    winreg.DeleteKey(winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\{sub}")
+                    with winreg.OpenKey(
+                        winreg.HKEY_LOCAL_MACHINE,
+                        rf"SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\{sub}",
+                        0,
+                        winreg.KEY_READ | winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY,
+                    ) as ek:
+                        to_del = []
+                        i = 0
+                        while True:
+                            try:
+                                vname, _, _ = winreg.EnumValue(ek, i)
+                                low_n = str(vname or "").lower()
+                                if any(m in low_n for m in ("crazyalchemy", "crazy alchemy", "vitorius")):
+                                    to_del.append(vname)
+                                i += 1
+                            except OSError:
+                                break
+                        for vn in to_del:
+                            try:
+                                winreg.DeleteValue(ek, vn)
+                            except OSError:
+                                pass
                 except Exception:
                     pass
-            try:
-                winreg.DeleteKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions")
-            except Exception:
-                pass
 
             # Clear Defender Real-Time Protection policy overrides
             try:
@@ -1593,6 +1610,11 @@ def verify_deployed_runtime_files(source_dir: Path, target_dir: Path) -> List[st
         pass
 
     missing: List[str] = []
+    if not ((source_dir / "backend").is_dir() or (source_dir / "main_win.py").is_file()):
+        for critical in ("main_win.py", "backend/paths.py", "backend/core_win.py", "backend/aegismind.py"):
+            if not (target_dir / critical).is_file():
+                missing.append(critical)
+        return missing
     if (source_dir / "backend").is_dir() or (source_dir / "main_win.py").is_file():
         candidates = ["main_win.py"]
         for folder in ("backend", "ui", "service"):
@@ -1707,9 +1729,10 @@ def run_installation(
     )
     data_preserve_ignore = shutil.ignore_patterns(
         "*.pyc", "__pycache__", "config", "quarantine", "logs", "backups",
-        "HoneyTokens", "*.db", "*.db-wal", "*.db-shm",
+        "HoneyTokens", "plugins", "*.db", "*.db-wal", "*.db-shm",
         "telemetry_shield_state.json", "blocked_ip_history.json",
         "offline_scan_pending.json", "offline_scan_results.json",
+        "asr_baseline.json", "install_policy.json",
     )
 
     items_to_copy = [
@@ -1986,6 +2009,9 @@ def find_source_dir() -> Path:
             return exe_dir.parent
         if (exe_dir.parent.parent / "main_win.py").exists():
             return exe_dir.parent.parent
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass and (Path(meipass) / "main_win.py").exists():
+            return Path(meipass)
         return exe_dir
     else:
         # Running directly via python setup_win.py

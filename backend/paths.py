@@ -126,16 +126,14 @@ def is_portable_mode(app_dir: Optional[Path] = None) -> bool:
         return False
 
     base = Path(app_dir) if app_dir else get_app_root_dir()
-    if any((
-        (base / "portable.txt").exists(),
-        (base / ".portable").exists(),
-        (base / "config.json").exists(),
-        (base / "data" / "config" / "config.json").exists(),
-    )):
+    if (base / "portable.txt").exists() or (base / ".portable").exists():
         return _is_dir_writable(base / "data")
 
     if _is_development_workspace(base) or _is_installed_location(base):
         return False
+
+    if (base / "config.json").exists() or (base / "data" / "config" / "config.json").exists():
+        return _is_dir_writable(base / "data")
 
     has_launcher = (base / "CrazyAlchemy.exe").exists() or getattr(sys, "frozen", False)
     return has_launcher and _is_dir_writable(base / "data")

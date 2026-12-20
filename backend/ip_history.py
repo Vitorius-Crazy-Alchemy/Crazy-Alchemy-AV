@@ -10,6 +10,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import os
 import socket
 import threading
 import time
@@ -332,7 +333,7 @@ class IPConnectionHistoryStore:
                     "records": recs,
                 }
             payload = {"version": 1, "updated_at": time.time(), "blocked_ips": serializable}
-            tmp_path = self.storage_path.with_suffix(".tmp")
+            tmp_path = self.storage_path.with_name(f"{self.storage_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             tmp_path.replace(self.storage_path)
             self._last_disk_save = now
@@ -461,6 +462,7 @@ class IPConnectionHistoryStore:
                         ex_b["app_name"] = app_s
                     if svc_s and (not ex_b.get("service") or ex_b["service"].startswith("Port ")):
                         ex_b["service"] = svc_s
+                    self._dirty = True
                 else:
                     self._merge_record(blk_entry["records"], rk_str, rec, self._max_records_per_ip)
                     self._save_locked(force=False)

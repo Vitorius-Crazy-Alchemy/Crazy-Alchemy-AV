@@ -111,7 +111,7 @@ class AegisChameleonEngine:
 
     def get_stats(self) -> Dict[str, Any]:
         with self._lock:
-            active_leases = [l.to_dict() for l in self._leases.values() if l.remaining_sec > 0]
+            active_leases = [l.to_dict() for l in self._leases.values() if l.is_active and l.remaining_sec > 0]
             tier_name = self._get_tier_name(self._current_eapm)
             return {
                 "eapm_score": round(self._current_eapm, 3),
@@ -127,7 +127,7 @@ class AegisChameleonEngine:
 
     def get_active_leases(self) -> List[Dict[str, Any]]:
         with self._lock:
-            return [l.to_dict() for l in self._leases.values() if l.remaining_sec > 0]
+            return [l.to_dict() for l in self._leases.values() if l.is_active and l.remaining_sec > 0]
 
     def _get_tier_name(self, score: float) -> str:
         if score < 0.25:
@@ -249,17 +249,25 @@ class AegisChameleonEngine:
             lease = self._leases.get(lease_id)
             if not lease:
                 return False
-            lease.is_active = False
             rule_name = lease.rule_name
 
+        removed = True
         if self.fw_core and hasattr(self.fw_core, "delete_rule_by_name"):
             try:
-                self.fw_core.delete_rule_by_name(rule_name)
-                logger.info(f"🔒 [AegisChameleon] Expunged Dev-Port Lease rule: {rule_name}")
+                res = self.fw_core.delete_rule_by_name(rule_name)
+                removed = True if res is None else bool(res)
+                if removed:
+                    logger.info(f"🔒 [AegisChameleon] Expunged Dev-Port Lease rule: {rule_name}")
             except Exception as e:
+                removed = False
                 logger.error(f"Failed to remove dev port lease rule: {e}")
 
-        return True
+        if removed:
+            with self._lock:
+                lease_obj = self._leases.get(lease_id)
+                if lease_obj:
+                    lease_obj.is_active = False
+        return removed
 
     # ── EAPM Calculation & Autonomous Loop ─────────────────────────────
 
@@ -281,12 +289,19 @@ class AegisChameleonEngine:
                         self._leases.pop(lid, None)
 
                 for lease in expired_leases:
+                    removed = True
                     if self.fw_core and hasattr(self.fw_core, "delete_rule_by_name"):
                         try:
-                            self.fw_core.delete_rule_by_name(lease.rule_name)
-                            logger.info(f"⏰ [AegisChameleon] Dev-Port Lease EXPIRED. Auto-sealed port {lease.port}/{lease.protocol}.")
+                            res = self.fw_core.delete_rule_by_name(lease.rule_name)
+                            removed = True if res is None else bool(res)
+                            if removed:
+                                logger.info(f"⏰ [AegisChameleon] Dev-Port Lease EXPIRED. Auto-sealed port {lease.port}/{lease.protocol}.")
                         except Exception:
-                            pass
+                            removed = False
+                    if not removed:
+                        # Keep lease marked active so next tick retries deleting the firewall rule
+                        with self._lock:
+                            lease.is_active = True
 
                 # 2. Check for active Financial/Crypto applications
                 self._check_financial_processes()

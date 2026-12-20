@@ -221,7 +221,7 @@ def _extract_rule_blocked_ips(rule: Dict[str, Any]) -> List[str]:
                     pass
     if not results:
         rname = str(rule.get("name", "") or "")
-        if rname.startswith("VitoriusFW_Block_IP_"):
+        if rname.startswith(("VitoriusFW_Block_IP_", "VFW_Block_IP_")):
             parsed = _parse_blocked_ip_rule_name(rname)
             if parsed:
                 if "/" in parsed:
@@ -1853,7 +1853,7 @@ class CyberMapTelemetryEngine:
                 not bool(kv[1]["beacon"]),
                 not (kv[1]["inbound_count"] > 0),
                 not kv[1]["is_blocked"],
-                not (kv[0] in self._pinned_recent_ips),
+                not (kv[0] in active_pins),
                 not (kv[1]["hit_count"] > 0),
                 -kv[1]["hit_count"],
                 kv[0],

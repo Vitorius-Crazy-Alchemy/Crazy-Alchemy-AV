@@ -10,6 +10,7 @@ Provides mathematical detection and neutralization of covert periodic C2 beacons
 """
 
 import math
+import os
 import time
 import logging
 import threading
@@ -28,8 +29,7 @@ from backend.network_safeguards import (
 logger = logging.getLogger('crazyalchemy.firewall.beaconshaper')
 
 TRUSTED_BEACON_PROCESSES: Set[str] = {
-    "antigravity.exe", "code.exe", "cursor.exe", "python.exe", "pythonw.exe",
-    "node.exe", "git.exe", "svchost.exe", "system",
+    "antigravity.exe", "code.exe", "cursor.exe", "git.exe", "system",
     "devenv.exe", "idea64.exe", "pycharm64.exe", "clion64.exe",
     "rider64.exe", "webstorm64.exe", "rust-analyzer.exe",
     "onedrive.exe", "teams.exe", "ms-teams.exe", "outlook.exe", "thunderbird.exe",
@@ -159,7 +159,9 @@ class BeaconEntropyShaper:
         Skips UDP datagram traffic, non-routable/critical infrastructure IPs,
         gaming/anti-cheat processes, and Authenticode-signed trusted binaries.
         """
-        if not self._is_enabled or not remote_ip:
+        with self._lock:
+            enabled = self._is_enabled
+        if not enabled or not remote_ip:
             return False, None
 
         # Only evaluate TCP outbound sessions; games/voice/QUIC/STUN constantly cycle ephemeral UDP sockets
@@ -173,7 +175,12 @@ class BeaconEntropyShaper:
             return False, None
 
         proc_clean = (process_name or "").lower()
-        if proc_clean in TRUSTED_BEACON_PROCESSES or is_gaming_or_anticheat_process(proc_clean, exe_path):
+        exe_norm = (exe_path or "").lower().replace("/", "\\")
+        if proc_clean == "svchost.exe":
+            win_root = os.environ.get("SystemRoot", r"C:\Windows").lower().replace("/", "\\").rstrip("\\")
+            if exe_norm.startswith(f"{win_root}\\system32\\") or exe_norm.startswith(f"{win_root}\\syswow64\\"):
+                return False, None
+        elif proc_clean in TRUSTED_BEACON_PROCESSES or is_gaming_or_anticheat_process(proc_clean, exe_path):
             return False, None
 
         if exe_path and is_trusted_signed_binary_cached(exe_path):
@@ -233,18 +240,24 @@ class BeaconEntropyShaper:
             target.spectral_peak_power = peak_power
             target.dominant_frequency_hz = dom_freq
 
-            # Require BOTH low jitter variance (CV < 0.28) AND high spectral coherence (>= 0.78)
+            # Expire stale confirmed entries older than 6 hours so the 512-entry map cannot saturate permanently
+            if target.is_beacon_confirmed and (now - target.last_seen) > 21600:
+                target.is_beacon_confirmed = False
+                target.is_tarpitted = False
+            # Require low jitter variance AND strong periodicity (handles jittered beacons cleanly)
             # over >= 10 intervals with realistic beacon cadence (mean >= 3.0s)
-            if mean_int >= 3.0 and (cv < 0.28 and peak_power >= 0.78) and not target.is_beacon_confirmed:
+            is_periodic = (cv < 0.28 and peak_power >= 0.78) or (cv < 0.22 and peak_power >= 0.25)
+            if mean_int >= 3.0 and is_periodic and not target.is_beacon_confirmed:
                 target.is_beacon_confirmed = True
                 target.estimated_beacon_interval_sec = mean_int
                 tarpit_cb = self.tarpit_callback
+                auto_blk = self._auto_block
             else:
                 return False, None
 
         tarpitted = False
         action_taken = "DETECTED (Monitor Only)"
-        if tarpit_cb and self._auto_block:
+        if tarpit_cb and auto_blk:
             try:
                 try:
                     cb_res = tarpit_cb(remote_ip, remote_port, process_name, exe_path=exe_path, pid=pid)
@@ -305,7 +318,7 @@ class BeaconEntropyShaper:
 
         # Search candidate fundamental periods near observed inter-arrival cadence (0.65x..1.5x median)
         min_period = max(2.0, median_int * 0.65)
-        max_period = min(300.0, max(min_period + 2.0, median_int * 1.5))
+        max_period = min(3600.0, max(min_period + 2.0, median_int * 1.5))
         step = max(0.5, (max_period - min_period) / 60.0)
 
         candidate_periods: List[float] = []

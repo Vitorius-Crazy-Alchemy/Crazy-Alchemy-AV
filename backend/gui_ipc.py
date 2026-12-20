@@ -396,22 +396,39 @@ class GuiIpcServer:
         ev = None
         try:
             ev = win32event.CreateEvent(None, 1, 0, None)
-            ol = pywintypes.OVERLAPPED()
-            ol.hEvent = ev
-            buf = win32file.AllocateReadBuffer(16384)
-            try:
-                hr, _ = win32file.ReadFile(pipe, buf, ol)
-            except pywintypes.error as e:
-                if e.winerror in (winerror.ERROR_IO_PENDING, winerror.ERROR_MORE_DATA):
-                    hr = e.winerror
-                else:
-                    raise
-            if hr == winerror.ERROR_IO_PENDING:
-                res = win32event.WaitForMultipleObjects([ev, self._stop_event], False, 1500)
-                if res != win32event.WAIT_OBJECT_0:
-                    return
-            nbytes = win32file.GetOverlappedResult(pipe, ol, True)
-            resp = self._process_raw_payload(bytes(buf[:nbytes]))
+            buf_chunks = []
+            total = 0
+            while total < 65536:
+                win32event.ResetEvent(ev)
+                ol = pywintypes.OVERLAPPED()
+                ol.hEvent = ev
+                buf = win32file.AllocateReadBuffer(16384)
+                more = False
+                try:
+                    hr, _ = win32file.ReadFile(pipe, buf, ol)
+                except pywintypes.error as e:
+                    if e.winerror == winerror.ERROR_IO_PENDING:
+                        hr = winerror.ERROR_IO_PENDING
+                    elif e.winerror == winerror.ERROR_MORE_DATA:
+                        hr = winerror.ERROR_MORE_DATA
+                        more = True
+                    else:
+                        raise
+                if hr == winerror.ERROR_IO_PENDING:
+                    res = win32event.WaitForMultipleObjects([ev, self._stop_event], False, 1500)
+                    if res != win32event.WAIT_OBJECT_0:
+                        try:
+                            win32file.CancelIo(pipe)
+                            win32file.GetOverlappedResult(pipe, ol, True)
+                        except Exception:
+                            pass
+                        return
+                nbytes = win32file.GetOverlappedResult(pipe, ol, True)
+                buf_chunks.append(bytes(buf[:nbytes]))
+                total += nbytes
+                if not more:
+                    break
+            resp = self._process_raw_payload(b"".join(buf_chunks))
 
             win32event.ResetEvent(ev)
             ol_w = pywintypes.OVERLAPPED()
@@ -424,7 +441,14 @@ class GuiIpcServer:
                 else:
                     raise
             if hr_w == winerror.ERROR_IO_PENDING:
-                win32event.WaitForMultipleObjects([ev, self._stop_event], False, 1500)
+                res_w = win32event.WaitForMultipleObjects([ev, self._stop_event], False, 1500)
+                if res_w != win32event.WAIT_OBJECT_0:
+                    try:
+                        win32file.CancelIo(pipe)
+                        win32file.GetOverlappedResult(pipe, ol_w, True)
+                    except Exception:
+                        pass
+                    return
             win32file.GetOverlappedResult(pipe, ol_w, True)
             win32file.FlushFileBuffers(pipe)
             win32pipe.DisconnectNamedPipe(pipe)

@@ -162,7 +162,9 @@ def set_install_guest_lock_policy(
             existing["installer_admin"] = admin_name
         if install_dir:
             existing["install_location"] = str(install_dir)
-        p.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        tmp_p = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+        tmp_p.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        os.replace(tmp_p, p)
         if sys.platform == "win32":
             try:
                 import subprocess
@@ -170,7 +172,7 @@ def set_install_guest_lock_policy(
                     [
                         "icacls.exe", str(p.parent), "/inheritance:r",
                         "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F",
-                        "*S-1-5-32-545:(OI)(CI)RX",
+                        "*S-1-5-32-545:(OI)(CI)RX", "*S-1-5-32-546:(OI)(CI)RX",
                     ],
                     capture_output=True, creationflags=0x08000000, timeout=5
                 )
@@ -242,8 +244,44 @@ def _token_has_admin_membership(h_token) -> bool:
     import ctypes
     from ctypes import wintypes
 
-    advapi32 = ctypes.windll.advapi32
-    kernel32 = ctypes.windll.kernel32
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    advapi32.AllocateAndInitializeSid.argtypes = [
+        ctypes.c_void_p, ctypes.c_ubyte,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.AllocateAndInitializeSid.restype = wintypes.BOOL
+    advapi32.FreeSid.argtypes = [ctypes.c_void_p]
+    advapi32.FreeSid.restype = ctypes.c_void_p
+    advapi32.CheckTokenMembership.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL)]
+    advapi32.CheckTokenMembership.restype = wintypes.BOOL
+    advapi32.DuplicateToken.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.DuplicateToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    def _check_tok(tok_handle) -> bool:
+        # CheckTokenMembership requires an impersonation token; duplicate primary tokens first.
+        is_member = wintypes.BOOL(0)
+        if advapi32.CheckTokenMembership(tok_handle, admin_sid, ctypes.byref(is_member)):
+            return bool(is_member.value)
+        imp_tok = wintypes.HANDLE()
+        SecurityIdentification = 2
+        if advapi32.DuplicateToken(tok_handle, SecurityIdentification, ctypes.byref(imp_tok)) and imp_tok.value:
+            try:
+                is_imp_member = wintypes.BOOL(0)
+                if advapi32.CheckTokenMembership(imp_tok, admin_sid, ctypes.byref(is_imp_member)):
+                    return bool(is_imp_member.value)
+            finally:
+                kernel32.CloseHandle(imp_tok)
+        return False
 
     class SID_IDENTIFIER_AUTHORITY(ctypes.Structure):
         _fields_ = [("Value", ctypes.c_byte * 6)]
@@ -264,8 +302,7 @@ def _token_has_admin_membership(h_token) -> bool:
         return False
 
     try:
-        is_member = wintypes.BOOL(0)
-        if advapi32.CheckTokenMembership(h_token, admin_sid, ctypes.byref(is_member)) and is_member.value:
+        if _check_tok(h_token):
             return True
 
         # Under UAC, interactive tokens for admin accounts are split; inspect TokenLinkedToken (19)
@@ -280,9 +317,8 @@ def _token_has_admin_membership(h_token) -> bool:
             ctypes.byref(ret_len),
         ):
             try:
-                is_linked_member = wintypes.BOOL(0)
-                if advapi32.CheckTokenMembership(linked_token, admin_sid, ctypes.byref(is_linked_member)):
-                    return bool(is_linked_member.value)
+                if linked_token.value:
+                    return _check_tok(linked_token)
             finally:
                 if linked_token.value:
                     kernel32.CloseHandle(linked_token)
@@ -309,18 +345,22 @@ def is_current_user_admin_member() -> bool:
             return True
 
         TOKEN_QUERY = 0x0008
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        k32.GetCurrentProcess.argtypes = []
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        adv.OpenProcessToken.restype = wintypes.BOOL
         h_token = wintypes.HANDLE()
-        if ctypes.windll.advapi32.OpenProcessToken(
-            ctypes.windll.kernel32.GetCurrentProcess(),
-            TOKEN_QUERY,
-            ctypes.byref(h_token),
-        ):
+        if adv.OpenProcessToken(k32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(h_token)):
             try:
                 if _token_has_admin_membership(h_token):
                     return True
             finally:
                 if h_token.value:
-                    ctypes.windll.kernel32.CloseHandle(h_token)
+                    k32.CloseHandle(h_token)
     except Exception as e:
         logger.debug(f"Admin membership check notice: {e}")
 

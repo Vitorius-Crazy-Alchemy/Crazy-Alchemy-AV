@@ -431,33 +431,58 @@ def _normalize_ip_token(ip_str: str) -> str:
     clean = (ip_str or "").strip().lower()
     if clean.startswith("[") and "]" in clean:
         clean = clean[1:clean.index("]")]
+    elif clean.count(":") == 1 and "/" not in clean:
+        clean = clean.split(":", 1)[0]
     if "%" in clean:
         clean = clean.split("%", 1)[0]
     return clean
 
 
 def is_non_routable_or_critical_ip(ip_str: str, include_private: bool = True) -> bool:
-    """Returns True for loopback, LAN, CGNAT, multicast, broadcast, unspecified, or active DNS IPs."""
+    """Returns True for loopback, LAN, CGNAT, multicast, broadcast, unspecified, supernets, or active DNS IPs."""
     clean = _normalize_ip_token(ip_str)
     if not clean or clean in ("localhost", "0.0.0.0", "::", "255.255.255.255"):
         return True
-    if clean in PUBLIC_DNS_RESOLVERS or clean in get_active_dns_server_ips():
-        return True
     try:
         net = ipaddress.ip_network(clean, strict=False)
+        if net.prefixlen == 0:
+            return True
         if isinstance(net, ipaddress.IPv6Network):
             addr = net.network_address
-            if getattr(addr, "ipv4_mapped", None) is not None and net.prefixlen == 128:
-                return is_non_routable_or_critical_ip(str(addr.ipv4_mapped), include_private=include_private)
+            if getattr(addr, "ipv4_mapped", None) is not None and net.prefixlen >= 96:
+                v4_net = ipaddress.ip_network(f"{addr.ipv4_mapped}/{net.prefixlen - 96}", strict=False)
+                return is_non_routable_or_critical_ip(str(v4_net), include_private=include_private)
+        # Normalize DNS resolver tokens with ipaddress so /32 and expanded IPv6 match reliably
+        for dns_tok in PUBLIC_DNS_RESOLVERS | get_active_dns_server_ips():
+            try:
+                dns_net = ipaddress.ip_network(_normalize_ip_token(dns_tok), strict=False)
+                if type(dns_net) is type(net) and net.overlaps(dns_net):
+                    return True
+            except ValueError:
+                continue
         if net.is_loopback or net.is_link_local or net.is_multicast or net.is_unspecified:
             return True
         if isinstance(net, ipaddress.IPv4Network):
-            if net.subnet_of(_CGNAT_NET):
+            if net.overlaps(_CGNAT_NET):
                 return True
-            if include_private and any(net.subnet_of(p_net) for p_net in _RFC1918_NETS):
+            if any(net.overlaps(pn) for pn in (
+                ipaddress.ip_network("127.0.0.0/8"),
+                ipaddress.ip_network("0.0.0.0/8"),
+                ipaddress.ip_network("169.254.0.0/16"),
+                ipaddress.ip_network("224.0.0.0/4"),
+            )):
+                return True
+            if include_private and any(net.overlaps(p_net) for p_net in _RFC1918_NETS):
                 return True
         elif isinstance(net, ipaddress.IPv6Network):
-            if include_private and net.subnet_of(_IPV6_ULA_NET):
+            if any(net.overlaps(pn) for pn in (
+                ipaddress.ip_network("::1/128"),
+                ipaddress.ip_network("::/128"),
+                ipaddress.ip_network("fe80::/10"),
+                ipaddress.ip_network("ff00::/8"),
+            )):
+                return True
+            if include_private and net.overlaps(_IPV6_ULA_NET):
                 return True
         return False
     except ValueError:

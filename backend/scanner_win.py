@@ -4,6 +4,7 @@ Discovers Windows system services, listening server daemons, and installed deskt
 via Windows Registry, netsh, sc.exe, and active network telemetry.
 """
 
+import hashlib
 import os
 import re
 import sys
@@ -219,7 +220,8 @@ class WindowsServiceAppScanner:
                             subkey_name = winreg.EnumKey(key, i)
                             with winreg.OpenKey(key, subkey_name) as app_key:
                                 try:
-                                    display_name = winreg.QueryValueEx(app_key, "DisplayName")[0]
+                                    raw_dn = winreg.QueryValueEx(app_key, "DisplayName")[0]
+                                    display_name = raw_dn.strip() if isinstance(raw_dn, str) else ""
                                 except OSError:
                                     continue
 
@@ -232,13 +234,15 @@ class WindowsServiceAppScanner:
 
                                 install_loc = ""
                                 try:
-                                    install_loc = winreg.QueryValueEx(app_key, "InstallLocation")[0].strip('"')
+                                    raw_loc = winreg.QueryValueEx(app_key, "InstallLocation")[0]
+                                    install_loc = raw_loc.strip().strip('"') if isinstance(raw_loc, str) else ""
                                 except OSError:
                                     pass
 
                                 icon_val = ""
                                 try:
-                                    raw_icon = winreg.QueryValueEx(app_key, "DisplayIcon")[0].strip('"')
+                                    raw_icon_v = winreg.QueryValueEx(app_key, "DisplayIcon")[0]
+                                    raw_icon = raw_icon_v.strip().strip('"') if isinstance(raw_icon_v, str) else ""
                                     if "," in raw_icon:
                                         raw_icon = raw_icon.split(",", 1)[0].strip().strip('"')
                                     if raw_icon.lower().endswith(".exe") and os.path.isfile(raw_icon):
@@ -252,12 +256,14 @@ class WindowsServiceAppScanner:
 
                                 display_version = ""
                                 try:
-                                    display_version = winreg.QueryValueEx(app_key, "DisplayVersion")[0]
+                                    raw_ver = winreg.QueryValueEx(app_key, "DisplayVersion")[0]
+                                    display_version = str(raw_ver).strip() if raw_ver is not None else ""
                                 except OSError:
                                     pass
 
                                 seen_names.add(display_name)
-                                s_id = f"reg:{re.sub(r'[^a-zA-Z0-9_]', '_', display_name.lower())[:32]}"
+                                name_hash = hashlib.sha256(display_name.lower().encode("utf-8", errors="ignore")).hexdigest()[:8]
+                                s_id = f"reg:{re.sub(r'[^a-zA-Z0-9_]', '_', display_name.lower())[:28]}_{name_hash}"
 
                                 installed_items.append(ScannedItem(
                                     id=s_id,
@@ -302,7 +308,8 @@ class WindowsServiceAppScanner:
                 pass
             if candidates:
                 candidates.sort(reverse=True)
-                return candidates[0][2]
+                if candidates[0][0] > 0:
+                    return candidates[0][2]
         return display_icon or ""
 
     def scan(self, fw_core=None, profiles=None, monitor=None, honeypot_mgr=None) -> List[ScannedItem]:

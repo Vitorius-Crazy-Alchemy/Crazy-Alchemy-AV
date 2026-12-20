@@ -248,15 +248,22 @@ def reverse_dns_lookup(ip_str: str, timeout: float = 1.2) -> str:
 def _clean_whois_host(raw_ref: str) -> str:
     host = (raw_ref or "").strip().lower()
     host = re.sub(r"^(?:whois|rwhois)://", "", host)
-    host = host.split("/", 1)[0].split(":", 1)[0].strip()
+    host = host.split("/", 1)[0].strip()
+    if host.startswith("[") and "]" in host:
+        host = host[1:host.index("]")]
+    elif host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    host = host.strip()
     if not host or any(c.isspace() for c in host):
         return ""
-    # Guard against SSRF / loopback referrals
-    if host in ("localhost", "127.0.0.1", "::1"):
+    # Guard against SSRF / loopback / non-global referrals (including IPv4-mapped IPv6 & CGNAT)
+    if host in ("localhost", "0.0.0.0", "::", "127.0.0.1", "::1"):
         return ""
     try:
         addr = ipaddress.ip_address(host)
-        if addr.is_loopback or addr.is_private or addr.is_link_local:
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if not addr.is_global:
             return ""
     except ValueError:
         if "." not in host:
@@ -293,10 +300,28 @@ def _whois_tcp_query(server: str, query_str: str, timeout: float = 4.0) -> str:
     if not host:
         raise ValueError(f"Invalid WHOIS server host: {server!r}")
 
+    # Resolve DNS first and reject any non-global target IP to block SSRF / DNS rebinding
+    infos = socket.getaddrinfo(host, 43, type=socket.SOCK_STREAM)
+    connect_ip = ""
+    for fam, _st, _proto, _cn, sockaddr in infos:
+        cand_ip = sockaddr[0]
+        try:
+            addr = ipaddress.ip_address(cand_ip.split("%", 1)[0])
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                addr = addr.ipv4_mapped
+            if not addr.is_global:
+                raise ValueError(f"WHOIS host '{host}' resolved to non-global address {cand_ip}")
+            if not connect_ip:
+                connect_ip = cand_ip
+        except ValueError:
+            raise
+    if not connect_ip:
+        raise ValueError(f"WHOIS host '{host}' did not resolve to a routable address")
+
     chunks: List[bytes] = []
     total_bytes = 0
     max_bytes = 256 * 1024
-    with socket.create_connection((host, 43), timeout=timeout) as sock:
+    with socket.create_connection((connect_ip, 43), timeout=timeout) as sock:
         sock.settimeout(timeout)
         sock.sendall((query_str + "\r\n").encode("ascii", errors="ignore"))
         while total_bytes < max_bytes:
@@ -567,7 +592,7 @@ def _query_rdap(ip_str: str, timeout: float = 5.0) -> Tuple[Dict[str, Any], str]
         url,
         headers={
             "Accept": "application/rdap+json, application/json",
-            "User-Agent": "VitoriusCrazyAlchemy/3.6.5",
+            "User-Agent": "VitoriusCrazyAlchemy/3.6.6",
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -964,7 +989,7 @@ def run_traceroute_ip(
                     except Exception:
                         pass
                     # Give tracert a moment to exit cleanly before force killing
-                    if cancel_event.wait(0.35) and proc.poll() is None:
+                    if not stop_watcher.wait(0.35) and proc.poll() is None:
                         try:
                             proc.kill()
                         except Exception:

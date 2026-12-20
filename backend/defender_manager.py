@@ -209,7 +209,7 @@ def is_tamper_protection_enabled() -> bool:
     Checks whether Windows Defender Tamper Protection is active.
     Reads TamperProtection from HKLM\SOFTWARE\Microsoft\Windows Defender\Features
     with fallback to PowerShell Get-MpComputerStatus.
-    Returns True if Tamper Protection is active (value == 1, 4, or 5).
+    Returns True if Tamper Protection is active (Windows values 1 or 5; 0 and 4 mean disabled).
     """
     if sys.platform != "win32":
         return False
@@ -221,7 +221,7 @@ def is_tamper_protection_enabled() -> bool:
             0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY
         ) as k:
             val, _ = winreg.QueryValueEx(k, "TamperProtection")
-            return int(val) not in (0, 2)
+            return int(val) in (1, 5)
     except Exception:
         pass
 
@@ -389,9 +389,6 @@ def get_crazy_alchemy_exclusion_targets(
         "vitorius_service.exe", "crazyalchemyservice.exe",
     }
 
-    cwd = Path(os.getcwd()).resolve()
-    paths.add(str(cwd))
-
     root_dir = Path(__file__).resolve().parent.parent
     paths.add(str(root_dir))
 
@@ -446,11 +443,6 @@ def get_crazy_alchemy_asr_exclusion_targets(
     dir_candidates = set()
     root_dir = Path(__file__).resolve().parent.parent
     dir_candidates.add(str(root_dir))
-
-    try:
-        dir_candidates.add(str(Path(os.getcwd()).resolve()))
-    except Exception:
-        pass
 
     for env_var in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
         val = os.environ.get(env_var)
@@ -633,7 +625,7 @@ class WindowsDefenderManager:
                 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY
             ) as k:
                 val, _ = winreg.QueryValueEx(k, "TamperProtection")
-                self._simulated_state["tamper_protection_active"] = int(val) not in (0, 2)
+                self._simulated_state["tamper_protection_active"] = int(val) in (1, 5)
         except Exception:
             if not defer_live_query:
                 self._simulated_state["tamper_protection_active"] = is_tamper_protection_enabled()
@@ -729,7 +721,7 @@ class WindowsDefenderManager:
                 ) as k:
                     val, _ = winreg.QueryValueEx(k, "TamperProtection")
                     with self._lock:
-                        self._simulated_state["tamper_protection_active"] = int(val) not in (0, 2)
+                        self._simulated_state["tamper_protection_active"] = int(val) in (1, 5)
             except Exception:
                 pass
 
@@ -761,12 +753,13 @@ class WindowsDefenderManager:
             self._simulated_state["am_running_mode"] = live.get("am_running_mode", _AM_MODE_UNKNOWN)
             if "realtime_protection_enabled" in live:
                 self._simulated_state["realtime_monitoring"] = bool(live["realtime_protection_enabled"])
-            if "behavior_monitoring_enabled" in live:
+            if "behavior_monitor_enabled" in live:
+                self._simulated_state["behavior_monitoring"] = bool(live["behavior_monitor_enabled"])
+            elif "behavior_monitoring_enabled" in live:
                 self._simulated_state["behavior_monitoring"] = bool(live["behavior_monitoring_enabled"])
             if "ioav_protection_enabled" in live:
                 self._simulated_state["ioav_protection"] = bool(live["ioav_protection_enabled"])
-            if "passive_mode" in live:
-                self._simulated_state["passive_mode"] = bool(live["passive_mode"])
+            self._simulated_state["passive_mode"] = (live.get("am_running_mode") == _AM_MODE_PASSIVE)
         return live
 
     def set_defender_mode(self, mode: str) -> bool:

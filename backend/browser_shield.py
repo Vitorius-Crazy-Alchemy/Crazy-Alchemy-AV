@@ -63,9 +63,24 @@ KNOWN_TRACKER_DOMAINS: Set[str] = (
     | {
         dom
         for dom, meta in TELEMETRY_DOMAIN_CATALOG.items()
-        if meta[0] in ("browser_tracker", "adtech_beacon", "crash_analytics", "os_telemetry", "vendor_telemetry")
+        if meta[0] in ("browser_tracker", "adtech_beacon")
     }
 )
+
+_TELEMETRY_ONLY_DOMAINS: Set[str] = {
+    dom
+    for dom, meta in TELEMETRY_DOMAIN_CATALOG.items()
+    if meta[0] in ("crash_analytics", "os_telemetry", "vendor_telemetry")
+}
+
+_SHARED_HOSTING_DOMAINS: Set[str] = {
+    "github.com", "raw.githubusercontent.com", "gist.githubusercontent.com", "gitlab.com",
+    "bitbucket.org", "drive.google.com", "docs.google.com", "storage.googleapis.com",
+    "firebasestorage.googleapis.com", "cdn.discordapp.com", "media.discordapp.net",
+    "dropbox.com", "dl.dropboxusercontent.com", "mediafire.com", "onedrive.live.com",
+    "pastebin.com", "sourceforge.net", "archive.org", "amazonaws.com", "azureedge.net",
+    "cloudfront.net", "workers.dev", "pages.dev", "vercel.app", "netlify.app",
+}
 
 KNOWN_TRACKER_URL_PATHS: Tuple[str, ...] = tuple(dict.fromkeys((
     "yandex.ru/metrika",
@@ -101,17 +116,29 @@ div[class*="ad-slot"], div[id*="ad_banner"], div[id*="adv_box"] {
 BRAVE_STYLE_COSMETIC_CSS = CRAZY_STYLE_COSMETIC_CSS
 
 
-def extract_base_domain(url_or_domain: str) -> str:
-    """Extracts normalized hostname/domain from URL or bare domain string."""
-    if "://" in url_or_domain:
-        try:
-            parsed = urllib.parse.urlparse(url_or_domain)
-            domain = parsed.hostname or url_or_domain
-        except Exception:
-            domain = url_or_domain
-    else:
-        domain = url_or_domain.split("/")[0].split(":")[0]
-    return domain.strip().lower()
+def extract_base_domain(url_or_domain: Any) -> str:
+    """Extracts normalized hostname/domain from URL, IPv6/port, or bare domain string."""
+    if not isinstance(url_or_domain, str):
+        return ""
+    raw = url_or_domain.strip()
+    if not raw:
+        return ""
+    try:
+        if raw.startswith("//"):
+            candidate = "http:" + raw
+        elif re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw):
+            candidate = raw
+        else:
+            candidate = "http://" + raw
+        parsed = urllib.parse.urlparse(candidate)
+        host = parsed.hostname or ""
+    except Exception:
+        host = raw.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if host.startswith("[") and "]" in host:
+            host = host[1:host.index("]")]
+        elif host.count(":") == 1:
+            host = host.split(":", 1)[0]
+    return host.strip().rstrip(".").lower()
 
 
 def match_domain_suffix(domain: str, target_set: Set[str]) -> bool:
@@ -259,15 +286,23 @@ class AbuseCHDomainManager:
             if self.api_key:
                 return self.api_key
         key = ""
-        if self.profiles and hasattr(self.profiles, "get_setting"):
+        if self.profiles and hasattr(self.profiles, "get_threat_feed_api_key"):
+            key = self.profiles.get_threat_feed_api_key() or ""
+        elif self.profiles and hasattr(self.profiles, "get_setting"):
             key = self.profiles.get_setting("abuse_ch_api_key") or self.profiles.get_setting("malwarebazaar_api_key") or ""
         if not key:
-            key = os.environ.get("ABUSE_CH_API_KEY") or os.environ.get("MALWAREBAZAAR_API_KEY") or ""
-        return key.strip() or None
+            for env_name in ("ABUSE_CH_API_KEY", "MALWAREBAZAAR_API_KEY", "ABUSECH_API_KEY", "THREATFOX_API_KEY", "URLHAUS_API_KEY"):
+                raw = os.environ.get(env_name) or ""
+                if raw.strip():
+                    key = raw
+                    break
+        clean = "".join(str(key).split()).strip('"\' ')
+        return clean or None
 
     def set_api_key(self, api_key: Optional[str]):
+        clean = "".join(str(api_key or "").split()).strip('"\' ')
         with self._lock:
-            self.api_key = (api_key or "").strip() or None
+            self.api_key = clean or None
 
     def get_count(self) -> int:
         with self._lock:
@@ -310,12 +345,11 @@ class AbuseCHDomainManager:
         try:
             req_data = json.dumps({"query": "get_iocs", "days": 7 if api_key else 3}).encode("utf-8")
             headers = {
-                "User-Agent": "CrazyAlchemy-AV/3.6.5 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/3.6.6 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if api_key:
                 headers["Auth-Key"] = api_key
-                headers["API-KEY"] = api_key
             req = urllib.request.Request(THREATFOX_IOCS_API, data=req_data, headers=headers)
             with _urlopen_tls(req, timeout=timeout) as resp:
                 if resp.status == 200:
@@ -323,15 +357,21 @@ class AbuseCHDomainManager:
                     if res_json.get("query_status") == "ok":
                         threatfox_ok = True
                         source_used = "Abuse.ch.ThreatFox.API"
-                        for item in res_json.get("data", []):
+                        for item in (res_json.get("data") or []):
                             ioc = item.get("ioc", "")
                             ioc_type = item.get("ioc_type", "")
-                            if ioc_type in ("domain", "url", "ip:port"):
+                            if ioc_type in ("domain", "url"):
                                 dom = extract_base_domain(ioc)
                                 if dom and "." in dom and len(dom) >= 4 and not dom.startswith("."):
+                                    if ioc_type == "url" and match_domain_suffix(dom, _SHARED_HOSTING_DOMAINS):
+                                        continue
                                     fam = item.get("malware_printable") or "Malware"
                                     threat = item.get("threat_type_desc") or item.get("threat_type") or "Botnet C2"
-                                    conf = int(item.get("confidence_level", 100))
+                                    raw_conf = item.get("confidence_level")
+                                    try:
+                                        conf = int(raw_conf) if raw_conf is not None else 100
+                                    except (TypeError, ValueError):
+                                        conf = 100
                                     new_entries.append((dom, threat, fam, "Abuse.ch.ThreatFox", conf, now_iso, now_iso))
         except Exception as tf_err:
             error_notice = str(tf_err)
@@ -342,7 +382,7 @@ class AbuseCHDomainManager:
         if api_key:
             try:
                 headers = {
-                    "User-Agent": "CrazyAlchemy-AV/3.6.5 (Windows 11 x64)",
+                    "User-Agent": "CrazyAlchemy-AV/3.6.6 (Windows 11 x64)",
                     "Auth-Key": api_key
                 }
                 req = urllib.request.Request(URLHAUS_RECENT_API, headers=headers)
@@ -352,10 +392,12 @@ class AbuseCHDomainManager:
                         if res_json.get("query_status") == "ok":
                             urlhaus_ok = True
                             source_used = "Abuse.ch.AuthKey.MultiFeed"
-                            for item in res_json.get("urls", []):
+                            for item in (res_json.get("urls") or []):
                                 u = item.get("url", "")
                                 dom = extract_base_domain(u)
                                 if dom and "." in dom and len(dom) >= 4 and not dom.startswith("."):
+                                    if match_domain_suffix(dom, _SHARED_HOSTING_DOMAINS):
+                                        continue
                                     threat = item.get("threat") or "Malware Download"
                                     new_entries.append((dom, "payload_delivery", threat, "Abuse.ch.URLhaus", 95, now_iso, now_iso))
             except Exception as uh_err:
@@ -369,14 +411,14 @@ class AbuseCHDomainManager:
                 try:
                     req = urllib.request.Request(
                         mirror_url,
-                        headers={
-                            "User-Agent": "CrazyAlchemy-AV/3.6.5 (Windows 11 x64)",
-                            "Range": "bytes=0-1048576"
-                        }
+                        headers={"User-Agent": "CrazyAlchemy-AV/3.6.6 (Windows 11 x64)"},
                     )
                     with _urlopen_tls(req, timeout=timeout) as resp:
                         if resp.status in (200, 206):
-                            lines = resp.read().decode("utf-8", errors="ignore").splitlines()
+                            raw_text = resp.read().decode("utf-8", errors="ignore")
+                            lines = raw_text.splitlines()
+                            if resp.status == 206 and raw_text and not raw_text.endswith(("\n", "\r")) and lines:
+                                lines = lines[:-1]
                             before_cnt = len(new_entries)
                             for line in lines:
                                 line = line.strip()
@@ -384,7 +426,13 @@ class AbuseCHDomainManager:
                                     parts = line.split()
                                     raw_dom = parts[1] if len(parts) >= 2 else parts[0]
                                     dom = extract_base_domain(raw_dom)
-                                    if dom and "." in dom and len(dom) >= 4 and not dom.startswith("."):
+                                    if (
+                                        dom
+                                        and dom not in ("0.0.0.0", "127.0.0.1", "localhost")
+                                        and "." in dom
+                                        and len(dom) >= 4
+                                        and not dom.startswith(".")
+                                    ):
                                         new_entries.append((dom, "malware_host", "Malware.Distribution", "Abuse.ch.URLhaus.Mirror", 90, now_iso, now_iso))
                             if len(new_entries) > before_cnt:
                                 if not threatfox_ok and not urlhaus_ok:
@@ -402,16 +450,22 @@ class AbuseCHDomainManager:
                     with conn:
                         cur = conn.cursor()
                         cur.executemany('''
-                            INSERT OR REPLACE INTO malware_domains
+                            INSERT INTO malware_domains
                             (domain, threat_type, malware_family, source, confidence, first_seen, last_updated)
                             VALUES (?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(domain) DO UPDATE SET
+                                threat_type = CASE WHEN excluded.confidence >= malware_domains.confidence THEN excluded.threat_type ELSE malware_domains.threat_type END,
+                                malware_family = CASE WHEN excluded.confidence >= malware_domains.confidence THEN excluded.malware_family ELSE malware_domains.malware_family END,
+                                source = CASE WHEN excluded.confidence >= malware_domains.confidence THEN excluded.source ELSE malware_domains.source END,
+                                confidence = MAX(malware_domains.confidence, excluded.confidence),
+                                last_updated = excluded.last_updated
                         ''', new_entries)
                         cur.execute("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('last_sync', ?)", (now_iso,))
                         cur.execute("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('last_source', ?)", (source_used,))
                         cur.execute("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('last_count', ?)", (str(len(new_entries)),))
                         conn.commit()
                 self.load_domains()
-                total = len(self._domains)
+                total = self.get_count()
                 if self.fw_logger and hasattr(self.fw_logger, "log_event"):
                     self.fw_logger.log_event(
                         "threat_feed_sync",
@@ -421,13 +475,14 @@ class AbuseCHDomainManager:
                 return True, f"Successfully synchronized {len(new_entries):,} threat indicators via {source_used}.", total
             except Exception as db_err:
                 logger.error(f"Failed to persist Abuse.ch domains: {db_err}")
-                return False, f"Database error during indicator save: {db_err}", len(self._domains)
+                return False, f"Database error during indicator save: {db_err}", self.get_count()
 
-        total = len(self._domains)
+        total = self.get_count()
+        if error_notice:
+            return False, f"Unable to update Abuse.ch feeds ({error_notice}). {total:,} cached domains remain enforced.", total
         if total > 0:
-            msg = f"Network note: {error_notice or 'No new IOCs'}. {total:,} active Abuse.ch malware domains remain enforced."
-            return True, msg, total
-        return False, f"Unable to reach Abuse.ch: {error_notice or 'Unknown error'}", 0
+            return True, f"No new IOCs returned. {total:,} active Abuse.ch malware domains remain enforced.", total
+        return False, "Unable to reach Abuse.ch: Unknown error", 0
 
     def get_stats(self) -> Dict[str, Any]:
         with self._lock:
@@ -654,15 +709,22 @@ class BrowserDetector:
         try:
             import ctypes
             from ctypes import wintypes
-            size = ctypes.windll.version.GetFileVersionInfoSizeW(path, None)
+            ver = ctypes.WinDLL("version", use_last_error=True)
+            ver.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+            ver.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+            ver.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+            ver.GetFileVersionInfoW.restype = wintypes.BOOL
+            ver.VerQueryValueW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint)]
+            ver.VerQueryValueW.restype = wintypes.BOOL
+            size = ver.GetFileVersionInfoSizeW(path, None)
             if not size:
                 return None
             res = ctypes.create_string_buffer(size)
-            if not ctypes.windll.version.GetFileVersionInfoW(path, 0, size, res):
+            if not ver.GetFileVersionInfoW(path, 0, size, res):
                 return None
             ptr = ctypes.c_void_p()
             length = ctypes.c_uint()
-            if not ctypes.windll.version.VerQueryValueW(res, r"\\", ctypes.byref(ptr), ctypes.byref(length)):
+            if not ver.VerQueryValueW(res, r"\\", ctypes.byref(ptr), ctypes.byref(length)):
                 return None
             class VS_FIXEDFILEINFO(ctypes.Structure):
                 _fields_ = [
@@ -671,6 +733,8 @@ class BrowserDetector:
                     ("dwFileVersionMS", wintypes.DWORD),
                     ("dwFileVersionLS", wintypes.DWORD),
                 ]
+            if not ptr.value or length.value < ctypes.sizeof(VS_FIXEDFILEINFO):
+                return None
             vs = VS_FIXEDFILEINFO.from_address(ptr.value)
             ms = vs.dwFileVersionMS
             ls = vs.dwFileVersionLS
@@ -717,14 +781,14 @@ class BrowserDetector:
 # ── Extension File Generator ─────────────────────────────────────────
 
 def copy_to_clipboard(text: str) -> bool:
-    """Copies text to the Windows clipboard via PowerShell/clip."""
+    """Copies text to the Windows clipboard via clip."""
     try:
         import subprocess
-        kwargs = {"capture_output": True, "text": True}
+        kwargs = {"capture_output": True, "text": True, "encoding": "utf-8", "timeout": 5}
         if os.name == "nt":
             kwargs["creationflags"] = 0x08000000
-        subprocess.run(['clip'], input=text, **kwargs)
-        return True
+        res = subprocess.run(['clip'], input=text, **kwargs)
+        return res.returncode == 0
     except Exception as e:
         logger.debug(f"Failed to copy to clipboard: {e}")
         return False
@@ -789,18 +853,22 @@ class ExtensionDeployer:
                     return tok
             token_path.parent.mkdir(parents=True, exist_ok=True)
             tok = secrets.token_hex(32)
-            token_path.write_text(tok, encoding="utf-8")
+            tmp_tok = token_path.with_name(f"{token_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp_tok.write_text(tok, encoding="utf-8")
             if sys.platform == "win32":
                 try:
                     import subprocess
                     user = (os.environ.get("USERNAME") or "").strip()
+                    dom = (os.environ.get("USERDOMAIN") or "").strip()
                     grants = ["*S-1-5-18:(F)", "*S-1-5-32-544:(F)"]
-                    if user:
-                        grants.append(f"{user}:(R)")
-                    cmd = ["icacls.exe", str(token_path), "/inheritance:r", "/grant:r", *grants]
+                    if user and user.upper() not in ("SYSTEM",):
+                        principal = f"{dom}\\{user}" if dom else user
+                        grants.append(f"{principal}:(R,W)")
+                    cmd = ["icacls.exe", str(tmp_tok), "/inheritance:r", "/grant:r", *grants]
                     subprocess.run(cmd, capture_output=True, creationflags=0x08000000, timeout=5)
                 except Exception:
                     pass
+            os.replace(tmp_tok, token_path)
             return tok
         except Exception as e:
             logger.debug(f"Could not persist companion token, using ephemeral token: {e}")
@@ -838,7 +906,7 @@ class ExtensionDeployer:
         manifest_data = {
             "manifest_version": 3,
             "name": "Crazy Alchemy Web Shield & Crazy AdBlock",
-            "version": "3.6.5",
+            "version": "3.6.6",
             "description": "Real-time malware, phishing, and crypto-drainer defense powered by Crazy Alchemy Desktop Antivirus, with Crazy-style ultra-fast Ad & Tracker blocking.",
             "permissions": [
                 "declarativeNetRequest",
@@ -850,7 +918,8 @@ class ExtensionDeployer:
                 "<all_urls>"
             ],
             "background": {
-                "service_worker": "background.js"
+                "service_worker": "background.js",
+                "scripts": ["background.js"]
             },
             "content_scripts": [
                 {
@@ -858,6 +927,13 @@ class ExtensionDeployer:
                     "js": ["content.js"],
                     "run_at": "document_start",
                     "all_frames": True
+                },
+                {
+                    "matches": ["<all_urls>"],
+                    "js": ["miner_block.js"],
+                    "run_at": "document_start",
+                    "all_frames": True,
+                    "world": "MAIN"
                 }
             ],
             "action": {
@@ -877,6 +953,16 @@ class ExtensionDeployer:
             "declarative_net_request": {
                 "rule_resources": [
                     {
+                        "id": "malware_rules",
+                        "enabled": True,
+                        "path": "malware_rules.json"
+                    },
+                    {
+                        "id": "miner_rules",
+                        "enabled": True,
+                        "path": "miner_rules.json"
+                    },
+                    {
                         "id": "adblock_rules",
                         "enabled": True,
                         "path": "rules.json"
@@ -885,7 +971,7 @@ class ExtensionDeployer:
             },
             "web_accessible_resources": [
                 {
-                    "resources": ["blocked.html", "icon48.png"],
+                    "resources": ["blocked.html", "blocked.js", "icon48.png"],
                     "matches": ["<all_urls>"]
                 }
             ],
@@ -899,25 +985,34 @@ class ExtensionDeployer:
         with open(ext_dir / "manifest.json", "w", encoding="utf-8") as f:
             json.dump(manifest_data, f, indent=2)
 
-        # 2. rules.json (Declarative Net Request Rules)
-        rules = []
-        rule_id = 1
-        all_block_domains = sorted(KNOWN_AD_DOMAINS | KNOWN_TRACKER_DOMAINS | KNOWN_MINER_DOMAINS | KNOWN_MALWARE_DOMAINS)
-        for dom in all_block_domains:
-            clean_dom = dom.strip()
-            if not clean_dom:
-                continue
-            rules.append({
-                "id": rule_id,
-                "priority": 1,
-                "action": {"type": "block"},
-                "condition": {
-                    "urlFilter": f"||{clean_dom}^",
-                    "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest", "image", "other"]
-                }
-            })
-            rule_id += 1
+        # 2. Split Declarative Net Request Rules (malware, miner, adblock)
+        def _build_dnr_rules(domains: Set[str], start_id: int = 1) -> List[Dict[str, Any]]:
+            out = []
+            rid = start_id
+            for dom in sorted(domains):
+                clean_dom = dom.strip()
+                if not clean_dom:
+                    continue
+                out.append({
+                    "id": rid,
+                    "priority": 1,
+                    "action": {"type": "block"},
+                    "condition": {
+                        "urlFilter": f"||{clean_dom}^",
+                        "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest", "image", "other"]
+                    }
+                })
+                rid += 1
+            return out
 
+        malware_rules = _build_dnr_rules(KNOWN_MALWARE_DOMAINS, start_id=1)
+        miner_rules = _build_dnr_rules(KNOWN_MINER_DOMAINS, start_id=1)
+        rules = _build_dnr_rules(KNOWN_AD_DOMAINS | KNOWN_TRACKER_DOMAINS, start_id=1)
+
+        with open(ext_dir / "malware_rules.json", "w", encoding="utf-8") as f:
+            json.dump(malware_rules, f, indent=2)
+        with open(ext_dir / "miner_rules.json", "w", encoding="utf-8") as f:
+            json.dump(miner_rules, f, indent=2)
         with open(ext_dir / "rules.json", "w", encoding="utf-8") as f:
             json.dump(rules, f, indent=2)
 
@@ -927,6 +1022,10 @@ class ExtensionDeployer:
             if tpl_dir.exists() and tpl_dir.resolve() != ext_dir.resolve():
                 with open(tpl_dir / "manifest.json", "w", encoding="utf-8") as f:
                     json.dump(manifest_data, f, indent=2)
+                with open(tpl_dir / "malware_rules.json", "w", encoding="utf-8") as f:
+                    json.dump(malware_rules, f, indent=2)
+                with open(tpl_dir / "miner_rules.json", "w", encoding="utf-8") as f:
+                    json.dump(miner_rules, f, indent=2)
                 with open(tpl_dir / "rules.json", "w", encoding="utf-8") as f:
                     json.dump(rules, f, indent=2)
         except Exception:
@@ -949,21 +1048,29 @@ let stats = {
     ads_blocked: 0
 };
 
-// Load stats & settings from storage
+// Load stats & settings from storage (single hydration promise prevents MV3 SW wake races)
+let companionOnline = false;
 function syncRulesets() {
     if (typeof chrome !== "undefined" && chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateEnabledRulesets) {
-        chrome.declarativeNetRequest.updateEnabledRulesets(
-            settings.adblock_enabled
-                ? { enableRulesetIds: ["adblock_rules"] }
-                : { disableRulesetIds: ["adblock_rules"] }
-        ).catch(() => {});
+        const enableIds = [];
+        const disableIds = [];
+        (settings.malware_protection !== false ? enableIds : disableIds).push("malware_rules");
+        (settings.miner_protection !== false ? enableIds : disableIds).push("miner_rules");
+        (settings.adblock_enabled !== false ? enableIds : disableIds).push("adblock_rules");
+        chrome.declarativeNetRequest.updateEnabledRulesets({
+            enableRulesetIds: enableIds,
+            disableRulesetIds: disableIds
+        }).catch(() => {});
     }
 }
 
-chrome.storage.local.get(["settings", "stats"], (res) => {
-    if (res.settings) Object.assign(settings, res.settings);
-    if (res.stats) Object.assign(stats, res.stats);
-    syncRulesets();
+const storageReady = new Promise((resolve) => {
+    chrome.storage.local.get(["settings", "stats"], (res) => {
+        if (res && res.settings) Object.assign(settings, res.settings);
+        if (res && res.stats) Object.assign(stats, res.stats);
+        syncRulesets();
+        resolve();
+    });
 });
 
 function authHeaders(extra = {}) {
@@ -972,6 +1079,7 @@ function authHeaders(extra = {}) {
 
 // Periodic heartbeat & config sync with Crazy Alchemy Desktop
 async function pingCompanion() {
+    await storageReady;
     try {
         const resp = await fetch(`${COMPANION_URL}/api/status`, {
             headers: authHeaders()
@@ -984,10 +1092,12 @@ async function pingCompanion() {
             } catch (e) {}
 
             if (!authenticated) {
+                companionOnline = false;
                 chrome.action.setBadgeText({ text: "LOC" });
                 chrome.action.setBadgeBackgroundColor({ color: "#e65100" });
                 return;
             }
+            companionOnline = true;
             chrome.action.setBadgeText({ text: "ON" });
             chrome.action.setBadgeBackgroundColor({ color: "#2e7d32" }); // Green
             try {
@@ -1038,11 +1148,13 @@ pingCompanion();
 // Intercept navigations for Malware / Phishing Defense
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     if (changeInfo.status === "loading" && tab.url && tab.url.startsWith("http")) {
+        await storageReady;
         if (!settings.malware_protection) return;
 
         try {
-            const urlObj = new URL(tab.url);
-            const domain = urlObj.hostname.toLowerCase();
+            const origUrl = tab.url;
+            const urlObj = new URL(origUrl);
+            const domain = urlObj.hostname.replace(/\\.+$/, "").toLowerCase();
 
             // Check if whitelisted
             if (settings.whitelist.includes(domain)) return;
@@ -1053,11 +1165,15 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
             let category = "malware";
 
             try {
+                const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+                const tid = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
                 const checkRes = await fetch(`${COMPANION_URL}/api/check_url`, {
                     method: "POST",
                     headers: authHeaders({ "Content-Type": "application/json" }),
-                    body: JSON.stringify({ url: tab.url, domain: domain })
+                    body: JSON.stringify({ url: origUrl, domain: domain }),
+                    signal: ctrl ? ctrl.signal : undefined
                 });
+                if (tid) clearTimeout(tid);
                 if (checkRes.ok) {
                     const data = await checkRes.json();
                     if (data.blocked) {
@@ -1067,21 +1183,34 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
                     }
                 }
             } catch (err) {
-                // Standalone local check fallback
-                const knownBad = ["malware-traffic-analysis.net", "testmalware.com", "crypto-drainer.click", "phishing-bank-login.xyz"];
-                if (knownBad.some(b => domain.includes(b))) {
+                // Standalone local check fallback (exact or subdomain match only)
+                const knownBad = [
+                    "malware-traffic-analysis.net", "testmalware.com", "evil-payload.ru",
+                    "stealer-c2.top", "discord-webhook-stealer.xyz", "phishing-bank-login.xyz",
+                    "steamcommuniity.ru", "crypto-drainer.click", "fake-captcha-verify.top",
+                    "free-robux-generator.xyz", "crack-keygen-download.top", "infostealer-gate.biz",
+                    "lumma-c2-panel.xyz", "redline-stealer.top", "asyncrat-c2.net",
+                    "metamask-security-update.xyz", "phantom-wallet-airdrop.top", "paypa1-account-verify.com"
+                ];
+                if (knownBad.some(b => domain === b || domain.endsWith("." + b))) {
                     blocked = true;
                     category = "malware";
                 }
             }
 
             if (blocked) {
+                try {
+                    const curTab = await chrome.tabs.get(tabId);
+                    if (!curTab || !curTab.url || curTab.url !== origUrl) return;
+                } catch (e) {
+                    return;
+                }
                 stats.threats_blocked++;
                 chrome.storage.local.set({ stats });
 
                 // Redirect tab to built-in blocked warning page
-                const blockedUrl = chrome.runtime.getURL("blocked.html") + 
-                    `?url=${encodeURIComponent(tab.url)}&reason=${encodeURIComponent(reason)}&category=${encodeURIComponent(category)}`;
+                const blockedUrl = chrome.runtime.getURL("blocked.html") +
+                    `?url=${encodeURIComponent(origUrl)}&reason=${encodeURIComponent(reason)}&category=${encodeURIComponent(category)}`;
                 chrome.tabs.update(tabId, { url: blockedUrl });
 
                 // Report threat to desktop companion
@@ -1089,7 +1218,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
                     fetch(`${COMPANION_URL}/api/report_threat`, {
                         method: "POST",
                         headers: authHeaders({ "Content-Type": "application/json" }),
-                        body: JSON.stringify({ url: tab.url, domain, threat_type: category, reason })
+                        body: JSON.stringify({ url: origUrl, domain, threat_type: category, reason })
                     }).catch(() => {});
                 } catch(e) {}
             }
@@ -1099,31 +1228,43 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
 // Listen for messages from content.js and popup.js
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (msg.type === "ADS_BLOCKED_REPORT") {
-        const count = Math.max(1, parseInt(msg.count, 10) || 1);
-        stats.ads_blocked += count;
-        chrome.storage.local.set({ stats });
-        try {
-            fetch(`${COMPANION_URL}/api/report_ad`, {
-                method: "POST",
-                headers: authHeaders({ "Content-Type": "application/json" }),
-                body: JSON.stringify({ count })
-            }).catch(() => {});
-        } catch (e) {}
-        sendResponse({ success: true, total: stats.ads_blocked });
-    } else if (msg.type === "GET_STATUS") {
-        sendResponse({ settings, stats });
-    } else if (msg.type === "UPDATE_SETTINGS") {
-        Object.assign(settings, msg.settings);
-        chrome.storage.local.set({ settings });
-        syncRulesets();
-        fetch(`${COMPANION_URL}/api/config`, {
-            method: "POST",
-            headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify(msg.settings || {})
-        }).catch(() => {});
-        sendResponse({ success: true, settings });
-    }
+    storageReady.then(async () => {
+        if (msg.type === "ADS_BLOCKED_REPORT") {
+            const count = Math.max(1, parseInt(msg.count, 10) || 1);
+            stats.ads_blocked += count;
+            chrome.storage.local.set({ stats });
+            try {
+                fetch(`${COMPANION_URL}/api/report_ad`, {
+                    method: "POST",
+                    headers: authHeaders({ "Content-Type": "application/json" }),
+                    body: JSON.stringify({ count })
+                }).catch(() => {});
+            } catch (e) {}
+            sendResponse({ success: true, total: stats.ads_blocked });
+        } else if (msg.type === "GET_STATUS") {
+            sendResponse({ settings, stats, companion_online: companionOnline });
+        } else if (msg.type === "UPDATE_SETTINGS") {
+            const prevSettings = Object.assign({}, settings);
+            const nextPatch = msg.settings || {};
+            try {
+                const postRes = await fetch(`${COMPANION_URL}/api/config`, {
+                    method: "POST",
+                    headers: authHeaders({ "Content-Type": "application/json" }),
+                    body: JSON.stringify(nextPatch)
+                });
+                if (postRes.status === 403) {
+                    sendResponse({ success: false, error: "Administrator authorization required under Guest Lock", settings: prevSettings });
+                    return;
+                }
+            } catch (e) {
+                // Offline local mode allowed only when companion is unreachable
+            }
+            Object.assign(settings, nextPatch);
+            chrome.storage.local.set({ settings });
+            syncRulesets();
+            sendResponse({ success: true, settings });
+        }
+    });
     return true;
 });
 """.strip().replace("__COMPANION_TOKEN__", json.dumps(companion_token))
@@ -1219,7 +1360,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         with open(ext_dir / "content.js", "w", encoding="utf-8") as f:
             f.write(content_js)
 
-        # 5. blocked.html (High-contrast warning page)
+        # 4b. miner_block.js (MAIN-world CoinMiner global neutralizer)
+        miner_block_js = """
+// Crazy Alchemy MAIN-world Cryptominer Neutralizer
+(function() {
+    'use strict';
+    for (const name of ['CoinHive', 'CryptoLoot', 'JSEcoin', 'CRLT']) {
+        try {
+            Object.defineProperty(window, name, {
+                get() { return undefined; },
+                set() {},
+                configurable: false
+            });
+        } catch (e) {}
+    }
+})();
+""".strip()
+        with open(ext_dir / "miner_block.js", "w", encoding="utf-8") as f:
+            f.write(miner_block_js)
+
+        # 5. blocked.html & blocked.js (MV3 CSP-safe warning page)
         blocked_html = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1299,23 +1459,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     <div class="card">
         <div class="icon">🛡️⚠️</div>
         <h1>Dangerous Website Blocked</h1>
-        <p>Crazy Alchemy Web Shield & Antivirus prevented this connection because the target domain was identified as harboring malware, phishing, or crypto-stealing scripts.</p>
+        <p id="block-reason">Crazy Alchemy Web Shield & Antivirus prevented this connection because the target domain was identified as harboring malware, phishing, or crypto-stealing scripts.</p>
         <div class="url-box" id="target-url">Blocked URL Loading...</div>
         <div class="btn-group">
-            <button class="btn-primary" onclick="history.back()">Back to Safety (Recommended)</button>
-            <button class="btn-secondary" onclick="window.close()">Close Tab</button>
+            <button class="btn-primary" id="btn-back">Back to Safety (Recommended)</button>
+            <button class="btn-secondary" id="btn-close">Close Tab</button>
         </div>
     </div>
-    <script>
-        const params = new URLSearchParams(window.location.search);
-        const url = params.get('url') || 'Unknown URL';
-        document.getElementById('target-url').textContent = url;
-    </script>
+    <script src="blocked.js"></script>
 </body>
 </html>
 """.strip()
         with open(ext_dir / "blocked.html", "w", encoding="utf-8") as f:
             f.write(blocked_html)
+
+        blocked_js = """
+document.addEventListener('DOMContentLoaded', () => {
+    const params = new URLSearchParams(window.location.search);
+    const url = params.get('url') || 'Unknown URL';
+    const reason = params.get('reason');
+    const category = params.get('category');
+    document.getElementById('target-url').textContent = url;
+    if (reason) {
+        const prefix = category ? `[${category.toUpperCase()}] ` : '';
+        document.getElementById('block-reason').textContent = prefix + reason;
+    }
+    const btnBack = document.getElementById('btn-back');
+    if (btnBack) btnBack.addEventListener('click', () => history.back());
+    const btnClose = document.getElementById('btn-close');
+    if (btnClose) btnClose.addEventListener('click', () => window.close());
+});
+""".strip()
+        with open(ext_dir / "blocked.js", "w", encoding="utf-8") as f:
+            f.write(blocked_js)
 
         # 6. popup.html
         popup_html = """<!DOCTYPE html>
@@ -1448,7 +1624,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         </label>
     </div>
     <div class="footer">
-        Crazy Alchemy v3.6.5 LadyZi Desktop Suite
+        Crazy Alchemy v3.6.6 LadyZi Desktop Suite
     </div>
     <script src="popup.js"></script>
 </body>
@@ -1461,9 +1637,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         popup_js = """
 document.addEventListener('DOMContentLoaded', () => {
     chrome.runtime.sendMessage({ type: "GET_STATUS" }, (resp) => {
-        if (!resp) return;
+        if (chrome.runtime.lastError || !resp) return;
         document.getElementById('stat-threats').textContent = (resp.stats?.threats_blocked || 0).toLocaleString();
         document.getElementById('stat-ads').textContent = (resp.stats?.ads_blocked || 0).toLocaleString();
+
+        const pill = document.getElementById('status-pill');
+        if (pill) {
+            pill.textContent = resp.companion_online ? 'Connected' : 'Local';
+            pill.style.backgroundColor = resp.companion_online ? '#238636' : '#e65100';
+        }
 
         const s = resp.settings || {};
         document.getElementById('chk-malware').checked = s.malware_protection !== false;
@@ -1477,7 +1659,13 @@ document.addEventListener('DOMContentLoaded', () => {
             adblock_enabled: document.getElementById('chk-adblock').checked,
             miner_protection: document.getElementById('chk-miner').checked
         };
-        chrome.runtime.sendMessage({ type: "UPDATE_SETTINGS", settings: newSettings });
+        chrome.runtime.sendMessage({ type: "UPDATE_SETTINGS", settings: newSettings }, (resp) => {
+            if (!chrome.runtime.lastError && resp && resp.success === false && resp.settings) {
+                document.getElementById('chk-malware').checked = resp.settings.malware_protection !== false;
+                document.getElementById('chk-adblock').checked = resp.settings.adblock_enabled !== false;
+                document.getElementById('chk-miner').checked = resp.settings.miner_protection !== false;
+            }
+        });
     }
 
     document.getElementById('chk-malware').addEventListener('change', saveSettings);
@@ -1625,7 +1813,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = (sys.platform != "win32")
 
 
 MAX_COMPANION_BODY_BYTES = 1024 * 1024  # 1 MiB
@@ -1696,8 +1884,8 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
             if self._is_authorized():
                 data = {
                     "status": "online",
-                    "version": "3.6.5 LadyZi",
-                    "app": "Crazy Alchemy v3.6.5 LadyZi",
+                    "version": "3.6.6 LadyZi",
+                    "app": "Crazy Alchemy v3.6.6 LadyZi",
                     "threats_blocked": server.threats_blocked if server else 0,
                     "ads_blocked": server.ads_blocked if server else 0,
                     "abuse_ch_domains": server.get_domain_count() if server else 0,
@@ -1705,7 +1893,7 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
                     "active_profile": server.get_active_profile() if server else "Home"
                 }
             else:
-                data = {"status": "online", "version": "3.6.5 LadyZi", "authenticated": False}
+                data = {"status": "online", "version": "3.6.6 LadyZi", "authenticated": False}
             self._send_json(200, data)
         elif not self._is_authorized():
             self._notify_probe(f"unauthorized_get:{path}")
@@ -1738,6 +1926,10 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Endpoint not found"})
 
     def do_POST(self):
+        try:
+            self.connection.settimeout(5.0)
+        except Exception:
+            pass
         if not self._is_authorized():
             self._notify_probe(f"unauthorized_post:{self.path}")
             self._send_json(403, {"error": "Forbidden: missing or invalid companion token"})
@@ -1745,6 +1937,10 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
 
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            self._send_json(501, {"error": "Chunked transfer encoding not supported"})
+            return
 
         try:
             length = int(self.headers.get("Content-Length", 0))
@@ -1756,7 +1952,11 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
             self._send_json(413, {"error": "Request body too large"})
             return
 
-        body = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else "{}"
+        try:
+            body = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else "{}"
+        except OSError:
+            self._send_json(408, {"error": "Request body read timed out"})
+            return
         try:
             req_data = json.loads(body)
             if not isinstance(req_data, dict):
@@ -1768,8 +1968,10 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
         server = getattr(self.server, "app_server", None)
 
         if path == "/api/check_url":
-            url = req_data.get("url", "")
-            domain = req_data.get("domain", "") or extract_base_domain(url)
+            raw_url = req_data.get("url", "")
+            raw_dom = req_data.get("domain", "")
+            url = raw_url if isinstance(raw_url, str) else ""
+            domain = raw_dom if isinstance(raw_dom, str) and raw_dom.strip() else extract_base_domain(url)
             result = server.check_url_threat(url, domain) if server else {"blocked": False}
             self._send_json(200, result)
 
@@ -1899,8 +2101,9 @@ class BrowserCompanionServer:
             cfg["adblock_enabled"] = self.profiles.get_setting("browser_adblock", True)
             cfg["miner_protection"] = self.profiles.get_setting("browser_miner_block", True)
             cfg["telemetry_protection"] = self.profiles.get_setting("telemetry_protection_enabled", True)
-        with self._lock:
-            cfg.update(self._runtime_config)
+        else:
+            with self._lock:
+                cfg.update(self._runtime_config)
         return cfg
 
     def update_config(self, updates: Dict[str, Any]):
@@ -1909,7 +2112,7 @@ class BrowserCompanionServer:
         sanitized_runtime: Dict[str, bool] = {}
         profile_updates: Dict[str, bool] = {}
         for k, v in updates.items():
-            if k in self._ALLOWED_CONFIG_MAP and isinstance(v, (bool, int)):
+            if k in self._ALLOWED_CONFIG_MAP and (isinstance(v, bool) or v in (0, 1)):
                 bool_val = bool(v)
                 mapped_key = self._ALLOWED_CONFIG_MAP[k]
                 profile_updates[mapped_key] = bool_val
@@ -1998,8 +2201,13 @@ class BrowserCompanionServer:
 
         # 3. Check Ads & Trackers + Telemetry Shield recognition
         url_lower = (url or "").lower()
-        t_shield = self.telemetry_shield or get_telemetry_shield(profiles=self.profiles, fw_logger=self.fw_logger)
-        if cfg.get("adblock_enabled", True) and match_domain_suffix(domain, KNOWN_AD_DOMAINS):
+        tel_enabled = bool(cfg.get("telemetry_protection", True))
+        adblock_enabled = bool(cfg.get("adblock_enabled", True))
+        t_shield = (
+            self.telemetry_shield or get_telemetry_shield(profiles=self.profiles, fw_logger=self.fw_logger)
+            if tel_enabled else None
+        )
+        if adblock_enabled and match_domain_suffix(domain, KNOWN_AD_DOMAINS):
             if t_shield is not None:
                 t_shield.evaluate_browser_request(url, domain)
             return {
@@ -2010,17 +2218,16 @@ class BrowserCompanionServer:
             }
 
         tel_res = t_shield.evaluate_browser_request(url, domain) if t_shield is not None else None
-        if cfg.get("telemetry_protection", True) and tel_res is not None:
+        if tel_enabled and tel_res is not None:
             return tel_res
 
-        if cfg.get("adblock_enabled", True) or cfg.get("telemetry_protection", True):
-            if match_domain_suffix(domain, KNOWN_TRACKER_DOMAINS) or any(p in url_lower for p in KNOWN_TRACKER_URL_PATHS):
-                return {
-                    "blocked": True,
-                    "category": "tracker",
-                    "reason": "User tracking beacon and telemetry script blocked.",
-                    "action": "block"
-                }
+        if adblock_enabled and (match_domain_suffix(domain, KNOWN_TRACKER_DOMAINS) or any(p in url_lower for p in KNOWN_TRACKER_URL_PATHS)):
+            return {
+                "blocked": True,
+                "category": "tracker",
+                "reason": "User tracking beacon and telemetry script blocked.",
+                "action": "block"
+            }
 
         return {"blocked": False, "category": "clean", "action": "allow"}
 

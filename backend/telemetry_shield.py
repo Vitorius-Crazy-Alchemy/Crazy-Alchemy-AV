@@ -1427,7 +1427,7 @@ class TelemetryShieldEngine:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "CrazyAlchemy-TelemetryShield/3.6.5 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-TelemetryShield/3.6.6 (Windows 11 x64)",
                 "Accept": "text/plain, */*",
             },
         )
@@ -1941,10 +1941,11 @@ class TelemetryShieldEngine:
                     return True, f"Windows Telemetry OS Privacy Lock enabled{note}."
                 return False, f"Failed to apply OS telemetry lock: {'; '.join(errors)}"
             else:
+                reverted_labels: List[str] = []
                 for label, hive, subkey, name, _ in targets:
                     try:
                         prev = self._os_backup.get(label)
-                        with winreg.OpenKey(hive, subkey, 0, winreg.KEY_SET_VALUE) as wk:
+                        with winreg.OpenKey(hive, subkey, 0, winreg.KEY_SET_VALUE | getattr(winreg, "KEY_WOW64_64KEY", 0x0100)) as wk:
                             if isinstance(prev, dict) and prev.get("existed"):
                                 winreg.SetValueEx(wk, name, 0, winreg.REG_DWORD, int(prev["value"]))
                             else:
@@ -1953,20 +1954,26 @@ class TelemetryShieldEngine:
                                 except FileNotFoundError:
                                     pass
                         applied_any = True
+                        reverted_labels.append(label)
                     except FileNotFoundError:
                         applied_any = True
+                        reverted_labels.append(label)
                     except PermissionError:
                         errors.append(f"{label} (Administrator required)")
                     except Exception as exc:
                         errors.append(f"{label} ({exc})")
-                self._os_backup.clear()
+                with self._lock:
+                    for lbl in reverted_labels:
+                        self._os_backup.pop(lbl, None)
+                    self._os_posture_cache = None
                 self._save_state()
-                self._os_posture_cache = None
-                if self.profiles and hasattr(self.profiles, "set_setting"):
+                if not errors and self.profiles and hasattr(self.profiles, "set_setting"):
                     self.profiles.set_setting("telemetry_harden_windows_os", False)
+                if errors:
+                    return False, f"Partial/failed revert: {'; '.join(errors)}"
                 return (
                     applied_any,
-                    "Windows Telemetry OS Privacy Lock reverted." if applied_any else f"Revert error: {'; '.join(errors)}",
+                    "Windows Telemetry OS Privacy Lock reverted." if applied_any else "Nothing to revert.",
                 )
         except Exception as exc:
             return False, f"OS telemetry hardening error: {exc}"

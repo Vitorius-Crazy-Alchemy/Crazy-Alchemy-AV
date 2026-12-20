@@ -246,7 +246,8 @@ def factory_reset_application(
         def _reset_offline():
             pending_fn = getattr(offline_scanner, "is_pending", None) or getattr(offline_scanner, "has_pending_scan", None)
             if callable(pending_fn) and pending_fn() and hasattr(offline_scanner, "cancel_scan"):
-                offline_scanner.cancel_scan()
+                res = offline_scanner.cancel_scan()
+                return bool(res[0]) if isinstance(res, tuple) else bool(res)
             return True
 
         _run_step("offline_scanner", _reset_offline, report)
@@ -255,5 +256,5 @@ def factory_reset_application(
     if fw_logger is not None and hasattr(fw_logger, "clear_logs"):
         _run_step("firewall_logs", fw_logger.clear_logs, report)
 
-    report.success = len(report.warnings) == 0 or ("profiles_and_settings" in report.steps_completed)
+    report.success = (len(report.warnings) == 0)
     return report

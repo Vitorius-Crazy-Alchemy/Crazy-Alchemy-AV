@@ -379,10 +379,17 @@ class OfflineScanManager:
             cmd = f'cmd.exe /c "{runner_bat}"'
 
         # 1. Register with Windows RunOnce (HKLM only — never user-writable HKCU when elevated)
-        self._register_runonce(cmd)
+        runonce_ok = bool(self._register_runonce(cmd))
 
         # 2. Register elevated Task Scheduler fallback (interactive user logon)
-        self._create_boot_task(cmd)
+        task_ok = bool(self._create_boot_task(cmd))
+
+        if not runonce_ok and not task_ok:
+            try:
+                self.pending_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return False, "Failed to register offline scan (Administrator elevation required)."
 
         self.fw_logger.log_event(
             "offline_scan_scheduled", "info",
@@ -531,11 +538,11 @@ set "PYTHONPATH={project_dir}"
             if os.name == "nt":
                 kwargs["creationflags"] = 0x08000000
             # Register ONLOGON with HIGHEST privileges so it launches interactively with GUI in user desktop
-            subprocess.run(
+            res = subprocess.run(
                 ["schtasks", "/create", "/tn", "CrazyAlchemyOfflineScan", "/tr", cmd, "/sc", "ONLOGON", "/rl", "HIGHEST", "/f"],
                 **kwargs
             )
-            return True
+            return res.returncode == 0
         except Exception as e:
             logger.debug(f"schtasks creation notice: {e}")
             return False
@@ -559,8 +566,8 @@ set "PYTHONPATH={project_dir}"
                 kwargs = {"capture_output": True}
                 if os.name == "nt":
                     kwargs["creationflags"] = 0x08000000
-                subprocess.run(["shutdown", "/r", "/t", str(delay_sec), "/c", reason], **kwargs)
-                return True
+                res = subprocess.run(["shutdown", "/r", "/t", str(delay_sec), "/c", reason], **kwargs)
+                return res.returncode == 0
             else:
                 logger.info(f"Simulating reboot trigger (delay={delay_sec}s): {reason}")
                 return True

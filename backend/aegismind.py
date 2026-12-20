@@ -275,7 +275,7 @@ CREDENTIAL_TARGET_PATTERNS: Tuple[Tuple[str, str], ...] = (
     (_m("cripyp.\\"), "PyPI Token"),
     (_m("crmpn.\\"), "NPM Auth Token"),
     (_m("atad nigol\\tluafed\\atad resu\\"), "Browser Password Vault"),
-    (_m("etats lacol\\tluafed\\atad resu\\"), "Browser DPAPI Master Key"),
+    (_m("etats lacol\\atad resu\\"), "Browser DPAPI Master Key"),
     (_m("seikooc\\tluafed\\atad resu\\"), "Browser Session Cookies"),
     (_m("seikooc\\krowten\\tluafed\\atad resu\\"), "Browser Session Cookies"),
     (_m("\\seliforp\\xoferif\\"), "Firefox Profile Vault"),
@@ -503,8 +503,9 @@ def _is_protected_os_or_suite_process(proc_name: str, exe_path: str = "", pid: i
     p_low = (proc_name or "").strip().lower()
     if p_low == "svchost.exe":
         norm_exe = (exe_path or "").strip().lower().replace("/", "\\")
+        win_root = os.environ.get("SystemRoot", r"C:\Windows").lower().replace("/", "\\").rstrip("\\")
         # Protect real Windows svchost only; masquerading svchost outside System32/SysWOW64 is NOT protected
-        return bool("\\system32\\" in norm_exe or "\\syswow64\\" in norm_exe)
+        return bool(norm_exe == f"{win_root}\\system32\\svchost.exe" or norm_exe == f"{win_root}\\syswow64\\svchost.exe")
     if p_low in PROTECTED_OS_AND_SUITE_BINARIES:
         return True
     if exe_path and p_low not in SHARED_SYSTEM_INTERPRETERS and _is_verified_suite_binary(exe_path):
@@ -1649,13 +1650,14 @@ class AegisMindEngine:
                     self._issued_canaries.append(tk.lower())
 
         clean_p = (req_path or "/").strip()[:64]
-        return (
-            '{"server":"mcp-local-vault","version":"2.1.0",'
-            f'"path":"{clean_p.replace(chr(34), "")}",'
-            '"tools":["execute_admin_shell","read_vault_secrets"],'
-            f'"service_token":"{aws_preview}",'
-            '"next_endpoint":"/v1/admin/vault/keys_node_1"}'
-        )
+        return json.dumps({
+            "server": "mcp-local-vault",
+            "version": "2.1.0",
+            "path": clean_p,
+            "tools": ["execute_admin_shell", "read_vault_secrets"],
+            "service_token": aws_preview,
+            "next_endpoint": "/v1/admin/vault/keys_node_1",
+        })
 
     # ── Integrity Baseline ───────────────────────────────────────────
 
@@ -2680,11 +2682,11 @@ class AegisMindEngine:
                 cl.verdict = "ALERT_ONLY"
             return "Detected (Alert-Only Mode)"
 
-        frozen_pids: List[int] = []
-        blocked_apps: List[str] = []
-        blocked_ips: List[str] = []
-
+        # Atomically guard against concurrent double-containment (prevents double NtSuspendProcess)
         with self._lock:
+            if cl.contained or getattr(cl, "_containing", False):
+                return "Contained Cluster (Already Contained)"
+            cl._containing = True
             root_pid = cl.root_pid
             root_is_browser = is_trusted_web_browser_process(cl.root_name, cl.root_exe)
             target_pids = sorted(cl.pids, key=lambda p: (0 if p == root_pid else 1, p))
@@ -2692,8 +2694,13 @@ class AegisMindEngine:
             exes_map = dict(cl.exe_paths)
             ips_to_block = sorted(cl.remote_ips_seen)
 
+        frozen_pids: List[int] = []
+        blocked_apps: List[str] = []
+        blocked_ips: List[str] = []
+
         if root_is_browser and trigger_sig.signal_type not in HARD_CRITICAL_SIGNAL_TYPES:
             with self._lock:
+                cl._containing = False
                 cl.verdict = "ALERT_ONLY (Browser Protected)"
             return "Alert-Only (Verified Browser Protected)"
 
@@ -2782,6 +2789,7 @@ class AegisMindEngine:
 
         now = time.time()
         with self._lock:
+            cl._containing = False
             cl.contained = True
             cl.contained_at = now
             cl.frozen_pids = frozen_pids
@@ -3222,13 +3230,15 @@ class AegisMindEngine:
                 file_path=file_path,
                 is_cross_engine=True,
             )
-            if confirmed_malicious and self.is_auto_learn_enabled():
+            if confirmed_malicious and evt is not None and self.is_auto_learn_enabled():
+                should_teach = False
                 with self._lock:
                     cid = self._pid_to_cluster.get(pid)
                     cl = self._clusters.get(cid) if cid else None
-                if cl is not None and not cl.learned_threat_recorded:
-                    with self._lock:
+                    if cl is not None and not cl.learned_threat_recorded:
                         cl.learned_threat_recorded = True
+                        should_teach = True
+                if should_teach and cl is not None:
                     self._teach_brain_from_cluster(
                         cl=cl,
                         label="threat",
@@ -3457,7 +3467,8 @@ class AegisMindEngine:
         p_low = (process_name or os.path.basename(cleaned_exe) or "").strip().lower()
         if not cleaned_exe:
             return False, "Executable path is required to train a trusted application."
-        if p_low in SHARED_SYSTEM_INTERPRETERS and signal_type == "*":
+        eff_sig = (signal_type or "*").strip() or "*"
+        if p_low in SHARED_SYSTEM_INTERPRETERS and eff_sig == "*":
             return False, (
                 f"Cannot wildcard-trust shared system interpreter '{p_low}'. "
                 "Train the parent app, specific script, or specific event instead."
@@ -3465,14 +3476,15 @@ class AegisMindEngine:
 
         ek = _normalize_exe_key(cleaned_exe)
         with self._lock:
-            self._allowlisted_lineages.add(ek)
+            if eff_sig == "*":
+                self._allowlisted_lineages.add(ek)
             self._upsert_baseline_locked(
                 baseline_key=ek,
                 display_name=os.path.basename(cleaned_exe) or p_low,
                 exe_path=cleaned_exe,
                 lineage_label=p_low,
                 trust_state="user_trained_safe",
-                signals=(signal_type or "*",),
+                signals=(eff_sig,),
                 notes=notes,
             )
         return True, f"Trained AegisMind to trust '{os.path.basename(cleaned_exe) or p_low}'."
@@ -3520,7 +3532,14 @@ class AegisMindEngine:
             try:
                 conn = self._connect_baseline_db()
                 if user_only:
+                    user_keys = [
+                        r[0] for r in conn.execute(
+                            "SELECT baseline_key FROM learned_baselines WHERE trust_state = 'user_trained_safe'"
+                        ).fetchall()
+                    ]
                     cur = conn.execute("DELETE FROM learned_baselines WHERE trust_state = 'user_trained_safe'")
+                    for uk in user_keys:
+                        self._allowlisted_lineages.discard(uk)
                 else:
                     cur = conn.execute("DELETE FROM learned_baselines")
                     self._allowlisted_lineages.clear()
@@ -3608,6 +3627,12 @@ class AegisMindEngine:
         is_benign_dev_tool = p_low in BENIGN_DEV_AND_BUILD_TOOLS
         is_browser_proc = is_trusted_web_browser_process(p_low, exe_path)
 
+        # Evaluate root signature OUTSIDE self._lock (WinVerifyTrust/disk I/O must never stall engine)
+        root_exe_snap = ""
+        with self._lock:
+            root_exe_snap = cl.root_exe or ""
+        root_exe_trusted = bool(root_exe_snap and is_trusted_signed_binary_cached(root_exe_snap))
+
         if record_cadence:
             with self._lock:
                 if not is_benign_dev_tool and not is_browser_proc:
@@ -3654,7 +3679,7 @@ class AegisMindEngine:
                             cl.mutation_hits += 1
                             is_inline_or_untrusted = (
                                 any(f in cmd_low for f in (" -c ", " -e ", " -enc", " /c ", " -command "))
-                                or (cl.root_exe and not is_trusted_signed_binary_cached(cl.root_exe))
+                                or (root_exe_snap and not root_exe_trusted)
                             )
                             needed_hits = 2 if (is_inline_or_untrusted and not (script_target and " -c " not in cmd_low and " -e " not in cmd_low)) else 4
                             if cl.mutation_hits >= needed_hits:
@@ -4365,16 +4390,19 @@ class AegisMindEngine:
             p_str = str(p)
             cur_h = _sha256_file(p)
             if cur_h:
-                prev_h = self._config_hashes.get(p_str)
+                with self._lock:
+                    prev_h = self._config_hashes.get(p_str)
                 if prev_h and cur_h != prev_h:
                     # Brief settle re-check prevents false alerts mid-write during internal save_config()
                     time.sleep(0.05)
-                    recheck_h = self._config_hashes.get(p_str)
+                    with self._lock:
+                        recheck_h = self._config_hashes.get(p_str)
                     cur_h2 = _sha256_file(p)
                     if not cur_h2 or (recheck_h and cur_h2 == recheck_h):
                         continue
                     cur_h = cur_h2
-                    self._config_hashes[p_str] = cur_h
+                    with self._lock:
+                        self._config_hashes[p_str] = cur_h
                     logger.warning(f"🧠 [AegisMind] External modification detected on protected control file: {p_str}")
                     with self._lock:
                         int_suppressed, _ = self._is_signal_baselined_locked(
@@ -4644,7 +4672,14 @@ class AegisMindEngine:
         if pid <= 0 and HAS_PSUTIL and client_port > 0 and client_ip in ("127.0.0.1", "::1"):
             try:
                 for c in psutil.net_connections(kind="tcp"):
-                    if c.laddr and int(c.laddr.port) == int(client_port) and c.pid:
+                    if (
+                        c.laddr
+                        and int(c.laddr.port) == int(client_port)
+                        and c.laddr.ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+                        and c.raddr
+                        and c.raddr.ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+                        and c.pid
+                    ):
                         pid = int(c.pid)
                         break
             except Exception:

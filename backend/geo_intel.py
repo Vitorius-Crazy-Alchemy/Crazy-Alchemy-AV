@@ -36,7 +36,7 @@ from backend.network_safeguards import PUBLIC_DNS_RESOLVERS, get_active_dns_serv
 
 logger = logging.getLogger("crazyalchemy.geo_intel")
 
-_USER_AGENT = "VitoriusCrazyAlchemy/3.6.5 (Gibson3D-GeoIntel; Windows)"
+_USER_AGENT = "VitoriusCrazyAlchemy/3.6.6 (Gibson3D-GeoIntel; Windows)"
 _GEO_CACHE_TTL_SEC = 1800.0
 _GEO_CACHE_MAX = 1024
 _CIDR_CACHE_TTL_SEC = 3600.0
@@ -64,20 +64,25 @@ def _geo_attack_cache_path() -> Path:
     env_dir = os.environ.get("VITORIUS_DATA_DIR") or ""
     if env_dir.strip():
         return Path(env_dir.strip()) / "geo_attack_db_cache.json"
+    try:
+        from backend.paths import get_runtime_data_dir
+        return get_runtime_data_dir() / "geo_attack_db_cache.json"
+    except Exception:
+        pass
     local_app = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or ""
     if local_app.strip():
-        return Path(local_app.strip()) / "VitoriusFirewall" / "geo_attack_db_cache.json"
-    return Path.home() / ".vitorius_firewall" / "geo_attack_db_cache.json"
+        return Path(local_app.strip()) / "CrazyAlchemy" / "data" / "geo_attack_db_cache.json"
+    return Path.home() / ".crazyalchemy" / "data" / "geo_attack_db_cache.json"
 
 
 def _urlopen(req: urllib.request.Request, timeout: float = 6.0):
     """Executes HTTPS/HTTP requests using Windows trusted CA store when available."""
     try:
         from backend.antivirus_updater import urlopen_with_windows_ca
-        return urlopen_with_windows_ca(req, timeout=int(max(2, round(timeout))))
-    except Exception:
+    except ImportError:
         ctx = ssl.create_default_context()
         return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+    return urlopen_with_windows_ca(req, timeout=int(max(2, round(timeout))))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -471,20 +476,22 @@ _COUNTRY_NAME_LOWER_SORTED: Tuple[Tuple[str, str], ...] = tuple(
 
 
 def _extract_country_from_text(text: str) -> str:
-    """Attempts to map a country name or ISO code inside free-form geolocation text to ISO-2."""
+    """Attempts to map a country name or trailing ISO-2 code inside free-form geolocation text."""
     raw = str(text or "").strip()
     if not raw:
         return ""
     up = raw.upper()
     if up in COUNTRY_CATALOG:
         return up
-    m_code = re.search(r"\b([A-Z]{2})\b", up)
-    if m_code and m_code.group(1) in COUNTRY_CATALOG:
-        return m_code.group(1)
     low = raw.lower()
+    # Match full country names first with word boundaries (avoids 'San Jose, CA, United States' -> Canada)
     for name_low, cc in _COUNTRY_NAME_LOWER_SORTED:
-        if name_low in low:
+        if re.search(rf"(?<![a-z]){re.escape(name_low)}(?![a-z])", low):
             return cc
+    # Only accept an ISO-2 code when it is an explicit trailing comma/paren token
+    m_trail = re.search(r"(?:,\s*|\(\s*)([A-Z]{2})\)?\s*$", up)
+    if m_trail and m_trail.group(1) in COUNTRY_CATALOG:
+        return m_trail.group(1)
     return ""
 
 
@@ -1547,6 +1554,7 @@ def register_geo_attack_ips(entries: Iterable[Dict[str, Any]], persist: bool = F
             added_or_updated += 1
         if added_or_updated > 0:
             _geo_attack_gen += 1
+            _geo_attack_snapshot_cache = None
         if persist:
             _save_geo_attack_cache_unlocked()
     return added_or_updated
@@ -1610,7 +1618,8 @@ def lookup_geo_attack_ip(ip_str: str) -> Optional[Dict[str, Any]]:
         return None
     with _attack_report_lock:
         _load_geo_attack_cache_unlocked()
-        if _geo_attack_snapshot_cache is not None:
+        ver = (_geo_attack_gen, id(_last_attack_report), len(_known_geo_attack_ips))
+        if _geo_attack_snapshot_cache is not None and _geo_attack_snapshot_cache[0] == ver:
             rec = _geo_attack_snapshot_cache[1].get(ip_norm)
             if rec:
                 return dict(rec)
@@ -1687,7 +1696,7 @@ def sync_geo_attack_feed_db(timeout: float = 5.5) -> Tuple[int, List[str], List[
 def _fetch_sans_dshield_attackers(timeout: float = 6.5) -> Tuple[str, List[Dict[str, Any]], str]:
     """Queries SANS ISC DShield global sensor attack telemetry."""
     headers = {
-        "User-Agent": "CrazyAlchemyGibson3D/3.6.5 (SecurityTelemetry; contact=security@vitorius.local)",
+        "User-Agent": "CrazyAlchemyGibson3D/3.6.6 (SecurityTelemetry; contact=security@vitorius.local)",
         "Accept": "application/json",
     }
     urls = (

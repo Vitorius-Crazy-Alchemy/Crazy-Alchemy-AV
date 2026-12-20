@@ -700,14 +700,11 @@ class AegisCognitiveBrain:
                     if rexe
                     else (rname in TRUSTED_WEB_BROWSER_PROCESSES)
                 )
-                is_gaming_or_jit_ep = (
-                    is_gaming_or_anticheat_process(rname, rexe)
-                    or is_jit_or_dynamic_runtime_process(rname, rexe)
-                )
+                is_gaming_or_jit_ep = is_gaming_or_anticheat_process(rname, rexe)
                 is_soft_only = bool(sigs) and all(
                     any(s.startswith(pref) for pref in soft_only_signal_prefixes) for s in sigs
                 )
-                if (run_v2 and ((is_browser_ep and not has_hard) or (is_soft_only and not has_hard))) or is_gaming_or_jit_ep:
+                if (run_v2 and ((is_browser_ep and not has_hard) or (is_soft_only and not has_hard))) or (is_gaming_or_jit_ep and not has_hard):
                     ep_to_delete.append(ep_id)
                     self._episodes.pop(ep_id, None)
 
@@ -800,7 +797,20 @@ class AegisCognitiveBrain:
                 return
 
             concepts_snap = [(k, dict(self._concepts[k])) for k in dirty_c if k in self._concepts]
-            dna_snap = [(k, dict(self._dna_profiles[k])) for k in dirty_d if k in self._dna_profiles]
+            dna_snap = [
+                (
+                    k,
+                    {
+                        **self._dna_profiles[k],
+                        "tools": dict(self._dna_profiles[k].get("tools", {})),
+                        "ports": dict(self._dna_profiles[k].get("ports", {})),
+                        "phases": dict(self._dna_profiles[k].get("phases", {})),
+                        "hours": dict(self._dna_profiles[k].get("hours", {})),
+                    },
+                )
+                for k in dirty_d
+                if k in self._dna_profiles
+            ]
             trans_snap = [(k, list(self._transitions[k])) for k in dirty_t if k in self._transitions]
             act_snap = [(k, dict(self._action_outcomes[k])) for k in dirty_a if k in self._action_outcomes]
             meta_snap = {
@@ -938,6 +948,12 @@ class AegisCognitiveBrain:
                     list(meta_snap.items()),
                 )
         except Exception as exc:
+            # Restore dirty keys so failed writes retry on next flush instead of being silently lost
+            with self._lock:
+                self._dirty_concepts.update(dirty_c)
+                self._dirty_dna.update(dirty_d)
+                self._dirty_transitions.update(dirty_t)
+                self._dirty_actions.update(dirty_a)
             logger.debug(f"AegisCognitiveBrain flush notice: {exc}")
         finally:
             if conn is not None:
@@ -965,7 +981,7 @@ class AegisCognitiveBrain:
             self._total_threat_learns = 0
             self._total_safe_learns = 0
             self._total_feedback_rewards = 0
-            self._schema_migration_version = 2
+            self._schema_migration_version = 3
 
         conn: Optional[sqlite3.Connection] = None
         try:
@@ -1228,11 +1244,11 @@ class AegisCognitiveBrain:
                 _add_motif("unbacked_memory_exec")
             elif "honeytoken" in st_low:
                 _add_motif("honeytoken_hit")
-            elif "canaryreplay" in st_low:
+            elif "canaryreplay" in st_low or "canarytokenreplay" in st_low:
                 _add_motif("canary_replay")
             elif "phantom" in st_low:
                 _add_motif("phantom_decoy_hit")
-            elif "amsi" in st_low or "etw" in st_low:
+            elif "amsi" in st_low or "etwbypass" in st_low or "etwpatch" in st_low or "etwevent" in st_low or ".etw" in st_low or "etw_" in st_low or st_low.startswith("etw"):
                 _add_motif("amsi_or_etw_bypass")
             elif "shadowcopy" in st_low or "backupcatalog" in st_low:
                 _add_motif("shadow_copy_tamper")
@@ -1277,6 +1293,12 @@ class AegisCognitiveBrain:
 
         for extra_m in motifs_extra:
             _add_motif(str(extra_m))
+
+        if len(motifs) >= 2:
+            ms_sorted = sorted(set(motifs))
+            for i in range(len(ms_sorted)):
+                for j in range(i + 1, min(len(ms_sorted), i + 6)):
+                    _add_feat(f"mpair:{ms_sorted[i]}|{ms_sorted[j]}")
 
         for i in range(len(seen_phases) - 1):
             if seen_phases[i] != seen_phases[i + 1]:
@@ -1349,6 +1371,8 @@ class AegisCognitiveBrain:
         with self._lock:
             prof = self._dna_profiles.get(entity_key)
             if prof is None:
+                if not learn_update:
+                    return 0.0, []
                 prof = {
                     "entity_key": entity_key,
                     "display_name": display_name or entity_key,
@@ -1717,10 +1741,16 @@ class AegisCognitiveBrain:
                 elif rec.get("source") == "prior" and tw == 0.0 and sw > 0.0:
                     lo = -sw
                 else:
-                    lo = math.log((tw + 1.0) / (sw + 1.0))
-                    # Incorporate prior strength if seeded
+                    raw_lo = math.log((tw + 1.0) / (sw + 1.0))
                     if fk in _SEEDED_THREAT_PRIORS:
-                        lo = max(lo, _SEEDED_THREAT_PRIORS[fk] * 0.65)
+                        # Blend smoothly so first confirming observation never weakens seeded prior
+                        lo = max(raw_lo, _SEEDED_THREAT_PRIORS[fk] * 0.90)
+                    elif tw > 0.0 and sw == 0.0:
+                        lo = max(raw_lo, min(3.4, tw * 0.75))
+                    elif sw > 0.0 and tw == 0.0:
+                        lo = min(raw_lo, -min(2.5, sw * 0.75))
+                    else:
+                        lo = raw_lo
                 if fk in _GLOBAL_THREAT_FLOOR_MOTIFS:
                     lo = max(lo, 1.85)
                 lo = _clamp(lo, -2.5, 3.4)
@@ -2096,10 +2126,24 @@ class AegisCognitiveBrain:
                     self._episodes.keys(),
                     key=lambda k: (self._episodes[k]["recall_count"], self._episodes[k]["created_at"]),
                 )
-                self._episodes.pop(evict_id, None)
+                evicted_ep = self._episodes.pop(evict_id, None)
+                if evicted_ep and evicted_ep.get("file_sha256"):
+                    ev_sha = evicted_ep["file_sha256"]
+                    if self._hash_to_episode.get(ev_sha) == evict_id:
+                        self._hash_to_episode.pop(ev_sha, None)
             self._episodes[episode_id] = ep_obj
-            if file_sha256 and lbl == "threat":
-                self._hash_to_episode[file_sha256] = episode_id
+            if file_sha256:
+                if lbl == "threat":
+                    self._hash_to_episode[file_sha256] = episode_id
+                else:
+                    # "Train Safe" must override prior threat episode hash recall
+                    self._hash_to_episode.pop(file_sha256, None)
+                    stale_ids = [
+                        eid for eid, e in self._episodes.items()
+                        if e.get("file_sha256") == file_sha256 and e.get("label") == "threat"
+                    ]
+                    for sid in stale_ids:
+                        self._episodes.pop(sid, None)
 
             if lbl == "threat":
                 self._total_threat_learns += 1
@@ -2242,7 +2286,7 @@ class AegisCognitiveBrain:
             for (m1, m2), cnt in pair_counts.most_common(12):
                 if cnt < 2:
                     continue
-                comp_key = f"ng2:{m1}|{m2}"
+                comp_key = f"mpair:{m1}|{m2}"
                 if comp_key not in self._concepts:
                     self._concepts[comp_key] = {
                         "threat_w": min(3.0, 0.85 * cnt),

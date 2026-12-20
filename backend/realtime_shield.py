@@ -185,8 +185,14 @@ class RealtimeShield:
             import ctypes
             from ctypes import wintypes
 
-            k32 = ctypes.windll.kernel32
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+            ]
             k32.CreateFileW.restype = wintypes.HANDLE
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
             FILE_LIST_DIRECTORY = 0x0001
             FILE_SHARE_ALL = 0x0001 | 0x0002 | 0x0004
             OPEN_EXISTING = 3
@@ -338,6 +344,9 @@ class RealtimeShield:
                         self._observer = None
                         self._observers = []
                         poll_dirs = list(watchable_dirs)
+                else:
+                    self._observer = None
+                    poll_dirs = list(watchable_dirs)
         else:
             poll_dirs = list(watch_dirs)
 

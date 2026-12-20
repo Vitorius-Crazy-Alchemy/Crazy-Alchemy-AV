@@ -472,25 +472,33 @@ class ChainGuardEngine:
             # 4. svchost.exe parent & System32 path verification
             if p_name == "svchost.exe":
                 exe_low = (exe_path or "").lower().replace("/", "\\")
-                bad_path = bool(exe_low and "\\system32\\" not in exe_low and "\\syswow64\\" not in exe_low)
+                win_root = os.environ.get("SystemRoot", r"C:\Windows").lower().replace("/", "\\").rstrip("\\")
+                bad_path = bool(
+                    exe_low
+                    and exe_low != f"{win_root}\\system32\\svchost.exe"
+                    and exe_low != f"{win_root}\\syswow64\\svchost.exe"
+                )
                 if bad_path or (parent_name not in ("services.exe", "None")):
                     reasons.append(f"svchost.exe anomalous path/parent: {parent_name}")
 
             # 5. Deep execution tree anomalies (avoid flagging normal terminal/IDE build shells)
-            if len(full_chain) >= 10 and not has_dev_ancestor:
-                reasons.append(f"Unusually deep execution tree depth ({len(full_chain)} levels)")
-            elif len(full_chain) >= 6 and p_name in (SCRIPT_SHELLS | LOLBINS_NETWORK) and not has_dev_ancestor:
+            if len(full_chain) >= 6 and p_name in (SCRIPT_SHELLS | LOLBINS_NETWORK) and not has_dev_ancestor:
                 reasons.append(f"Unusually deep execution tree depth ({len(full_chain)} levels)")
 
         with self._lock:
             is_whitelisted = chain_hash in self._whitelisted_hashes
         is_suspicious = len(reasons) > 0 and not is_whitelisted
 
+        try:
+            parent_pid_val = proc.ppid() if hasattr(proc, 'ppid') else 0
+        except Exception:
+            parent_pid_val = 0
+
         return ProcessChain(
             pid=pid,
             process_name=p_name,
             exe_path=exe_path,
-            parent_pid=proc.ppid() if hasattr(proc, 'ppid') else 0,
+            parent_pid=parent_pid_val,
             parent_name=parent_name,
             grandparent_name=grandparent_name,
             full_chain=full_chain,

@@ -326,7 +326,7 @@ class DarkWebMonitor:
         try:
             req = urllib.request.Request(
                 XPOSEDORNOT_BREACHES_API,
-                headers={"User-Agent": "Crazy-Alchemy-Enterprise/3.6.5"}
+                headers={"User-Agent": "Crazy-Alchemy-Enterprise/3.6.6"}
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
@@ -335,29 +335,40 @@ class DarkWebMonitor:
                     breach_list = data.get("exposedBreaches", [])
                     now_iso = local_now_iso()
 
-                    conn = sqlite3.connect(str(self.db_path))
-                    cur = conn.cursor()
-                    for b in breach_list:
-                        name = b.get("breachID", "")
-                        if not name:
-                            continue
-                        domain = b.get("domain", "")
-                        b_date = b.get("breachDate", "")
-                        exposed = ", ".join(b.get("xposedData", [])) or "Passwords, Emails"
-                        desc = b.get("xposureDetails", "")
+                    conn = self._open_db()
+                    try:
+                        cur = conn.cursor()
+                        for b in breach_list:
+                            name = b.get("breachID", "")
+                            if not name:
+                                continue
+                            domain = b.get("domain", "")
+                            b_date = b.get("breachDate", "")
+                            raw_xd = b.get("xposedData")
+                            if isinstance(raw_xd, list):
+                                exposed = ", ".join(str(x) for x in raw_xd if x) or "Passwords, Emails"
+                            elif isinstance(raw_xd, str) and raw_xd.strip():
+                                exposed = raw_xd.strip()
+                            else:
+                                exposed = "Passwords, Emails"
+                            desc = b.get("xposureDetails", "")
 
-                        self._breach_catalog_cache[name.lower()] = {
-                            "domain": domain,
-                            "breach_date": b_date,
-                            "leaked_data": exposed,
-                            "description": desc
-                        }
+                            with self._lock:
+                                self._breach_catalog_cache[name.lower()] = {
+                                    "domain": domain,
+                                    "breach_date": b_date,
+                                    "leaked_data": exposed,
+                                    "description": desc
+                                }
 
-                        cur.execute("""
-                            INSERT OR REPLACE INTO breach_catalog
-                            (breach_name, domain, breach_date, leaked_data, description, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?)
-                        """, (name, domain, b_date, exposed, desc, now_iso))
+                            cur.execute("""
+                                INSERT OR REPLACE INTO breach_catalog
+                                (breach_name, domain, breach_date, leaked_data, description, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                            """, (name, domain, b_date, exposed, desc, now_iso))
+                        conn.commit()
+                    finally:
+                        conn.close()
 
                     conn.commit()
                     conn.close()
@@ -385,7 +396,7 @@ class DarkWebMonitor:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Crazy-Alchemy-Enterprise/3.6.5",
+                "User-Agent": "Crazy-Alchemy-Enterprise/3.6.6",
                 "Accept": "application/json"
             }
         )
