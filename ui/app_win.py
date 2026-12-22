@@ -48,6 +48,7 @@ from ui.taskbar_win import (
 _LAZY_PAGE_SPECS = (
     ("dashboard", "ui.pages.dashboard", "DashboardPage"),
     ("cybermap", "ui.pages.cyber_map", "CyberMapPage"),
+    ("aegismind", "ui.pages.aegismind", "AegisMindPage"),
     ("antivirus", "ui.pages.antivirus", "AntivirusPage"),
     ("rules", "ui.pages.rules", "RulesPage"),
     ("monitor", "ui.pages.monitor", "MonitorPage"),
@@ -134,6 +135,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
     if HAS_PYQT6:
         gui_ipc_requested = pyqtSignal(str, str)
         signature_sync_completed = pyqtSignal(bool, str, int)
+        aegismind_warning_raised = pyqtSignal(object)
         _timer_prewarm_ready = pyqtSignal(int)
 
     def __init__(self, fw_core, av_engine, av_updater, monitor, scanner, profiles, fw_logger, project_dir: Path,
@@ -203,6 +205,9 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                     auto_learn=bool(self.profiles.get_setting("aegismind_auto_learn", True)),
                     enable_localhost_decoy=bool(self.profiles.get_setting("aegismind_localhost_decoy", True)),
                     enable_stackwalk=bool(self.profiles.get_setting("aegismind_stackwalk_enabled", True)),
+                    brain_traps_enabled=bool(self.profiles.get_setting("aegismind_brain_traps_enabled", False)),
+                    trap_profile=str(self.profiles.get_setting("aegismind_trap_profile", "adaptive") or "adaptive"),
+                    warn_on_action=bool(self.profiles.get_setting("aegismind_warn_on_action", True)),
                     alert_callback=lambda evt: self.fw_logger.log_event(
                         "aegismind_threat",
                         "critical" if ("Training" not in evt.action_taken and ("Frozen" in evt.action_taken or "Containment" in evt.action_taken or "Quarantined" in evt.action_taken or evt.convergence_score >= 0.90)) else "warning",
@@ -222,6 +227,12 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                 self.fw_core.aegismind_engine = self.aegismind_engine
             except Exception:
                 pass
+        if self.aegismind_engine is not None:
+            try:
+                self.aegismind_engine.warning_callback = self._enqueue_aegismind_warning
+            except Exception:
+                pass
+        self._last_tray_msg_is_aegismind = False
 
         # Browser Web Shield & Crazy-Style AdBlock Companion
         if browser_shield:
@@ -353,12 +364,18 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
 
         # Initialize System Tray
         self.tray = WindowsTrayIndicator(self, self.icon_path, self.panic_icon_path)
+        if HAS_PYQT6 and self.tray and getattr(self.tray, "tray_icon", None):
+            try:
+                self.tray.tray_icon.messageClicked.connect(self._on_tray_message_clicked)
+            except Exception:
+                pass
 
         # Automatic background monitor & refresh timer
         self.monitor.start()
         if HAS_PYQT6:
             self.gui_ipc_requested.connect(self._handle_gui_ipc_command)
             self.signature_sync_completed.connect(self._on_signature_sync_completed)
+            self.aegismind_warning_raised.connect(self._on_aegismind_warning)
             self._timer_prewarm_ready.connect(self._on_timer_prewarm_ready)
             self.refresh_timer = QTimer(self)
             self.refresh_timer.timeout.connect(self._on_scheduled_timer_tick)
@@ -454,6 +471,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         nav_items = [
             ("dashboard", "📊 Dashboard"),
             ("cybermap", "🏙️ Gibson 3D Map"),
+            ("aegismind", "🧠 AegisMind AI"),
             ("antivirus", "🦠 Antivirus & Threats"),
             ("rules", "🧱 Firewall Rules"),
             ("monitor", "📡 Network Monitor"),
@@ -565,6 +583,9 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         cmap = self.pages.get_if_loaded("cybermap")
         if cmap and hasattr(cmap, "set_animation_active"):
             cmap.set_animation_active(p_id == "cybermap")
+        am_page = self.pages.get_if_loaded("aegismind")
+        if am_page and hasattr(am_page, "causal_canvas") and hasattr(am_page.causal_canvas, "set_animation_active"):
+            am_page.causal_canvas.set_animation_active(p_id == "aegismind" and am_page.tabs.currentIndex() == 0)
         if widget:
             self.stack.setCurrentWidget(widget)
             self.header_title.setText(item.text().split(" ", 1)[1])
@@ -588,6 +609,9 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         if page_id == "darkweb":
             page_id = "monitor"
             tab_index = 4
+        elif page_id == "aegismind_hub" or (page_id == "monitor" and tab_index == 8):
+            page_id = "aegismind"
+            tab_index = None
 
         for row in range(self.nav_list.count()):
             item = self.nav_list.item(row)
@@ -830,10 +854,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v3.6.6 LadyZi</h2>"
+            "<h2>Crazy Alchemy v4.0.1 BrainDamage</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
             "<p>Featuring AegisMind™ AI Guard, Versioned Plugins, ALCHEMAP™ Gibson 3D Map, 167 Forensics, Audit Enterprise, Telemetry Shield, TrapNet Deception, ChainGuard Ancestry, and AppPrint DNA.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 3.6.6 LadyZi<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 4.0.1 BrainDamage<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
@@ -1121,6 +1145,9 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                     elif cur_widget is get_loaded("audit"):
                         if hasattr(self, "enterprise_audit") and self.enterprise_audit:
                             self.enterprise_audit.get_enterprise_summary()
+                    elif cur_widget is get_loaded("aegismind"):
+                        if hasattr(self, "aegismind_engine") and self.aegismind_engine:
+                            self.aegismind_engine.get_stats()
                     elif cur_widget is get_loaded("monitor"):
                         if hasattr(self, "chainguard_engine") and self.chainguard_engine:
                             self.chainguard_engine.get_stats()
@@ -1268,6 +1295,73 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                         pg.refresh()
         except Exception as exc:
             logger.debug(f"Signature UI refresh notice: {exc}")
+
+    def _enqueue_aegismind_warning(self, warning: dict):
+        """Thread-safe bridge invoked by AegisMindEngine when a trap springs or threat is stopped."""
+        if HAS_PYQT6:
+            try:
+                self.aegismind_warning_raised.emit(dict(warning or {}))
+            except Exception:
+                pass
+
+    def _on_tray_message_clicked(self):
+        if getattr(self, "_last_tray_msg_is_aegismind", False):
+            self._last_tray_msg_is_aegismind = False
+            try:
+                self.show()
+                self.showNormal()
+                self.raise_()
+                self.activateWindow()
+                self.navigate_to("aegismind")
+            except Exception:
+                pass
+
+    def sync_aegismind_warning_badge(self):
+        """Updates the left-sidebar badge on '🧠 AegisMind AI' with unacknowledged warnings."""
+        if not HAS_PYQT6 or not hasattr(self, "nav_list"):
+            return
+        cnt = 0
+        am = getattr(self, "aegismind_engine", None)
+        if am is not None and hasattr(am, "get_warnings"):
+            try:
+                cnt = len(am.get_warnings(limit=50, unack_only=True))
+            except Exception:
+                cnt = 0
+        for row in range(self.nav_list.count()):
+            item = self.nav_list.item(row)
+            if item and item.data(Qt.ItemDataRole.UserRole) == "aegismind":
+                target_lbl = f"🧠 AegisMind AI ({cnt})" if cnt > 0 else "🧠 AegisMind AI"
+                if item.text() != target_lbl:
+                    item.setText(target_lbl)
+                break
+
+    def _on_aegismind_warning(self, warning: object):
+        """Displays Windows desktop tray warning, updates sidebar badge, and refreshes active page."""
+        w = warning if isinstance(warning, dict) else {}
+        title = str(w.get("title") or "AegisMind™ Defense Warning")
+        msg = str(w.get("message") or "AegisMind™ intercepted suspicious activity.")
+        sev = str(w.get("severity") or "warning").lower()
+
+        self.sync_aegismind_warning_badge()
+
+        # Real Windows notification toast/balloon even when minimized or behind another app
+        if getattr(self, "tray", None) is not None and hasattr(self.tray, "show_notification"):
+            try:
+                self._last_tray_msg_is_aegismind = True
+                dur = 9000 if sev == "critical" else 6500
+                self.tray.show_notification(title, msg[:240], is_warning=True, duration_ms=dur)
+            except Exception as exc:
+                logger.debug(f"AegisMind tray notification notice: {exc}")
+
+        # Update AegisMind page immediately if loaded so the warning banner appears right away
+        if hasattr(self, "pages"):
+            get_loaded = getattr(self.pages, "get_if_loaded", self.pages.get)
+            am_pg = get_loaded("aegismind")
+            if am_pg is not None and hasattr(am_pg, "refresh"):
+                try:
+                    am_pg.refresh()
+                except Exception:
+                    pass
 
     def closeEvent(self, event: QCloseEvent):
         """Minimize to tray on window close if enabled in settings."""

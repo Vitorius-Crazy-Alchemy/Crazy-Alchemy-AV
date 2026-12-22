@@ -13,12 +13,12 @@ from pathlib import Path
 from typing import Any, Dict
 import logging
 
-__version__ = '3.6.6'
-__codename__ = 'LadyZi'
+__version__ = '4.0.1'
+__codename__ = 'BrainDamage'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v3.6.6 LadyZi'
+__full_title__ = 'Crazy Alchemy v4.0.1 BrainDamage'
 
 if not getattr(sys, "frozen", False):
     _entry_root = str(Path(__file__).resolve().parent)
@@ -646,6 +646,9 @@ def main():
             auto_learn=bool(profiles.get_setting("aegismind_auto_learn", True)),
             enable_localhost_decoy=bool(profiles.get_setting("aegismind_localhost_decoy", True)),
             enable_stackwalk=bool(profiles.get_setting("aegismind_stackwalk_enabled", True)),
+            brain_traps_enabled=bool(profiles.get_setting("aegismind_brain_traps_enabled", False)),
+            trap_profile=str(profiles.get_setting("aegismind_trap_profile", "adaptive") or "adaptive"),
+            warn_on_action=bool(profiles.get_setting("aegismind_warn_on_action", True)),
             alert_callback=lambda evt: fw_logger.log_event(
                 "aegismind_threat",
                 "critical" if ("Training" not in evt.action_taken and ("Frozen" in evt.action_taken or "Containment" in evt.action_taken or "Quarantined" in evt.action_taken or evt.convergence_score >= 0.90)) else "warning",

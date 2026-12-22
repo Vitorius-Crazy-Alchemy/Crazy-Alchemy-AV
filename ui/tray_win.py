@@ -187,8 +187,8 @@ class WindowsTrayIndicator(QObject if HAS_PYQT6 else object):
             else:
                 self.tray_icon.setToolTip(f"Crazy Alchemy — {profile_name} Protected")
 
-    def show_notification(self, title: str, message: str, is_warning: bool = False):
+    def show_notification(self, title: str, message: str, is_warning: bool = False, duration_ms: int = 4000):
         if not self.tray_icon:
             return
         icon_type = QSystemTrayIcon.MessageIcon.Warning if is_warning else QSystemTrayIcon.MessageIcon.Information
-        self.tray_icon.showMessage(title, message, icon_type, 4000)
+        self.tray_icon.showMessage(title, message, icon_type, max(2000, int(duration_ms)))

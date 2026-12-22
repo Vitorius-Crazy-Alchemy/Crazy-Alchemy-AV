@@ -1209,6 +1209,10 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self._filter_dirty: bool = True
         self._edge_proj_sig: Any = None
         self._edge_proj_cache: Dict[str, Tuple[Optional[QPolygonF], List[Tuple[float, float]], Optional[Tuple[float, float]]]] = {}
+        self._color_cache: Dict[Tuple[int, int, int, int], QColor] = {}
+        self._pen_cache: Dict[Tuple[int, int, int, int, int, int], QPen] = {}
+        self._dense_scene: bool = False
+        self._cached_dense_scene: bool = False
         self.btn_ip_visibility: Optional[QToolButton] = None
 
         if HAS_PYQT6:
@@ -1810,6 +1814,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         return False
 
     def _is_node_hidden_by_ip_filter(self, node: CyberNode, ref_now: Optional[float] = None) -> bool:
+        if node.kind == "quarantine_vault":
+            return bool(self.hide_blocked_ips)
         if node.kind != "remote_host":
             return False
         md = node.metadata or {}
@@ -2408,10 +2414,45 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 return nid
         return None
 
+    def _cached_color(self, r: int, g: int, b: int, a: int) -> QColor:
+        a_c = 0 if a < 0 else (255 if a > 255 else a)
+        key = (r, g, b, a_c)
+        col = self._color_cache.get(key)
+        if col is None:
+            if len(self._color_cache) > 512:
+                self._color_cache.clear()
+            col = QColor(r, g, b, a_c)
+            self._color_cache[key] = col
+        return col
+
+    def _cached_pen(self, r: int, g: int, b: int, a: int, width: float, dashed: bool = False) -> QPen:
+        a_q = (0 if a < 0 else (255 if a > 255 else a)) & 0xFC
+        w_q = max(1, int(round(width * 10.0)))
+        d_i = 1 if dashed else 0
+        key = (r, g, b, a_q, w_q, d_i)
+        pen = self._pen_cache.get(key)
+        if pen is None:
+            if len(self._pen_cache) > 512:
+                self._pen_cache.clear()
+            pen = QPen(
+                self._cached_color(r, g, b, a_q),
+                w_q * 0.1,
+                Qt.PenStyle.DashLine if d_i else Qt.PenStyle.SolidLine,
+            )
+            self._pen_cache[key] = pen
+        return pen
+
     def _pick_edge_at(self, sx: float, sy: float) -> Optional[str]:
         best_id = None
         best_dist = 9.0
-        for pts, eid in self._hit_edges:
+        pad = 9.0
+        for item in self._hit_edges:
+            if len(item) == 3:
+                pts, eid, (min_x, min_y, max_x, max_y) = item
+                if sx < min_x - pad or sx > max_x + pad or sy < min_y - pad or sy > max_y + pad:
+                    continue
+            else:
+                pts, eid = item
             for i in range(len(pts) - 1):
                 d = _point_to_segment_dist(sx, sy, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1])
                 if d < best_dist:
@@ -2573,24 +2614,55 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         bp = QPainter(pix)
         bg = QLinearGradient(0, 0, 0, h)
         if panic:
-            bg.setColorAt(0.0, QColor("#150308"))
-            bg.setColorAt(0.45, QColor("#1f0612"))
-            bg.setColorAt(1.0, QColor("#090206"))
+            bg.setColorAt(0.0, QColor("#120206"))
+            bg.setColorAt(0.42, QColor("#200611"))
+            bg.setColorAt(0.68, QColor("#110409"))
+            bg.setColorAt(1.0, QColor("#060104"))
         elif high_eapm:
-            bg.setColorAt(0.0, QColor("#0d0818"))
-            bg.setColorAt(0.50, QColor("#1d0c1e"))
-            bg.setColorAt(1.0, QColor("#06050e"))
+            bg.setColorAt(0.0, QColor("#090512"))
+            bg.setColorAt(0.44, QColor("#1c0d22"))
+            bg.setColorAt(0.70, QColor("#0d0816"))
+            bg.setColorAt(1.0, QColor("#04030a"))
         else:
-            bg.setColorAt(0.0, QColor("#02050d"))
-            bg.setColorAt(0.45, QColor("#07152b"))
-            bg.setColorAt(1.0, QColor("#030812"))
+            bg.setColorAt(0.0, QColor("#02040a"))
+            bg.setColorAt(0.40, QColor("#061327"))
+            bg.setColorAt(0.64, QColor("#071832"))
+            bg.setColorAt(1.0, QColor("#02060e"))
         bp.fillRect(0, 0, iw, ih, bg)
 
-        glow = QRadialGradient(w * 0.5, h * 0.42, max(w, h) * 0.55)
-        glow_col = QColor(239, 68, 68, 42) if panic else QColor(14, 165, 233, 38)
+        # Atmospheric horizon aura band behind the 3D skyline
+        horiz = QLinearGradient(0, h * 0.16, 0, h * 0.62)
+        h_rgb = (239, 68, 68) if panic else ((245, 158, 11) if high_eapm else (14, 165, 233))
+        horiz.setColorAt(0.0, QColor(h_rgb[0], h_rgb[1], h_rgb[2], 0))
+        horiz.setColorAt(0.50, QColor(h_rgb[0], h_rgb[1], h_rgb[2], 32))
+        horiz.setColorAt(1.0, QColor(h_rgb[0], h_rgb[1], h_rgb[2], 0))
+        bp.fillRect(0, int(h * 0.16), iw, int(h * 0.46), horiz)
+
+        # Central city zenith glow
+        glow = QRadialGradient(w * 0.5, h * 0.44, max(w, h) * 0.52)
+        glow_col = QColor(239, 68, 68, 52) if panic else ((QColor(245, 158, 11, 38) if high_eapm else QColor(34, 211, 238, 42)))
         glow.setColorAt(0.0, glow_col)
+        glow.setColorAt(0.55, QColor(h_rgb[0], h_rgb[1], h_rgb[2], 14))
         glow.setColorAt(1.0, QColor(0, 0, 0, 0))
         bp.fillRect(0, 0, iw, ih, glow)
+
+        # Cached deterministic cyber-void starfield / upper-atmosphere data dust (0 ms per frame)
+        bp.setPen(Qt.PenStyle.NoPen)
+        for idx_s in range(72):
+            sx = _stable_unit_hash(f"star:x:{idx_s}") * w
+            sy = (_stable_unit_hash(f"star:y:{idx_s}") ** 1.35) * h * 0.58
+            sr = 0.7 + _stable_unit_hash(f"star:r:{idx_s}") * 1.15
+            sa = 42 + int(_stable_unit_hash(f"star:a:{idx_s}") * 85)
+            tint = (255, 175, 185) if panic else ((253, 224, 150) if high_eapm else (165, 228, 255))
+            bp.setBrush(QColor(tint[0], tint[1], tint[2], sa))
+            bp.drawEllipse(QPointF(sx, sy), sr, sr)
+
+        # Subtle edge vignette for depth
+        vig = QRadialGradient(w * 0.5, h * 0.5, max(w, h) * 0.68)
+        vig.setColorAt(0.0, QColor(0, 0, 0, 0))
+        vig.setColorAt(0.75, QColor(0, 0, 0, 0))
+        vig.setColorAt(1.0, QColor(1, 3, 8, 125))
+        bp.fillRect(0, 0, iw, ih, vig)
         bp.end()
         self._bg_pixmap = pix
         return pix
@@ -2722,9 +2794,10 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             and self._scene_pixmap.height() == ih
         ):
             painter.drawPixmap(0, 0, self._scene_pixmap)
-            self._hit_nodes = list(self._cached_hit_nodes)
-            self._hit_edges = list(self._cached_hit_edges)
+            self._hit_nodes = self._cached_hit_nodes
+            self._hit_edges = self._cached_hit_edges
             self._minimap_rect = self._cached_minimap_rect
+            self._dense_scene = self._cached_dense_scene
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         else:
             scene_pix = QPixmap(iw, ih)
@@ -2735,7 +2808,10 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             if self.show_grid:
                 self._draw_cyber_grid(sp, w, h, panic, eapm)
 
-            sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if is_interactive_drag:
+                sp.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            else:
+                sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             self._draw_perimeter_ring(sp, w, h, snap)
 
             self._dynamic_effects = []
@@ -2751,7 +2827,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 if zc > -max(n.width, n.depth, n.height):
                     sorted_nodes.append((zc, n))
             sorted_nodes.sort(key=lambda item: -item[0])
-            dense_scene = len(sorted_nodes) > 70
+            dense_scene = len(sorted_nodes) > 70 or len(visible_edges) > 95
+            self._dense_scene = dense_scene
 
             self._draw_edges(sp, w, h, visible_edges, node_map, snap.panic_mode, draw_curves=True, draw_packets=False, fast_drag=is_interactive_drag)
 
@@ -2767,16 +2844,19 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                     orb_p = self.camera.project(node.x, node.y + 14.0, node.z, w, h)
                     top_pt = (orb_p[0], orb_p[1]) if orb_p is not None else None
                 elif node.kind == "port_gate":
-                    top_pt = self._draw_skyscraper(sp, w, h, node, opacity, is_sel, is_hov, z_cam, is_gate=True, defer_anim=True, skip_floors=is_interactive_drag)
+                    top_pt = self._draw_skyscraper(sp, w, h, node, opacity, is_sel, is_hov, z_cam, is_gate=True, defer_anim=True, skip_floors=is_interactive_drag, dense_mode=dense_scene)
                 else:
-                    skip_fl = is_interactive_drag or (dense_scene and z_cam > 480.0 and not is_sel and not is_hov)
-                    top_pt = self._draw_skyscraper(sp, w, h, node, opacity, is_sel, is_hov, z_cam, is_gate=False, defer_anim=True, skip_floors=skip_fl)
+                    skip_fl = is_interactive_drag or (dense_scene and z_cam > 500.0 and not is_sel and not is_hov)
+                    top_pt = self._draw_skyscraper(sp, w, h, node, opacity, is_sel, is_hov, z_cam, is_gate=False, defer_anim=True, skip_floors=skip_fl, dense_mode=dense_scene)
 
                 if top_pt is not None and opacity >= 0.45:
                     label_candidates.append((z_cam, top_pt[0], top_pt[1], node, opacity))
 
             if snap.panic_mode:
                 self._draw_panic_dome(sp, w, h)
+
+            if is_interactive_drag:
+                sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
             if self.show_labels:
                 self._draw_labels(sp, w, h, label_candidates)
@@ -2788,17 +2868,22 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
             self._scene_pixmap = scene_pix
             self._scene_sig = scene_sig
-            self._cached_hit_nodes = list(self._hit_nodes)
-            self._cached_hit_edges = list(self._hit_edges)
+            self._cached_hit_nodes = self._hit_nodes
+            self._cached_hit_edges = self._hit_edges
             self._cached_minimap_rect = self._minimap_rect
+            self._cached_dense_scene = dense_scene
 
             painter.drawPixmap(0, 0, scene_pix)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        # Dynamic animation overlay pass (floor pulses, packet dots, halo/beacon pulse rings, orbitals, HUD sparkline)
-        self._draw_pulses(painter, w, h, snap, node_map)
-        self._draw_edges(painter, w, h, visible_edges, node_map, snap.panic_mode, draw_curves=False, draw_packets=True)
+        # Dynamic animation overlay pass (ground radar sweep, floor pulses, comet packets, halos, orbitals, minimap sweep, HUD)
+        if not is_interactive_drag:
+            self._draw_dynamic_radar_sweep(painter, w, h, bool(panic))
+            self._draw_pulses(painter, w, h, snap, node_map)
+        self._draw_edges(painter, w, h, visible_edges, node_map, snap.panic_mode, draw_curves=False, draw_packets=(not is_interactive_drag))
         self._draw_dynamic_node_effects(painter, w, h)
+        if self.show_minimap and self._minimap_rect is not None:
+            self._draw_minimap_sweep(painter, self._minimap_rect, bool(panic))
 
         if self._traceroute_overlay:
             self._draw_traceroute_overlay(painter, w, h, node_map)
@@ -2844,31 +2929,90 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             painter.drawLines(major_lines)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
+        # Subtle radial tactical sector spokes (perimeter -> WAN horizon)
+        spoke_lines: List[QLineF] = []
+        for s_i in range(8):
+            ang = (math.pi * 0.25) * s_i
+            ca, sa = math.cos(ang), math.sin(ang)
+            seg = project_seg((254.0 * ca, 0.0, 254.0 * sa), (555.0 * ca, 0.0, 555.0 * sa), w, h)
+            if seg:
+                spoke_lines.append(QLineF(seg[0][0], seg[0][1], seg[1][0], seg[1][1]))
+        if spoke_lines:
+            painter.setPen(self._cached_pen(base_rgb[0], base_rgb[1], base_rgb[2], 32, 0.9))
+            painter.drawLines(spoke_lines)
+
+        # Outer compass degree ticks every 10° along the WAN horizon ring
+        tick_lines: List[QLineF] = []
+        for t_i in range(36):
+            ang = (2.0 * math.pi * t_i) / 36.0
+            ca, sa = math.cos(ang), math.sin(ang)
+            r_in = 532.0 if (t_i % 3 == 0) else 540.0
+            seg = project_seg((r_in * ca, 0.0, r_in * sa), (554.0 * ca, 0.0, 554.0 * sa), w, h)
+            if seg:
+                tick_lines.append(QLineF(seg[0][0], seg[0][1], seg[1][0], seg[1][1]))
+        if tick_lines:
+            painter.setPen(self._cached_pen(129, 140, 248, 72, 1.0))
+            painter.drawLines(tick_lines)
+
         # Concentric Cyber-Zone Rings (Core, Inner City, Perimeter Wall, LAN, Outer WAN)
         ring_specs = (
-            (66.0, QColor(52, 211, 153, 85), 1.2),
-            (196.0, QColor(56, 189, 248, 70), 1.1),
-            (254.0, QColor(244, 63, 94, 110) if panic else QColor(251, 191, 36, 95), 1.6),
-            (366.0, QColor(45, 212, 191, 55), 1.0),
-            (545.0, QColor(129, 140, 248, 45), 1.0),
+            (66.0, (52, 211, 153), 92, 1.2, False),
+            (196.0, (56, 189, 248), 76, 1.1, False),
+            (254.0, (244, 63, 94) if panic else (251, 191, 36), 120 if panic else 104, 1.7, True),
+            (366.0, (45, 212, 191), 62, 1.0, False),
+            (545.0, (129, 140, 248), 54, 1.1, False),
         )
-        for rad, col, width in ring_specs:
-            painter.setPen(QPen(col, width))
+        for rad, rgb, alpha_r, width, halo in ring_specs:
             pts_3d = [(rad * cos_a, 0.0, rad * sin_a) for cos_a, sin_a in _UNIT_CIRCLE_36]
-            self._draw_clipped_world_polyline(painter, pts_3d, w, h)
+            poly, _ = self._project_polyline_cached(tuple(pts_3d), w, h)
+            if poly is None:
+                continue
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if halo:
+                painter.setPen(self._cached_pen(rgb[0], rgb[1], rgb[2], 38, 4.4))
+                painter.drawPolyline(poly)
+            painter.setPen(self._cached_pen(rgb[0], rgb[1], rgb[2], alpha_r, width))
+            painter.drawPolyline(poly)
 
-        # Subtle ground-plane zone markers
+        # Subtle ground-plane zone markers & cardinal compass bearings
         painter.setFont(self._font_hud)
         for z_rad, z_ang, z_lbl, z_col in (
-            (132.0, -1.57, "INSIDE ZONE", QColor(56, 189, 248, 105)),
-            (254.0, 0.0, "FW PERIMETER", QColor(251, 191, 36, 115)),
-            (330.0, 1.57, "LAN RING", QColor(45, 212, 191, 95)),
-            (465.0, 3.14, "WAN HORIZON", QColor(129, 140, 248, 95)),
+            (132.0, -1.57, "INSIDE ZONE", self._cached_color(56, 189, 248, 108)),
+            (254.0, 0.0, "FW PERIMETER", self._cached_color(251, 191, 36, 120)),
+            (330.0, 1.57, "LAN RING", self._cached_color(45, 212, 191, 98)),
+            (465.0, 3.14, "WAN HORIZON", self._cached_color(129, 140, 248, 98)),
+            (572.0, -1.5708, "N 000°", self._cached_color(148, 163, 184, 110)),
+            (572.0, 0.0, "E 090°", self._cached_color(148, 163, 184, 110)),
+            (572.0, 1.5708, "S 180°", self._cached_color(148, 163, 184, 110)),
+            (572.0, 3.1416, "W 270°", self._cached_color(148, 163, 184, 110)),
         ):
             zp = self.camera.project(z_rad * math.cos(z_ang), 1.5, z_rad * math.sin(z_ang), w, h)
             if zp is not None and 20.0 < zp[0] < w - 20.0 and 20.0 < zp[1] < h - 20.0:
                 painter.setPen(z_col)
-                painter.drawText(QPointF(zp[0] - 28.0, zp[1]), z_lbl)
+                painter.drawText(QPointF(zp[0] - 24.0, zp[1]), z_lbl)
+
+    def _draw_dynamic_radar_sweep(self, painter: QPainter, w: float, h: float, panic: bool):
+        """Draws a lightweight translucent sweeping scanner arc along the ground plane."""
+        if not self.show_grid:
+            return
+        ang0 = (self._anim_phase * (0.95 if panic else 0.42)) % (2.0 * math.pi)
+        span = 0.34
+        rad = 250.0
+        pts_3d = [(0.0, 0.8, 0.0)]
+        for i in range(6):
+            a = ang0 - span * (1.0 - i / 5.0)
+            pts_3d.append((rad * math.cos(a), 0.8, rad * math.sin(a)))
+        clipped = self.camera.project_clipped_polygon(pts_3d, w, h)
+        if not clipped or len(clipped) < 3:
+            return
+        rgb = (244, 63, 94) if panic else (34, 211, 238)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._cached_color(rgb[0], rgb[1], rgb[2], 18))
+        painter.drawPolygon(QPolygonF([QPointF(px, py) for px, py in clipped]))
+        lead = self.camera.project_clipped_segment((0.0, 0.9, 0.0), (rad * math.cos(ang0), 0.9, rad * math.sin(ang0)), w, h)
+        if lead is not None:
+            painter.setPen(self._cached_pen(rgb[0], rgb[1], rgb[2], 88, 1.2))
+            painter.drawLine(QPointF(lead[0][0], lead[0][1]), QPointF(lead[1][0], lead[1][1]))
 
     def _draw_perimeter_ring(self, painter: QPainter, w: float, h: float, snap: CyberCitySnapshot):
         """Draws the 3D octagonal Firewall Perimeter Shield Wall & Financial Bastion Halo."""
@@ -2919,20 +3063,37 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self._draw_clipped_world_polyline(painter, pts_3d, w, h)
 
     def _draw_pulses(self, painter: QPainter, w: float, h: float, snap: CyberCitySnapshot, node_map: Dict[str, CyberNode]):
+        if not snap.pulses:
+            return
         fallback_col = _ROLE_QCOLORS["alert"][0]
-        for p in snap.pulses:
-            if p.node_id in self._hidden_node_ids:
+        # Prioritize geo_attack/infected/selected pulses and cap at 12 concurrent ground waves to keep FPS silky
+        max_pulses = 12 if self._dense_scene else 18
+        shown = 0
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        anim_p = self._anim_phase
+        hidden_ids = self._hidden_node_ids
+        ordered_pulses = sorted(
+            snap.pulses,
+            key=lambda p: (
+                0 if p.node_id == self.selected_node_id else 1,
+                0 if p.color_role == "geo_attack" else (1 if p.color_role == "infected" else 2),
+            ),
+        )
+        for p in ordered_pulses:
+            if shown >= max_pulses:
+                break
+            if p.node_id in hidden_ids:
                 continue
             node = node_map.get(p.node_id)
             if not node:
                 continue
+            shown += 1
             offset = _stable_unit_hash(p.node_id)
-            phase = (self._anim_phase * 0.9 + offset) % 1.0
+            phase = (anim_p * 0.9 + offset) % 1.0
             rad = 18.0 + phase * 62.0
-            alpha = int(190 * (1.0 - phase))
+            alpha = int(185 * (1.0 - phase))
             base_col = _ROLE_QCOLORS.get(p.color_role, (fallback_col, None))[0]
-            col = QColor(base_col.red(), base_col.green(), base_col.blue(), alpha)
-            painter.setPen(QPen(col, 2.0))
+            painter.setPen(self._cached_pen(base_col.red(), base_col.green(), base_col.blue(), alpha, 1.9))
             pts_3d = [(node.x + rad * cos_a, 1.0, node.z + rad * sin_a) for cos_a, sin_a in _UNIT_CIRCLE_24]
             self._draw_clipped_world_polyline(painter, pts_3d, w, h)
 
@@ -2949,8 +3110,9 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         is_gate: bool = False,
         defer_anim: bool = False,
         skip_floors: bool = False,
+        dense_mode: bool = False,
     ) -> Optional[Tuple[float, float]]:
-        """Renders a 3D Gibson glass skyscraper with single-pass corner projection & near-plane fallback."""
+        """Renders a 3D Gibson glass skyscraper with vertical gradient facades, depth fog, and roof bevels."""
         hw = node.width * 0.5
         hd = node.depth * 0.5
         y0 = node.y
@@ -3003,24 +3165,38 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         face_polys: List[QPolygonF] = []
         full_xs: List[float] = []
         full_ys: List[float] = []
-        edge_alpha = int(235 * opacity) if not (is_selected or is_hovered) else 255
+
+        # Atmospheric depth fog blends far monoliths smoothly toward the cyber-void so foreground pops
+        fog = 0.0
+        if not (is_selected or is_hovered) and z_cam > 500.0:
+            fog = min(0.46, (z_cam - 500.0) / 1450.0)
+        fog_keep = 1.0 - fog
+        edge_alpha = int((232 * opacity) * (1.0 - fog * 0.42)) if not (is_selected or is_hovered) else 255
         if node.color_role == "geo_attack":
-            fill_alpha = int((145 if is_selected else 118) * opacity)
+            fill_alpha = int((150 if is_selected else 120) * opacity)
         elif node.color_role == "infected":
-            fill_alpha = int((128 if is_selected else 92) * opacity)
+            fill_alpha = int((132 if is_selected else 96) * opacity)
+        elif node.kind == "quarantine_vault":
+            fill_alpha = int((138 if is_selected else 108) * opacity)
         else:
-            fill_alpha = int((98 if is_selected else 62) * opacity)
+            fill_alpha = int((104 if is_selected else 70) * opacity * (1.0 - fog * 0.25))
         seed_bits = self._node_seeds.get(node.node_id, 0)
-        p_r, p_g, p_b = primary.red(), primary.green(), primary.blue()
-        g_r, g_g, g_b = glow_c.red(), glow_c.green(), glow_c.blue()
-        border_w = 2.4 if node.color_role == "geo_attack" else (2.2 if (is_selected or is_hovered or node.color_role == "infected") else (1.5 if node.kind == "citadel" else 1.1))
-        border_pen = QPen(QColor(p_r, p_g, p_b, edge_alpha), border_w)
+        # Blend base & glow colors with void fog tint (5, 14, 30)
+        p_r = int(primary.red() * fog_keep + 5 * fog)
+        p_g = int(primary.green() * fog_keep + 14 * fog)
+        p_b = int(primary.blue() * fog_keep + 30 * fog)
+        g_r = int(glow_c.red() * fog_keep + 4 * fog)
+        g_g = int(glow_c.green() * fog_keep + 11 * fog)
+        g_b = int(glow_c.blue() * fog_keep + 24 * fog)
+        border_w = 2.4 if node.color_role == "geo_attack" else (2.2 if (is_selected or is_hovered or node.color_role == "infected") else (1.7 if node.kind in ("citadel", "quarantine_vault") else 1.1))
+        border_pen = self._cached_pen(p_r, p_g, p_b, edge_alpha, border_w)
         phase_tick = 0 if defer_anim else int(self._anim_phase * 2.0)
 
         half_w = w * 0.5
         half_h = h * 0.5
         focal = min(w, h) * cam.fov_factor
         all_in_front = (min_zc >= near)
+        approx_h = 40.0
 
         if all_in_front:
             scr_xy = [
@@ -3035,11 +3211,36 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 return None
             scr_pts = [QPointF(px, py) for px, py in scr_xy]
             approx_h = max_sy - min_sy
-            draw_floors = (not skip_floors) and (node.height >= 34.0 and opacity >= 0.45 and approx_h >= 22.0 and z_cam <= 680.0)
+            draw_floors = (not skip_floors) and (node.height >= 34.0 and opacity >= 0.45 and approx_h >= 24.0 and z_cam <= 680.0)
         else:
             scr_xy = []
             scr_pts = []
             draw_floors = (not skip_floors) and (node.height >= 34.0 and opacity >= 0.45)
+
+        # Ground contact glow pad for focal/hero/threat/citadel/vault towers
+        if (not skip_floors) and opacity >= 0.45 and (
+            is_selected
+            or is_hovered
+            or node.kind in ("citadel", "quarantine_vault")
+            or node.color_role in ("geo_attack", "infected")
+        ):
+            pad_scale = 1.48 if node.kind == "citadel" else 1.38
+            px_r, pz_r = hw * pad_scale, hd * pad_scale
+            pad_w = [
+                (node.x - px_r, 0.3, node.z - pz_r),
+                (node.x + px_r, 0.3, node.z - pz_r),
+                (node.x + px_r, 0.3, node.z + pz_r),
+                (node.x - px_r, 0.3, node.z + pz_r),
+            ]
+            pad_clip = cam.project_clipped_polygon(pad_w, w, h)
+            if pad_clip:
+                painter.setPen(self._cached_pen(p_r, p_g, p_b, int(92 * opacity), 1.0))
+                painter.setBrush(self._cached_color(p_r, p_g, p_b, int(36 * opacity)))
+                painter.drawPolygon(QPolygonF([QPointF(px, py) for px, py in pad_clip]))
+
+        use_wall_grad = (not skip_floors) and all_in_front and approx_h >= 26.0 and opacity >= 0.38
+        use_window_accents = draw_floors and all_in_front and approx_h >= 40.0 and z_cam <= 560.0 and (not dense_mode or is_selected or is_hovered or node.kind == "citadel" or node.color_role in ("geo_attack", "infected"))
+        roof_poly: Optional[QPolygonF] = None
 
         for (i0, i1, i2, i3), shade, is_roof in faces:
             if all_in_front:
@@ -3059,17 +3260,37 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 full_ys.extend(py for _, py in clipped)
 
             face_polys.append(poly)
-            face_col = QColor(
-                int(g_r * 0.55 + p_r * 0.45 * shade),
-                int(g_g * 0.55 + p_g * 0.45 * shade),
-                int(g_b * 0.55 + p_b * 0.45 * shade),
-                fill_alpha if not is_roof else min(255, int(fill_alpha * 1.35)),
-            )
+            base_r = int(g_r * 0.52 + p_r * 0.48 * shade)
+            base_g = int(g_g * 0.52 + p_g * 0.48 * shade)
+            base_b = int(g_b * 0.52 + p_b * 0.48 * shade)
             painter.setPen(border_pen)
-            painter.setBrush(face_col)
+            if is_roof:
+                roof_poly = poly
+                roof_a = min(255, int(fill_alpha * 1.42))
+                painter.setBrush(self._cached_color(min(255, base_r + 18), min(255, base_g + 18), min(255, base_b + 18), roof_a))
+            elif use_wall_grad:
+                # Vertical glass facade sheen: luminous upper skyline fading to deep shadowed base
+                top_mid_y = (scr_xy[i2][1] + scr_xy[i3][1]) * 0.5
+                bot_mid_y = (scr_xy[i0][1] + scr_xy[i1][1]) * 0.5
+                fg = QLinearGradient(0.0, top_mid_y, 0.0, bot_mid_y)
+                fg.setColorAt(0.0, self._cached_color(min(255, int(base_r * 1.24 + 14)), min(255, int(base_g * 1.24 + 14)), min(255, int(base_b * 1.24 + 14)), min(255, int(fill_alpha * 1.28))))
+                fg.setColorAt(0.55, self._cached_color(base_r, base_g, base_b, fill_alpha))
+                fg.setColorAt(1.0, self._cached_color(int(base_r * 0.42), int(base_g * 0.42), int(base_b * 0.42), min(255, int(fill_alpha * 0.88))))
+                painter.setBrush(fg)
+            else:
+                painter.setBrush(self._cached_color(base_r, base_g, base_b, fill_alpha))
             painter.drawPolygon(poly)
 
-            # Gibson glowing floor-slice lines on vertical walls
+            # Subtle neon roof rim inset bevel for razor-sharp 3D silhouette
+            if is_roof and all_in_front and approx_h >= 20.0 and opacity >= 0.45:
+                cx_r = (scr_xy[i0][0] + scr_xy[i1][0] + scr_xy[i2][0] + scr_xy[i3][0]) * 0.25
+                cy_r = (scr_xy[i0][1] + scr_xy[i1][1] + scr_xy[i2][1] + scr_xy[i3][1]) * 0.25
+                inner_pts = [QPointF(cx_r + (scr_xy[k][0] - cx_r) * 0.72, cy_r + (scr_xy[k][1] - cy_r) * 0.72) for k in (i0, i1, i2, i3)]
+                painter.setPen(self._cached_pen(min(255, p_r + 65), min(255, p_g + 65), min(255, p_b + 65), int(165 * opacity), 0.9))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPolygon(QPolygonF(inner_pts))
+
+            # Gibson glowing floor-slice lines & lit micro-windows on vertical walls
             if not is_roof and draw_floors:
                 floors = min(7, max(3, int(node.height / 16.0)))
                 if all_in_front:
@@ -3086,17 +3307,29 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                         t = fl * inv_fl
                         zl = c0z + dlz * t
                         zr = c1z + drz * t
-                        p1 = QPointF(half_w + ((c0x + dlx * t) / zl) * focal, half_h - ((c0y + dly * t) / zl) * focal)
-                        p2 = QPointF(half_w + ((c1x + drx * t) / zr) * focal, half_h - ((c1y + dry * t) / zr) * focal)
+                        lx_s = half_w + ((c0x + dlx * t) / zl) * focal
+                        ly_s = half_h - ((c0y + dly * t) / zl) * focal
+                        rx_s = half_w + ((c1x + drx * t) / zr) * focal
+                        ry_s = half_h - ((c1y + dry * t) / zr) * focal
                         if ((seed_bits + fl + phase_tick) % 5) == 0:
-                            bright_lines.append(QLineF(p1, p2))
+                            bright_lines.append(QLineF(lx_s, ly_s, rx_s, ry_s))
                         else:
-                            dim_lines.append(QLineF(p1, p2))
+                            dim_lines.append(QLineF(lx_s, ly_s, rx_s, ry_s))
+                        if use_window_accents:
+                            for col_i in range(3):
+                                if ((seed_bits + fl * 7 + col_i * 3) % 4) == 0:
+                                    u0 = 0.14 + col_i * 0.27
+                                    u1 = u0 + 0.17
+                                    wy_off = -2.2
+                                    bright_lines.append(QLineF(
+                                        lx_s + (rx_s - lx_s) * u0, ly_s + (ry_s - ly_s) * u0 + wy_off,
+                                        lx_s + (rx_s - lx_s) * u1, ly_s + (ry_s - ly_s) * u1 + wy_off,
+                                    ))
                     if dim_lines:
-                        painter.setPen(QPen(QColor(p_r, p_g, p_b, int(55 * opacity)), 0.9))
+                        painter.setPen(self._cached_pen(p_r, p_g, p_b, int(52 * opacity), 0.9))
                         painter.drawLines(dim_lines)
                     if bright_lines:
-                        painter.setPen(QPen(QColor(p_r, p_g, p_b, int(135 * opacity)), 0.9))
+                        painter.setPen(self._cached_pen(min(255, p_r + 35), min(255, p_g + 35), min(255, p_b + 35), int(145 * opacity), 1.0))
                         painter.drawLines(bright_lines)
                 else:
                     c0, c1, c2, c3 = world_corners[i0], world_corners[i1], world_corners[i2], world_corners[i3]
@@ -3108,12 +3341,14 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                         if seg is not None:
                             flicker = ((seed_bits + fl + phase_tick) % 5) == 0
                             slice_alpha = int((135 if flicker else 55) * opacity)
-                            painter.setPen(QPen(QColor(p_r, p_g, p_b, slice_alpha), 0.9))
+                            painter.setPen(self._cached_pen(p_r, p_g, p_b, slice_alpha, 0.9))
                             painter.drawLine(QPointF(seg[0][0], seg[0][1]), QPointF(seg[1][0], seg[1][1]))
 
-            # Blocked X-cage overlay
+            # Blocked X-cage containment overlay (use fast crisp solid bars in dense/drag scenes; dashed when focused)
             if node.color_role == "blocked" and opacity >= 0.4 and not is_roof:
-                painter.setPen(QPen(QColor(248, 113, 113, int(200 * opacity)), 1.4, Qt.PenStyle.DashLine))
+                use_cage_dash = (is_selected or is_hovered) or (not dense_mode and not skip_floors and z_cam < 580.0)
+                cage_a = int((185 if (is_selected or is_hovered or node.kind == "quarantine_vault") else (105 if dense_mode else 155)) * opacity)
+                painter.setPen(self._cached_pen(248, 113, 113, cage_a, 1.35 if (is_selected or is_hovered) else 1.0, dashed=use_cage_dash))
                 if all_in_front:
                     painter.drawLine(scr_pts[i0], scr_pts[i2])
                     painter.drawLine(scr_pts[i1], scr_pts[i3])
@@ -3124,6 +3359,11 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                         painter.drawLine(QPointF(s_a[0][0], s_a[0][1]), QPointF(s_a[1][0], s_a[1][1]))
                     if s_b:
                         painter.drawLine(QPointF(s_b[0][0], s_b[0][1]), QPointF(s_b[1][0], s_b[1][1]))
+
+        if roof_poly is not None and not skip_floors and opacity >= 0.55 and (is_selected or is_hovered or node.kind == "citadel"):
+            painter.setPen(self._cached_pen(255, 255, 255, int(115 * opacity), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPolygon(roof_poly)
 
         # Citadel / Listening Tower / Dev Lease rooftop beacon spires
         roof_center = self.camera.project(node.x, y1, node.z, w, h)
@@ -3425,8 +3665,16 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         focal = min(w, h) * cam.fov_factor
         near = cam.NEAR_PLANE
         world_to_cam = cam.world_to_cam
-        white_pkt = QColor("#ffffff")
-        blk_pkt = QColor("#fca5a5")
+        white_pkt = self._cached_color(255, 255, 255, 245)
+        blk_pkt = self._cached_color(252, 165, 165, 240)
+        dense_edges = len(edges) > 65
+        pkt_trail_batches: Dict[Tuple[int, int, int, int], List[QLineF]] = {}
+        pkt_core_batches: Dict[Tuple[int, int, int, int, int, int, int, int], List[Tuple[float, float, float]]] = {}
+        spark_lines: List[QLineF] = []
+        spark_pts: List[Tuple[float, float, float, int]] = []
+        ambient_pkt_budget = 64 if self._dense_scene else 120
+        ambient_pkt_used = 0
+        anim_p = self._anim_phase
 
         for edge in edges:
             geom = self._edge_geom_cache.get(edge.edge_id)
@@ -3464,40 +3712,51 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 continue
 
             if draw_curves:
-                self._hit_edges.append((pts_2d, edge.edge_id))
+                xs_e = [p[0] for p in pts_2d]
+                ys_e = [p[1] for p in pts_2d]
+                self._hit_edges.append((pts_2d, edge.edge_id, (min(xs_e), min(ys_e), max(xs_e), max(ys_e))))
 
             is_sel = self._edge_is_selected_highlight(edge)
             is_hov = (edge.edge_id == self.hovered_edge_id)
             draw_col, edge_tag = self._resolve_edge_color(edge, src, dst)
             b_r, b_g, b_b = draw_col.red(), draw_col.green(), draw_col.blue()
+            is_priority = bool(is_sel or is_hov or edge_tag in ("geo_attack", "infected") or edge.is_beacon)
 
             if draw_curves:
-                hi_alpha = (
-                    245 if (is_sel or is_hov or edge_tag in ("geo_attack", "infected"))
-                    else (175 if edge.severity in ("critical", "blocked", "elevated") else 115)
-                )
-                line_alpha = int(hi_alpha * opacity)
-                # Qt software DashLine rasterization is expensive during interactive drag; use fast solid tint while dragging
-                use_dash = bool(edge.is_blocked and (not fast_drag or is_sel or is_hov))
-                pen_style = Qt.PenStyle.DashLine if use_dash else Qt.PenStyle.SolidLine
-                if is_sel or is_hov:
-                    line_w = 3.0 if edge_tag in ("geo_attack", "infected") else 2.6
-                elif edge_tag in ("geo_attack", "infected"):
-                    line_w = 2.2
+                if is_sel or is_hov or edge_tag in ("geo_attack", "infected"):
+                    hi_alpha = 248
+                elif edge.severity in ("critical", "blocked", "elevated"):
+                    hi_alpha = 148 if dense_edges else 175
                 else:
-                    line_w = 1.8 if edge.conn_count > 2 or edge.is_beacon else 1.1
+                    hi_alpha = 78 if dense_edges else 112
+                line_alpha = int(hi_alpha * opacity)
+                # Qt software DashLine rasterization is expensive during drag or dense storms
+                use_dash = bool(edge.is_blocked and (is_sel or is_hov or (not fast_drag and not dense_edges)))
+                if is_sel or is_hov:
+                    line_w = 2.9 if edge_tag in ("geo_attack", "infected") else 2.5
+                elif edge_tag in ("geo_attack", "infected"):
+                    line_w = 2.1
+                else:
+                    line_w = 1.65 if edge.conn_count > 2 or edge.is_beacon else 1.0
                 if fast_drag and not (is_sel or is_hov):
                     painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-                painter.setPen(QPen(QColor(b_r, b_g, b_b, line_alpha), line_w, pen_style))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
+                # Soft outer glow halo on priority conduits makes threats & selection pop vividly
+                if is_priority and not fast_drag and opacity >= 0.4:
+                    painter.setPen(self._cached_pen(b_r, b_g, b_b, int(56 * opacity), line_w + 4.0))
+                    painter.drawPolyline(poly)
+                painter.setPen(self._cached_pen(b_r, b_g, b_b, line_alpha, line_w, dashed=use_dash))
                 painter.drawPolyline(poly)
                 if fast_drag and not (is_sel or is_hov):
                     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-            # Animated directional telemetry packets!
+            # Animated directional comet-trail packets (batched by color/pen + budgeted when dense)
             if draw_packets and opacity >= 0.35:
-                num_pkts = 1 if edge.conn_count <= 2 else 2
-                halo_col = QColor(b_r, b_g, b_b, int((155 if (is_sel or edge_tag in ("geo_attack", "infected")) else 120) * opacity))
+                if not is_priority:
+                    if ambient_pkt_used >= ambient_pkt_budget:
+                        continue
+                    ambient_pkt_used += 1
+                num_pkts = 2 if (is_priority or edge.conn_count > 2) else 1
                 if edge_tag == "geo_attack":
                     base_pkt = _GEO_ATTACK_PKT_QCOLOR or blk_pkt
                 elif edge_tag == "infected":
@@ -3506,29 +3765,77 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                     base_pkt = _SELECTED_PKT_QCOLOR or white_pkt
                 else:
                     base_pkt = blk_pkt if edge.is_blocked else white_pkt
-                pkt_col = QColor(base_pkt.red(), base_pkt.green(), base_pkt.blue(), int(240 * opacity))
-                painter.setPen(QPen(halo_col, 2.6))
-                painter.setBrush(pkt_col)
-                phase_rate = self._anim_phase * (0.45 * edge.packet_rate) + seed
+                pkt_r = 3.2 if is_priority else 2.5
+                halo_a = int((168 if is_priority else 118) * opacity) & 0xFC
+                core_a = int(242 * opacity) & 0xFC
+                trail_key = (b_r, b_g, b_b, int(132 * opacity) & 0xFC)
+                core_key = (b_r, b_g, b_b, halo_a, base_pkt.red(), base_pkt.green(), base_pkt.blue(), core_a)
+                t_list = pkt_trail_batches.setdefault(trail_key, [])
+                c_list = pkt_core_batches.setdefault(core_key, [])
+                phase_rate = anim_p * (0.45 * edge.packet_rate) + seed
                 inv_pkts = 1.0 / float(num_pkts)
+                trail_dt = 0.085 if is_priority else 0.055
                 for pk_i in range(num_pkts):
-                    t_pkt = ((phase_rate + pk_i * inv_pkts) % 1.0) * max_t
+                    u = (phase_rate + pk_i * inv_pkts) % 1.0
+                    t_pkt = u * max_t
                     omt = 1.0 - t_pkt
                     w0 = omt * omt
                     w1 = 2.0 * omt * t_pkt
                     w2 = t_pkt * t_pkt
-                    px = w0 * p0[0] + w1 * ctrl[0] + w2 * p1[0]
-                    py = w0 * p0[1] + w1 * ctrl[1] + w2 * p1[1]
-                    pz = w0 * p0[2] + w1 * ctrl[2] + w2 * p1[2]
-                    xc, yc, zc = world_to_cam(px, py, pz)
-                    if zc > near:
-                        pt_s = QPointF(half_w + (xc / zc) * focal, half_h - (yc / zc) * focal)
-                        painter.drawEllipse(pt_s, 3.2, 3.2)
+                    xc, yc, zc = world_to_cam(
+                        w0 * p0[0] + w1 * ctrl[0] + w2 * p1[0],
+                        w0 * p0[1] + w1 * ctrl[1] + w2 * p1[1],
+                        w0 * p0[2] + w1 * ctrl[2] + w2 * p1[2],
+                    )
+                    if zc <= near:
+                        continue
+                    sx = half_w + (xc / zc) * focal
+                    sy = half_h - (yc / zc) * focal
+                    if sx < -20.0 or sx > w + 20.0 or sy < -20.0 or sy > h + 20.0:
+                        continue
+                    c_list.append((sx, sy, pkt_r))
+                    t_prev = max(0.0, (u - trail_dt) * max_t)
+                    omtp = 1.0 - t_prev
+                    w0p = omtp * omtp
+                    w1p = 2.0 * omtp * t_prev
+                    w2p = t_prev * t_prev
+                    xcp, ycp, zcp = world_to_cam(
+                        w0p * p0[0] + w1p * ctrl[0] + w2p * p1[0],
+                        w0p * p0[1] + w1p * ctrl[1] + w2p * p1[1],
+                        w0p * p0[2] + w1p * ctrl[2] + w2p * p1[2],
+                    )
+                    if zcp > near:
+                        t_list.append(QLineF(half_w + (xcp / zcp) * focal, half_h - (ycp / zcp) * focal, sx, sy))
                 if deflected and spark_2d is not None:
-                    spark_r = 4.5 + 2.5 * abs(math.sin(self._anim_phase * 5.0 + seed * 6.0))
-                    painter.setPen(QPen(QColor(248, 113, 113, int(210 * opacity)), 1.5))
-                    painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.drawEllipse(QPointF(spark_2d[0], spark_2d[1]), spark_r, spark_r)
+                    sx_d, sy_d = spark_2d
+                    if -20.0 <= sx_d <= w + 20.0 and -20.0 <= sy_d <= h + 20.0 and (is_priority or not dense_edges or (int(seed * 100) % 2 == 0)):
+                        spark_r = 3.5 + 2.2 * abs(math.sin(anim_p * 5.0 + seed * 6.0))
+                        spark_pts.append((sx_d, sy_d, spark_r, int(205 * opacity)))
+                        arm = spark_r + 2.0
+                        spark_lines.append(QLineF(sx_d - arm, sy_d, sx_d + arm, sy_d))
+                        spark_lines.append(QLineF(sx_d, sy_d - arm, sx_d, sy_d + arm))
+
+        if draw_packets:
+            if pkt_trail_batches:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                for (tr, tg, tb, ta), lines in pkt_trail_batches.items():
+                    if lines:
+                        painter.setPen(self._cached_pen(tr, tg, tb, ta, 2.2))
+                        painter.drawLines(lines)
+            if pkt_core_batches:
+                for (hr, hg, hb, ha, cr, cg, cb, ca), pts in pkt_core_batches.items():
+                    painter.setPen(self._cached_pen(hr, hg, hb, ha, 1.8))
+                    painter.setBrush(self._cached_color(cr, cg, cb, ca))
+                    for sx, sy, rad_p in pts:
+                        painter.drawEllipse(QPointF(sx, sy), rad_p, rad_p)
+            if spark_pts:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(self._cached_pen(248, 113, 113, 185, 1.2))
+                for sx_d, sy_d, sr, _ in spark_pts:
+                    painter.drawEllipse(QPointF(sx_d, sy_d), sr, sr)
+                if spark_lines:
+                    painter.setPen(self._cached_pen(254, 202, 202, 165, 1.0))
+                    painter.drawLines(spark_lines)
 
     def _draw_traceroute_overlay(
         self,
@@ -3714,7 +4021,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         painter.setFont(self._font_label)
         fm = self._fm_label
 
-        max_labels = 26
+        max_labels = 18 if len(candidates) > 55 else 24
         shown = 0
         for z_cam, sx, sy, node, opacity in ordered:
             if shown >= max_labels:
@@ -3732,8 +4039,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 elif cc:
                     raw_lbl = f"{node.label} [{cc}]"
             lbl = raw_lbl if len(raw_lbl) <= 28 else raw_lbl[:26] + ".."
-            tw = fm.horizontalAdvance(lbl) + 12
-            th = fm.height() + 4
+            tw = fm.horizontalAdvance(lbl) + 16
+            th = fm.height() + 5
             rect = QRectF(sx - tw * 0.5, sy - th - 8, tw, th)
 
             if not is_focus and any(rect.intersects(r) for r in placed_rects):
@@ -3741,15 +4048,21 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             placed_rects.append(rect)
             shown += 1
 
-            c_hex, _ = ROLE_COLORS.get(node.color_role, ROLE_COLORS["trusted"])
-            c = QColor(c_hex)
-            bg_alpha = int((215 if is_focus else 165) * opacity)
-            painter.setPen(QPen(QColor(c.red(), c.green(), c.blue(), int(220 * opacity)), 1.0))
-            painter.setBrush(QColor(5, 11, 24, bg_alpha))
+            c_prim, _ = _ROLE_QCOLORS.get(node.color_role, _ROLE_QCOLORS["trusted"])
+            dist_fade = 1.0 if is_focus else (0.76 if z_cam > 620.0 else 1.0)
+            eff_op = opacity * dist_fade
+            bg_alpha = int((218 if is_focus else 156) * eff_op)
+            painter.setPen(self._cached_pen(c_prim.red(), c_prim.green(), c_prim.blue(), int((225 if is_focus else 92) * eff_op), 1.0))
+            painter.setBrush(self._cached_color(4, 11, 24, bg_alpha))
             painter.drawRoundedRect(rect, 3.0, 3.0)
 
-            painter.setPen(QColor(255, 255, 255, int(245 * opacity)))
-            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, lbl)
+            # Sleek left status accent pip
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._cached_color(c_prim.red(), c_prim.green(), c_prim.blue(), int(245 * eff_op)))
+            painter.drawRoundedRect(QRectF(rect.left() + 2.0, rect.top() + 3.0, 2.5, rect.height() - 6.0), 1.0, 1.0)
+
+            painter.setPen(self._cached_color(244, 248, 255, int(248 * eff_op)))
+            painter.drawText(rect.adjusted(5.0, 0.0, 0.0, 0.0), Qt.AlignmentFlag.AlignCenter, lbl)
 
     def _draw_hud_corners(self, painter: QPainter, w: float, h: float, snap: CyberCitySnapshot):
         """Draws minimal Hackers-style tactical HUD reticles and telemetry watermark."""
@@ -3792,26 +4105,35 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         """Draws compact top-left glass HUD showing camera mode, EAPM bar, and RX/TX sparkline."""
         if w < 360.0:
             return
-        card = QRectF(16.0, 16.0, 248.0, 74.0)
-        border_c = QColor(244, 63, 94, 150) if snap.panic_mode else QColor(56, 189, 248, 125)
-        painter.setPen(QPen(border_c, 1.0))
-        painter.setBrush(QColor(4, 11, 24, 185))
+        card = QRectF(16.0, 16.0, 266.0, 76.0)
+        border_rgb = (244, 63, 94) if snap.panic_mode else (56, 189, 248)
+        painter.setPen(self._cached_pen(border_rgb[0], border_rgb[1], border_rgb[2], 140, 1.0))
+        painter.setBrush(self._cached_color(4, 11, 24, 192))
         painter.drawRoundedRect(card, 6.0, 6.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._cached_color(border_rgb[0], border_rgb[1], border_rgb[2], 220))
+        painter.drawRect(QRectF(card.left() + 8.0, card.top(), 64.0, 2.0))
 
         mode_txt = "FLYOVER" if self.camera.flyover_enabled else self.camera.active_preset.upper()
         zone_tag = "" if self.zone_filter == "ALL" else f" • {self.zone_filter}"
         st = snap.stats
+        ovf = int(st.get("hidden_blocked_overflow", 0) or 0)
+        ovf_tag = f"  +{ovf}VLT" if ovf > 0 else ""
         painter.setFont(self._font_hud_bold)
-        painter.setPen(QColor("#38bdf8"))
+        painter.setPen(self._cached_color(56, 189, 248, 255))
         painter.drawText(
             QPointF(26.0, 32.0),
             f"CAM:{mode_txt} {int(self.camera.distance)}m{zone_tag}",
         )
+        ms = self._last_paint_ms
+        perf_col = self._cached_color(52, 211, 153, 240) if ms <= 14.0 else (self._cached_color(251, 191, 36, 240) if ms <= 28.0 else self._cached_color(251, 113, 133, 240))
         painter.setFont(self._font_hud)
-        painter.setPen(QColor("#cbd5e1"))
+        painter.setPen(perf_col)
+        painter.drawText(QPointF(card.right() - 56.0, 32.0), f"{ms:4.1f}ms")
+        painter.setPen(self._cached_color(203, 213, 225, 255))
         painter.drawText(
             QPointF(26.0, 46.0),
-            f"N:{st.get('total_nodes', 0)} E:{st.get('total_edges', 0)} • R:Reset  M:Radar",
+            f"N:{st.get('total_nodes', 0)} E:{st.get('total_edges', 0)}{ovf_tag} • R:Reset M:Radar",
         )
 
         # EAPM Pressure Bar
@@ -3917,6 +4239,24 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         painter.setPen(QColor(148, 163, 184, 210))
         painter.drawText(QPointF(rect.left() + 6.0, rect.top() + 12.0), "RADAR")
 
+    def _draw_minimap_sweep(self, painter: QPainter, rect: QRectF, panic: bool):
+        """Lightweight animated sweep beam overlaid on the cached radar minimap."""
+        cx, cy = rect.center().x(), rect.center().y()
+        rad = rect.width() * 0.5 - 2.0
+        ang = (self._anim_phase * (1.8 if panic else 0.9)) % (2.0 * math.pi)
+        rgb = (244, 63, 94) if panic else (56, 189, 248)
+        wedge = QPolygonF([
+            QPointF(cx, cy),
+            QPointF(cx + math.cos(ang - 0.36) * rad, cy + math.sin(ang - 0.36) * rad),
+            QPointF(cx + math.cos(ang - 0.18) * rad, cy + math.sin(ang - 0.18) * rad),
+            QPointF(cx + math.cos(ang) * rad, cy + math.sin(ang) * rad),
+        ])
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._cached_color(rgb[0], rgb[1], rgb[2], 32))
+        painter.drawPolygon(wedge)
+        painter.setPen(self._cached_pen(rgb[0], rgb[1], rgb[2], 145, 1.1))
+        painter.drawLine(QPointF(cx, cy), QPointF(cx + math.cos(ang) * rad, cy + math.sin(ang) * rad))
+
     def _draw_hover_card(
         self,
         painter: QPainter,
@@ -3958,6 +4298,10 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                     lines.append(
                         f"● LIVE TAP: {st.get('pps', 0)} pkt/s | ↓{st.get('rx_kbps', 0.0):.1f} ↑{st.get('tx_kbps', 0.0):.1f} KB/s{fa_txt}"
                     )
+            elif n.kind == "quarantine_vault":
+                lines.append(f"Total Firewall Blocked IPs: {int(md.get('total_blocked_count', 0) or 0):,}")
+                lines.append(f"Vaulted Idle Blocked IPs: +{int(md.get('hidden_blocked_count', 0) or 0):,}")
+                lines.append("Aggregated to keep 3D skyline readable & fast.")
             elif n.kind == "citadel" and self.active_capture_ip == "*" and isinstance(self.active_capture_stats, dict):
                 st = self.active_capture_stats
                 fa = int(st.get("forensic_alert_count", 0) or 0)
@@ -6421,7 +6765,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             elif "chronovault" in node.node_id or "email" in node.node_id or "ghostgate" in node.node_id:
                 buttons.append(("🦠 Antivirus Hub", "suggested-action", lambda _=False: self.main_win.navigate_to("antivirus")))
             elif "aegismind" in node.node_id:
-                buttons.append(("🧠 AegisMind™ Hub", "suggested-action", lambda _=False: self.main_win.navigate_to("monitor", tab_index=8)))
+                buttons.append(("🧠 AegisMind™ Hub", "suggested-action", lambda _=False: self.main_win.navigate_to("aegismind")))
             elif "canary" in md:
                 buttons.append(("🍯 HoneyToken Hub", "suggested-action", lambda _=False: self.main_win.navigate_to("monitor", tab_index=1)))
 
@@ -7397,7 +7741,19 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                         "risk": n.risk_score,
                         "is_blocked": bool(md.get("is_blocked")),
                     })
-        self.canvas.world_map_overlay.map_canvas.set_hotspots(hotspots[:30], host_nodes=host_nodes)
+        wm_sig = (
+            tuple(
+                (h["cc"], h["risk"], h["attacks"], h["blocked"])
+                for h in hotspots[:30]
+            ),
+            tuple(
+                (hn.get("ip"), round(float(hn["lat"]), 2), round(float(hn["lon"]), 2), round(float(hn.get("risk", 0.0)), 2), hn.get("is_blocked"))
+                for hn in host_nodes
+            ),
+        )
+        if getattr(self, "_world_hotspot_sig", None) != wm_sig:
+            self._world_hotspot_sig = wm_sig
+            self.canvas.world_map_overlay.map_canvas.set_hotspots(hotspots[:30], host_nodes=host_nodes)
         wm = self.canvas.world_map_overlay
         if wm.combo_ip.count() == 0 and self._snapshot:
             snap_ips = [

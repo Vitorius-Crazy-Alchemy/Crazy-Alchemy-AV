@@ -103,7 +103,7 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
             ("🧬 ChainGuard Ancestry", self.card_chainguard_val, "Suspicious parent-child process chains", "monitor", 2),
             ("🧬 AppPrint Network DNA", self.card_appprint_val, "Behavioral deviation anomalies", "monitor", 3),
             ("🕵️ DarkWeb Exposure", self.card_darkweb_val, "Compromised accounts & credential dumps", "darkweb", 4),
-            ("🧠 AegisMind™ AI Guard", self.card_aegismind_val, "Autonomous AI & zero-day convergence defense", "monitor", 8),
+            ("🧠 AegisMind™ AI Guard", self.card_aegismind_val, "Autonomous AI & zero-day convergence defense", "aegismind", None),
         ]:
             card = QFrame()
             card.setProperty("class", "stat-card")

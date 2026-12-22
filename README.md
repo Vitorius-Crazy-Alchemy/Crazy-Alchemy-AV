@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v3.6.6 LadyZi
+# ⚡ Crazy Alchemy v4.0.1 BrainDamage
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,40 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v3.6.6 LadyZi** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ Super-Learning AI Intelligence & Unknown-Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v4.0.1 BrainDamage** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station or older dual-core workstation requiring responsive low-overhead protection, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without stalling the desktop UI.
 
 ---
 
-## 🚀 What's New in Version 3.6.6 LadyZi
+## 🚀 What's New in Version 4.0.1 BrainDamage
+
+- 🧠 **AegisMind™ Self-Detection & Packaging Fix ([`ui/pages/aegismind.py`](ui/pages/aegismind.py), [`backend/aegismind_agent.py`](backend/aegismind_agent.py), [`build/build_win.spec`](build/build_win.spec))**:
+  - **Zero Built-In AV False Positives on AegisMind™ Files:** Encoded the reversed shadow-copy marker literals in `ui/pages/aegismind.py` (Time-Machine simulator preset) and `backend/aegismind_agent.py` (MITRE command matcher) using the suite's existing `_m()` convention so `Ransomware_ShadowCopy_Deletion` (YARA) and `Ransomware.ShadowCopyDelete` (fallback heuristics) no longer flag or quarantine AegisMind™ modules when scanned outside registered suite roots.
+  - **PyInstaller Hidden Imports:** Added `backend.aegismind_advisor`, `backend.aegismind_agent`, and `ui.pages.aegismind` to `build/build_win.spec`.
+- 🏷️ **Release Alignment (`v4.0.1 BrainDamage`):** Updated application metadata, `CrazyAlchemy.exe` native launcher resources, Manifest V3 Web Shield extension, Inno Setup installer, uninstall markers, documentation, and baseline signature DB metadata to `4.0.1` (`BrainDamage`).
+
+<details>
+<summary>📋 Earlier Highlights from v4.0.0 BrainDamage</summary>
+
+- 🧠 **Dedicated AegisMind™ AI Command Deck ([`ui/pages/aegismind.py`](ui/pages/aegismind.py), [`backend/aegismind.py`](backend/aegismind.py), [`backend/aegismind_brain.py`](backend/aegismind_brain.py), [`ui/app_win.py`](ui/app_win.py), [`ui/pages/monitor.py`](ui/pages/monitor.py))**:
+  - **Top-Level Left-Panel Hub:** Promoted AegisMind™ out of Network Monitor Tab 9 into its own dedicated `🧠 AegisMind AI` navigation entry with 6 specialized tabs (**Causal Observatory**, **AI Advisor**, **Time-Machine Lab**, **Brain & Memory**, **DNA & Baselines**, and **Traps & Sensors**) and 8 custom `QPainter` visualizations.
+  - **Read-Only Observatory & Counterfactual Simulator:** Inspect live causal graphs, decision policy matrices, episode details, entity DNA baselines, sensor telemetry summaries, and non-destructive time-machine counterfactual simulations without mutating production state.
+- 🪤 **Brain-Managed Trap Mesh & Multi-Channel Intrusion Warnings ([`backend/aegismind.py`](backend/aegismind.py), [`backend/profiles_win.py`](backend/profiles_win.py), [`ui/tray_win.py`](ui/tray_win.py))**:
+  - **Autonomous Deception Profiles:** Deploy and reconcile brain-managed TrapNet / MirageNet decoys (`adaptive`, `stealth`, or `fortress` profiles) persisted in SQLite (`aegismind_managed_traps`). Confirmed external TrapNet/MirageNet hits trigger safe auto-blocking of public intruder IPs without affecting LAN, loopback, gaming, or user-defined traps.
+  - **Real-Time Alerting:** Added Windows system tray toast notifications with configurable duration & click-to-open navigation, a live unread badge on the sidebar (`🧠 AegisMind AI (N)`), an in-app dismissible alert banner, a Warnings table, and a `Test Warning` control.
+- 🤖 **Offline Tier-3 SOC AI Advisor & Command Agent ([`backend/aegismind_agent.py`](backend/aegismind_agent.py), [`backend/aegismind_advisor.py`](backend/aegismind_advisor.py))**:
+  - **100% Offline Security Reasoning Core:** Converse with AegisMind™ using natural language with multi-turn working memory and coreference resolution, live `psutil` threat hunting (`/hunt`), MITRE ATT&CK tactic mapping with a live heat-strip visualization (`/mitre`), Incident Commander playbooks (`/playbook`), CISO posture briefings (`/brief`), and counterfactual traces (`/whatif`, `/trace`).
+  - **Safe Command Registry & Roadmap Backlog:** Executes 27 allow-listed safe tools with admin-auth gating, logs persistent SQLite feature/improvement suggestions with `.md` roadmap export, and includes a strictly opt-in OpenAI-compatible Local LLM bridge (disabled by default).
+- 🌆 **ALCHEMAP™ Gibson 3D Map Overhaul & High-IP Optimization ([`backend/cyber_map_engine.py`](backend/cyber_map_engine.py), [`backend/ip_history.py`](backend/ip_history.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py))**:
+  - **Major Speedups Under Heavy IP Loads:** Cached IP/CIDR parsing (`@lru_cache`), added merged integer-interval `bisect` fallback rule matching, batched `IPConnectionHistoryStore` reads (`get_ip_history_batch()`), hoisted `packet_tap_provider()` outside the edge loop, introduced bounded `QColor`/`QPen` caches, added bbox-rejected edge picking, batched comet-trail packets, and capped/prioritized pulses. At 3,000 blocked IPs / 300 active sockets, warm `build_snapshot()` dropped from `148 ms` to `9.1 ms` (**16× faster**); dynamic frames dropped from `5.64 ms` to `2.10 ms`.
+  - **Anti-Pileup Quarantine Vault & Visual Upgrades:** Eliminated dense blocked-IP tower pileups with dual-ring/golden-angle placement plus an aggregate `quarantine_vault` overflow tower (`QUARANTINE +N`) preserving exact blocked-IP totals. Upgraded visuals with a cached starfield/horizon glow backdrop, compass ticks and N/E/S/W bearings, ground and minimap radar sweep arcs, vertical glass skyscraper gradients, lit micro-window accents, roof inset bevels, atmospheric depth fog, conduit outer glow halos, comet-trail packets with deflection crosshairs, accent-pip labels, and a HUD render-time badge.
+- 🏷️ **Release Alignment (`v4.0.0 BrainDamage`):** Updated application metadata, `CrazyAlchemy.exe` native launcher resources, Manifest V3 Web Shield extension, Inno Setup installer, uninstall markers, documentation, and baseline signature DB metadata to `4.0.0` (`BrainDamage`).
+
+</details>
+
+<details>
+<summary>📋 Earlier Highlights from v3.6.6 LadyZi</summary>
 
 - 🔄 **MalwareBazaar & Abuse.ch Signature Update Overhaul ([`backend/antivirus_updater.py`](backend/antivirus_updater.py), [`backend/antivirus.py`](backend/antivirus.py), [`ui/pages/antivirus.py`](ui/pages/antivirus.py))**:
   - **Quota-Safe Single-Attempt Full Exports & Cooldowns:** Respects Abuse.ch's **4×/day full-export quota** and mandatory Auth-Key requirement by limiting `full` exports to 1 attempt, disabling unsafe `Range` resumes on full archives, sending `Accept-Encoding: identity` for `.zip`, parsing numeric & HTTP-date `Retry-After` headers, and persisting `mb_full_retry_after` / `tf_full_retry_after` cooldowns (plus HTTP `401`/`403` cooldowns). Changing the API key with `wake=True` clears stored cooldowns automatically.
@@ -30,6 +57,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
   - **Startup, AegisMind & Deception Fixes:** Fixed missing `typing` imports in `main_win.py`, `etw`/`network` motif collision, `mpair:` feature emission, side-effect-free `observe_entity_dna(learn_update=False)`, DNA deep-copy `flush()`, `"Train Safe"` episode cleanup, `honeypot.py` canary `alert_callback(event)` dispatch (and HTTP/MySQL/SMTP handlers + CSV escaping), and missing `os`/`hashlib` imports in `ip_history.py`/`scanner_win.py`.
   - **Network, OS Shield & Service Safety:** Hardened supernet and IPv4-mapped CIDR guards (`0.0.0.0/0`, `::/0`, `126.0.0.0/7`, `224.0.0.0/3`), legacy `VFW_` prefix matching, binary-mode pfirewall tailing, WHOIS SSRF guards, strict UUID regex validation on ASR baseline GUIDs, removal of bare `os.getcwd()` from Defender/ASR exclusions, `TamperProtection` detection (`in (1, 5)`), non-recursive updater rollback staging, `PassiveMode` uninstall cleanup, named-pipe `ERROR_MORE_DATA`/`CancelIo` handling, and `build_setup_exe.spec` full payload bundling.
   - **Package & Version Alignment (`v3.6.6 LadyZi`):** Bumped app metadata, launcher resources, MV3 extension, Inno Setup installer, and baseline signature DB (`3.6.6`).
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v3.6.5 LadyZi</summary>
@@ -574,7 +603,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_3_6_6/
+CrazyAlchemy_4_0_1/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -596,7 +625,7 @@ CrazyAlchemy_3_6_6/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_3_6_6`).
+1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_4_0_1`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 4. To upgrade an older installation in-place without losing settings, profiles, quarantine vaults, or signature databases, double-click `update.bat` or run `python main_win.py --update`.
@@ -604,7 +633,7 @@ CrazyAlchemy_3_6_6/
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd G:\Vitorius\CrazyAlchemy_3_6_6
+cd G:\Vitorius\CrazyAlchemy_4_0_1
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -612,7 +641,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v3.6.6 LadyZi
+# 4. Launch Crazy Alchemy v4.0.1 BrainDamage
 python main_win.py
 ```
 
@@ -641,5 +670,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v3.6.6
+- **Edition:** Crazy Alchemy v4.0.1 BrainDamage
 - **License:** Released under the [MIT License](LICENSE).

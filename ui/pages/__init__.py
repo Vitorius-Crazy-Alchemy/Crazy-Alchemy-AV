@@ -7,6 +7,7 @@ from ui.pages.common import HAS_PYQT6, create_antivirus_option_row
 _LAZY_PAGE_MODULES = {
     'DashboardPage': 'ui.pages.dashboard',
     'CyberMapPage': 'ui.pages.cyber_map',
+    'AegisMindPage': 'ui.pages.aegismind',
     'AntivirusPage': 'ui.pages.antivirus',
     'RulesPage': 'ui.pages.rules',
     'MonitorPage': 'ui.pages.monitor',
@@ -38,6 +39,7 @@ __all__ = [
     'create_antivirus_option_row',
     'DashboardPage',
     'CyberMapPage',
+    'AegisMindPage',
     'AntivirusPage',
     'RulesPage',
     'MonitorPage',
