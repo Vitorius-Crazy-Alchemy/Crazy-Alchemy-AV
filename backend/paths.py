@@ -194,7 +194,7 @@ def ensure_seeded_data(runtime_dir: Optional[Path] = None) -> Path:
     src_data = get_resource_dir() / "data"
     is_isolated_override = runtime_dir is not None or bool((os.environ.get("CRAZYALCHEMY_DATA_DIR") or "").strip())
 
-    for sub in ("signatures", "signatures/rules", "quarantine", "logs", "backups", "plugins"):
+    for sub in ("signatures", "signatures/rules", "quarantine", "logs", "backups", "plugins", "fleet", "fleet/pki", "fleet/cas"):
         try:
             (target / sub).mkdir(parents=True, exist_ok=True)
         except Exception as e:

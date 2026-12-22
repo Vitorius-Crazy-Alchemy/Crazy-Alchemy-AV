@@ -2394,6 +2394,15 @@ class AntivirusEngine:
         except Exception as e:
             logger.error(f"Failed to compile YARA rules: {e}")
 
+    def reload_yara_rules(self) -> bool:
+        """Public thread-safe reload wrapper used by AlchemyMesh™ YARA sync."""
+        try:
+            self._load_yara_rules()
+            return self._yara_rules is not None
+        except Exception as exc:
+            logger.debug(f"YARA reload notice: {exc}")
+            return False
+
     def compute_hashes(self, file_path: str) -> tuple[str, str]:
         """Compute SHA256 and MD5 hashes of a file in 64KB stream chunks without blocking deletes."""
         sha256 = hashlib.sha256()
@@ -3392,7 +3401,7 @@ class AntivirusEngine:
         try:
             mb_data = urllib.parse.urlencode({"query": "get_info", "hash": clean}).encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/4.0.2 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/4.1.0 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -3430,7 +3439,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/4.0.2 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/4.1.0 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -3470,7 +3479,7 @@ class AntivirusEngine:
             uh_key = "sha256_hash" if len(clean) == 64 else "md5_hash"
             uh_payload = urllib.parse.urlencode({uh_key: clean}).encode('utf-8')
             uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/4.0.2 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/4.1.0 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:

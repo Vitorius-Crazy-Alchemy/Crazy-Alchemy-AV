@@ -53,6 +53,7 @@ def factory_reset_application(
     adaptive_profiles: Any = None,
     sync_firewall: bool = True,
     sync_os_policies: bool = True,
+    reset_fleet_identity: bool = False,
 ) -> FactoryResetReport:
     """
     Resets every engine, persisted state DB/JSON, firewall customization, and setting
@@ -252,7 +253,26 @@ def factory_reset_application(
 
         _run_step("offline_scanner", _reset_offline, report)
 
-    # 11. Clear Firewall Event Logs LAST so prior teardown logs don't pollute fresh state
+    # 11. Preserve AlchemyMesh™ fleet role/PKI identity by default unless explicitly requested
+    if reset_fleet_identity:
+        def _reset_fleet():
+            from backend.fleet.config import (
+                FleetPolicy, ROLE_STANDALONE, get_fleet_data_dir,
+                remove_fleet_firewall_rules, save_fleet_policy,
+            )
+            import shutil as _sh
+            remove_fleet_firewall_rules()
+            save_fleet_policy(FleetPolicy(fleet_role=ROLE_STANDALONE))
+            fdir = get_fleet_data_dir()
+            if fdir.exists():
+                _sh.rmtree(fdir, ignore_errors=True)
+            return True
+
+        _run_step("fleet_identity", _reset_fleet, report)
+    else:
+        report.steps_completed.append("fleet_identity_preserved")
+
+    # 12. Clear Firewall Event Logs LAST so prior teardown logs don't pollute fresh state
     if fw_logger is not None and hasattr(fw_logger, "clear_logs"):
         _run_step("firewall_logs", fw_logger.clear_logs, report)
 

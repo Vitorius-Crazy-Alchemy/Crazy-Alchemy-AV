@@ -63,6 +63,7 @@ PRESERVED_DATA_SUBDIRS: Set[str] = {
     "honeytokens",
     "browser_extension",
     "plugins",
+    "fleet",
 }
 PRESERVED_DATA_FILES: Set[str] = {
     "appprint.db",
@@ -103,6 +104,7 @@ PERSISTENT_DATA_SUBDIRS: Tuple[str, ...] = (
     "signatures",
     "browser_extension",
     "plugins",
+    "fleet",
 )
 CODE_COPY_ITEMS: Tuple[str, ...] = (
     "backend",

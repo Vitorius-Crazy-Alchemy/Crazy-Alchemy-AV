@@ -1,5 +1,5 @@
 """
-Crazy Alchemy v4.0.2 BrainDamage - Standalone Windows Uninstaller Engine
+Crazy Alchemy v4.1.0 BrainDamage - Standalone Windows Uninstaller Engine
 Enterprise-Grade Windows 11 Endpoint Security Suite Uninstaller
 
 Handles comprehensive, clean, and complete uninstallation:
@@ -40,11 +40,11 @@ if not logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "4.0.2"
+APP_VERSION = "4.1.0"
 APP_CODENAME = "BrainDamage"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.4.0.2"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.4.1.0"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -57,6 +57,7 @@ _APP_NAME_TOKENS = (
 
 _LNK_TARGET_MARKERS = (
     "crazyalchemy.securitysuite.",
+    "crazyalchemy.securitysuite.4.1.0",
     "crazyalchemy.securitysuite.4.0.2",
     "crazyalchemy.securitysuite.4.0.1",
     "crazyalchemy.securitysuite.4.0.0",
@@ -916,6 +917,7 @@ def revert_windows_default_configuration(target_dir: Optional[Path] = None):
         "VitoriusFW_PANIC_IN", "VitoriusFW_PANIC_OUT",
         "VFW_PANIC_IN", "VFW_PANIC_OUT",
         "CrazyAlchemy_Service", "CrazyAlchemy_UI",
+        "CrazyAlchemy_FleetServer_TCP", "CrazyAlchemy_WhisperPair_UDP", "CrazyAlchemy_LanRelay_TCP",
         "VitoriusFirewallService", "VitoriusFirewallCoreSvc",
     ]:
         try:

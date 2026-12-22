@@ -3,11 +3,11 @@
 ; Generates standalone setup.exe with Desktop Icon and System Tray Startup
 
 #define MyAppName "Crazy Alchemy"
-#define MyAppVersion "4.0.2"
+#define MyAppVersion "4.1.0"
 #define MyAppCodename "BrainDamage"
 #define MyAppPublisher "Crazy Alchemy"
 #define MyAppExeName "CrazyAlchemy.exe"
-#define MyAppUserModelID "CrazyAlchemy.SecuritySuite.4.0.2"
+#define MyAppUserModelID "CrazyAlchemy.SecuritySuite.4.1.0"
 
 [Setup]
 AppId={{E72F9A3B-4D1C-4B33-90AE-8B7C2A1E5092}
@@ -43,9 +43,9 @@ Name: "installservice"; Description: "Register Crazy Alchemy Background Service 
 ; Dist payload or source files (strictly exclude user/mutable runtime data directories so upgrades never lose data)
 ; Use compile-time preprocessor checks instead of runtime {src} checks (which resolve on end-user PCs)
 #if DirExists("..\dist\CrazyAlchemy")
-Source: "..\dist\CrazyAlchemy\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\plugins\*,data\signatures\*.db*,data\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json"
+Source: "..\dist\CrazyAlchemy\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\plugins\*,data\fleet\*,data\signatures\*.db*,data\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json"
 #else
-Source: "..\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".git*,.gemini*,dist*,build*,build_setup_exe.bat,download_prerequisites.bat,*.spec,*.pyc,__pycache__,*\_metadata\*,*_metadata,config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\plugins\*,data\signatures\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json,data\*.db*"
+Source: "..\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".git*,.gemini*,dist*,build*,build_setup_exe.bat,download_prerequisites.bat,*.spec,*.pyc,__pycache__,*\_metadata\*,*_metadata,config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\plugins\*,data\fleet\*,data\signatures\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json,data\*.db*"
 #endif
 ; Baseline signature DBs copied only when absent so existing user-updated ThreatFox/URLhaus DBs are preserved
 #if FileExists("..\data\signatures\malware_hashes.db")
@@ -67,6 +67,10 @@ Root: HKLM; Subkey: "SOFTWARE\CrazyAlchemy"; ValueType: dword; ValueName: "AllUs
 Root: HKLM; Subkey: "SOFTWARE\CrazyAlchemy"; ValueType: dword; ValueName: "AllUsersGuestLock"; ValueData: "0"; Tasks: not allusers_guest_lock; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\CrazyAlchemy"; ValueType: string; ValueName: "InstallLocation"; ValueData: "{app}"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\CrazyAlchemy"; ValueType: string; ValueName: "InstallerAdmin"; ValueData: "{username}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\CrazyAlchemy"; ValueType: string; ValueName: "FleetRole"; ValueData: "{code:GetFleetRole}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\CrazyAlchemy"; ValueType: dword; ValueName: "FleetPort"; ValueData: "{code:GetFleetPort}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\CrazyAlchemy"; ValueType: string; ValueName: "FleetServerHost"; ValueData: "{code:GetFleetServerHost}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\CrazyAlchemy"; ValueType: string; ValueName: "FleetNodeName"; ValueData: "{code:GetFleetNodeName}"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "CrazyAlchemy"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Tasks: autostart and allusers_guest_lock; Flags: uninsdeletevalue
 
 ; Windows Explorer Context Menu on Files: "Scan with Crazy Alchemy"
@@ -87,6 +91,9 @@ Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""Add-M
 
 ; Seed signatures database
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--offline-scan --init-only"; Flags: runhidden
+
+; Initialize AlchemyMesh™ Deployment Role (Standalone / Server Hub / Client Agent) & Private/Domain LAN firewall rules
+Filename: "{app}\{#MyAppExeName}"; Parameters: "{code:GetFleetInitArgs}"; Flags: runhidden
 
 ; Register elevated Task Scheduler entries with HighestAvailable privileges (Zero UAC Prompts)
 Filename: "schtasks"; Parameters: "/create /tn ""CrazyAlchemy"" /tr ""{app}\{#MyAppExeName}"" /sc ONCE /st 00:00 /it /rl HIGHEST /f"; Flags: runhidden
@@ -125,6 +132,9 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--service remove"; Flags: runhid
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=all profile=any program=""{app}\{#MyAppExeName}"""; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=VitoriusFW_PANIC_IN"; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=VitoriusFW_PANIC_OUT"; Flags: runhidden
+Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=CrazyAlchemy_FleetServer_TCP"; Flags: runhidden
+Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=CrazyAlchemy_WhisperPair_UDP"; Flags: runhidden
+Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=CrazyAlchemy_LanRelay_TCP"; Flags: runhidden
 Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""Remove-NetFirewallRule -DisplayName 'VitoriusFW_*','VFW_*','CrazyAlchemy*' -ErrorAction SilentlyContinue"""; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall set allprofiles state on"; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound"; Flags: runhidden
@@ -154,3 +164,200 @@ Type: filesandordirs; Name: "{tmp}\vitorius_*"
 Type: filesandordirs; Name: "{tmp}\CrazyAlchemy"
 Type: filesandordirs; Name: "{tmp}\crazyalchemy"
 Type: filesandordirs; Name: "{tmp}\crazy_alchemy"
+
+[Code]
+var
+  FleetRolePage: TInputOptionWizardPage;
+  FleetServerPage: TInputQueryWizardPage;
+  FleetServerOptsPage: TInputOptionWizardPage;
+  FleetClientPage: TInputQueryWizardPage;
+  FleetClientOptsPage: TInputOptionWizardPage;
+  FleetTokenTempFile: string;
+
+procedure InitializeWizard;
+begin
+  FleetRolePage := CreateInputOptionPage(
+    wpSelectTasks,
+    'AlchemyMesh Deployment Role',
+    'Choose how this Crazy Alchemy installation operates on your local network.',
+    'You can also enroll, unpair, or change roles later from Settings (requires Admin password).',
+    True,
+    False
+  );
+  FleetRolePage.Add('Standalone (This PC Only — default, no LAN listener)');
+  FleetRolePage.Add('Server Hub (Protect this PC + manage Crazy Alchemy LAN clients)');
+  FleetRolePage.Add('Client Agent (Protect this PC + connect to a Crazy Alchemy Server)');
+  FleetRolePage.SelectedValueIndex := 0;
+
+  FleetServerPage := CreateInputQueryPage(
+    FleetRolePage.ID,
+    'Server Hub Network Settings',
+    'Configure the LAN listening port for AlchemyMesh Server Hub.',
+    'Firewall rules are automatically scoped to Private & Domain LocalSubnet profiles only.'
+  );
+  FleetServerPage.Add('Fleet Hub TCP Port (1-65535):', False);
+  FleetServerPage.Values[0] := '49400';
+
+  FleetServerOptsPage := CreateInputOptionPage(
+    FleetServerPage.ID,
+    'Server Hub Options',
+    'Select optional LAN discovery and service settings.',
+    'Recommended for always-on Server Hubs.',
+    False,
+    False
+  );
+  FleetServerOptsPage.Add('Enable WhisperPair UDP multicast LAN discovery (port 49401)');
+  FleetServerOptsPage.Values[0] := True;
+
+  FleetClientPage := CreateInputQueryPage(
+    FleetRolePage.ID,
+    'Client Agent Pairing Settings',
+    'Connect this PC to your Crazy Alchemy Server Hub (optional — can pair later in the app).',
+    'The enrollment token is transferred via a temporary file and immediately erased after setup.'
+  );
+  FleetClientPage.Add('Server IP or Hostname (blank to pair later):', False);
+  FleetClientPage.Add('Server TCP Port (1-65535):', False);
+  FleetClientPage.Add('Client Display Name:', False);
+  FleetClientPage.Add('Enrollment Token (optional):', True);
+  FleetClientPage.Values[0] := '';
+  FleetClientPage.Values[1] := '49400';
+  FleetClientPage.Values[2] := ExpandConstant('{computername}');
+  FleetClientPage.Values[3] := '';
+
+  FleetClientOptsPage := CreateInputOptionPage(
+    FleetClientPage.ID,
+    'Client Agent Options',
+    'Configure LAN peer sync and local override lock.',
+    'Both options can be adjusted later in Settings.',
+    False,
+    False
+  );
+  FleetClientOptsPage.Add('Allow LanRelay peer-assisted signature chunk sharing (signed chunks only)');
+  FleetClientOptsPage.Add('Enable Managed Lock (require Admin password for local overrides)');
+  FleetClientOptsPage.Values[0] := True;
+  FleetClientOptsPage.Values[1] := False;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if (PageID = FleetServerPage.ID) or (PageID = FleetServerOptsPage.ID) then
+    Result := (FleetRolePage.SelectedValueIndex <> 1)
+  else if (PageID = FleetClientPage.ID) or (PageID = FleetClientOptsPage.ID) then
+    Result := (FleetRolePage.SelectedValueIndex <> 2);
+end;
+
+function IsValidPortStr(S: string): Boolean;
+var
+  P: Integer;
+begin
+  P := StrToIntDef(Trim(S), -1);
+  Result := (P >= 1) and (P <= 65535);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if CurPageID = FleetServerPage.ID then
+  begin
+    if not IsValidPortStr(FleetServerPage.Values[0]) then
+    begin
+      MsgBox('Please enter a valid TCP port between 1 and 65535.', mbError, MB_OK);
+      Result := False;
+    end;
+  end
+  else if CurPageID = FleetClientPage.ID then
+  begin
+    if not IsValidPortStr(FleetClientPage.Values[1]) then
+    begin
+      MsgBox('Please enter a valid Server TCP port between 1 and 65535.', mbError, MB_OK);
+      Result := False;
+    end;
+  end;
+end;
+
+function GetFleetRole(Param: string): string;
+begin
+  if FleetRolePage.SelectedValueIndex = 1 then
+    Result := 'server'
+  else if FleetRolePage.SelectedValueIndex = 2 then
+    Result := 'client'
+  else
+    Result := 'standalone';
+end;
+
+function GetFleetPort(Param: string): string;
+begin
+  if FleetRolePage.SelectedValueIndex = 1 then
+    Result := IntToStr(StrToIntDef(Trim(FleetServerPage.Values[0]), 49400))
+  else if FleetRolePage.SelectedValueIndex = 2 then
+    Result := IntToStr(StrToIntDef(Trim(FleetClientPage.Values[1]), 49400))
+  else
+    Result := '49400';
+end;
+
+function StripQuotesAndCtrl(S: string): string;
+begin
+  Result := Trim(S);
+  StringChangeEx(Result, '"', '', True);
+  StringChangeEx(Result, '''', '', True);
+  StringChangeEx(Result, #13, '', True);
+  StringChangeEx(Result, #10, '', True);
+end;
+
+function GetFleetServerHost(Param: string): string;
+begin
+  if FleetRolePage.SelectedValueIndex = 2 then
+    Result := StripQuotesAndCtrl(FleetClientPage.Values[0])
+  else
+    Result := '';
+end;
+
+function GetFleetNodeName(Param: string): string;
+begin
+  if FleetRolePage.SelectedValueIndex = 2 then
+    Result := StripQuotesAndCtrl(FleetClientPage.Values[2])
+  else
+    Result := ExpandConstant('{computername}');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Tok: string;
+begin
+  if (CurStep = ssInstall) and (FleetRolePage.SelectedValueIndex = 2) then
+  begin
+    Tok := Trim(FleetClientPage.Values[3]);
+    if Tok <> '' then
+    begin
+      FleetTokenTempFile := ExpandConstant('{tmp}\ca_enroll_tok.tmp');
+      SaveStringToFile(FleetTokenTempFile, Tok, False);
+    end;
+  end;
+end;
+
+function GetFleetInitArgs(Param: string): string;
+var
+  RoleStr: string;
+begin
+  RoleStr := GetFleetRole('');
+  Result := '--fleet-init --role ' + RoleStr + ' --fleet-port ' + GetFleetPort('');
+  if RoleStr = 'server' then
+  begin
+    if not FleetServerOptsPage.Values[0] then
+      Result := Result + ' --no-discovery';
+  end
+  else if RoleStr = 'client' then
+  begin
+    if GetFleetServerHost('') <> '' then
+      Result := Result + ' --server-host "' + GetFleetServerHost('') + '"';
+    if GetFleetNodeName('') <> '' then
+      Result := Result + ' --node-name "' + GetFleetNodeName('') + '"';
+    if FleetTokenTempFile <> '' then
+      Result := Result + ' --enroll-token-file "' + FleetTokenTempFile + '"';
+    if not FleetClientOptsPage.Values[0] then
+      Result := Result + ' --no-lan-relay';
+    if FleetClientOptsPage.Values[1] then
+      Result := Result + ' --managed-lock';
+  end;
+end;

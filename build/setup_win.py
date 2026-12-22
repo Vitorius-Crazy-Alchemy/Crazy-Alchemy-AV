@@ -62,11 +62,11 @@ except (ImportError, AttributeError):
     wintypes = None
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "4.0.2"
+APP_VERSION = "4.1.0"
 APP_CODENAME = "BrainDamage"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.4.0.2"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.4.1.0"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 
 REQUIRED_PREREQUISITES = {
@@ -76,6 +76,7 @@ REQUIRED_PREREQUISITES = {
     "yara-python": {"min_version": "4.3.0", "module": "yara", "pip_name": "yara-python>=4.3.0"},
     "pywin32": {"min_version": "306", "module": "win32api", "pip_name": "pywin32>=306", "win_only": True},
     "scapy": {"min_version": "2.5.0", "module": "scapy", "pip_name": "scapy>=2.5.0"},
+    "cryptography": {"min_version": "42.0.0", "module": "cryptography", "pip_name": "cryptography>=42.0.0"},
 }
 
 NPCAP_DOWNLOAD_URL = "https://nmap.org/npcap/dist/npcap-1.90.exe"
@@ -342,7 +343,7 @@ def ensure_npcap_installed(prereq_dir: Optional[Path] = None, silent: bool = Fal
             target_dl.parent.mkdir(parents=True, exist_ok=True)
             print(f"  [→] Downloading Npcap installer from {NPCAP_DOWNLOAD_URL} ...")
             import urllib.request
-            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy-Setup/4.0.2"})
+            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy-Setup/4.1.0"})
             with urllib.request.urlopen(req, timeout=45) as resp, open(target_dl, "wb") as fh:
                 shutil.copyfileobj(resp, fh)
             if target_dl.is_file() and target_dl.stat().st_size > 100_000:
@@ -1648,12 +1649,99 @@ def run_installation(
     install_service: bool = False,
     launch_after: bool = False,
     all_users_guest_lock: Optional[bool] = None,
-    silent: bool = False
+    silent: bool = False,
+    fleet_role: Optional[str] = None,
+    fleet_port: int = 49400,
+    fleet_server_host: str = "",
+    fleet_enroll_token: str = "",
+    fleet_enroll_token_file: str = "",
+    fleet_node_name: str = "",
+    fleet_managed_lock: Optional[bool] = None,
+    fleet_discovery: bool = True,
+    fleet_lan_relay: bool = True,
 ) -> bool:
     print("=" * 65)
     print(f"  {APP_NAME} v{APP_VERSION} ({APP_CODENAME})")
     print("  Enterprise Windows 11 Firewall & Antivirus Setup")
     print("=" * 65)
+
+    # Interactive / CLI AlchemyMesh™ Deployment Role selection
+    role_norm = (fleet_role or "").strip().lower()
+    if role_norm not in ("standalone", "server", "client"):
+        if silent or not sys.stdin or not sys.stdin.isatty():
+            role_norm = "standalone"
+        else:
+            print("\n[Option] AlchemyMesh™ Deployment Mode (Local / Server / Client):")
+            print("  1) Standalone   - Protect this PC only (default, no LAN listener)")
+            print("  2) Server Hub   - Protect this PC + manage Crazy Alchemy clients on your LAN")
+            print("  3) Client Agent - Protect this PC + connect to a Crazy Alchemy Server on your LAN")
+            try:
+                r_ans = input("Select mode [1/2/3] (default 1): ").strip().lower()
+                if r_ans in ("2", "server", "hub", "s"):
+                    role_norm = "server"
+                elif r_ans in ("3", "client", "agent", "c"):
+                    role_norm = "client"
+                else:
+                    role_norm = "standalone"
+            except EOFError:
+                role_norm = "standalone"
+
+    if not silent and sys.stdin and sys.stdin.isatty():
+        if role_norm == "server":
+            try:
+                p_in = input(f"  Fleet Server TCP Port [{fleet_port}]: ").strip()
+                if p_in.isdigit() and 1 <= int(p_in) <= 65535:
+                    fleet_port = int(p_in)
+                d_in = input("  Enable WhisperPair™ LAN Discovery beacon? [Y/n]: ").strip().lower()
+                fleet_discovery = d_in in ("", "y", "yes")
+                if not install_service:
+                    svc_in = input("  Install Windows Background Service for always-on Server Hub? [Y/n]: ").strip().lower()
+                    install_service = svc_in in ("", "y", "yes")
+            except EOFError:
+                pass
+        elif role_norm == "client":
+            try:
+                if not fleet_server_host:
+                    print("  [*] Listening briefly for WhisperPair™ LAN Server beacons...")
+                    try:
+                        from backend.fleet.discovery import scan_for_servers
+                        found = scan_for_servers(timeout_sec=2.0)
+                        if found:
+                            for idx_f, srv in enumerate(found, 1):
+                                print(f"      {idx_f}) {srv['server_name']} ({srv['ip']}:{srv['port']}) [{srv['ca_fp_prefix']}]")
+                            pick = input("  Select discovered server number or type IP/hostname: ").strip()
+                            if pick.isdigit() and 1 <= int(pick) <= len(found):
+                                chosen = found[int(pick) - 1]
+                                fleet_server_host = str(chosen["ip"])
+                                fleet_port = int(chosen["port"])
+                            elif pick:
+                                fleet_server_host = pick
+                    except Exception:
+                        pass
+                if not fleet_server_host:
+                    fleet_server_host = input("  Server IP or hostname (leave blank to pair later in GUI): ").strip()
+                p_in = input(f"  Fleet Server TCP Port [{fleet_port}]: ").strip()
+                if p_in.isdigit() and 1 <= int(p_in) <= 65535:
+                    fleet_port = int(p_in)
+                if fleet_server_host and not fleet_enroll_token and not fleet_enroll_token_file:
+                    fleet_enroll_token = input("  Enrollment Token (optional, leave blank to pair in GUI): ").strip()
+                def_name = os.environ.get("COMPUTERNAME", "")
+                if not fleet_node_name:
+                    fleet_node_name = input(f"  Client Display Name [{def_name}]: ").strip() or def_name
+                if fleet_managed_lock is None:
+                    ml_in = input("  Enable Managed Lock (Admin password required for local overrides)? [y/N]: ").strip().lower()
+                    fleet_managed_lock = ml_in in ("y", "yes")
+                rl_in = input("  Allow LanRelay™ peer-assisted signature sharing? [Y/n]: ").strip().lower()
+                fleet_lan_relay = rl_in in ("", "y", "yes")
+                if not install_service:
+                    svc_in = input("  Install Windows Background Service (manage even before logon)? [Y/n]: ").strip().lower()
+                    install_service = svc_in in ("", "y", "yes")
+            except EOFError:
+                pass
+
+    if fleet_managed_lock is None:
+        fleet_managed_lock = False
+    print(f"[*] AlchemyMesh™ Deployment Role: {role_norm.upper()} (port {fleet_port})")
 
     if all_users_guest_lock is None:
         if silent or not sys.stdin or not sys.stdin.isatty():
@@ -1729,7 +1817,7 @@ def run_installation(
     )
     data_preserve_ignore = shutil.ignore_patterns(
         "*.pyc", "__pycache__", "config", "quarantine", "logs", "backups",
-        "HoneyTokens", "plugins", "*.db", "*.db-wal", "*.db-shm",
+        "HoneyTokens", "plugins", "fleet", "*.db", "*.db-wal", "*.db-shm",
         "telemetry_shield_state.json", "blocked_ip_history.json",
         "offline_scan_pending.json", "offline_scan_results.json",
         "asr_baseline.json", "install_policy.json",
@@ -1958,6 +2046,52 @@ def run_installation(
     except Exception as e:
         logger.warning(f"Guest lock policy setup notice: {e}")
 
+    # Persist AlchemyMesh™ fleet role, PKI/bootstrap intent & Private/Domain-scoped firewall rules
+    try:
+        from backend.fleet.config import (
+            FleetPolicy,
+            provision_fleet_firewall_rules,
+            save_client_bootstrap,
+            save_fleet_policy,
+        )
+        token_val = str(fleet_enroll_token or "").strip()
+        if fleet_enroll_token_file:
+            tf = Path(fleet_enroll_token_file)
+            if tf.is_file():
+                try:
+                    token_val = tf.read_text(encoding="utf-8").strip()
+                    tf.write_bytes(b"\x00" * max(64, tf.stat().st_size))
+                    tf.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        f_policy = FleetPolicy(
+            fleet_role=role_norm,
+            fleet_port=int(fleet_port),
+            fleet_discovery_enabled=bool(fleet_discovery),
+            fleet_lan_relay_enabled=bool(fleet_lan_relay),
+            fleet_managed_lock=bool(fleet_managed_lock),
+            fleet_server_host=str(fleet_server_host or "").strip(),
+            fleet_node_name=str(fleet_node_name or "").strip(),
+        )
+        save_fleet_policy(f_policy)
+        if role_norm == "server":
+            from backend.fleet.crypto import ensure_server_pki
+            from backend.fleet.config import get_fleet_data_dir
+            ensure_server_pki(get_fleet_data_dir() / "pki")
+        elif role_norm == "client" and f_policy.fleet_server_host and token_val:
+            save_client_bootstrap(
+                server_host=f_policy.fleet_server_host,
+                server_port=f_policy.fleet_port,
+                enroll_token=token_val,
+                node_name=f_policy.fleet_node_name,
+            )
+        fw_ok, fw_errs = provision_fleet_firewall_rules(f_policy)
+        if not fw_ok:
+            logger.debug(f"Fleet firewall rule notice: {fw_errs}")
+        print(f" [✓] AlchemyMesh™ configured as {role_norm.upper()} (Private/Domain LAN scoped).")
+    except Exception as e:
+        logger.warning(f"AlchemyMesh fleet setup notice: {e}")
+
     if all_users_guest_lock:
         _grant_all_users_read_execute(target_dir)
         # If running from source Python (C# launcher or script wrapper without PyInstaller _internal bundle),
@@ -2045,11 +2179,43 @@ if __name__ == "__main__":
     elif any(f in sys.argv for f in ("--single-user", "--no-all-users")):
         all_users_opt = False
 
+    def _arg_val(flag: str, default: str = "") -> str:
+        if flag in sys.argv:
+            idx_f = sys.argv.index(flag)
+            if idx_f + 1 < len(sys.argv):
+                return str(sys.argv[idx_f + 1])
+        for a in sys.argv:
+            if a.startswith(flag + "="):
+                return a.split("=", 1)[1]
+        return default
+
+    f_role = _arg_val("--role", "") or None
+    f_port_raw = _arg_val("--fleet-port", "49400")
+    f_port = int(f_port_raw) if f_port_raw.isdigit() else 49400
+    f_server = _arg_val("--server-host", "")
+    f_token = _arg_val("--enroll-token", "")
+    f_token_file = _arg_val("--enroll-token-file", "")
+    f_node = _arg_val("--node-name", "")
+    f_lock: Optional[bool] = None
+    if "--managed-lock" in sys.argv:
+        f_lock = True
+    elif "--no-managed-lock" in sys.argv:
+        f_lock = False
+
     ok = run_installation(
         source_dir=src,
         install_service=install_svc,
         launch_after=launch_app,
         all_users_guest_lock=all_users_opt,
-        silent=is_silent
+        silent=is_silent,
+        fleet_role=f_role,
+        fleet_port=f_port,
+        fleet_server_host=f_server,
+        fleet_enroll_token=f_token,
+        fleet_enroll_token_file=f_token_file,
+        fleet_node_name=f_node,
+        fleet_managed_lock=f_lock,
+        fleet_discovery="--no-discovery" not in sys.argv,
+        fleet_lan_relay="--no-lan-relay" not in sys.argv,
     )
     sys.exit(0 if ok else 1)

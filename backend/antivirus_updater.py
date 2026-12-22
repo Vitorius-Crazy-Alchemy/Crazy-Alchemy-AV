@@ -54,7 +54,7 @@ COMMUNITY_SHA256_FEED_PART2_URL = "https://raw.githubusercontent.com/romainmarco
 GITHUB_MALICIOUS_HASH_TREE_API = "https://api.github.com/repos/romainmarcoux/malicious-hash/git/trees/main?recursive=1"
 GITHUB_MALICIOUS_HASH_RAW_BASE = "https://raw.githubusercontent.com/romainmarcoux/malicious-hash/main/"
 
-_USER_AGENT = "CrazyAlchemy-AV/4.0.2 (Windows 11 x64)"
+_USER_AGENT = "CrazyAlchemy-AV/4.1.0 (Windows 11 x64)"
 _HEX_CHARS = frozenset("0123456789abcdef")
 _GENERIC_FAMILIES = frozenset({"", "Trojan.Generic", "Malware", "Malware.Payload"})
 _RETRYABLE_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -403,12 +403,14 @@ class SignatureUpdater:
         api_key: Optional[str] = None,
         api_key_provider: Optional[Callable[[], Optional[str]]] = None,
         fw_core=None,
+        allow_internet_sync_cb: Optional[Callable[[], bool]] = None,
     ):
         self.db_path = Path(db_path)
         self.fw_logger = fw_logger
         self.fw_core = fw_core
         self.on_update_callback = on_update_callback
         self._api_key_provider = api_key_provider
+        self._allow_internet_sync_cb = allow_internet_sync_cb
         self.api_key = _normalize_auth_key(api_key) or _normalize_auth_key(
             os.environ.get("MALWAREBAZAAR_API_KEY")
             or os.environ.get("ABUSE_CH_API_KEY")
@@ -624,6 +626,14 @@ class SignatureUpdater:
             msg = ""
             count = 0
             try:
+                if self._allow_internet_sync_cb is not None:
+                    try:
+                        if not self._allow_internet_sync_cb():
+                            self._last_status = "Managed by AlchemyMesh™ Server Hub (Abuse.ch quota preserved)"
+                            self._wake_event.wait(timeout=300)
+                            continue
+                    except Exception:
+                        pass
                 self._last_attempt = local_now_iso()
                 need_full = force_full or self._needs_initial_full_sync()
                 if need_full:
@@ -694,7 +704,7 @@ class SignatureUpdater:
             "last_sync": "Never",
             "full_sync": None,
             "mb_full_sync": None,
-            "version": "4.0.2",
+            "version": "4.1.0",
             "auto_update_enabled": self._running,
             "interval_hours": self.interval_hours,
             "allowed_intervals": list(ALLOWED_UPDATE_INTERVALS),
