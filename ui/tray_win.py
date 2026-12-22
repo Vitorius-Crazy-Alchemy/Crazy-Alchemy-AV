@@ -182,10 +182,22 @@ class WindowsTrayIndicator(QObject if HAS_PYQT6 else object):
         else:
             self.tray_icon.setIcon(self.normal_icon)
             self.act_panic.setText("⛔ Panic Lockdown (Block All)")
+            fleet_suffix = ""
+            fm = getattr(self.app_win, "fleet_manager", None)
+            if fm is not None:
+                try:
+                    if hasattr(fm, "get_fleet_overview"):
+                        ov = fm.get_fleet_overview()
+                        fleet_suffix = f" | Hub: {ov.get('online_count', 0)}/{ov.get('node_count', 0)} online"
+                    elif hasattr(fm, "get_status"):
+                        st = fm.get_status()
+                        fleet_suffix = " | Fleet: Linked" if st.get("connected") else " | Fleet: Offline"
+                except Exception:
+                    pass
             if threats_count > 0:
-                self.tray_icon.setToolTip(f"Crazy Alchemy — {profile_name} (⚠️ {threats_count} Threats Quarantined)")
+                self.tray_icon.setToolTip(f"Crazy Alchemy — {profile_name} (⚠️ {threats_count} Threats Quarantined){fleet_suffix}")
             else:
-                self.tray_icon.setToolTip(f"Crazy Alchemy — {profile_name} Protected")
+                self.tray_icon.setToolTip(f"Crazy Alchemy — {profile_name} Protected{fleet_suffix}")
 
     def show_notification(self, title: str, message: str, is_warning: bool = False, duration_ms: int = 4000):
         if not self.tray_icon:

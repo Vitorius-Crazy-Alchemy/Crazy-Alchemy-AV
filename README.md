@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v4.0.2 BrainDamage
+# ⚡ Crazy Alchemy v4.1.0 BrainDamage
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,31 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v4.0.2 BrainDamage** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v4.1.0 BrainDamage** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, LAN fleet management (**AlchemyMesh™**), and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station or older dual-core workstation requiring responsive low-overhead protection, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without stalling the desktop UI.
 
 ---
 
-## 🚀 What's New in Version 4.0.2 BrainDamage
+## 🚀 What's New in Version 4.1.0 BrainDamage
+
+- 🌐 **`AlchemyMesh™` Zero-Broker LAN Fleet Control Plane ([`backend/fleet/`](backend/fleet/), [`ui/pages/fleet.py`](ui/pages/fleet.py))**:
+  - **One Codebase, Three Roles (`Standalone` / `Server Hub` / `Client Agent`):** Deploy Crazy Alchemy locally as `standalone` (default, zero LAN listeners), as a **`server`** hub managing LAN endpoints (and running locally too), or as a **`client`** agent connected outbound to your Server Hub — switchable during install or later in **LAN Fleet** (`authorize_admin_change()` gated).
+  - **Merkle-Lane Content-Addressed Store (`CA-CAS`, [`backend/fleet/merkle.py`](backend/fleet/merkle.py)):** Splits AV hash DBs (`malware_hashes.db`), malicious domains (`malware_domains.db`), YARA bundles (`*.yar`/`*.yara`), and `restored_exclusions` into immutable 64 KB SHA-256 chunks indexed by a signed binary Merkle tree — heartbeats transfer **0 bytes** when roots match, and Clients proxy Abuse.ch updates through the Server (preserving the **4×/day full-export quota** across the entire LAN, with configurable 48h offline fallback).
+  - **`WhisperPair™` Discovery & SAS Pairing ([`backend/fleet/discovery.py`](backend/fleet/discovery.py), [`backend/fleet/crypto.py`](backend/fleet/crypto.py)):** TTL=1 UDP multicast LAN beacon (`239.255.77.84:49401`, public metadata only — never secrets), single-use/counted enrollment tokens, and matching Short Authentication String (`WORD-WORD-NN`) verification to prevent rogue-server spoofing.
+  - **`LanRelay™` Peer-Assisted Signature Fan-Out ([`backend/fleet/relay.py`](backend/fleet/relay.py)):** Short-lived Server-signed swarm tickets let synced LAN Clients serve verified 64 KB signature chunks to sibling Clients; every chunk is SHA-256 verified against the Server-signed Merkle root before merging.
+  - **`Deadman Rollback™` & `CanaryGate™` ([`backend/fleet/client.py`](backend/fleet/client.py), [`backend/fleet/policy.py`](backend/fleet/policy.py)):** Remote firewall/profile/policy edits execute inside atomic transactions that automatically roll back if the Client loses Server check-in ACK after applying the change; staged canary rollouts halt automatically if health regressions occur.
+  - **`HerdPulse™` Collective Threat Inoculation ([`backend/fleet/herdpulse.py`](backend/fleet/herdpulse.py)):** Correlates client-reported hashes, domains, and public TrapNet intruder IPs (refusing LAN/loopback IPs) across the fleet for 1-click inoculation (or optional Auto-Inoculate).
+  - **`LedgerLog™` Tamper-Evident Fleet Logs ([`backend/fleet/server_db.py`](backend/fleet/server_db.py), [`ui/pages/logs.py`](ui/pages/logs.py)):** Ships `security_events.jsonl` with monotonic `seq` + rolling SHA-256 chain hashes into unified `fleet_logs.db`; flags sequence gaps or forged digests immediately, adds a Server-only `Local PC | All Fleet Nodes | Client` selector in **Event Log**, and renders a lightweight **Fleet Constellation** overlay on the **Gibson 3D Map** ([`ui/pages/cyber_map.py`](ui/pages/cyber_map.py)).
+  - **Dual Non-Downgrading Crypto Backends:** Automatic **X.509 mTLS + Ed25519** signing when `cryptography>=42.0.0` is installed (added to `requirements.txt` and installer prerequisites), with an honest loopback-restricted `hmac-sha256` + anti-replay fallback when `cryptography` is absent.
+- 💿 **Installer Role Selection & Service Integration ([`build/setup_win.py`](build/setup_win.py), [`build/installer.iss`](build/installer.iss), [`service/vitorius_service.py`](service/vitorius_service.py))**:
+  - **Interactive & Silent Role Setup:** Choose **Standalone**, **Server Hub**, or **Client Agent** in both the Python/EXE installer (`--role`, `--fleet-port`, `--server-host`, `--enroll-token`, `--enroll-token-file`, `--node-name`, `--managed-lock`, `--no-discovery`, `--no-lan-relay`) and Inno Setup wizard pages (token transferred via shredded temp file).
+  - **LAN-Only Firewall & Upgrade Safety:** Auto-provisions `CrazyAlchemy_FleetServer_TCP`, `CrazyAlchemy_WhisperPair_UDP`, and `CrazyAlchemy_LanRelay_TCP` strictly on `profile=private,domain` + `remoteip=LocalSubnet`, preserves `data\fleet` across upgrades, cleans rules on uninstall, and guards fleet identity on factory reset unless explicitly requested.
+  - **Background Service Hosting:** Hosts `FleetServerHub` or `FleetClientAgent` inside `CoreServiceDaemon` when the Windows service is active (with `FLEET_STATUS`, `FLEET_SYNC_NOW`, and `FLEET_PUBLISH_AV` Named Pipe actions), or seamlessly in-process otherwise.
+- 🏷️ **Release Alignment (`v4.1.0 BrainDamage`):** Updated application metadata, `CrazyAlchemy.exe` native launcher resources, Manifest V3 Web Shield extension, Inno Setup installer, uninstall markers, documentation, and baseline signature DB metadata to `4.1.0` (`BrainDamage`).
+
+<details>
+<summary>📋 Earlier Highlights from v4.0.2 BrainDamage</summary>
 
 - 🔄 **Resumable Abuse.ch Full Exports & `Truncated transfer` Fix ([`backend/antivirus_updater.py`](backend/antivirus_updater.py))**:
   - **Validator-Safe HTTP `Range` + `If-Range` Resume:** Enabled up to 32 progress-making resume hops on `MalwareBazaar` and `ThreatFox` full exports (`full.csv.zip`), requiring `Content-Encoding` in `("", "identity")` (fixing the bug where `Content-Encoding: identity` disabled resume), `Accept-Ranges: bytes`, strong `ETag` (falling back to `Last-Modified` for weak `W/` ETags), and validated `Content-Range: bytes <start>-<end>/<total>` headers so hourly archive rotations never splice corrupt bytes.
@@ -27,6 +45,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
   - **Actionable Firewall/Socket Diagnostics:** Added `THREAT_FEED_HOSTNAMES`, `is_socket_permission_error()`, `match_threat_feed_host_for_ip()` (bounded 2s DNS lookup with TTL cache that does not poison on offline failures), and `format_network_error()` (wired with optional `fw_core=fw_core` from `main_win.py`) to report exact blocked host/IPs, `VitoriusFW_Block_IP_<ip>_OUT` rule hints, and active proxies — immediately halting useless retries and skipping redundant `mb-api.abuse.ch` fallback calls on `WinError 10013` / `WSAEACCES` / `errno=10013`.
   - **Gibson 3D Map Self-Block Guard:** Added a `QMessageBox.warning` confirmation (defaulting to `No`) in `_action_block_ip()` before blocking any IP/CIDR that resolves to Crazy Alchemy's own Abuse.ch / GitHub threat-feed endpoints.
 - 🏷️ **Release Alignment (`v4.0.2 BrainDamage`):** Updated application metadata, `CrazyAlchemy.exe` native launcher resources, Manifest V3 Web Shield extension, Inno Setup installer, uninstall markers, documentation, and baseline signature DB metadata to `4.0.2` (`BrainDamage`).
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v4.0.1 BrainDamage</summary>
@@ -609,7 +629,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 | **Gaming Safeguards** | Shared process, anti-cheat, UDP, DNS, and CGNAT exclusion guards (`network_safeguards.py`) |
 | **Deception Layer** | Python `socket` with `SO_EXCLUSIVEADDRUSE` & WFP rule injector |
 | **Browser Bridge** | Localhost HTTP / WebSocket companion daemon with Manifest V3 |
-| **Runtime Dependencies** | `PyQt6`, `psutil`, `watchdog`, `yara-python`, `pywin32`, `scapy` (plus optional `Npcap >= 1.90`) |
+| **Runtime Dependencies** | `PyQt6`, `psutil`, `watchdog`, `yara-python`, `pywin32`, `scapy`, `cryptography>=42.0.0` (plus optional `Npcap >= 1.90`) |
 | **Build Dependency** | `pyinstaller>=6.0.0` (packaging only, separated from runtime) |
 
 ---
@@ -617,7 +637,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_4_0_2/
+CrazyAlchemy_4_1_0/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -627,10 +647,10 @@ CrazyAlchemy_4_0_2/
 ├── build_setup_exe.bat          # Native standalone setup.exe builder
 ├── requirements.txt             # Runtime Python dependencies (+ Npcap guide)
 ├── requirements-build.txt       # PyInstaller build dependency
-├── backend/                     # AV engine, AegisMind™ Super-Learning, Plugins, Audit Enterprise, Telemetry Shield, Factory Reset, cyber map & shields
+├── backend/                     # AV engine, AlchemyMesh™ Fleet, AegisMind™ Super-Learning, Plugins, Audit Enterprise, Telemetry Shield, Factory Reset, cyber map & shields
 ├── data/                        # Default config, browser extension, icons, YARA rules & clean seed DBs
 ├── service/                     # LocalSystem Windows service & named pipe IPC daemon
-├── ui/                          # PyQt6 main window, tray, Plugins, Audit Enterprise, Gibson 3D Map & 167 Forensics UI
+├── ui/                          # PyQt6 main window, tray, LAN Fleet, Plugins, Audit Enterprise, Gibson 3D Map & 167 Forensics UI
 └── build/                       # PyInstaller specs, Inno Setup script & installer engine
 ```
 
@@ -639,7 +659,7 @@ CrazyAlchemy_4_0_2/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_4_0_2`).
+1. Extract or place the suite folder on your local drive (for example, `E:\Vitorius\CrazyAlchemy_4_1_0`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 4. To upgrade an older installation in-place without losing settings, profiles, quarantine vaults, or signature databases, double-click `update.bat` or run `python main_win.py --update`.
@@ -647,7 +667,7 @@ CrazyAlchemy_4_0_2/
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd G:\Vitorius\CrazyAlchemy_4_0_2
+cd E:\Vitorius\CrazyAlchemy_4_1_0
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -655,7 +675,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v4.0.2 BrainDamage
+# 4. Launch Crazy Alchemy v4.1.0 BrainDamage
 python main_win.py
 ```
 
@@ -665,6 +685,7 @@ python main_win.py
 - `--offline-scan` (`--init-only` to seed runtime data without scanning) — Run the isolated pre-boot offline scanner.
 - `--panic` / `--unpanic` — Toggle Windows Panic Lockdown traffic isolation directly from the CLI.
 - `--service install|start|stop|remove` — Manage the `VitoriusFirewallService` background service.
+- `--fleet-init --role standalone|server|client ...` — Configure `AlchemyMesh™` deployment role, LAN-scoped firewall rules, PKI, or pending client bootstrap (supports `--enroll-token-file`).
 - `--update` — Launch the zero-data-loss in-place updater to upgrade an existing installation.
 - `--uninstall` / `-u` — Run the standalone Windows uninstaller engine.
 
@@ -684,5 +705,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v4.0.2 BrainDamage
+- **Edition:** Crazy Alchemy v4.1.0 BrainDamage
 - **License:** Released under the [MIT License](LICENSE).

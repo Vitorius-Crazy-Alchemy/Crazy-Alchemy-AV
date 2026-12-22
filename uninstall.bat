@@ -4,7 +4,7 @@ title Crazy Alchemy - Local Uninstaller
 color 0C
 
 echo ===============================================================================
-echo   Crazy Alchemy v4.0.2 BrainDamage - Local Uninstaller
+echo   Crazy Alchemy v4.1.0 BrainDamage - Local Uninstaller
 echo   Cleanly Remove Windows Service, Firewall Rules, Taskbar Pins, and Traces
 echo ===============================================================================
 echo.
@@ -249,6 +249,7 @@ if "!UNINST_SUCCESS!"=="0" (
         reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\%%~K.exe" /f >nul 2>&1
         reg delete "HKCR\Applications\%%~K.exe" /f >nul 2>&1
     )
+    reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.4.1.0" /f >nul 2>&1
     reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.4.0.2" /f >nul 2>&1
     reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.4.0.1" /f >nul 2>&1
     reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\CrazyAlchemy.SecuritySuite.4.0.0" /f >nul 2>&1

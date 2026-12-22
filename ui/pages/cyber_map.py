@@ -2888,11 +2888,64 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         if self._traceroute_overlay:
             self._draw_traceroute_overlay(painter, w, h, node_map)
 
+        # Optional AlchemyMesh™ Fleet Constellation overlay (zero overhead in Standalone mode)
+        self._draw_fleet_constellation_overlay(painter, w, h)
+
         self._draw_telemetry_hud(painter, w, h, snap)
         if (self.hovered_node_id or self.hovered_edge_id) and not (self._dragging_orbit or self._dragging_pan or self._dragging_minimap):
             self._draw_hover_card(painter, w, h, node_map, visible_edges)
         painter.end()
         self._last_paint_ms = (time.perf_counter() - t_paint0) * 1000.0
+
+    def _draw_fleet_constellation_overlay(self, painter: QPainter, w: float, h: float):
+        """Draws a subtle orbiting AlchemyMesh™ Fleet Constellation strip when Server Hub manages clients."""
+        try:
+            win = self.window() if hasattr(self, "window") else None
+            fm = getattr(win, "fleet_manager", None) if win is not None else None
+            if fm is None or not hasattr(fm, "get_constellation_snapshot"):
+                return
+            nodes = fm.get_constellation_snapshot()
+            if not nodes:
+                return
+            import math
+            cx = w - 135.0
+            cy = 112.0
+            r_outer = 54.0
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(QPen(QColor(56, 189, 248, 90), 1.0, Qt.PenStyle.DashLine))
+            painter.setBrush(QColor(15, 23, 42, 175))
+            painter.drawRoundedRect(int(cx - 88), int(cy - 76), 176, 158, 10, 10)
+            painter.setPen(QColor(125, 211, 252))
+            painter.drawText(int(cx - 76), int(cy - 58), f"ALCHEMYMESH ({len(nodes)})")
+            # Server hub node at center
+            painter.setBrush(QColor(14, 165, 233))
+            painter.setPen(QPen(QColor(224, 242, 254), 1.2))
+            painter.drawEllipse(int(cx - 7), int(cy - 7), 14, 14)
+            # Orbiting enrolled clients
+            cnt = min(len(nodes), 16)
+            for i in range(cnt):
+                nd = nodes[i]
+                ang = (2.0 * math.pi * i) / max(1, cnt) - math.pi / 2.0
+                nx = cx + math.cos(ang) * r_outer
+                ny = cy + math.sin(ang) * r_outer
+                st = str(nd.get("status") or "offline")
+                if nd.get("tamper") or nd.get("panic"):
+                    col = QColor(244, 63, 94)
+                elif st == "drifted":
+                    col = QColor(245, 158, 11)
+                elif st == "online":
+                    col = QColor(34, 197, 94)
+                else:
+                    col = QColor(100, 116, 139)
+                painter.setPen(QPen(QColor(col.red(), col.green(), col.blue(), 130), 1.1))
+                painter.drawLine(int(cx), int(cy), int(nx), int(ny))
+                painter.setBrush(col)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(int(nx - 4), int(ny - 4), 8, 8)
+            painter.restore()
+        except Exception:
+            pass
 
     def _draw_cyber_grid(self, painter: QPainter, w: float, h: float, panic: bool, eapm: float):
         extent = 630.0

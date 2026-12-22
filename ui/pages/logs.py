@@ -55,6 +55,12 @@ class LogsPage(QWidget if HAS_PYQT6 else object):
         self.sev_combo.addItems(["All Severities", "CRITICAL Only", "WARNING Only", "INFO Only"])
         self.sev_combo.currentIndexChanged.connect(self.refresh)
         filter_bar.addWidget(self.sev_combo)
+
+        self.source_combo = QComboBox()
+        self.source_combo.addItem("Local PC", "local")
+        self.source_combo.currentIndexChanged.connect(self.refresh)
+        self.source_combo.setVisible(False)
+        filter_bar.addWidget(self.source_combo)
         t_lay.addLayout(filter_bar)
 
         layout.addWidget(t_card)
@@ -97,12 +103,49 @@ class LogsPage(QWidget if HAS_PYQT6 else object):
             else:
                 QMessageBox.warning(self, "Clear Failed", "Could not clear audit logs.")
 
+    def _sync_fleet_sources(self):
+        fm = getattr(self.main_win, "fleet_manager", None)
+        is_srv = fm is not None and hasattr(fm, "db") and hasattr(fm.db, "query_logs")
+        self.source_combo.setVisible(is_srv)
+        if not is_srv:
+            return
+        cur_data = self.source_combo.currentData()
+        existing = [self.source_combo.itemData(i) for i in range(self.source_combo.count())]
+        desired = [("Local PC", "local"), ("All Fleet Nodes", "all")]
+        for n in fm.db.list_nodes():
+            desired.append((f"Client: {n['display_name']}", n["node_id"]))
+        if [d[1] for d in desired] != existing:
+            self.source_combo.blockSignals(True)
+            self.source_combo.clear()
+            for lbl, val in desired:
+                self.source_combo.addItem(lbl, val)
+            idx = self.source_combo.findData(cur_data)
+            if idx >= 0:
+                self.source_combo.setCurrentIndex(idx)
+            self.source_combo.blockSignals(False)
+
     def refresh(self):
         if not HAS_PYQT6:
             return
-        events = self.logger.get_recent_events(limit=500)
+        self._sync_fleet_sources()
+        src_mode = self.source_combo.currentData() if self.source_combo.isVisible() else "local"
         search_txt = self.search_input.text().strip().lower()
         sev_filter = self.sev_combo.currentText()
+        if src_mode and src_mode != "local":
+            fm = getattr(self.main_win, "fleet_manager", None)
+            sev_arg = {"CRITICAL Only": "critical", "WARNING Only": "warning", "INFO Only": "info"}.get(sev_filter, "")
+            raw_rows = fm.db.query_logs(node_id=src_mode, severity=sev_arg, search=search_txt, limit=500) if fm else []
+            events = [
+                {
+                    "timestamp": r.get("timestamp", ""),
+                    "severity": r.get("severity", "info"),
+                    "event_type": f"[{r.get('node_name') or r.get('node_id')}] {r.get('event_type', '')}",
+                    "message": r.get("message", ""),
+                }
+                for r in raw_rows
+            ]
+        else:
+            events = self.logger.get_recent_events(limit=500)
 
         filtered = []
         for e in events:

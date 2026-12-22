@@ -56,6 +56,7 @@ _LAZY_PAGE_SPECS = (
     ("profiles", "ui.pages.profiles", "ProfilesPage"),
     ("audit", "ui.pages.audit_enterprise", "AuditEnterprisePage"),
     ("plugins", "ui.pages.plugins", "PluginsPage"),
+    ("fleet", "ui.pages.fleet", "FleetPage"),
     ("logs", "ui.pages.logs", "LogsPage"),
     ("settings", "ui.pages.settings", "SettingsPage"),
 )
@@ -142,7 +143,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                  honeypot_mgr=None, chainguard_engine=None, appprint_engine=None, realtime_shield=None,
                  offline_scanner=None, darkweb_monitor=None, email_shield=None, exploit_shield=None,
                  defender_mgr=None, browser_shield=None, telemetry_shield=None, enterprise_audit=None,
-                 aegismind_engine=None, plugin_manager=None):
+                 aegismind_engine=None, plugin_manager=None, fleet_manager=None):
         if HAS_PYQT6:
             super().__init__()
 
@@ -165,6 +166,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self.defender_mgr = defender_mgr
         self.aegismind_engine = aegismind_engine
         self.plugin_manager = plugin_manager
+        self.fleet_manager = fleet_manager
         self._force_quit = False
         self._panic_toggle_busy = False
 
@@ -479,6 +481,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             ("profiles", "🌐 Security Profiles"),
             ("audit", "🛡️ Audit Enterprise"),
             ("plugins", "🧩 Plugins"),
+            ("fleet", "🌐 LAN Fleet"),
             ("logs", "📜 Event Log"),
             ("settings", "⚙️ Settings"),
         ]
@@ -854,10 +857,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v4.0.2 BrainDamage</h2>"
+            "<h2>Crazy Alchemy v4.1.0 BrainDamage</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
             "<p>Featuring AegisMind™ AI Guard, Versioned Plugins, ALCHEMAP™ Gibson 3D Map, 167 Forensics, Audit Enterprise, Telemetry Shield, TrapNet Deception, ChainGuard Ancestry, and AppPrint DNA.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 4.0.2 BrainDamage<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 4.1.0 BrainDamage<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
@@ -1448,6 +1451,9 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             except Exception: pass
         if hasattr(self, 'plugin_manager') and self.plugin_manager:
             try: self.plugin_manager.shutdown_all()
+            except Exception: pass
+        if hasattr(self, 'fleet_manager') and self.fleet_manager:
+            try: self.fleet_manager.stop()
             except Exception: pass
         if hasattr(self, 'enterprise_audit') and self.enterprise_audit:
             try: self.enterprise_audit.stop()

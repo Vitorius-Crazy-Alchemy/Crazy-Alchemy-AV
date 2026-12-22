@@ -63,6 +63,8 @@ class CoreServiceDaemon:
         "DELETE_RULE",
         "SET_ICMP",
         "KILL_PID",
+        "FLEET_SYNC_NOW",
+        "FLEET_PUBLISH_AV",
     }
 
     def __init__(self):
@@ -85,6 +87,25 @@ class CoreServiceDaemon:
             logger.debug(f"Service active profile load notice: {_prof_exc}")
         self.av_engine = AntivirusEngine(data_dir=ensure_seeded_data())
         self.shield = RealtimeShield(self.av_engine, on_threat_cb=self._on_threat)
+        self.fleet_manager = None
+        try:
+            from backend.fleet.config import ROLE_CLIENT, ROLE_SERVER, load_fleet_policy
+            f_pol = load_fleet_policy()
+            if f_pol.fleet_role == ROLE_SERVER:
+                from backend.fleet.server import FleetServerHub
+                self.fleet_manager = FleetServerHub(
+                    ensure_seeded_data(), f_pol,
+                    av_engine=self.av_engine, fw_logger=self.fw_logger, profiles=self.profiles,
+                )
+            elif f_pol.fleet_role == ROLE_CLIENT:
+                from backend.fleet.client import FleetClientAgent
+                self.fleet_manager = FleetClientAgent(
+                    ensure_seeded_data(), f_pol,
+                    fw_core=self.fw_core, av_engine=self.av_engine,
+                    profiles=self.profiles, fw_logger=self.fw_logger,
+                )
+        except Exception as _fl_exc:
+            logger.debug(f"Service AlchemyMesh initialization notice: {_fl_exc}")
         self._pipe_thread = None
         self._stop_pipe_event = win32event.CreateEvent(None, 1, 0, None) if HAS_WIN32SERVICE else None
         self._auth_lock = threading.Lock()
@@ -151,6 +172,11 @@ class CoreServiceDaemon:
                 logger.debug(f"Service AegisMind start notice: {exc}")
         self._pipe_thread = threading.Thread(target=self._ipc_pipe_loop, daemon=True, name="service-pipe")
         self._pipe_thread.start()
+        if self.fleet_manager is not None:
+            try:
+                self.fleet_manager.start()
+            except Exception as _fl_start_exc:
+                logger.debug(f"Service AlchemyMesh start notice: {_fl_start_exc}")
         logger.info("Vitorius Background Service running.")
 
     def stop(self):
@@ -165,6 +191,11 @@ class CoreServiceDaemon:
                 self.aegismind_engine.stop()
             except Exception as exc:
                 logger.debug(f"Service AegisMind stop notice: {exc}")
+        if self.fleet_manager is not None:
+            try:
+                self.fleet_manager.stop()
+            except Exception:
+                pass
         self.shield.stop()
         if self._pipe_thread and self._pipe_thread.is_alive():
             self._pipe_thread.join(timeout=2.0)
@@ -599,6 +630,23 @@ class CoreServiceDaemon:
                 from backend.core_win import terminate_process_pid
                 ok, msg = terminate_process_pid(int(req.get("pid", 0)), allow_ipc=False, allow_uac=False)
                 return {"status": "ok" if ok else "error", "message": msg}
+            elif action == "FLEET_STATUS":
+                fm = self.fleet_manager
+                if fm is None:
+                    return {"status": "ok", "role": "standalone", "running": False}
+                if hasattr(fm, "get_fleet_overview"):
+                    return {"status": "ok", **fm.get_fleet_overview()}
+                if hasattr(fm, "get_status"):
+                    return {"status": "ok", **fm.get_status()}
+                return {"status": "ok", "running": False}
+            elif action == "FLEET_SYNC_NOW":
+                if self.fleet_manager is not None and hasattr(self.fleet_manager, "sync_once"):
+                    return {"status": "ok", **self.fleet_manager.sync_once()}
+                return {"status": "error", "message": "Client agent not active in service"}
+            elif action == "FLEET_PUBLISH_AV":
+                if self.fleet_manager is not None and hasattr(self.fleet_manager, "publish_all_av_artifacts"):
+                    return {"status": "ok", "roots": self.fleet_manager.publish_all_av_artifacts()}
+                return {"status": "error", "message": "Server hub not active in service"}
             return {"status": "unknown_action"}
         except Exception as e:
             return {"status": "error", "message": str(e)}

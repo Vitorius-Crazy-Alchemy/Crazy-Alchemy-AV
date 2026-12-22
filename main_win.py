@@ -13,12 +13,12 @@ from pathlib import Path
 from typing import Any, Dict
 import logging
 
-__version__ = '4.0.2'
+__version__ = '4.1.0'
 __codename__ = 'BrainDamage'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v4.0.2 BrainDamage'
+__full_title__ = 'Crazy Alchemy v4.1.0 BrainDamage'
 
 if not getattr(sys, "frozen", False):
     _entry_root = str(Path(__file__).resolve().parent)
@@ -231,6 +231,11 @@ def main():
         handle_service_cli()
         return 0
 
+    # Handle AlchemyMesh™ fleet initialization CLI (used by Inno Setup / scripts)
+    if '--fleet-init' in sys.argv:
+        from backend.fleet.config import handle_fleet_init_cli
+        return int(handle_fleet_init_cli(sys.argv[1:]))
+
     # Handle offline reboot scanner (and lightweight --init-only seed hook for installers)
     if '--offline-scan' in sys.argv:
         if '--init-only' in sys.argv:
@@ -433,6 +438,33 @@ def main():
         if update_interval not in [2, 5, 12, 24]:
             update_interval = 12
 
+        # Initialize AlchemyMesh™ Fleet Manager (Server Hub / Client Agent / Standalone)
+        fleet_manager = None
+        fleet_policy = None
+        try:
+            from backend.fleet.config import ROLE_CLIENT, ROLE_SERVER, load_fleet_policy
+            fleet_policy = load_fleet_policy()
+            if fleet_policy.fleet_role == ROLE_SERVER:
+                from backend.fleet.server import FleetServerHub
+                fleet_manager = FleetServerHub(
+                    runtime_data_dir, fleet_policy,
+                    av_engine=av_engine, fw_logger=fw_logger, profiles=profiles,
+                )
+            elif fleet_policy.fleet_role == ROLE_CLIENT:
+                from backend.fleet.client import FleetClientAgent
+                fleet_manager = FleetClientAgent(
+                    runtime_data_dir, fleet_policy,
+                    fw_core=fw_core, av_engine=av_engine,
+                    profiles=profiles, fw_logger=fw_logger,
+                )
+        except Exception as _fl_err:
+            logger.debug(f"AlchemyMesh init notice: {_fl_err}")
+
+        def _allow_direct_internet_sig_sync() -> bool:
+            if fleet_manager is not None and hasattr(fleet_manager, "should_allow_internet_signature_fallback"):
+                return bool(fleet_manager.should_allow_internet_signature_fallback())
+            return True
+
         mb_api_key = profiles.get_threat_feed_api_key()
         if mb_api_key and hasattr(av_engine, "set_api_key"):
             av_engine.set_api_key(mb_api_key)
@@ -444,7 +476,10 @@ def main():
             api_key=mb_api_key,
             api_key_provider=profiles.get_threat_feed_api_key,
             fw_core=fw_core,
+            allow_internet_sync_cb=_allow_direct_internet_sig_sync,
         )
+        if fleet_manager is not None and hasattr(fleet_manager, "av_updater"):
+            fleet_manager.av_updater = av_updater
         if profiles.get_setting("signature_auto_update", True):
             av_updater.start_auto_update()
             started_subsystems.append(av_updater)
@@ -453,6 +488,14 @@ def main():
         def _on_realtime_shield_threat(t):
             fw_logger.log_event("threat_shield", "critical", f"Shield quarantined: {t.threat_name}")
             _dispatch_plugin_hook("on_threat_detected", t)
+            if fleet_manager is not None and hasattr(fleet_manager, "report_ioc"):
+                sha = str(getattr(t, "sha256", "") or "")
+                if sha:
+                    threading.Thread(
+                        target=fleet_manager.report_ioc,
+                        args=("sha256", sha, str(getattr(t, "threat_name", "RealtimeShield")), "critical", True),
+                        daemon=True,
+                    ).start()
             _fuse_to_aegismind(
                 source_engine="RealtimeShield",
                 signal_type="AV.SignatureOrYaraHit",
@@ -476,6 +519,14 @@ def main():
         # Initialize TrapNet Deception Decoy Ports (only auto-start on launch when enabled in Settings)
         def _on_honeypot_trap(ev):
             fw_logger.log_event("honeypot_trap", "critical", f"Intruder banned: {ev.source_ip} on port {ev.trap_port}")
+            if fleet_manager is not None and hasattr(fleet_manager, "report_ioc"):
+                src_ip = str(getattr(ev, "source_ip", "") or "")
+                if src_ip:
+                    threading.Thread(
+                        target=fleet_manager.report_ioc,
+                        args=("ip", src_ip, f"TrapNet port {getattr(ev, 'trap_port', '')}", "high", True),
+                        daemon=True,
+                    ).start()
             _fuse_to_aegismind(
                 source_engine="TrapNet",
                 signal_type="Deception.TrapNetPortHit",
@@ -790,9 +841,24 @@ def main():
             enterprise_audit=enterprise_audit,
             aegismind_engine=aegismind_engine,
             plugin_manager=plugin_manager,
+            fleet_manager=fleet_manager,
         )
+        if fleet_manager is not None and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            try:
+                # Start only if Windows Service isn't already hosting AlchemyMesh
+                from backend.admin_auth import send_service_ipc_request
+                svc_probe = send_service_ipc_request({"action": "FLEET_STATUS"})
+                if not (svc_probe and svc_probe.get("running")):
+                    fleet_manager.start()
+                    started_subsystems.append(fleet_manager)
+            except Exception as _fl_st_err:
+                logger.debug(f"AlchemyMesh start notice: {_fl_st_err}")
         if hasattr(win, "notify_signature_sync_completed"):
-            av_updater.on_update_callback = win.notify_signature_sync_completed
+            def _sig_sync_bridge(ok: bool, msg: str, count: int):
+                win.notify_signature_sync_completed(ok, msg, count)
+                if ok and fleet_manager is not None and hasattr(fleet_manager, "publish_hashes_artifact"):
+                    threading.Thread(target=fleet_manager.publish_hashes_artifact, daemon=True).start()
+            av_updater.on_update_callback = _sig_sync_bridge
 
         # Check if started minimized to system tray
         start_minimized = (
