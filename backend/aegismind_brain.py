@@ -1665,6 +1665,152 @@ class AegisCognitiveBrain:
         Synthesizes Bayesian Concept Memory, Behavioral DNA Drift, Episodic Recall,
         Causal Sequence Prediction, and Learned Action Policy into a unified assessment.
         """
+        assessment, _ = self._compute_assessment(
+            entity_key=entity_key,
+            display_name=display_name,
+            process_name=process_name,
+            parent_name=parent_name,
+            root_name=root_name,
+            exe_path=exe_path,
+            cmdline=cmdline,
+            signals=signals,
+            active_phases=active_phases,
+            convergence_score=convergence_score,
+            remote_ports=remote_ports,
+            remote_ip_count=remote_ip_count,
+            spawn_rate=spawn_rate,
+            is_signed=is_signed,
+            is_staging=is_staging,
+            is_dev_tool=is_dev_tool,
+            is_protected=is_protected,
+            is_shared_interpreter=is_shared_interpreter,
+            is_gaming=is_gaming,
+            is_browser=is_browser,
+            has_valid_signature=has_valid_signature,
+            has_hard_critical=has_hard_critical,
+            has_cross_engine=has_cross_engine,
+            training_mode=training_mode,
+            auto_contain=auto_contain,
+            script_target=script_target,
+            file_sha256=file_sha256,
+            motifs_extra=motifs_extra,
+            can_quarantine_file=can_quarantine_file,
+            record_metric=True,
+        )
+        return assessment
+
+    def explain_assessment(
+        self,
+        *,
+        entity_key: str,
+        display_name: str,
+        process_name: str,
+        parent_name: str = "",
+        root_name: str = "",
+        exe_path: str = "",
+        cmdline: Sequence[str] = (),
+        signals: Sequence[Tuple[str, str, float]] = (),
+        active_phases: Sequence[str] = (),
+        convergence_score: float = 0.0,
+        remote_ports: Iterable[int] = (),
+        remote_ip_count: int = 0,
+        spawn_rate: float = 0.0,
+        is_signed: bool = False,
+        is_staging: bool = False,
+        is_dev_tool: bool = False,
+        is_protected: bool = False,
+        is_shared_interpreter: bool = False,
+        is_gaming: bool = False,
+        is_browser: bool = False,
+        has_valid_signature: Optional[bool] = None,
+        has_hard_critical: bool = False,
+        has_cross_engine: bool = False,
+        training_mode: bool = False,
+        auto_contain: bool = True,
+        script_target: str = "",
+        file_sha256: str = "",
+        motifs_extra: Iterable[str] = (),
+        can_quarantine_file: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Read-only cognitive explanation & counterfactual evaluation: returns the exact
+        Bayesian log-odds waterfall, per-feature contributions, policy context & reward
+        bias without mutating counters, DNA profiles, or learning memory.
+        """
+        assessment, diag = self._compute_assessment(
+            entity_key=entity_key,
+            display_name=display_name,
+            process_name=process_name,
+            parent_name=parent_name,
+            root_name=root_name,
+            exe_path=exe_path,
+            cmdline=cmdline,
+            signals=signals,
+            active_phases=active_phases,
+            convergence_score=convergence_score,
+            remote_ports=remote_ports,
+            remote_ip_count=remote_ip_count,
+            spawn_rate=spawn_rate,
+            is_signed=is_signed,
+            is_staging=is_staging,
+            is_dev_tool=is_dev_tool,
+            is_protected=is_protected,
+            is_shared_interpreter=is_shared_interpreter,
+            is_gaming=is_gaming,
+            is_browser=is_browser,
+            has_valid_signature=has_valid_signature,
+            has_hard_critical=has_hard_critical,
+            has_cross_engine=has_cross_engine,
+            training_mode=training_mode,
+            auto_contain=auto_contain,
+            script_target=script_target,
+            file_sha256=file_sha256,
+            motifs_extra=motifs_extra,
+            can_quarantine_file=can_quarantine_file,
+            record_metric=False,
+        )
+        out = assessment.to_dict()
+        out.update(diag)
+        out["feature_keys"] = list(assessment.feature_keys)
+        return out
+
+    def _compute_assessment(
+        self,
+        *,
+        entity_key: str,
+        display_name: str,
+        process_name: str,
+        parent_name: str = "",
+        root_name: str = "",
+        exe_path: str = "",
+        cmdline: Sequence[str] = (),
+        signals: Sequence[Tuple[str, str, float]] = (),
+        active_phases: Sequence[str] = (),
+        convergence_score: float = 0.0,
+        remote_ports: Iterable[int] = (),
+        remote_ip_count: int = 0,
+        spawn_rate: float = 0.0,
+        is_signed: bool = False,
+        is_staging: bool = False,
+        is_dev_tool: bool = False,
+        is_protected: bool = False,
+        is_shared_interpreter: bool = False,
+        is_gaming: bool = False,
+        is_browser: bool = False,
+        has_valid_signature: Optional[bool] = None,
+        has_hard_critical: bool = False,
+        has_cross_engine: bool = False,
+        training_mode: bool = False,
+        auto_contain: bool = True,
+        script_target: str = "",
+        file_sha256: str = "",
+        motifs_extra: Iterable[str] = (),
+        can_quarantine_file: bool = False,
+        record_metric: bool = True,
+    ) -> Tuple[CognitiveAssessment, Dict[str, Any]]:
+        """
+        Core assessment computation shared by live scoring and read-only counterfactual simulation.
+        """
         script_res = self.inspect_script_content(script_target) if script_target else None
         cmd_str = " ".join(str(a) for a in (cmdline or ()))
         cmd_ent = _shannon_entropy(cmd_str)
@@ -1727,6 +1873,7 @@ class AegisCognitiveBrain:
             "seq": [],
             "net": [],
         }
+        feature_details: List[Dict[str, Any]] = []
 
         with self._lock:
             for fk in features:
@@ -1735,10 +1882,11 @@ class AegisCognitiveBrain:
                     continue
                 tw = float(rec.get("threat_w", 0.0))
                 sw = float(rec.get("safe_w", 0.0))
+                src = str(rec.get("source", "learned"))
                 # Smoothed Bayesian log-odds ratio
-                if rec.get("source") == "prior" and sw == 0.0 and tw > 0.0:
+                if src == "prior" and sw == 0.0 and tw > 0.0:
                     lo = tw
-                elif rec.get("source") == "prior" and tw == 0.0 and sw > 0.0:
+                elif src == "prior" and tw == 0.0 and sw > 0.0:
                     lo = -sw
                 else:
                     raw_lo = math.log((tw + 1.0) / (sw + 1.0))
@@ -1756,14 +1904,31 @@ class AegisCognitiveBrain:
                 lo = _clamp(lo, -2.5, 3.4)
                 fam = fk.split(":", 1)[0]
                 family_contribs.setdefault(fam, []).append((lo, fk))
+                feature_details.append({
+                    "feature_key": fk,
+                    "family": fam,
+                    "log_odds": round(lo, 3),
+                    "threat_weight": round(tw, 2),
+                    "safe_weight": round(sw, 2),
+                    "source": src,
+                })
 
             dna_info = self._dna_profiles.get(entity_key)
             dna_samples = int(dna_info["sample_count"]) if dna_info else 0
             dna_clean_streak = int(dna_info["clean_streak"]) if dna_info else 0
             dna_threat_hits = int(dna_info["threat_hits"]) if dna_info else 0
 
+        feature_details.sort(key=lambda d: -abs(d["log_odds"]))
+
         # Cap contribution per family so 20 benign tokens can't erase an indirect syscall
         total_logit = base_prior_logit
+        waterfall: List[Dict[str, Any]] = [{
+            "label": "Base Prior",
+            "family": "prior",
+            "delta": round(base_prior_logit, 3),
+            "raw_delta": round(base_prior_logit, 3),
+            "capped": False,
+        }]
         top_contributors: List[Tuple[float, str]] = []
         family_caps = {
             "motif": 6.5,
@@ -1773,6 +1938,16 @@ class AegisCognitiveBrain:
             "tok": 2.4,
             "ng2": 2.0,
             "net": 1.6,
+        }
+        family_labels = {
+            "motif": "Motifs",
+            "sig": "Signals",
+            "chain": "Lineage Chain",
+            "seq": "Phase Sequence",
+            "tok": "Tokens",
+            "ng2": "Bigrams",
+            "net": "Network Ports",
+            "mpair": "Compound Motifs",
         }
         for fam, items in family_contribs.items():
             if not items:
@@ -1784,22 +1959,62 @@ class AegisCognitiveBrain:
                 fam_sum += lo
                 if abs(lo) >= 0.45:
                     top_contributors.append((lo, fk))
-            total_logit += _clamp(fam_sum, -cap, cap)
+            clamped_sum = _clamp(fam_sum, -cap, cap)
+            total_logit += clamped_sum
+            if abs(clamped_sum) >= 0.01 or abs(fam_sum) >= 0.01:
+                waterfall.append({
+                    "label": family_labels.get(fam, fam.title()),
+                    "family": fam,
+                    "delta": round(clamped_sum, 3),
+                    "raw_delta": round(fam_sum, 3),
+                    "capped": abs(fam_sum - clamped_sum) > 1e-4,
+                })
 
         # Integrate convergence energy, DNA anomaly, and episodic recall
-        total_logit += min(2.8, convergence_score * 1.15)
+        conv_delta = min(2.8, convergence_score * 1.15)
+        total_logit += conv_delta
+        if abs(conv_delta) >= 0.01:
+            waterfall.append({
+                "label": "Convergence Energy",
+                "family": "convergence",
+                "delta": round(conv_delta, 3),
+                "raw_delta": round(convergence_score * 1.15, 3),
+                "capped": (convergence_score * 1.15) > 2.8,
+            })
         if dna_z >= 2.5:
             dna_boost = min(2.0, (dna_z - 2.0) * 0.55)
             total_logit += dna_boost
             top_contributors.append((dna_boost, f"dna_drift:{dna_z:.1f}σ"))
+            waterfall.append({
+                "label": f"DNA Drift ({dna_z:.1f}σ)",
+                "family": "dna",
+                "delta": round(dna_boost, 3),
+                "raw_delta": round((dna_z - 2.0) * 0.55, 3),
+                "capped": ((dna_z - 2.0) * 0.55) > 2.0,
+            })
         if dna_threat_hits > 0:
             recid_boost = min(1.8, 0.55 * dna_threat_hits)
             total_logit += recid_boost
             top_contributors.append((recid_boost, f"entity_prior_threats:{dna_threat_hits}"))
+            waterfall.append({
+                "label": f"Prior Entity Threats ({dna_threat_hits})",
+                "family": "recidivism",
+                "delta": round(recid_boost, 3),
+                "raw_delta": round(0.55 * dna_threat_hits, 3),
+                "capped": (0.55 * dna_threat_hits) > 1.8,
+            })
 
         benign_familiarity = _clamp(dna_clean_streak / 25.0, 0.0, 0.85) if dna_samples >= 5 else 0.0
         if benign_familiarity > 0.2 and not has_hard_critical:
-            total_logit -= benign_familiarity * 0.9
+            fam_damp = benign_familiarity * 0.9
+            total_logit -= fam_damp
+            waterfall.append({
+                "label": "Clean Familiarity",
+                "family": "familiarity",
+                "delta": round(-fam_damp, 3),
+                "raw_delta": round(-fam_damp, 3),
+                "capped": False,
+            })
 
         recalled_id = ""
         recalled_lbl = ""
@@ -1813,11 +2028,25 @@ class AegisCognitiveBrain:
                     ep_boost = 1.25 + 1.35 * recalled_sim
                     total_logit += ep_boost
                     top_contributors.append((ep_boost, f"recall_threat:{int(recalled_sim * 100)}%"))
+                    waterfall.append({
+                        "label": f"Recall Threat ({int(recalled_sim * 100)}%)",
+                        "family": "recall",
+                        "delta": round(ep_boost, 3),
+                        "raw_delta": round(ep_boost, 3),
+                        "capped": False,
+                    })
             elif recalled_lbl == "safe" and not has_hard_critical:
                 ep_damp = 1.35 * recalled_sim
                 total_logit -= ep_damp
                 benign_familiarity = max(benign_familiarity, recalled_sim * 0.9)
                 top_contributors.append((-ep_damp, f"recall_safe:{int(recalled_sim * 100)}%"))
+                waterfall.append({
+                    "label": f"Recall Safe ({int(recalled_sim * 100)}%)",
+                    "family": "recall",
+                    "delta": round(-ep_damp, 3),
+                    "raw_delta": round(-ep_damp, 3),
+                    "capped": False,
+                })
 
         threat_prob = _sigmoid(total_logit)
 
@@ -1834,6 +2063,23 @@ class AegisCognitiveBrain:
         if script_res and script_res.summary:
             reasoning.append(script_res.summary)
 
+        recalled_threat_flag = (recalled_lbl == "threat" and recalled_sim >= 0.65)
+        ctx_key = self._build_policy_context_key(
+            is_signed=is_signed,
+            is_staging=is_staging,
+            is_shared_interpreter=is_shared_interpreter,
+            threat_prob=threat_prob,
+            has_hard_critical=has_hard_critical,
+            has_cross_engine=has_cross_engine,
+            recalled_threat=recalled_threat_flag,
+        )
+        policy_bias = 0.0
+        with self._lock:
+            sus_rec = self._action_outcomes.get((ctx_key, ACTION_SUSPEND_THREAT))
+            if sus_rec and int(sus_rec["total_count"]) >= 2:
+                policy_bias = _clamp(float(sus_rec["avg_reward"]) * 0.08, -0.14, 0.14)
+        eff_prob = _clamp(threat_prob + policy_bias, 0.0, 0.999)
+
         # Choose graduated action using Policy Learner + Safety Guardrails
         rec_action, act_conf = self._select_graduated_action(
             threat_prob=threat_prob,
@@ -1842,7 +2088,7 @@ class AegisCognitiveBrain:
             escalation_risk=esc_risk,
             has_hard_critical=has_hard_critical,
             has_cross_engine=has_cross_engine,
-            recalled_threat=(recalled_lbl == "threat" and recalled_sim >= 0.65),
+            recalled_threat=recalled_threat_flag,
             is_signed=is_signed,
             is_staging=is_staging,
             is_protected=is_protected,
@@ -1857,10 +2103,11 @@ class AegisCognitiveBrain:
             can_quarantine_file=can_quarantine_file,
         )
 
-        with self._lock:
-            self._total_assessments += 1
+        if record_metric:
+            with self._lock:
+                self._total_assessments += 1
 
-        return CognitiveAssessment(
+        assessment = CognitiveAssessment(
             threat_probability=round(threat_prob, 4),
             benign_familiarity=round(benign_familiarity, 3),
             dna_anomaly_z=dna_z,
@@ -1877,6 +2124,26 @@ class AegisCognitiveBrain:
             extracted_motifs=motifs,
             feature_keys=features,
         )
+        diag: Dict[str, Any] = {
+            "base_prior_logit": round(base_prior_logit, 3),
+            "total_logit": round(total_logit, 3),
+            "waterfall": waterfall,
+            "feature_contributions": feature_details[:40],
+            "policy_context_key": ctx_key,
+            "policy_bias": round(policy_bias, 3),
+            "effective_threat_prob": round(eff_prob, 4),
+            "effective_threat_pct": int(round(eff_prob * 100.0)),
+            "dna_samples": dna_samples,
+            "dna_clean_streak": dna_clean_streak,
+            "dna_threat_hits": dna_threat_hits,
+            "dna_reasons": list(dna_reasons),
+            "cmd_entropy": round(cmd_ent, 2),
+            "script_summary": script_res.summary if script_res else "",
+            "has_hard_critical": bool(has_hard_critical),
+            "active_phases": list(active_phases),
+            "convergence_score": round(float(convergence_score), 3),
+        }
+        return assessment, diag
 
     def _build_policy_context_key(
         self,
@@ -2429,3 +2696,137 @@ class AegisCognitiveBrain:
                 }
                 for d in items
             ]
+
+    def get_causal_graph(self) -> Dict[str, Any]:
+        """Returns the learned 5-phase Markov causal transition graph for visualization."""
+        with self._lock:
+            out_totals: Dict[str, float] = {ph: 0.0 for ph in ALL_PHASES_BRAIN}
+            in_totals: Dict[str, float] = {ph: 0.0 for ph in ALL_PHASES_BRAIN}
+            threat_sums: Dict[str, float] = {ph: 0.0 for ph in ALL_PHASES_BRAIN}
+            raw_edges = [((fp, tp), (float(c[0]), float(c[1]))) for (fp, tp), c in self._transitions.items()]
+
+        for (fp, tp), (tot_c, thr_c) in raw_edges:
+            if tot_c <= 0:
+                continue
+            out_totals[fp] = out_totals.get(fp, 0.0) + tot_c
+            in_totals[tp] = in_totals.get(tp, 0.0) + tot_c
+            threat_sums[tp] = threat_sums.get(tp, 0.0) + thr_c
+
+        edges: List[Dict[str, Any]] = []
+        for (fp, tp), (tot_c, thr_c) in raw_edges:
+            if tot_c <= 0:
+                continue
+            trans_p = tot_c / max(1.0, out_totals.get(fp, 1.0))
+            sev_p = thr_c / max(1.0, tot_c)
+            prior_pair = _SEEDED_CAUSAL_PRIORS.get((fp, tp))
+            is_prior_only = bool(prior_pair and abs(tot_c - prior_pair[0]) < 1e-4 and abs(thr_c - prior_pair[1]) < 1e-4)
+            edges.append({
+                "from_phase": fp,
+                "to_phase": tp,
+                "total_count": round(tot_c, 1),
+                "threat_count": round(thr_c, 1),
+                "transition_prob": round(trans_p, 3),
+                "severity_ratio": round(sev_p, 3),
+                "is_prior_only": is_prior_only,
+            })
+        edges.sort(key=lambda e: (-e["transition_prob"] * (0.6 + 0.4 * e["severity_ratio"]), -e["total_count"]))
+
+        nodes: List[Dict[str, Any]] = []
+        for idx, ph in enumerate(ALL_PHASES_BRAIN):
+            inc = in_totals.get(ph, 0.0)
+            nodes.append({
+                "phase": ph,
+                "index": idx,
+                "out_total": round(out_totals.get(ph, 0.0), 1),
+                "in_total": round(inc, 1),
+                "in_severity_avg": round(threat_sums.get(ph, 0.0) / max(1.0, inc), 3) if inc > 0 else 0.0,
+            })
+
+        return {
+            "phases": list(ALL_PHASES_BRAIN),
+            "nodes": nodes,
+            "edges": edges,
+        }
+
+    def get_policy_matrix(self, limit: int = 80) -> List[Dict[str, Any]]:
+        """Returns learned contextual reinforcement action-policy records."""
+        rows: List[Dict[str, Any]] = []
+        with self._lock:
+            for (ctx_key, action), rec in self._action_outcomes.items():
+                cnt = int(rec.get("total_count", 0))
+                avg_r = float(rec.get("avg_reward", 0.0))
+                bias = _clamp(avg_r * 0.08, -0.14, 0.14) if (action == ACTION_SUSPEND_THREAT and cnt >= 2) else 0.0
+                rows.append({
+                    "context_key": str(ctx_key),
+                    "action": str(action),
+                    "successes": round(float(rec.get("successes", 0.0)), 1),
+                    "overrides": round(float(rec.get("overrides", 0.0)), 1),
+                    "total_count": cnt,
+                    "avg_reward": round(avg_r, 3),
+                    "policy_bias": round(bias, 3),
+                })
+        rows.sort(key=lambda r: (-r["total_count"], -abs(r["avg_reward"]), r["context_key"]))
+        return rows[:limit]
+
+    def get_episode_details(self, episode_id: str) -> Optional[Dict[str, Any]]:
+        """Returns full details of one stored episodic memory entry."""
+        if not episode_id:
+            return None
+        with self._lock:
+            e = self._episodes.get(episode_id)
+            if e is None:
+                return None
+            return {
+                "episode_id": e["episode_id"],
+                "label": str(e["label"]).upper(),
+                "confidence": round(float(e["confidence"]), 2),
+                "root_name": e["root_name"],
+                "process_chain": e["process_chain"],
+                "phases": sorted(e.get("phases") or []),
+                "signals": list(e.get("signals") or []),
+                "motifs": sorted(e.get("motifs") or []),
+                "tokens": list(e.get("tokens") or []),
+                "ports": list(e.get("ports") or []),
+                "remote_ips": list(e.get("remote_ips") or []),
+                "action_taken": e.get("action_taken", ""),
+                "outcome": e.get("outcome", ""),
+                "summary": e.get("summary", ""),
+                "recall_count": int(e.get("recall_count", 0)),
+                "file_sha256": str(e.get("file_sha256", "")),
+                "created_at_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(e.get("created_at") or 0.0))),
+            }
+
+    def get_dna_profile_details(self, entity_key: str) -> Optional[Dict[str, Any]]:
+        """Returns full Welford behavioral DNA stats and histograms for one entity."""
+        if not entity_key:
+            return None
+        with self._lock:
+            d = self._dna_profiles.get(entity_key)
+            if d is None:
+                return None
+            cnt = int(d["sample_count"])
+            denom = float(max(1, cnt - 1))
+            spawn_std = math.sqrt(max(0.0, float(d.get("spawn_m2", 0.0)) / denom)) if cnt > 1 else 0.0
+            ent_std = math.sqrt(max(0.0, float(d.get("ent_m2", 0.0)) / denom)) if cnt > 1 else 0.0
+            len_std = math.sqrt(max(0.0, float(d.get("len_m2", 0.0)) / denom)) if cnt > 1 else 0.0
+            net_std = math.sqrt(max(0.0, float(d.get("net_m2", 0.0)) / denom)) if cnt > 1 else 0.0
+            return {
+                "entity_key": d["entity_key"],
+                "display_name": d["display_name"],
+                "sample_count": cnt,
+                "clean_streak": int(d["clean_streak"]),
+                "threat_hits": int(d["threat_hits"]),
+                "spawn_mean": round(float(d["spawn_mean"]), 2),
+                "spawn_std": round(spawn_std, 2),
+                "ent_mean": round(float(d["ent_mean"]), 2),
+                "ent_std": round(ent_std, 2),
+                "len_mean": round(float(d["len_mean"]), 1),
+                "len_std": round(len_std, 1),
+                "net_mean": round(float(d["net_mean"]), 2),
+                "net_std": round(net_std, 2),
+                "top_ports": [int(k) for k, _ in sorted(d["ports"].items(), key=lambda kv: -kv[1])[:10] if str(k).isdigit()],
+                "top_tools": [str(k) for k, _ in sorted(d["tools"].items(), key=lambda kv: -kv[1])[:10]],
+                "phases": dict(d.get("phases") or {}),
+                "hours": dict(d.get("hours") or {}),
+                "last_seen_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(d["last_seen"] or 0.0))),
+            }

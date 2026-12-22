@@ -561,8 +561,8 @@ class WindowsProfileManager:
     @staticmethod
     def _build_fallback_factory_config() -> Dict[str, Any]:
         return {
-            "version": "3.6.6 LadyZi",
-            "app_name": "Crazy Alchemy v3.6.6 LadyZi",
+            "version": "4.0.1 BrainDamage",
+            "app_name": "Crazy Alchemy v4.0.1 BrainDamage",
             "active_profile": "Home",
             "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
             "settings": {
@@ -606,6 +606,12 @@ class WindowsProfileManager:
                 "aegismind_auto_contain": True,
                 "aegismind_localhost_decoy": True,
                 "aegismind_stackwalk_enabled": True,
+                "aegismind_brain_traps_enabled": False,
+                "aegismind_trap_profile": "adaptive",
+                "aegismind_warn_on_action": True,
+                "aegismind_llm_enabled": False,
+                "aegismind_llm_endpoint": "http://localhost:11434/v1/chat/completions",
+                "aegismind_llm_model": "",
                 "plugins_enabled": True,
                 "plugins_auto_load": True,
             },
@@ -667,7 +673,7 @@ class WindowsProfileManager:
             return False
         payload = {
             "format": "crazy_alchemy_profile",
-            "version": "3.6.6",
+            "version": "4.0.1",
             "exported_at": local_now_iso(),
             "profile_name": name,
             "profile_data": prof

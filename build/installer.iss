@@ -3,11 +3,11 @@
 ; Generates standalone setup.exe with Desktop Icon and System Tray Startup
 
 #define MyAppName "Crazy Alchemy"
-#define MyAppVersion "3.6.6"
-#define MyAppCodename "LadyZi"
+#define MyAppVersion "4.0.1"
+#define MyAppCodename "BrainDamage"
 #define MyAppPublisher "Crazy Alchemy"
 #define MyAppExeName "CrazyAlchemy.exe"
-#define MyAppUserModelID "CrazyAlchemy.SecuritySuite.3.6.6"
+#define MyAppUserModelID "CrazyAlchemy.SecuritySuite.4.0.1"
 
 [Setup]
 AppId={{E72F9A3B-4D1C-4B33-90AE-8B7C2A1E5092}

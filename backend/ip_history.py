@@ -598,6 +598,63 @@ class IPConnectionHistoryStore:
                 "records": records,
             }
 
+    def get_ip_history_batch(self, raw_ips: List[str], limit: int = 20) -> Dict[str, Dict[str, Any]]:
+        """Returns merged live + persisted history for many IPs under a single lock acquisition."""
+        lim = max(1, int(limit))
+        results: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            for raw_ip in raw_ips:
+                norm_ip = normalize_history_ip(raw_ip)
+                if not norm_ip:
+                    results[raw_ip] = {"ip": "", "blocked_at": 0.0, "unblocked_at": None, "block_reason": "", "records": []}
+                    continue
+                entry = self._blocked_entries.get(norm_ip)
+                live = self._live_records.get(norm_ip)
+                if not entry and not live:
+                    results[raw_ip] = {
+                        "ip": norm_ip,
+                        "blocked_at": 0.0,
+                        "unblocked_at": None,
+                        "block_reason": "",
+                        "records": [],
+                    }
+                    continue
+                blocked_at = float(entry.get("blocked_at") or 0.0) if entry else 0.0
+                unblocked_at = entry.get("unblocked_at") if entry else None
+                block_reason = str(entry.get("block_reason") or "") if entry else ""
+                merged: Dict[str, Dict[str, Any]] = {}
+                if entry:
+                    for rk_str, rec in entry.get("records", {}).items():
+                        merged[rk_str] = dict(rec)
+                if live:
+                    for rk, rec in live.items():
+                        rk_str = self._rec_key_str(rk)
+                        if rk_str not in merged:
+                            merged[rk_str] = dict(rec)
+                        else:
+                            ex = merged[rk_str]
+                            ex["last_seen"] = max(float(ex.get("last_seen") or 0.0), float(rec.get("last_seen") or 0.0))
+                            ex["first_seen"] = min(
+                                float(ex.get("first_seen") or rec.get("first_seen") or 0.0),
+                                float(rec.get("first_seen") or ex.get("first_seen") or 0.0),
+                            )
+                            ex["hit_count"] = max(int(ex.get("hit_count") or 1), int(rec.get("hit_count") or 1))
+                            for fn in ("app_name", "exe_path", "service", "state", "details"):
+                                if rec.get(fn) and not ex.get(fn):
+                                    ex[fn] = rec[fn]
+                records = sorted(
+                    merged.values(),
+                    key=lambda r: (-float(r.get("last_seen") or 0.0), -int(r.get("hit_count") or 0)),
+                )[:lim]
+                results[raw_ip] = {
+                    "ip": norm_ip,
+                    "blocked_at": blocked_at,
+                    "unblocked_at": unblocked_at,
+                    "block_reason": block_reason,
+                    "records": records,
+                }
+        return results
+
     def get_tracked_blocked_ips(self, active_only: bool = True) -> List[str]:
         """Returns IPs tracked in blocked-IP history (most recently blocked first)."""
         with self._lock:

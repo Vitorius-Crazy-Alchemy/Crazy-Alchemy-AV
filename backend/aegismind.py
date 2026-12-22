@@ -1054,8 +1054,12 @@ class AegisMindEngine:
         enable_localhost_decoy: bool = True,
         enable_stackwalk: bool = True,
         alert_callback: Optional[Callable[[AegisMindEvent], None]] = None,
+        warning_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         training_mode: bool = False,
         auto_learn: bool = True,
+        brain_traps_enabled: bool = False,
+        trap_profile: str = "adaptive",
+        warn_on_action: bool = True,
         data_dir: Optional[Path] = None,
         db_path: Optional[Path] = None,
         av_engine: Optional[Any] = None,
@@ -1068,6 +1072,7 @@ class AegisMindEngine:
         self.profiles = profiles
         self.av_engine = av_engine
         self.alert_callback = alert_callback
+        self.warning_callback = warning_callback
 
         self._lock = threading.RLock()
         self._is_enabled = True
@@ -1076,6 +1081,10 @@ class AegisMindEngine:
         self._auto_learn = bool(auto_learn)
         self._enable_localhost_decoy = bool(enable_localhost_decoy)
         self._enable_stackwalk = bool(enable_stackwalk)
+        self._brain_traps_enabled = bool(brain_traps_enabled)
+        norm_prof = str(trap_profile or "adaptive").strip().lower()
+        self._trap_profile = norm_prof if norm_prof in ("stealth", "adaptive", "fortress") else "adaptive"
+        self._warn_on_action = bool(warn_on_action)
 
         self._running = False
         self._stop_event = threading.Event()
@@ -1129,8 +1138,17 @@ class AegisMindEngine:
         self._control_plane_probes: int = 0
         self._indirect_syscalls_caught: int = 0
         self._agentic_bursts_caught: int = 0
+        self._trap_auto_blocks: int = 0
+        self._brain_managed_ports: Dict[int, Dict[str, Any]] = {}
+        self._brain_managed_canaries: Dict[str, Dict[str, Any]] = {}
+        self._trap_last_reconcile_ts: float = 0.0
+        self._trap_last_rationale: str = "Brain-managed traps not yet deployed."
+        self._warnings: Deque[Dict[str, Any]] = deque(maxlen=60)
+        self._warning_dedup: Dict[str, float] = {}
+        self._unack_warning_count: int = 0
 
         self._init_baseline_db()
+        self._load_managed_traps_db()
         self.brain = AegisCognitiveBrain(self._baseline_db_path)
         self._stale_fw_cleaned = False
         self._stale_ext_probe_log_ts: Dict[int, float] = {}
@@ -1243,6 +1261,18 @@ class AegisMindEngine:
                     first_seen REAL NOT NULL,
                     last_seen REAL NOT NULL,
                     notes TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS aegismind_managed_traps (
+                    trap_kind TEXT NOT NULL,
+                    trap_key TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    armed_at REAL NOT NULL,
+                    PRIMARY KEY (trap_kind, trap_key)
                 )
                 """
             )
@@ -1566,6 +1596,13 @@ class AegisMindEngine:
 
         if self._enable_localhost_decoy:
             self._start_phantom_decoy()
+        if self._brain_traps_enabled:
+            threading.Thread(
+                target=self.reconcile_brain_traps,
+                kwargs={"force": True},
+                daemon=True,
+                name="aegismind-trap-init",
+            ).start()
 
         self._thread = threading.Thread(
             target=self._engine_loop,
@@ -1738,6 +1775,11 @@ class AegisMindEngine:
                         self.brain.run_consolidation()
                     except Exception:
                         pass
+                if self._brain_traps_enabled and (now - self._trap_last_reconcile_ts) >= 60.0:
+                    try:
+                        self.reconcile_brain_traps(force=False)
+                    except Exception as exc:
+                        logger.debug(f"AegisMind trap reconcile notice: {exc}")
 
     # ── Lineage Resolution & Clustering ──────────────────────────────
 
@@ -2229,6 +2271,31 @@ class AegisMindEngine:
                     )
                 except Exception:
                     pass
+
+            is_deception_hit = signal_type in (
+                "HoneyToken.ReadAttribution",
+                "Deception.PhantomSecretHarvest",
+                "Deception.PhantomLocalhostProbe",
+            )
+            if (should_contain and not is_training) or is_deception_hit:
+                w_sev = "critical" if (should_contain or signal_type in ("HoneyToken.ReadAttribution", "Deception.PhantomSecretHarvest")) else "warning"
+                w_title = (
+                    f"AegisMind™ Stopped Threat: {p_low or cl.root_name}"
+                    if (should_contain and not is_training)
+                    else f"AegisMind™ Trap Tripped: {signal_type.split('.')[-1]}"
+                )
+                self._emit_warning(
+                    severity=w_sev,
+                    title=w_title,
+                    message=f"{p_low or cl.root_name} (PID {pid}) — {details}\nAction: {action_taken}",
+                    action_taken=action_taken,
+                    source="containment" if (should_contain and not is_training) else "trap",
+                    remote_ip=remote_ip,
+                    process_name=p_low or cl.root_name,
+                    pid=pid,
+                    cluster_id=cl.cluster_id,
+                    dedup_key=f"{cl.cluster_id}:{signal_type}:{int(should_contain)}",
+                )
 
         return evt
 
@@ -3251,6 +3318,39 @@ class AegisMindEngine:
 
         # Host-level / IP-level surface event (e.g. TrapNet remote intruder, Email attachment, CanaryPoison)
         now = time.time()
+        action_label = f"Cross-Engine Fused ({source_engine})"
+        auto_blocked_ip = False
+        is_trap_surface = source_engine in ("TrapNet", "MirageNet")
+        if is_trap_surface and remote_ip and self.is_brain_traps_enabled():
+            is_safe_skip = (
+                is_non_routable_or_critical_ip(remote_ip, include_private=True)
+                or is_protected_gaming_ip(remote_ip)
+                or is_gaming_profile_active()
+            )
+            if self.is_training_mode():
+                action_label = f"Brain Trap Alert Only (Training Sandbox) — {remote_ip}"
+            elif not self.is_auto_contain_enabled():
+                action_label = f"Brain Trap Alert Only (Auto-Contain OFF) — {remote_ip}"
+            elif is_safe_skip:
+                action_label = f"Brain Trap Hit (Protected/LAN Peer — Review) — {remote_ip}"
+            elif self.fw_core and hasattr(self.fw_core, "block_ip"):
+                try:
+                    if self.fw_core.block_ip(
+                        remote_ip,
+                        reason=f"AegisMind Brain Trap Auto-Defense ({eff_sig} :{remote_port})",
+                    ):
+                        auto_blocked_ip = True
+                        action_label = f"Brain Trap Auto-Blocked IP {remote_ip}"
+                        with self._lock:
+                            self._trap_auto_blocks += 1
+                except Exception as exc:
+                    logger.debug(f"AegisMind trap auto-block notice for {remote_ip}: {exc}")
+            if self.adaptive_engine and hasattr(self.adaptive_engine, "boost_aegismind_pressure"):
+                try:
+                    self.adaptive_engine.boost_aegismind_pressure(0.75 if auto_blocked_ip else 0.50)
+                except Exception:
+                    pass
+
         with self._lock:
             suppressed, _ = self._is_signal_baselined_locked(
                 (f"surface:{source_engine}:{eff_sig}", f"surface:{source_engine}"),
@@ -3276,7 +3376,7 @@ class AegisMindEngine:
                 signal_type=eff_sig,
                 phases=[phase],
                 convergence_score=min(1.5, float(weight) * 1.25),
-                action_taken=f"Cross-Engine Fused ({source_engine})",
+                action_taken=action_label,
                 details=eff_details,
                 remote_ip=remote_ip,
                 file_path=file_path,
@@ -3303,9 +3403,32 @@ class AegisMindEngine:
                 tokens=toks,
                 ports=[remote_port] if remote_port > 0 else (),
                 remote_ips=[remote_ip] if remote_ip else (),
-                action_taken=f"Cross-Engine Fused ({source_engine})",
+                action_taken=action_label,
                 outcome=f"cross_engine_{source_engine.lower()}",
                 summary=eff_details,
+            )
+
+        if is_trap_surface or confirmed_malicious:
+            w_title = (
+                f"AegisMind™ Trap Blocked Intruder {remote_ip}"
+                if auto_blocked_ip
+                else (
+                    f"AegisMind™ Trap Triggered ({source_engine})"
+                    if is_trap_surface
+                    else f"AegisMind™ Critical Alert ({source_engine})"
+                )
+            )
+            self._emit_warning(
+                severity="critical" if (auto_blocked_ip or confirmed_malicious) else "warning",
+                title=w_title,
+                message=f"{eff_details}\nAction: {action_label}",
+                action_taken=action_label,
+                source="trap" if is_trap_surface else "exploit",
+                remote_ip=remote_ip,
+                process_name=process_name or source_engine,
+                pid=0,
+                cluster_id=f"surface:{source_engine}",
+                dedup_key=f"ext:{source_engine}:{remote_ip}:{eff_sig}:{remote_port}",
             )
         return evt
 
@@ -4637,6 +4760,18 @@ class AegisMindEngine:
             )
             with self._lock:
                 self._events.append(evt)
+            self._emit_warning(
+                severity="warning",
+                title=f"AegisMind™ Phantom Decoy Hit (:{decoy_port})",
+                message=f"Local client probed Phantom MCP/Admin decoy: {method} {path}\nAction: CanaryPoisoned & Logged",
+                action_taken="CanaryPoisoned & Logged",
+                source="trap",
+                remote_ip="127.0.0.1",
+                process_name=process_name or "LocalClient",
+                pid=int(pid or 0),
+                cluster_id="surface:PhantomDecoy",
+                dedup_key=f"phantom:{decoy_port}:{path[:32]}",
+            )
             if self.fw_logger:
                 try:
                     self.fw_logger.log_event(
@@ -4980,6 +5115,13 @@ class AegisMindEngine:
                 "indirect_syscalls_caught": self._indirect_syscalls_caught,
                 "agentic_bursts_caught": self._agentic_bursts_caught,
                 "recent_events_count": len(self._events),
+                "brain_traps_enabled": self._brain_traps_enabled,
+                "trap_profile": self._trap_profile,
+                "warn_on_action": self._warn_on_action,
+                "brain_managed_ports_count": len(self._brain_managed_ports),
+                "brain_managed_canaries_count": len(self._brain_managed_canaries),
+                "trap_auto_blocks": self._trap_auto_blocks,
+                "unack_warnings_count": self._unack_warning_count,
             }
         brain_stats = self.brain.get_brain_stats()
         stats_out.update({f"brain_{k}": v for k, v in brain_stats.items()})
@@ -5006,8 +5148,467 @@ class AegisMindEngine:
     def get_episodic_memory(self, limit: int = 60) -> List[Dict[str, Any]]:
         return self.brain.get_recent_episodes(limit=limit)
 
+    def get_episode_details(self, episode_id: str) -> Optional[Dict[str, Any]]:
+        return self.brain.get_episode_details(episode_id)
+
     def get_entity_dna_profiles(self, limit: int = 80) -> List[Dict[str, Any]]:
         return self.brain.get_dna_profiles(limit=limit)
+
+    def get_dna_profile_details(self, entity_key: str) -> Optional[Dict[str, Any]]:
+        return self.brain.get_dna_profile_details(entity_key)
+
+    def get_causal_graph(self) -> Dict[str, Any]:
+        return self.brain.get_causal_graph()
+
+    def get_policy_matrix(self, limit: int = 80) -> List[Dict[str, Any]]:
+        return self.brain.get_policy_matrix(limit=limit)
+
+    def get_sensor_telemetry_summary(self) -> Dict[str, Any]:
+        """Returns aggregated read-only telemetry by causal phase & sensor category."""
+        now = time.time()
+        phase_counts: Dict[str, int] = {ph: 0 for ph in ALL_PHASES}
+        category_counts: Dict[str, int] = {
+            "Deception": 0,
+            "Syscall / Memory": 0,
+            "Agentic / Mutation": 0,
+            "Credentials": 0,
+            "Control-Plane": 0,
+            "Exfil / Lateral": 0,
+            "Cross-Engine / AV": 0,
+            "Other": 0,
+        }
+        with self._lock:
+            canaries_issued = len(self._issued_canaries)
+            evts = list(self._events)
+            cls_snap = list(self._clusters.values())
+            flags = {
+                "is_enabled": self._is_enabled,
+                "is_running": self._running,
+                "auto_contain": self._auto_contain,
+                "training_mode": self._training_mode,
+                "auto_learn": self._auto_learn,
+                "enable_stackwalk": self._enable_stackwalk,
+                "enable_localhost_decoy": self._enable_localhost_decoy,
+                "phantom_port": self.decoy_port,
+                "phantom_hits": self._phantom_hits,
+                "control_plane_probes": self._control_plane_probes,
+                "indirect_syscalls_caught": self._indirect_syscalls_caught,
+                "agentic_bursts_caught": self._agentic_bursts_caught,
+                "total_signals": self._total_signals,
+                "total_containments": self._total_containments,
+                "canaries_issued": canaries_issued,
+            }
+            for cl in cls_snap:
+                dec = cl.decayed_phase_scores(now)
+                for ph in dec:
+                    if ph in phase_counts:
+                        phase_counts[ph] += 1
+            for e in evts:
+                st = (e.signal_type or "").lower()
+                if any(k in st for k in ("deception", "honeytoken", "phantom", "canary")):
+                    category_counts["Deception"] += 1
+                elif any(k in st for k in ("memory", "syscall", "stack", "unbacked")):
+                    category_counts["Syscall / Memory"] += 1
+                elif any(k in st for k in ("cadence", "burst", "mutation", "command.", "staging")):
+                    category_counts["Agentic / Mutation"] += 1
+                elif any(k in st for k in ("cred", "lsass", "dpapi", "sam", "vault", "ntds")):
+                    category_counts["Credentials"] += 1
+                elif any(k in st for k in ("controlplane", "selfdefense", "integrity", "browsercompanion")):
+                    category_counts["Control-Plane"] += 1
+                elif any(k in st for k in ("exfil", "lateral", "fanout", "beacon", "network")):
+                    category_counts["Exfil / Lateral"] += 1
+                elif any(k in st for k in ("av.", "yara", "malware", "exploit.", "chainguard", "appprint", "trapnet")):
+                    category_counts["Cross-Engine / AV"] += 1
+                else:
+                    category_counts["Other"] += 1
+
+        flags["phase_active_clusters"] = phase_counts
+        flags["signal_categories"] = category_counts
+        flags["events_window_count"] = len(evts)
+        return flags
+
+    def get_cluster_forensics(self, cluster_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Returns deep chronological forensics + read-only cognitive explanation for a live cluster.
+        """
+        if not cluster_id:
+            return None
+        now = time.time()
+        with self._lock:
+            cl = self._clusters.get(cluster_id)
+            if cl is None:
+                return None
+            summary = cl.to_dict(now=now)
+            decayed = cl.decayed_phase_scores(now)
+            conv_score, _ = cl.convergence_score(now)
+            active_phases = [p for p in ALL_PHASES if p in decayed]
+            sigs_raw = list(cl.signals)
+            sigs_timeline = [
+                {
+                    "timestamp": float(s.timestamp),
+                    "time_str": time.strftime("%H:%M:%S", time.localtime(float(s.timestamp))),
+                    "signal_type": s.signal_type,
+                    "phase": s.phase,
+                    "weight": round(float(s.weight), 3),
+                    "pid": int(s.pid),
+                    "process_name": s.process_name,
+                    "details": s.details,
+                    "remote_ip": s.remote_ip,
+                    "remote_port": int(s.remote_port or 0),
+                    "file_path": s.file_path,
+                }
+                for s in sigs_raw
+            ]
+            proc_tree = [
+                {
+                    "pid": int(p),
+                    "name": cl.process_names.get(p, "unknown"),
+                    "exe": cl.exe_paths.get(p, ""),
+                    "script": cl.script_targets.get(p, ""),
+                    "frozen": int(p) in cl.frozen_pids,
+                    "is_root": int(p) == int(cl.root_pid),
+                }
+                for p in sorted(cl.pids)
+            ]
+            root_exe = cl.root_exe
+            root_name = cl.root_name
+            last_cmd = list(cl.last_cmdline)
+            remote_ips = sorted(cl.remote_ips_seen)
+            remote_endpoints = sorted(cl.remote_endpoints)
+            recent_motifs = list(cl.recent_motifs)
+            recent_tokens = list(cl.recent_tokens)
+            cross_hits = int(cl.cross_engine_hits)
+            script_target = cl.script_targets.get(cl.root_pid, "")
+            if not script_target and cl.script_targets:
+                script_target = next(iter(cl.script_targets.values()), "")
+            is_stag = bool(root_exe and _is_extended_staging(root_exe))
+            is_sign = bool(root_exe and not is_stag and is_trusted_signed_binary_cached(root_exe))
+            is_shared = root_name.lower() in SHARED_SYSTEM_INTERPRETERS
+            is_prot = root_name.lower() in PROTECTED_OS_AND_SUITE_BINARIES
+            is_gaming = is_gaming_or_anticheat_process(root_name, root_exe)
+            is_browser = is_trusted_web_browser_process(root_name, root_exe)
+            training_mode = self._training_mode
+            auto_contain = self._auto_contain
+            spawn_rate = float(len(cl.spawn_timestamps))
+
+        sig_tuples = [(s["signal_type"], s["phase"], s["weight"]) for s in sigs_timeline]
+        remote_ports = []
+        for ep in remote_endpoints:
+            if ":" in ep:
+                try:
+                    remote_ports.append(int(ep.rsplit(":", 1)[-1]))
+                except ValueError:
+                    pass
+        for s in sigs_timeline:
+            if s["remote_port"] > 0:
+                remote_ports.append(s["remote_port"])
+
+        has_hc = any(
+            s["phase"] in (PHASE_P3_CREDENTIALS, PHASE_P4_EVASION_MEM)
+            or s["signal_type"] in HARD_CRITICAL_SIGNAL_TYPES
+            or s["signal_type"].startswith(HIGH_CONFIDENCE_SIGNAL_PREFIXES)
+            for s in sigs_timeline
+        )
+        explanation = self.brain.explain_assessment(
+            entity_key=_normalize_exe_key(root_exe) if root_exe else f"proc:{root_name.lower()}",
+            display_name=os.path.basename(root_exe) if root_exe else root_name,
+            process_name=root_name,
+            root_name=root_name,
+            exe_path=root_exe,
+            cmdline=last_cmd,
+            signals=sig_tuples,
+            active_phases=active_phases,
+            convergence_score=conv_score,
+            remote_ports=sorted(set(remote_ports)),
+            remote_ip_count=len(remote_ips),
+            spawn_rate=spawn_rate,
+            is_signed=is_sign,
+            is_staging=is_stag,
+            is_protected=is_prot,
+            is_shared_interpreter=is_shared,
+            is_gaming=is_gaming,
+            is_browser=is_browser,
+            has_hard_critical=has_hc,
+            has_cross_engine=(cross_hits > 0),
+            training_mode=training_mode,
+            auto_contain=auto_contain,
+            script_target=script_target,
+            motifs_extra=recent_motifs,
+            can_quarantine_file=bool(root_exe and os.path.isfile(root_exe) and not is_sign and not is_shared),
+        )
+        return {
+            "cluster": summary,
+            "timeline": sigs_timeline,
+            "process_tree": proc_tree,
+            "cmdline": last_cmd,
+            "remote_ips": remote_ips,
+            "remote_endpoints": remote_endpoints,
+            "recent_motifs": recent_motifs,
+            "recent_tokens": recent_tokens,
+            "script_target": script_target,
+            "env": {
+                "is_signed": is_sign,
+                "is_staging": is_stag,
+                "is_shared_interpreter": is_shared,
+                "is_protected": is_prot,
+                "is_gaming": is_gaming,
+                "is_browser": is_browser,
+                "has_cross_engine": (cross_hits > 0),
+                "has_hard_critical": has_hc,
+                "training_mode": training_mode,
+                "auto_contain": auto_contain,
+                "can_quarantine_file": bool(root_exe and os.path.isfile(root_exe) and not is_sign and not is_shared),
+                "remote_ip_count": len(remote_ips),
+                "remote_ports": sorted(set(remote_ports)),
+                "spawn_rate": spawn_rate,
+            },
+            "explanation": explanation,
+        }
+
+    def simulate_counterfactual(
+        self,
+        *,
+        command_or_path: str = "",
+        process_name: str = "",
+        root_name: str = "",
+        exe_path: str = "",
+        signals: Optional[List[Dict[str, Any]]] = None,
+        motifs_extra: Optional[List[str]] = None,
+        remote_ports: Optional[List[int]] = None,
+        remote_ip_count: int = 0,
+        spawn_rate: float = 0.0,
+        is_signed: bool = False,
+        is_staging: bool = False,
+        is_shared_interpreter: bool = False,
+        is_browser: bool = False,
+        is_gaming: bool = False,
+        is_protected: bool = False,
+        has_cross_engine: bool = False,
+        training_mode: bool = False,
+        auto_contain: bool = True,
+        can_quarantine_file: bool = False,
+        compute_ablations: bool = True,
+        compute_replay: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Read-only Counterfactual Time-Machine & Ablation Simulator.
+        Evaluates an arbitrary command/file or mutated signal set with ZERO mutation to live
+        clusters, baselines, or brain memory. Returns exact Bayesian waterfall, single-signal
+        ablation ranking (minimum tipping point), and cumulative step-by-step replay curve.
+        """
+        raw = (command_or_path or "").strip()
+        is_file = bool(raw and os.path.isfile(raw))
+        eff_exe = exe_path or (raw if is_file else "")
+        eff_proc = (
+            process_name
+            or (os.path.basename(raw).lower() if is_file else (raw.split()[0].lower() if raw.split() else "unknown"))
+        ).strip().lower()
+        eff_root = (root_name or eff_proc).strip().lower()
+        cmdline = [raw] if (raw and not is_file) else ([eff_proc, eff_exe] if eff_exe else [eff_proc])
+        script_p = (
+            raw if (is_file and raw.lower().endswith(_SCRIPT_FILE_EXTS))
+            else _extract_script_target(eff_proc, raw.split() if raw else [])
+        )
+        sha = _sha256_file(Path(eff_exe)) if (is_file and eff_exe) else ""
+
+        sig_items: List[Dict[str, Any]] = []
+        if signals is not None:
+            for idx, s in enumerate(signals):
+                st = str(s.get("signal_type") or "").strip()
+                ph = str(s.get("phase") or PHASE_P1_RECON).strip()
+                wt = float(s.get("weight", 0.35) or 0.35)
+                if st:
+                    sig_items.append({
+                        "signal_type": st,
+                        "phase": ph,
+                        "weight": wt,
+                        "timestamp": float(s.get("timestamp", float(idx))),
+                        "time_str": str(s.get("time_str") or f"t+{idx}"),
+                        "details": str(s.get("details") or st),
+                    })
+        elif raw:
+            cmd_low = raw.lower()
+            for marker, phase, tag, weight in INLINE_EXPLOIT_MARKERS:
+                if marker in cmd_low:
+                    sig_items.append({
+                        "signal_type": f"Command.{tag}",
+                        "phase": phase,
+                        "weight": float(weight),
+                        "timestamp": float(len(sig_items)),
+                        "time_str": f"t+{len(sig_items)}",
+                        "details": f"Matched marker '{marker}'",
+                    })
+            if is_staging and not is_signed:
+                sig_items.append({
+                    "signal_type": "Staging.UnsignedBinary",
+                    "phase": PHASE_P2_MUTATION,
+                    "weight": 0.25,
+                    "timestamp": float(len(sig_items)),
+                    "time_str": f"t+{len(sig_items)}",
+                    "details": "Executing unsigned binary from staging path",
+                })
+
+        extra_motifs = [str(m).strip() for m in (motifs_extra or []) if str(m).strip()]
+        ports_clean = sorted(set(int(p) for p in (remote_ports or []) if str(p).isdigit() and int(p) > 0))
+        entity_key = _normalize_exe_key(eff_exe) if eff_exe else f"sim:{eff_proc}"
+        display_name = os.path.basename(eff_exe) if eff_exe else eff_proc
+
+        def _score_subset(sub_sigs: List[Dict[str, Any]], sub_motifs: List[str]) -> Dict[str, Any]:
+            phase_totals: Dict[str, float] = {}
+            sig_tuples = []
+            hc = False
+            for s in sub_sigs:
+                st, ph, wt = s["signal_type"], s["phase"], float(s["weight"])
+                sig_tuples.append((st, ph, wt))
+                phase_totals[ph] = min(1.0, phase_totals.get(ph, 0.0) + wt)
+                if (
+                    ph in (PHASE_P3_CREDENTIALS, PHASE_P4_EVASION_MEM)
+                    or st in HARD_CRITICAL_SIGNAL_TYPES
+                    or st.startswith(HIGH_CONFIDENCE_SIGNAL_PREFIXES)
+                ):
+                    hc = True
+            active_phs = [ph for ph in ALL_PHASES if phase_totals.get(ph, 0.0) >= 0.15]
+            synergy = 1.0 + max(0, len(active_phs) - 1) * 0.30
+            conv = min(3.0, sum(v for v in phase_totals.values() if v >= 0.15) * synergy)
+            if any(m in ("indirect_syscall", "unbacked_memory_exec", "honeytoken_hit", "canary_replay", "ransom_entropy_spike", "amsi_or_etw_bypass", "shadow_copy_tamper", "lsass_or_sam_access") for m in sub_motifs):
+                hc = True
+            return self.brain.explain_assessment(
+                entity_key=entity_key,
+                display_name=display_name,
+                process_name=eff_proc,
+                root_name=eff_root,
+                exe_path=eff_exe,
+                cmdline=cmdline,
+                signals=sig_tuples,
+                active_phases=active_phs,
+                convergence_score=conv,
+                remote_ports=ports_clean,
+                remote_ip_count=int(remote_ip_count or 0),
+                spawn_rate=float(spawn_rate or 0.0),
+                is_signed=bool(is_signed),
+                is_staging=bool(is_staging),
+                is_protected=bool(is_protected),
+                is_shared_interpreter=bool(is_shared_interpreter),
+                is_gaming=bool(is_gaming),
+                is_browser=bool(is_browser),
+                has_hard_critical=hc,
+                has_cross_engine=bool(has_cross_engine),
+                training_mode=bool(training_mode),
+                auto_contain=bool(auto_contain),
+                script_target=script_p,
+                file_sha256=sha,
+                motifs_extra=sub_motifs,
+                can_quarantine_file=bool(can_quarantine_file),
+            )
+
+        main_res = _score_subset(sig_items, extra_motifs)
+        base_prob = float(main_res.get("threat_probability", 0.0))
+        base_pct = int(main_res.get("threat_pct", 0))
+        base_act = str(main_res.get("recommended_action", ACTION_OBSERVE))
+
+        # Single-signal & motif counterfactual ablation sensitivity ranking
+        ablations: List[Dict[str, Any]] = []
+        if compute_ablations:
+            seen_sig_keys: Set[Tuple[str, str]] = set()
+            for s in sig_items:
+                sk = (s["signal_type"], s["phase"])
+                if sk in seen_sig_keys:
+                    continue
+                seen_sig_keys.add(sk)
+                reduced = [x for x in sig_items if (x["signal_type"], x["phase"]) != sk]
+                r_res = _score_subset(reduced, extra_motifs)
+                new_p = float(r_res.get("threat_probability", 0.0))
+                new_pct = int(r_res.get("threat_pct", 0))
+                new_act = str(r_res.get("recommended_action", ACTION_OBSERVE))
+                ablations.append({
+                    "kind": "signal",
+                    "item": s["signal_type"],
+                    "phase": s["phase"],
+                    "delta_prob": round(new_p - base_prob, 4),
+                    "delta_pct": new_pct - base_pct,
+                    "new_pct": new_pct,
+                    "new_action": new_act,
+                    "flips_action": (new_act != base_act),
+                })
+            for m in extra_motifs:
+                reduced_m = [x for x in extra_motifs if x != m]
+                r_res = _score_subset(sig_items, reduced_m)
+                new_p = float(r_res.get("threat_probability", 0.0))
+                new_pct = int(r_res.get("threat_pct", 0))
+                new_act = str(r_res.get("recommended_action", ACTION_OBSERVE))
+                ablations.append({
+                    "kind": "motif",
+                    "item": m,
+                    "phase": "",
+                    "delta_prob": round(new_p - base_prob, 4),
+                    "delta_pct": new_pct - base_pct,
+                    "new_pct": new_pct,
+                    "new_action": new_act,
+                    "flips_action": (new_act != base_act),
+                })
+            ablations.sort(key=lambda a: (0 if a["flips_action"] else 1, a["delta_prob"]))
+
+        tipping_point = ablations[0] if ablations and (ablations[0]["delta_prob"] < -0.005 or ablations[0]["flips_action"]) else None
+
+        # Step-by-step cumulative replay curve for Time-Machine scrubber
+        timeline_replay: List[Dict[str, Any]] = []
+        if compute_replay and sig_items:
+            ordered = sorted(enumerate(sig_items), key=lambda pair: (pair[1]["timestamp"], pair[0]))
+            ordered_sigs = [p[1] for p in ordered]
+            step_indices = list(range(len(ordered_sigs)))
+            if len(step_indices) > 28:
+                # Sample evenly while keeping first and last
+                stride = (len(step_indices) - 1) / 27.0
+                step_indices = sorted(set([0] + [int(round(i * stride)) for i in range(28)] + [len(ordered_sigs) - 1]))
+            for end_i in step_indices:
+                prefix = ordered_sigs[: end_i + 1]
+                st_res = _score_subset(prefix, extra_motifs)
+                cur = ordered_sigs[end_i]
+                timeline_replay.append({
+                    "step": end_i + 1,
+                    "total_steps": len(ordered_sigs),
+                    "time_str": cur["time_str"],
+                    "signal_type": cur["signal_type"],
+                    "phase": cur["phase"],
+                    "details": cur["details"],
+                    "threat_pct": int(st_res.get("threat_pct", 0)),
+                    "convergence_score": float(st_res.get("convergence_score", 0.0)),
+                    "predicted_next_phase": str(st_res.get("predicted_next_phase", "")),
+                    "recommended_action": str(st_res.get("recommended_action", ACTION_OBSERVE)),
+                    "dna_anomaly_z": float(st_res.get("dna_anomaly_z", 0.0)),
+                })
+
+        return {
+            "target": raw or display_name,
+            "is_file": is_file,
+            "signals_evaluated": sig_items,
+            "result": main_res,
+            "ablations": ablations,
+            "tipping_point": tipping_point,
+            "timeline_replay": timeline_replay,
+        }
+
+    def build_forensic_dossier(self, cluster_id: str = "") -> Dict[str, Any]:
+        """Builds a complete JSON-serializable AegisMind cognitive dossier with SHA-256 digest."""
+        payload: Dict[str, Any] = {
+            "schema": "crazyalchemy.aegismind.dossier.v1",
+            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+            "stats": self.get_stats(),
+            "sensor_summary": self.get_sensor_telemetry_summary(),
+            "causal_graph": self.get_causal_graph(),
+            "policy_matrix": self.get_policy_matrix(limit=100),
+            "active_clusters": self.get_active_clusters(limit=40, min_score=0.10),
+            "recent_events": self.get_recent_events(limit=120),
+            "top_concepts": self.get_learned_concepts(limit=100),
+            "recent_episodes": self.get_episodic_memory(limit=60),
+            "dna_profiles": self.get_entity_dna_profiles(limit=80),
+            "baselines": self.get_learned_baselines(),
+        }
+        if cluster_id:
+            payload["focused_cluster_forensics"] = self.get_cluster_forensics(cluster_id)
+        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        payload["integrity_sha256"] = hashlib.sha256(canonical).hexdigest()
+        return payload
 
     def clear_cognitive_memory(self, keep_priors: bool = True) -> None:
         self.brain.clear_all_memory(keep_priors=keep_priors)
@@ -5016,6 +5617,554 @@ class AegisMindEngine:
         with self._lock:
             evts = list(self._events)
         return [e.to_dict() for e in reversed(evts[-limit:])]
+
+    # ── Brain-Managed Trap Mesh & Multi-Channel Warning System ───────
+
+    _BRAIN_TRAP_CATALOG: Tuple[Tuple[int, str, str, str], ...] = (
+        (445, "SMBv2 Microsoft-DS", "raw", "lateral"),
+        (3389, "Remote Desktop Protocol (RDP)", "raw", "remote_access"),
+        (22, "OpenSSH_8.9p1 Ubuntu", "raw", "remote_access"),
+        (23, "Telnet Service Ready", "telnet", "remote_access"),
+        (5900, "RFB 003.008 (VNC Server)", "raw", "remote_access"),
+        (5985, "WinRM Microsoft-HTTPAPI/2.0", "http", "lateral"),
+        (1433, "Microsoft SQL Server", "raw", "database"),
+        (3306, "MySQL Community Server", "mysql", "database"),
+        (6379, "Redis Cache In-Memory", "redis", "database"),
+        (8080, "Apache Tomcat Alt-Web", "http", "web"),
+        (2375, "Docker Engine REST API", "http", "cloud"),
+    )
+    _BRAIN_CANARY_PRIORITY: Tuple[str, ...] = (
+        "passwords_vault",
+        "cloud_keys",
+        "vpn_credentials",
+        "database_vault",
+        "financial_doc",
+    )
+
+    def _load_managed_traps_db(self) -> None:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._connect_baseline_db()
+            rows = conn.execute(
+                "SELECT trap_kind, trap_key, label, reason, armed_at FROM aegismind_managed_traps"
+            ).fetchall()
+            with self._lock:
+                self._brain_managed_ports.clear()
+                self._brain_managed_canaries.clear()
+                for kind, key, label, reason, armed_at in rows:
+                    if kind == "port" and str(key).isdigit():
+                        self._brain_managed_ports[int(key)] = {
+                            "port": int(key),
+                            "label": str(label or ""),
+                            "reason": str(reason or ""),
+                            "armed_at": float(armed_at or 0.0),
+                        }
+                    elif kind == "canary" and key:
+                        self._brain_managed_canaries[str(key)] = {
+                            "token_id": str(key),
+                            "label": str(label or ""),
+                            "reason": str(reason or ""),
+                            "armed_at": float(armed_at or 0.0),
+                        }
+        except Exception as exc:
+            logger.debug(f"AegisMind load managed traps notice: {exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _save_managed_trap_db(self, kind: str, key: str, label: str, reason: str, armed_at: float) -> None:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._connect_baseline_db()
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO aegismind_managed_traps (trap_kind, trap_key, label, reason, armed_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (str(kind), str(key), str(label), str(reason), float(armed_at)),
+            )
+            conn.commit()
+        except Exception as exc:
+            logger.debug(f"AegisMind save managed trap notice: {exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _delete_managed_trap_db(self, kind: str, key: str) -> None:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._connect_baseline_db()
+            conn.execute(
+                "DELETE FROM aegismind_managed_traps WHERE trap_kind = ? AND trap_key = ?",
+                (str(kind), str(key)),
+            )
+            conn.commit()
+        except Exception as exc:
+            logger.debug(f"AegisMind delete managed trap notice: {exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def is_brain_traps_enabled(self) -> bool:
+        with self._lock:
+            return bool(self._brain_traps_enabled)
+
+    def is_warn_on_action_enabled(self) -> bool:
+        with self._lock:
+            return bool(self._warn_on_action)
+
+    def set_warn_on_action(self, enabled: bool) -> None:
+        with self._lock:
+            self._warn_on_action = bool(enabled)
+
+    def set_trap_profile(self, profile: str) -> None:
+        norm = str(profile or "adaptive").strip().lower()
+        if norm not in ("stealth", "adaptive", "fortress"):
+            norm = "adaptive"
+        with self._lock:
+            self._trap_profile = norm
+
+    def _plan_brain_traps(self, profile: str) -> Tuple[List[Tuple[int, str, str, str]], List[str], str]:
+        """
+        Uses AegisMind's live Bayesian concept weights, recent events, and active threat
+        pressure to choose which decoy ports & HoneyToken canaries to arm.
+        """
+        now = time.time()
+        with self._lock:
+            elevated = sum(
+                1 for cl in self._clusters.values()
+                if cl.contained or cl.convergence_score(now)[0] >= 0.45
+            )
+            recent_evts = list(self._events)[-60:]
+
+        # Gather threat signals to bias trap placement dynamically
+        lateral_bias = 0.0
+        cred_bias = 0.0
+        web_db_bias = 0.0
+        recent_hit_ports: Set[int] = set()
+        for e in recent_evts:
+            st = (e.signal_type or "").lower()
+            if "lateral" in st or "smb" in st or "rdp" in st or "winrm" in st:
+                lateral_bias += 1.0
+            if "cred" in st or "honeytoken" in st or "dpapi" in st or "lsass" in st:
+                cred_bias += 1.0
+            if "beacon" in st or "download" in st or "web" in st or "sql" in st or "docker" in st:
+                web_db_bias += 1.0
+            if e.remote_ip and "trapnet" in st:
+                for p_tok in re.findall(r":(\d{2,5})\b", e.details or ""):
+                    if p_tok.isdigit():
+                        recent_hit_ports.add(int(p_tok))
+
+        # Check learned concepts for elevated threat pressure
+        for c in self.brain.get_top_concepts(limit=40):
+            if c.get("polarity") != "THREAT" or c.get("source") == "prior":
+                continue
+            fk = str(c.get("feature_key", "")).lower()
+            if "lateral" in fk:
+                lateral_bias += 0.6
+            if "cred" in fk or "ransom" in fk or "vault" in fk:
+                cred_bias += 0.6
+            if "c2" in fk or "download" in fk or "web" in fk:
+                web_db_bias += 0.6
+
+        if profile == "stealth":
+            target_ports, target_canaries = 3, 2
+            mode_reason = "Stealth profile: minimal footprint high-signal lures."
+        elif profile == "fortress":
+            target_ports, target_canaries = 8, 5
+            mode_reason = "Fortress profile: maximum multi-sector trap web & full canary mesh."
+        else:
+            # Adaptive brain-managed posture scales up automatically under threat pressure
+            if elevated >= 1 or (lateral_bias + cred_bias + web_db_bias) >= 2.0:
+                target_ports, target_canaries = 7, 5
+                mode_reason = f"Adaptive ESCALATED ({elevated} elevated cluster(s) / active threat intel) → expanded decoy & canary coverage."
+            else:
+                target_ports, target_canaries = 4, 3
+                mode_reason = "Adaptive baseline: balanced lateral, remote-access & credential lures."
+
+        scored_ports: List[Tuple[float, int, str, str, str]] = []
+        base_order = len(self._BRAIN_TRAP_CATALOG)
+        for idx, (port, svc, proto, sector) in enumerate(self._BRAIN_TRAP_CATALOG):
+            score = float(base_order - idx) * 0.25
+            why_parts = [f"{sector} baseline"]
+            if port in recent_hit_ports:
+                score += 6.0
+                why_parts = ["recently probed by intruder"]
+            if sector == "lateral" and lateral_bias > 0:
+                score += 2.5 + min(3.0, lateral_bias)
+                why_parts.append("lateral-movement bias")
+            if sector == "remote_access" and elevated > 0:
+                score += 1.8
+                why_parts.append("active threat escalation")
+            if sector in ("database", "web", "cloud") and web_db_bias > 0:
+                score += 2.0 + min(2.5, web_db_bias)
+                why_parts.append("learned C2/web/DB pressure")
+            scored_ports.append((score, port, svc, proto, ", ".join(why_parts)))
+
+        scored_ports.sort(key=lambda item: (-item[0], item[1]))
+        chosen_ports = [(pt, svc, proto, why) for _, pt, svc, proto, why in scored_ports[:target_ports]]
+        chosen_canaries = list(self._BRAIN_CANARY_PRIORITY[:target_canaries])
+        if cred_bias > 0 and profile == "adaptive":
+            mode_reason += " Prioritized credential canary coverage."
+        return chosen_ports, chosen_canaries, mode_reason
+
+    def deploy_brain_traps(self, profile: str = "") -> Dict[str, Any]:
+        """
+        Arms AegisMind™ Brain-Managed Trap Mesh (optimal free TrapNet decoy ports,
+        HoneyToken canary tripwires, and the Phantom Localhost MCP decoy).
+        """
+        if profile:
+            self.set_trap_profile(profile)
+        with self._lock:
+            self._brain_traps_enabled = True
+            if not self._enable_localhost_decoy:
+                self._enable_localhost_decoy = True
+            eff_profile = self._trap_profile
+        if self._running and self.decoy_port == 0:
+            self._start_phantom_decoy()
+        report = self.reconcile_brain_traps(force=True)
+        if self.fw_logger:
+            try:
+                self.fw_logger.log_event(
+                    "aegismind_traps_deployed",
+                    "info",
+                    f"AegisMind™ Brain-Managed Trap Mesh ACTIVE ({eff_profile}): "
+                    f"{len(report.get('armed_ports') or [])} decoy port(s), "
+                    f"{len(report.get('armed_canaries') or [])} canary lure(s), "
+                    f"Phantom MCP :{self.decoy_port or 'OFF'}",
+                )
+            except Exception:
+                pass
+        return report
+
+    def reconcile_brain_traps(self, force: bool = False) -> Dict[str, Any]:
+        """Evaluates brain threat posture and ensures planned traps are armed safely."""
+        now = time.time()
+        with self._lock:
+            if not self._brain_traps_enabled:
+                return {"enabled": False, "armed_ports": [], "armed_canaries": [], "skipped_ports": []}
+            if not force and (now - self._trap_last_reconcile_ts) < 30.0:
+                return self.get_brain_traps_status()
+            self._trap_last_reconcile_ts = now
+            eff_profile = self._trap_profile
+
+        chosen_ports, chosen_canaries, rationale = self._plan_brain_traps(eff_profile)
+        armed_ports: List[int] = []
+        skipped_ports: List[int] = []
+        armed_canaries: List[str] = []
+
+        hp = self.honeypot_mgr
+        if hp is not None:
+            # 1. Arm decoy ports safely (never steal an occupied port or duplicate a user trap)
+            for port, svc, proto, why in chosen_ports:
+                already_mine = False
+                already_active = False
+                with self._lock:
+                    already_mine = port in self._brain_managed_ports
+                try:
+                    with hp._lock:
+                        already_active = port in hp._active_trapped_ports
+                except Exception:
+                    already_active = False
+
+                if already_active:
+                    if already_mine:
+                        armed_ports.append(port)
+                    continue
+
+                ok = False
+                try:
+                    ok = bool(hp.add_trap_port(int(port), svc, protocol=proto))
+                except Exception as exc:
+                    logger.debug(f"AegisMind trap port {port} arm notice: {exc}")
+                if ok:
+                    armed_ports.append(port)
+                    with self._lock:
+                        self._brain_managed_ports[int(port)] = {
+                            "port": int(port),
+                            "label": svc,
+                            "reason": why,
+                            "armed_at": now,
+                        }
+                    self._save_managed_trap_db("port", str(port), svc, why, now)
+                else:
+                    skipped_ports.append(port)
+
+            # 2. Deploy HoneyToken canary lures & start watchdog
+            ht = getattr(hp, "honey_token_mgr", None)
+            if ht is not None:
+                existing_by_name = {}
+                try:
+                    for c in ht.get_canaries():
+                        existing_by_name[str(c.get("token_name", ""))] = c
+                except Exception:
+                    pass
+                tmpl_map = {t["id"]: t for t in getattr(ht, "TEMPLATES", [])}
+                for tmpl_id in chosen_canaries:
+                    tmpl = tmpl_map.get(tmpl_id)
+                    if not tmpl:
+                        continue
+                    cur_tok = existing_by_name.get(tmpl["name"])
+                    if cur_tok and cur_tok.get("status") == "ACTIVE":
+                        tid = str(cur_tok.get("token_id", ""))
+                        armed_canaries.append(tid)
+                        continue
+                    try:
+                        tok = ht.deploy_canary(tmpl_id)
+                    except Exception as exc:
+                        logger.debug(f"AegisMind canary {tmpl_id} deploy notice: {exc}")
+                        tok = None
+                    if tok is not None:
+                        tid = str(tok.token_id)
+                        why = f"Brain canary lure ({tmpl['lure_type']})"
+                        armed_canaries.append(tid)
+                        with self._lock:
+                            self._brain_managed_canaries[tid] = {
+                                "token_id": tid,
+                                "label": str(tok.token_name),
+                                "reason": why,
+                                "armed_at": now,
+                            }
+                        self._save_managed_trap_db("canary", tid, str(tok.token_name), why, now)
+                try:
+                    ht.start_watchdog()
+                except Exception:
+                    pass
+
+        with self._lock:
+            self._trap_last_rationale = rationale
+            if skipped_ports:
+                self._trap_last_rationale += f" Skipped busy port(s): {', '.join(str(p) for p in skipped_ports)}."
+            if hp is None:
+                self._trap_last_rationale = "TrapNet backend unavailable — Phantom Localhost MCP decoy remains active."
+
+        return {
+            "enabled": True,
+            "profile": eff_profile,
+            "rationale": self._trap_last_rationale,
+            "armed_ports": sorted(set(armed_ports)),
+            "skipped_ports": sorted(set(skipped_ports)),
+            "armed_canaries": armed_canaries,
+            "phantom_port": self.decoy_port,
+        }
+
+    def disarm_brain_traps(self) -> Dict[str, Any]:
+        """Removes ONLY traps deployed by AegisMind™, preserving user-owned TrapNet traps."""
+        with self._lock:
+            self._brain_traps_enabled = False
+            ports_to_remove = list(self._brain_managed_ports.keys())
+            canaries_to_remove = list(self._brain_managed_canaries.keys())
+            self._brain_managed_ports.clear()
+            self._brain_managed_canaries.clear()
+            self._trap_last_rationale = "Brain-managed traps disarmed by user."
+
+        removed_ports = 0
+        removed_canaries = 0
+        hp = self.honeypot_mgr
+        if hp is not None:
+            for port in ports_to_remove:
+                try:
+                    if hp.remove_trap_port(int(port)):
+                        removed_ports += 1
+                except Exception:
+                    pass
+                self._delete_managed_trap_db("port", str(port))
+            ht = getattr(hp, "honey_token_mgr", None)
+            if ht is not None:
+                for tid in canaries_to_remove:
+                    try:
+                        if ht.remove_canary(tid):
+                            removed_canaries += 1
+                    except Exception:
+                        pass
+                    self._delete_managed_trap_db("canary", tid)
+        else:
+            for port in ports_to_remove:
+                self._delete_managed_trap_db("port", str(port))
+            for tid in canaries_to_remove:
+                self._delete_managed_trap_db("canary", tid)
+
+        if self.fw_logger:
+            try:
+                self.fw_logger.log_event(
+                    "aegismind_traps_disarmed",
+                    "info",
+                    f"AegisMind™ disarmed {removed_ports} managed port(s) and {removed_canaries} canary lure(s).",
+                )
+            except Exception:
+                pass
+        return {
+            "enabled": False,
+            "removed_ports": removed_ports,
+            "removed_canaries": removed_canaries,
+        }
+
+    def get_brain_traps_status(self) -> Dict[str, Any]:
+        """Returns live inventory and status of AegisMind™ Brain-Managed Traps."""
+        canary_state_map: Dict[str, Dict[str, Any]] = {}
+        active_ports: Set[int] = set()
+        hp = self.honeypot_mgr
+        if hp is not None:
+            try:
+                with hp._lock:
+                    active_ports = set(hp._active_trapped_ports)
+            except Exception:
+                pass
+            ht = getattr(hp, "honey_token_mgr", None)
+            if ht is not None:
+                try:
+                    for c in ht.get_canaries():
+                        canary_state_map[str(c.get("token_id", ""))] = c
+                except Exception:
+                    pass
+
+        with self._lock:
+            enabled = bool(self._brain_traps_enabled)
+            profile = self._trap_profile
+            warn_on = bool(self._warn_on_action)
+            rationale = self._trap_last_rationale
+            auto_blocks = int(self._trap_auto_blocks)
+            unack = int(self._unack_warning_count)
+            ports_snap = [dict(v) for v in self._brain_managed_ports.values()]
+            can_snap = [dict(v) for v in self._brain_managed_canaries.values()]
+
+        managed_items: List[Dict[str, Any]] = []
+        if self.decoy_port > 0:
+            managed_items.append({
+                "kind": "Phantom MCP",
+                "target": f"127.0.0.1:{self.decoy_port}",
+                "label": "Localhost AI/MCP CanaryPoison Decoy",
+                "status": "ACTIVE",
+                "reason": "Built-in local AI-agent trap",
+            })
+        for p_rec in sorted(ports_snap, key=lambda r: int(r["port"])):
+            pt = int(p_rec["port"])
+            managed_items.append({
+                "kind": "Decoy Port",
+                "target": f"TCP :{pt}",
+                "label": p_rec.get("label", ""),
+                "status": "ACTIVE" if pt in active_ports else "OFFLINE",
+                "reason": p_rec.get("reason", ""),
+            })
+        for c_rec in can_snap:
+            tid = str(c_rec.get("token_id", ""))
+            live = canary_state_map.get(tid)
+            managed_items.append({
+                "kind": "HoneyToken",
+                "target": os.path.basename(str(live.get("file_path", ""))) if live else tid,
+                "label": c_rec.get("label", ""),
+                "status": str(live.get("status", "ACTIVE")) if live else "MISSING",
+                "reason": c_rec.get("reason", ""),
+            })
+
+        return {
+            "enabled": enabled,
+            "profile": profile,
+            "warn_on_action": warn_on,
+            "rationale": rationale,
+            "phantom_port": self.decoy_port,
+            "managed_ports_count": len(ports_snap),
+            "managed_canaries_count": len(can_snap),
+            "managed_items": managed_items,
+            "trap_auto_blocks": auto_blocks,
+            "unack_warnings_count": unack,
+        }
+
+    def _emit_warning(
+        self,
+        *,
+        severity: str,
+        title: str,
+        message: str,
+        action_taken: str,
+        source: str,
+        remote_ip: str = "",
+        process_name: str = "",
+        pid: int = 0,
+        cluster_id: str = "",
+        dedup_key: str = "",
+        force: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Records and dispatches a deduplicated user warning when AegisMind springs a trap or defends."""
+        now = time.time()
+        with self._lock:
+            if not force and not self._warn_on_action:
+                return None
+            if not force and dedup_key:
+                last_ts = self._warning_dedup.get(dedup_key, 0.0)
+                if (now - last_ts) < 8.0:
+                    return None
+                self._warning_dedup[dedup_key] = now
+                if len(self._warning_dedup) > 256:
+                    cutoff = now - 60.0
+                    self._warning_dedup = {k: v for k, v in self._warning_dedup.items() if v >= cutoff}
+
+            rec = {
+                "warning_id": f"amw_{int(now * 1000)}_{len(self._warnings)}",
+                "timestamp": now,
+                "time_str": time.strftime("%H:%M:%S", time.localtime(now)),
+                "severity": str(severity or "warning").lower(),
+                "title": str(title),
+                "message": str(message),
+                "action_taken": str(action_taken),
+                "source": str(source),
+                "remote_ip": str(remote_ip or ""),
+                "process_name": str(process_name or ""),
+                "pid": int(pid or 0),
+                "cluster_id": str(cluster_id or ""),
+                "acknowledged": False,
+            }
+            self._warnings.append(rec)
+            self._unack_warning_count += 1
+            cb = self.warning_callback
+
+        if cb is not None:
+            try:
+                cb(dict(rec))
+            except Exception as exc:
+                logger.debug(f"AegisMind warning_callback notice: {exc}")
+        return dict(rec)
+
+    def get_warnings(self, limit: int = 30, unack_only: bool = False) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = list(self._warnings)
+        if unack_only:
+            items = [w for w in items if not w.get("acknowledged")]
+        return [dict(w) for w in reversed(items[-limit:])]
+
+    def acknowledge_warnings(self) -> int:
+        with self._lock:
+            cnt = 0
+            for w in self._warnings:
+                if not w.get("acknowledged"):
+                    w["acknowledged"] = True
+                    cnt += 1
+            self._unack_warning_count = 0
+        return cnt
+
+    def trigger_test_warning(self) -> Dict[str, Any]:
+        """Fires a harmless [TEST] warning so the user can confirm toast & banner delivery."""
+        rec = self._emit_warning(
+            severity="warning",
+            title="AegisMind™ [TEST] Defense Warning Active",
+            message=(
+                "Trap & defense warnings are working properly.\n"
+                "If an intruder hits a trap or AegisMind stops a threat, you will get this alert immediately."
+            ),
+            action_taken="Test Alert Only (No Block / No Learning)",
+            source="test",
+            force=True,
+        )
+        return rec or {}
 
     def clear_telemetry(self) -> None:
         with self._lock:

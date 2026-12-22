@@ -10,6 +10,7 @@ a unified 3D spatial city graph.
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import ipaddress
 import logging
@@ -65,13 +66,8 @@ def _safe_callable_bool(obj: Any, attr_name: str, default: bool = False) -> bool
         return default
 
 
-def _normalize_ip(ip: str) -> str:
-    """Strips brackets/zone-ids and unwraps IPv4-mapped IPv6 addresses (::ffff:x.x.x.x)."""
-    clean = (ip or "").strip().strip("[]")
-    if "%" in clean:
-        clean = clean.split("%", 1)[0].strip()
-    if not clean:
-        return ""
+@lru_cache(maxsize=8192)
+def _normalize_ip_cached(clean: str) -> str:
     try:
         addr = ipaddress.ip_address(clean)
         if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
@@ -79,6 +75,18 @@ def _normalize_ip(ip: str) -> str:
         return str(addr)
     except ValueError:
         return clean
+
+
+def _normalize_ip(ip: str) -> str:
+    """Strips brackets/zone-ids and unwraps IPv4-mapped IPv6 addresses (::ffff:x.x.x.x)."""
+    if not ip:
+        return ""
+    clean = ip if (type(ip) is str and ip[0] not in " [" and ip[-1] not in " ]" and "%" not in ip) else str(ip).strip().strip("[]")
+    if "%" in clean:
+        clean = clean.split("%", 1)[0].strip()
+    if not clean:
+        return ""
+    return _normalize_ip_cached(clean)
 
 
 def _parse_beacon_endpoint(endpoint: str) -> Tuple[str, str]:
@@ -104,15 +112,14 @@ def _parse_beacon_endpoint(endpoint: str) -> Tuple[str, str]:
     return proc_clean, _normalize_ip(ip_raw)
 
 
+@lru_cache(maxsize=4096)
 def _is_loopback_or_unspecified(ip: str) -> bool:
     clean = _normalize_ip(ip).lower()
     return clean in ("", "*", "0.0.0.0", "::", "127.0.0.1", "::1") or clean.startswith("127.")
 
 
-def _is_private_or_lan(ip: str) -> bool:
-    clean = _normalize_ip(ip)
-    if not clean:
-        return False
+@lru_cache(maxsize=8192)
+def _is_private_or_lan_cached(clean: str) -> bool:
     try:
         if "/" in clean:
             obj = ipaddress.ip_network(clean, strict=False)
@@ -123,6 +130,14 @@ def _is_private_or_lan(ip: str) -> bool:
         return clean.lower().startswith(("10.", "192.168.", "172.16.", "127.", "fe80:"))
 
 
+def _is_private_or_lan(ip: str) -> bool:
+    clean = _normalize_ip(ip)
+    if not clean:
+        return False
+    return _is_private_or_lan_cached(clean)
+
+
+@lru_cache(maxsize=4096)
 def _subnet_prefix(ip: str) -> str:
     clean = _normalize_ip(ip)
     if ":" in clean:
@@ -132,6 +147,39 @@ def _subnet_prefix(ip: str) -> str:
     if len(parts) >= 2:
         return f"{parts[0]}.{parts[1]}"
     return clean
+
+
+def _merge_int_intervals(intervals: List[Tuple[int, int]]) -> Tuple[List[int], List[int]]:
+    if not intervals:
+        return [], []
+    intervals.sort()
+    merged: List[Tuple[int, int]] = [intervals[0]]
+    for s, e in intervals[1:]:
+        ls, le = merged[-1]
+        if s <= le + 1:
+            if e > le:
+                merged[-1] = (ls, e)
+        else:
+            merged.append((s, e))
+    return [p[0] for p in merged], [p[1] for p in merged]
+
+
+@lru_cache(maxsize=8192)
+def _ip_str_to_ver_int(norm: str) -> Optional[Tuple[int, int]]:
+    try:
+        addr = ipaddress.ip_address(norm)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return addr.version, int(addr)
+    except ValueError:
+        return None
+
+
+def _ip_in_sorted_intervals(ip_int: int, starts: List[int], ends: List[int]) -> bool:
+    if not starts:
+        return False
+    idx = bisect.bisect_right(starts, ip_int) - 1
+    return idx >= 0 and ip_int <= ends[idx]
 
 
 def _parse_blocked_ip_rule_name(rule_name: str) -> str:
@@ -172,10 +220,24 @@ def _parse_blocked_ip_rule_name(rule_name: str) -> str:
     return cand_v6
 
 
-def _ip_in_blocked_map(ip: str, blocked_ips_map: Dict[str, Any], blocked_networks: List[Any]) -> bool:
+def _ip_in_blocked_map(
+    ip: str,
+    blocked_ips_map: Dict[str, Any],
+    blocked_networks: List[Any],
+    interval_index: Optional[Tuple[List[int], List[int], List[int], List[int]]] = None,
+) -> bool:
     norm = _normalize_ip(ip)
     if norm in blocked_ips_map or ip in blocked_ips_map:
         return True
+    if interval_index is not None:
+        v4s, v4e, v6s, v6e = interval_index
+        if not v4s and not v6s:
+            return False
+        parsed = _ip_str_to_ver_int(norm)
+        if parsed is None:
+            return False
+        ver, ip_int = parsed
+        return _ip_in_sorted_intervals(ip_int, v4s, v4e) if ver == 4 else _ip_in_sorted_intervals(ip_int, v6s, v6e)
     if not blocked_networks:
         return False
     try:
@@ -352,6 +414,8 @@ class CyberMapTelemetryEngine:
         self.ip_history = subsystems.get("ip_history") or get_ip_history_store()
         self._pinned_recent_ips: Dict[str, float] = {}
         self._recorded_threat_keys: Set[str] = set()
+        self._fallback_rule_cache_sig: Any = None
+        self._fallback_rule_cache_data: Optional[Dict[str, Any]] = None
 
     def pin_ip(self, ip: str, duration_sec: float = 45.0) -> None:
         """Keeps an IP visible on the Gibson map temporarily (e.g. immediately after unblocking)."""
@@ -509,6 +573,7 @@ class CyberMapTelemetryEngine:
         # Firewall rules analysis (reuse fast pre-built interval index when available; avoid copying full rule list every 1s)
         blocked_ips_map: Dict[str, List[Dict[str, Any]]] = {}
         blocked_networks: List[Any] = []
+        fallback_intervals: Optional[Tuple[List[int], List[int], List[int], List[int]]] = None
         blocked_app_paths: Set[str] = set()
         blocked_app_names: Set[str] = set()
         icmp_blocked = bool(prof_data.get("icmp_block", False))
@@ -542,41 +607,96 @@ class CyberMapTelemetryEngine:
                     blocked_ips_map.setdefault(ip_item, [])
             else:
                 rule_idx = None
-                for r in vitorius_rules:
-                    rname = r.get("name", "")
-                    enabled = bool(r.get("enabled", True))
-                    if not enabled:
-                        continue
-                    if rname.startswith("VitoriusFW_Block_ICMP"):
-                        icmp_blocked = True
-                    elif rname.startswith("VitoriusFW_Block_Geo_"):
-                        for ip_guess in _extract_rule_blocked_ips(r):
-                            try:
-                                blocked_networks.append(ipaddress.ip_network(ip_guess, strict=False))
-                            except ValueError:
-                                pass
-                    elif rname.startswith("VitoriusFW_Block_IP_") or (
-                        r.get("action") == "block"
-                        and str(r.get("remote_ip", "any") or "any").strip().lower() not in ("any", "*", "")
-                        and str(r.get("program", "any") or "any").strip().lower() in ("any", "*", "")
-                        and str(r.get("port", "any") or "any").strip().lower() in ("any", "*", "")
-                    ):
-                        for ip_guess in _extract_rule_blocked_ips(r):
-                            blocked_ips_map.setdefault(ip_guess, []).append(r)
-                            if "/" in ip_guess:
+                fb_sig = (
+                    vitorius_rules_cnt,
+                    tuple(
+                        (r.get("name", ""), bool(r.get("enabled", True)), r.get("action", ""), r.get("remote_ip", ""), r.get("program", ""), r.get("port", ""))
+                        for r in vitorius_rules
+                    ),
+                )
+                with self._lock:
+                    cached_fb = self._fallback_rule_cache_data if self._fallback_rule_cache_sig == fb_sig else None
+                if cached_fb is not None:
+                    icmp_blocked = icmp_blocked or cached_fb["icmp_blocked"]
+                    blocked_ips_map = {k: list(v) for k, v in cached_fb["blocked_ips_map"].items()}
+                    blocked_networks = cached_fb["blocked_networks"]
+                    fallback_intervals = cached_fb["intervals"]
+                    blocked_app_paths = set(cached_fb["blocked_app_paths"])
+                    blocked_app_names = set(cached_fb["blocked_app_names"])
+                    vitorius_port_rules = list(cached_fb["port_rules"])
+                else:
+                    fb_icmp = False
+                    v4_ranges: List[Tuple[int, int]] = []
+                    v6_ranges: List[Tuple[int, int]] = []
+                    for r in vitorius_rules:
+                        rname = r.get("name", "")
+                        if not bool(r.get("enabled", True)):
+                            continue
+                        if rname.startswith("VitoriusFW_Block_ICMP"):
+                            fb_icmp = True
+                        elif rname.startswith("VitoriusFW_Block_Geo_"):
+                            for ip_guess in _extract_rule_blocked_ips(r):
                                 try:
-                                    blocked_networks.append(ipaddress.ip_network(ip_guess, strict=False))
+                                    net = ipaddress.ip_network(ip_guess, strict=False)
+                                    blocked_networks.append(net)
+                                    pair = (int(net.network_address), int(net.broadcast_address))
+                                    (v4_ranges if net.version == 4 else v6_ranges).append(pair)
                                 except ValueError:
                                     pass
-                    elif r.get("action") == "block" and (rname.startswith("VitoriusFW_App_") or r.get("program", "any") not in ("any", "*", "")):
-                        prog_p = str(r.get("program", "") or "").strip()
-                        if prog_p and prog_p.lower() not in ("any", "*"):
-                            blocked_app_paths.add(os.path.normcase(os.path.normpath(prog_p)))
-                            blocked_app_names.add(os.path.basename(prog_p).lower())
-                        else:
-                            blocked_app_names.add(rname.lower())
-                    elif rname.startswith(("VitoriusFW_Port_", "VitoriusFW_Prof_Port_", "VitoriusFW_Prof_BlockPort_", "VitoriusFW_Svc_")):
-                        vitorius_port_rules.append(r)
+                        elif rname.startswith("VitoriusFW_Block_IP_") or (
+                            r.get("action") == "block"
+                            and str(r.get("remote_ip", "any") or "any").strip().lower() not in ("any", "*", "")
+                            and str(r.get("program", "any") or "any").strip().lower() in ("any", "*", "")
+                            and str(r.get("port", "any") or "any").strip().lower() in ("any", "*", "")
+                        ):
+                            for ip_guess in _extract_rule_blocked_ips(r):
+                                blocked_ips_map.setdefault(ip_guess, []).append(r)
+                                if "/" in ip_guess:
+                                    try:
+                                        net = ipaddress.ip_network(ip_guess, strict=False)
+                                        blocked_networks.append(net)
+                                        pair = (int(net.network_address), int(net.broadcast_address))
+                                        (v4_ranges if net.version == 4 else v6_ranges).append(pair)
+                                    except ValueError:
+                                        pass
+                        elif r.get("action") == "block" and (rname.startswith("VitoriusFW_App_") or r.get("program", "any") not in ("any", "*", "")):
+                            prog_p = str(r.get("program", "") or "").strip()
+                            if prog_p and prog_p.lower() not in ("any", "*"):
+                                blocked_app_paths.add(os.path.normcase(os.path.normpath(prog_p)))
+                                blocked_app_names.add(os.path.basename(prog_p).lower())
+                            else:
+                                blocked_app_names.add(rname.lower())
+                        elif rname.startswith(("VitoriusFW_Port_", "VitoriusFW_Prof_Port_", "VitoriusFW_Prof_BlockPort_", "VitoriusFW_Svc_")):
+                            vitorius_port_rules.append(r)
+                    v4s, v4e = _merge_int_intervals(v4_ranges)
+                    v6s, v6e = _merge_int_intervals(v6_ranges)
+                    fallback_intervals = (v4s, v4e, v6s, v6e)
+                    icmp_blocked = icmp_blocked or fb_icmp
+                    with self._lock:
+                        self._fallback_rule_cache_sig = fb_sig
+                        self._fallback_rule_cache_data = {
+                            "icmp_blocked": fb_icmp,
+                            "blocked_ips_map": {k: list(v) for k, v in blocked_ips_map.items()},
+                            "blocked_networks": list(blocked_networks),
+                            "intervals": fallback_intervals,
+                            "blocked_app_paths": frozenset(blocked_app_paths),
+                            "blocked_app_names": frozenset(blocked_app_names),
+                            "port_rules": list(vitorius_port_rules),
+                        }
+
+        blocked_lookup_cache: Dict[str, bool] = {}
+
+        def _is_ip_blocked_fast(raw_ip: str) -> bool:
+            norm = _normalize_ip(raw_ip)
+            hit = blocked_lookup_cache.get(norm)
+            if hit is not None:
+                return hit
+            if rule_idx is not None:
+                res = bool(fw_core.is_ip_in_rule_index(norm, rule_idx))
+            else:
+                res = _ip_in_blocked_map(norm, blocked_ips_map, blocked_networks, interval_index=fallback_intervals)
+            blocked_lookup_cache[norm] = res
+            return res
 
         # Scanner items lookup (exec_path -> ScannedItem)
         scanned_items = scanner.get_cached_items() if scanner and hasattr(scanner, "get_cached_items") else []
@@ -1419,11 +1539,7 @@ class CyberMapTelemetryEngine:
             info = remote_ip_info.get(clean)
             if info is None:
                 is_lan = _is_private_or_lan(clean)
-                is_blocked = (
-                    fw_core.is_ip_in_rule_index(clean, rule_idx)
-                    if rule_idx is not None
-                    else _ip_in_blocked_map(clean, blocked_ips_map, blocked_networks)
-                )
+                is_blocked = _is_ip_blocked_fast(clean)
                 info = {
                     "ip": clean,
                     "is_lan": is_lan,
@@ -1592,11 +1708,7 @@ class CyberMapTelemetryEngine:
             if iev_pid > 4 and act != "DROP" and not _pid_alive_cached(iev_pid):
                 continue
 
-            live_blk = (
-                fw_core.is_ip_in_rule_index(sip, rule_idx)
-                if rule_idx is not None
-                else _ip_in_blocked_map(sip, blocked_ips_map, blocked_networks)
-            )
+            live_blk = _is_ip_blocked_fast(sip)
             last_unblk = self.ip_history.get_last_unblocked_at(sip)
             if not live_blk and last_unblk > 0.0 and iev_last_seen <= (last_unblk + 1.0):
                 if act == "DROP" or iev_source == "raw_probe":
@@ -1783,18 +1895,24 @@ class CyberMapTelemetryEngine:
                 )
 
         # Add blocked firewall IPs & persisted blocked IPs (only if still blocked in live firewall rules)
-        for tracked_ip in self.ip_history.get_tracked_blocked_ips(active_only=True):
-            still_blk = (
-                fw_core.is_ip_in_rule_index(tracked_ip, rule_idx)
-                if rule_idx is not None
-                else _ip_in_blocked_map(tracked_ip, blocked_ips_map, blocked_networks)
-            )
-            if still_blk:
+        tracked_blocked = self.ip_history.get_tracked_blocked_ips(active_only=True)
+        for tracked_ip in tracked_blocked:
+            if _is_ip_blocked_fast(tracked_ip):
                 blocked_ips_map.setdefault(tracked_ip, [])
 
-        for b_ip in list(blocked_ips_map.keys())[:96]:
-            if b_ip and not _is_loopback_or_unspecified(b_ip):
-                _ensure_remote_info(b_ip)
+        # Keep exact blocked_ips_count in stats, while capping idle zero-flow blocked monoliths
+        # so thousands of blocked IPs never turn the 3D skyline into a slow crimson haystack.
+        idle_blocked_cap = 48
+        materialized_idle_blocked = 0
+        for b_ip in blocked_ips_map.keys():
+            if not b_ip or _is_loopback_or_unspecified(b_ip):
+                continue
+            if b_ip in remote_ip_info:
+                continue
+            if materialized_idle_blocked >= idle_blocked_cap:
+                break
+            _ensure_remote_info(b_ip)
+            materialized_idle_blocked += 1
 
         # Keep recently-acted IPs (e.g. just unblocked) pinned briefly so selection doesn't jump to Citadel
         with self._lock:
@@ -1859,7 +1977,31 @@ class CyberMapTelemetryEngine:
                 kv[0],
             ),
         )
-        for rip, r_info in sorted_remotes[:120]:
+        selected_remotes = sorted_remotes[:120]
+        selected_ips = [rip for rip, _ in selected_remotes]
+        if hasattr(self.ip_history, "get_ip_history_batch"):
+            hist_batch = self.ip_history.get_ip_history_batch(selected_ips, limit=20)
+        else:
+            hist_batch = {rip: self.ip_history.get_ip_history(rip, limit=20) for rip in selected_ips}
+
+        # Spread LAN / active WAN / idle-blocked WAN cleanly so dense subnets never pile up
+        wan_subnet_counts: Dict[str, int] = {}
+        idle_blocked_ips = [
+            rip for rip, ri in selected_remotes
+            if (not ri["is_lan"]) and ri["is_blocked"] and ri["hit_count"] == 0 and not (
+                rip in known_geo_attacks or ri["trap_events"] or ri["canary_poison"] or ri["mirage_sessions"] or ri["beacon"]
+            )
+        ]
+        idle_blocked_pos: Dict[str, Tuple[float, float]] = {}
+        if idle_blocked_ips:
+            n_idle = len(idle_blocked_ips)
+            # Clean double-arc outer quarantine ring spanning 2π evenly
+            for idx_b, bip in enumerate(idle_blocked_ips):
+                ang = (2.0 * math.pi * idx_b) / max(1, n_idle) + 0.17
+                rad = 505.0 if (idx_b % 2 == 0) else 542.0
+                idle_blocked_pos[bip] = (rad * math.cos(ang), rad * math.sin(ang))
+
+        for rip, r_info in selected_remotes:
             r_id = f"ext:{rip}"
             is_lan = r_info["is_lan"]
             beacon = r_info["beacon"]
@@ -1882,20 +2024,32 @@ class CyberMapTelemetryEngine:
                 )
             )
 
-            # Cluster remote WAN nodes by /16 subnet sector so CDNs & cloud pools form constellations
+            # Cluster active WAN nodes gently by /16 subnet; fan out large bursts across dual rings
             subnet = _subnet_prefix(rip)
-            sub_angle = _stable_unit_hash("subnet:" + subnet) * 2.0 * math.pi
-
-            if is_lan:
+            if rip in idle_blocked_pos:
+                rx, rz = idle_blocked_pos[rip]
+                used_outer_pts.append((rx, rz))
+            elif is_lan:
+                sub_angle = _stable_unit_hash("subnet:" + subnet) * 2.0 * math.pi
                 rx, rz = self._assign_ring_position(
-                    r_id, 300.0, 355.0, sector_start=sub_angle - 0.35, sector_span=0.7,
+                    r_id, 298.0, 355.0, sector_start=sub_angle - 0.55, sector_span=1.10,
                     used_points=used_lan_pts, min_sep=28.0
                 )
             else:
-                rx, rz = self._assign_ring_position(
-                    r_id, 385.0, 520.0, sector_start=sub_angle - 0.32, sector_span=0.64,
-                    used_points=used_outer_pts, min_sep=30.0
-                )
+                cnt_sub = wan_subnet_counts.get(subnet, 0)
+                wan_subnet_counts[subnet] = cnt_sub + 1
+                sub_angle = _stable_unit_hash("subnet:" + subnet) * 2.0 * math.pi
+                if cnt_sub < 5:
+                    rx, rz = self._assign_ring_position(
+                        r_id, 385.0, 445.0, sector_start=sub_angle - 0.45, sector_span=0.90,
+                        used_points=used_outer_pts, min_sep=32.0
+                    )
+                else:
+                    # Golden-angle spread across outer band so large CDN/attacker bursts stay readable
+                    spread_ang = sub_angle + (cnt_sub - 4) * 2.3999632297
+                    spread_r = 448.0 + ((cnt_sub - 5) % 3) * 32.0
+                    rx, rz = spread_r * math.cos(spread_ang), spread_r * math.sin(spread_ang)
+                    used_outer_pts.append((rx, rz))
 
             crole = "lan" if is_lan else "wan"
             risk = 0.1
@@ -1940,7 +2094,7 @@ class CyberMapTelemetryEngine:
                 cc_atk = str((geo_atk_info or {}).get("country_code") or "").strip()
                 flags.insert(0, f"GEO-ATTACK DB ({cc_atk})" if cc_atk else "GEO-ATTACK DB")
 
-            hist_info = self.ip_history.get_ip_history(rip, limit=20)
+            hist_info = hist_batch.get(rip) or {"ip": rip, "blocked_at": 0.0, "unblocked_at": None, "block_reason": "", "records": []}
             hist_records = list(hist_info.get("records") or [])
             blocked_at_ts = float(hist_info.get("blocked_at", 0.0) or 0.0)
 
@@ -2110,12 +2264,39 @@ class CyberMapTelemetryEngine:
             elif risk >= 0.85:
                 pulses.append(CyberPulseEvent(r_id, "critical", f"{rip}: {', '.join(flags)}", now, crole))
 
+        # Spawn aggregate Quarantine Vault tower if idle blocked IPs exceeded the readable render cap
+        rendered_blocked_cnt = sum(1 for n in nodes.values() if n.kind == "remote_host" and n.metadata.get("is_blocked"))
+        hidden_blocked_overflow = max(0, len(blocked_ips_map) - rendered_blocked_cnt)
+        if hidden_blocked_overflow > 0:
+            nodes["quarantine:overflow"] = CyberNode(
+                node_id="quarantine:overflow",
+                kind="quarantine_vault",
+                zone="OUTSIDE",
+                label=f"QUARANTINE +{hidden_blocked_overflow}",
+                subtitle=f"{len(blocked_ips_map):,} Total Blocked • {hidden_blocked_overflow:,} Vaulted",
+                x=0.0, y=0.0, z=-530.0,
+                width=30.0, depth=30.0, height=76.0,
+                color_role="blocked",
+                risk_score=0.88,
+                status_flags=["AGGREGATE VAULT", f"+{hidden_blocked_overflow:,} IDLE BLOCKED"],
+                metadata={
+                    "ip": "",
+                    "is_blocked": True,
+                    "is_aggregate": True,
+                    "hidden_blocked_count": hidden_blocked_overflow,
+                    "total_blocked_count": len(blocked_ips_map),
+                },
+            )
+
         # Finalize connection edges
         outbound_total = 0
         inbound_total = 0
         inbound_blocked_total = 0
         internal_total = 0
         blocked_flows = 0
+        tap_info_once = self.packet_tap_provider() if callable(self.packet_tap_provider) else None
+        tap_target_ip = str(tap_info_once.get("target_ip", "")) if isinstance(tap_info_once, dict) else ""
+        tap_target_pps = float(tap_info_once.get("pps", 0.0) or 0.0) if isinstance(tap_info_once, dict) else 0.0
 
         for (src_id, dst_id, direction, proto, lport, rport), rec in edge_agg.items():
             if src_id not in nodes or dst_id not in nodes:
@@ -2172,8 +2353,7 @@ class CyberMapTelemetryEngine:
 
             port_lbl = rport if direction == "OUTBOUND" else lport
             e_id = f"flow:{src_id}->{dst_id}:{direction}:{proto}:{lport}:{rport}"
-            tap_info = self.packet_tap_provider() if callable(self.packet_tap_provider) else None
-            tap_pps = float(tap_info.get("pps", 0.0)) if (isinstance(tap_info, dict) and tap_info.get("target_ip") == rip) else 0.0
+            tap_pps = tap_target_pps if (tap_target_ip and tap_target_ip == rip) else 0.0
             pkt_rate = min(4.5, max(0.9 + math.log1p(rec["count"]) * 0.85, 1.0 + math.log1p(tap_pps) * 0.9))
             edge_progs = sorted(p for p in rec.get("programs", ()) if p and p != "System")[:4]
             edge_pids = sorted(rec.get("pids", ()))[:4]
@@ -2293,6 +2473,7 @@ class CyberMapTelemetryEngine:
             "internal_flows": internal_total,
             "blocked_flows": blocked_flows,
             "blocked_ips_count": len(blocked_ips_map),
+            "hidden_blocked_overflow": hidden_blocked_overflow,
             "chainguard_alerts": int(cg_stats.get("active_suspicious_count", 0) or 0),
             "appprint_anomalies": int(ap_stats.get("total_anomalies_detected", 0) or 0),
             "active_beacons": len(active_beacons),
