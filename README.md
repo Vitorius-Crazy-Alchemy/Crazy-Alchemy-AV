@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v4.0.1 BrainDamage
+# ⚡ Crazy Alchemy v4.0.2 BrainDamage
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,18 +11,32 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v4.0.1 BrainDamage** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v4.0.2 BrainDamage** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station or older dual-core workstation requiring responsive low-overhead protection, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without stalling the desktop UI.
 
 ---
 
-## 🚀 What's New in Version 4.0.1 BrainDamage
+## 🚀 What's New in Version 4.0.2 BrainDamage
+
+- 🔄 **Resumable Abuse.ch Full Exports & `Truncated transfer` Fix ([`backend/antivirus_updater.py`](backend/antivirus_updater.py))**:
+  - **Validator-Safe HTTP `Range` + `If-Range` Resume:** Enabled up to 32 progress-making resume hops on `MalwareBazaar` and `ThreatFox` full exports (`full.csv.zip`), requiring `Content-Encoding` in `("", "identity")` (fixing the bug where `Content-Encoding: identity` disabled resume), `Accept-Ranges: bytes`, strong `ETag` (falling back to `Last-Modified` for weak `W/` ETags), and validated `Content-Range: bytes <start>-<end>/<total>` headers so hourly archive rotations never splice corrupt bytes.
+  - **Rotation, Corruption & Quota Safety:** Resets cleanly on HTTP `200` (`If-Range` rotation) or `Content-Range` total mismatch, rejects mismatched `Content-Range` start offsets, discards corrupt ZIPs immediately (stopping after 1 attempt on full exports to protect Abuse.ch's daily quota), and keeps transfers in-process via `urllib` so `Auth-Key` values are never exposed on external CLI command lines.
+  - **Disk-Backed Partial Cache & Live MB Progress:** Persists interrupted full exports to `.part` + `.part.meta.json` (storing only a SHA-256 `url_hash`, validators, and byte offset — never the Auth-Key), flushes every 8 MB and on interruption/HTTP `429`, reuses completed cached ZIPs without re-fetching, cleans up partial files on completion, raises the full-export timeout floor to `90s`, and emits live MB download/resume progress callbacks.
+- 🛡️ **`WinError 10013` Diagnostics & Threat-Feed Self-Block Protection ([`backend/antivirus_updater.py`](backend/antivirus_updater.py), [`main_win.py`](main_win.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py))**:
+  - **Actionable Firewall/Socket Diagnostics:** Added `THREAT_FEED_HOSTNAMES`, `is_socket_permission_error()`, `match_threat_feed_host_for_ip()` (bounded 2s DNS lookup with TTL cache that does not poison on offline failures), and `format_network_error()` (wired with optional `fw_core=fw_core` from `main_win.py`) to report exact blocked host/IPs, `VitoriusFW_Block_IP_<ip>_OUT` rule hints, and active proxies — immediately halting useless retries and skipping redundant `mb-api.abuse.ch` fallback calls on `WinError 10013` / `WSAEACCES` / `errno=10013`.
+  - **Gibson 3D Map Self-Block Guard:** Added a `QMessageBox.warning` confirmation (defaulting to `No`) in `_action_block_ip()` before blocking any IP/CIDR that resolves to Crazy Alchemy's own Abuse.ch / GitHub threat-feed endpoints.
+- 🏷️ **Release Alignment (`v4.0.2 BrainDamage`):** Updated application metadata, `CrazyAlchemy.exe` native launcher resources, Manifest V3 Web Shield extension, Inno Setup installer, uninstall markers, documentation, and baseline signature DB metadata to `4.0.2` (`BrainDamage`).
+
+<details>
+<summary>📋 Earlier Highlights from v4.0.1 BrainDamage</summary>
 
 - 🧠 **AegisMind™ Self-Detection & Packaging Fix ([`ui/pages/aegismind.py`](ui/pages/aegismind.py), [`backend/aegismind_agent.py`](backend/aegismind_agent.py), [`build/build_win.spec`](build/build_win.spec))**:
   - **Zero Built-In AV False Positives on AegisMind™ Files:** Encoded the reversed shadow-copy marker literals in `ui/pages/aegismind.py` (Time-Machine simulator preset) and `backend/aegismind_agent.py` (MITRE command matcher) using the suite's existing `_m()` convention so `Ransomware_ShadowCopy_Deletion` (YARA) and `Ransomware.ShadowCopyDelete` (fallback heuristics) no longer flag or quarantine AegisMind™ modules when scanned outside registered suite roots.
   - **PyInstaller Hidden Imports:** Added `backend.aegismind_advisor`, `backend.aegismind_agent`, and `ui.pages.aegismind` to `build/build_win.spec`.
 - 🏷️ **Release Alignment (`v4.0.1 BrainDamage`):** Updated application metadata, `CrazyAlchemy.exe` native launcher resources, Manifest V3 Web Shield extension, Inno Setup installer, uninstall markers, documentation, and baseline signature DB metadata to `4.0.1` (`BrainDamage`).
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v4.0.0 BrainDamage</summary>
@@ -603,7 +617,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_4_0_1/
+CrazyAlchemy_4_0_2/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -625,7 +639,7 @@ CrazyAlchemy_4_0_1/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_4_0_1`).
+1. Extract or place the suite folder on your local drive (for example, `G:\Vitorius\CrazyAlchemy_4_0_2`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 4. To upgrade an older installation in-place without losing settings, profiles, quarantine vaults, or signature databases, double-click `update.bat` or run `python main_win.py --update`.
@@ -633,7 +647,7 @@ CrazyAlchemy_4_0_1/
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd G:\Vitorius\CrazyAlchemy_4_0_1
+cd G:\Vitorius\CrazyAlchemy_4_0_2
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -641,7 +655,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v4.0.1 BrainDamage
+# 4. Launch Crazy Alchemy v4.0.2 BrainDamage
 python main_win.py
 ```
 
@@ -670,5 +684,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v4.0.1 BrainDamage
+- **Edition:** Crazy Alchemy v4.0.2 BrainDamage
 - **License:** Released under the [MIT License](LICENSE).

@@ -7332,6 +7332,24 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
     def _action_block_ip(self, ip: str, block: bool):
         norm_ip = self._normalize_block_target(ip) or str(ip or "").strip()
         verb = "block" if block else "unblock"
+        if block:
+            try:
+                from backend.antivirus_updater import match_threat_feed_host_for_ip
+                feed_host = match_threat_feed_host_for_ip(norm_ip)
+            except Exception:
+                feed_host = None
+            if feed_host:
+                resp = QMessageBox.warning(
+                    self,
+                    "Threat Intelligence Feed IP",
+                    f"{norm_ip} currently resolves to Crazy Alchemy's threat intelligence feed ({feed_host}).\n\n"
+                    f"Blocking it will prevent updates from reaching {feed_host} (causing WinError 10013).\n\n"
+                    f"Do you still want to block {norm_ip}?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if resp != QMessageBox.StandardButton.Yes:
+                    return
         if not self.main_win.authorize_admin_change(f"{verb} IP address {norm_ip}"):
             return
         pre_snap_obs = self._collect_snapshot_observations_for_ip(norm_ip) if block else []

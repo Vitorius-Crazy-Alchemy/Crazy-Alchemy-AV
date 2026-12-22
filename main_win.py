@@ -13,12 +13,12 @@ from pathlib import Path
 from typing import Any, Dict
 import logging
 
-__version__ = '4.0.1'
+__version__ = '4.0.2'
 __codename__ = 'BrainDamage'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v4.0.1 BrainDamage'
+__full_title__ = 'Crazy Alchemy v4.0.2 BrainDamage'
 
 if not getattr(sys, "frozen", False):
     _entry_root = str(Path(__file__).resolve().parent)
@@ -443,6 +443,7 @@ def main():
             fw_logger=fw_logger,
             api_key=mb_api_key,
             api_key_provider=profiles.get_threat_feed_api_key,
+            fw_core=fw_core,
         )
         if profiles.get_setting("signature_auto_update", True):
             av_updater.start_auto_update()
