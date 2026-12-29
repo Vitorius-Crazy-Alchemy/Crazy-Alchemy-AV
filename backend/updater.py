@@ -110,6 +110,7 @@ CODE_COPY_ITEMS: Tuple[str, ...] = (
     "backend",
     "ui",
     "service",
+    "plugins",
     "prerequisites",
     "main_win.py",
     "requirements.txt",

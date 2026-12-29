@@ -16,6 +16,7 @@ import ntpath
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -28,7 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 logger = logging.getLogger("crazyalchemy.plugins")
 
 PLUGIN_API_VERSION = 1
-DEFAULT_APP_VERSION = "4.1.0"
+DEFAULT_APP_VERSION = "4.2.4"
 
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 SEMVER_RE = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
@@ -49,6 +50,7 @@ KNOWN_HOOKS: Tuple[str, ...] = (
     "on_profile_changed",
     "on_threat_detected",
     "on_config_changed",
+    "on_symbiosis_mission",
 )
 
 IGNORED_SUBDIRS = {"_data", "_staging", "__pycache__"}
@@ -57,7 +59,7 @@ IGNORED_HASH_SUFFIXES = (".pyc", ".pyo")
 
 
 def _parse_semver(ver_str: str) -> Tuple[int, int, int]:
-    """Extracts (major, minor, patch) integers from version strings like '4.1.0 BrainDamage'."""
+    """Extracts (major, minor, patch) integers from version strings like '4.2.4 Symbiosis'."""
     m = SEMVER_RE.search(str(ver_str or "").strip())
     if not m:
         return (0, 0, 0)
@@ -287,6 +289,10 @@ class PluginContext:
     @property
     def telemetry_shield(self):
         return self._manager.get_subsystem("telemetry_shield")
+
+    @property
+    def symbiosis_hub(self):
+        return self._manager.get_subsystem("symbiosis_hub")
 
     def register_hook(self, hook_name: str, callback: Callable[..., Any]) -> None:
         self._manager._register_plugin_hook(self.plugin_id, hook_name, callback)
@@ -653,6 +659,73 @@ class PluginManager:
                 "incompatible": incompatible,
                 "integrity_issues": integrity_issues,
             }
+
+    def sync_bundled_first_party_plugins(self, bundled_dir: Path) -> List[str]:
+        """
+        Upgrades already-installed first-party (`com.crazyalchemy.*`) plugins whenever
+        a strictly newer `.caplugin` package ships in the app's bundled `plugins/` folder.
+        Preserves enabled state, saved config, and all `_data/<plugin_id>/` secrets/PKI.
+        Never installs new plugins unprompted and never touches third-party plugins.
+        """
+        bdir = Path(bundled_dir)
+        if not bdir.is_dir():
+            return []
+        upgraded: List[str] = []
+        for pkg in sorted(bdir.glob("*.caplugin"), key=lambda p: p.name.lower()):
+            try:
+                with zipfile.ZipFile(pkg, "r") as zf:
+                    manifest_member = next(
+                        (
+                            n for n in zf.namelist()
+                            if n.replace("\\", "/").strip("/") == "manifest.json"
+                            or (n.replace("\\", "/").count("/") == 1 and n.replace("\\", "/").endswith("/manifest.json"))
+                        ),
+                        None,
+                    )
+                    if not manifest_member:
+                        continue
+                    pkg_raw = json.loads(zf.read(manifest_member).decode("utf-8"))
+            except Exception as exc:
+                logger.debug(f"Skipping unreadable bundled plugin {pkg.name}: {exc}")
+                continue
+            pkg_manifest, _ = PluginManifest.from_dict(pkg_raw)
+            if pkg_manifest is None or not pkg_manifest.plugin_id.startswith("com.crazyalchemy."):
+                continue
+
+            inst_dir = self.plugins_dir / pkg_manifest.plugin_id
+            inst_manifest_path = inst_dir / "manifest.json"
+            if not inst_manifest_path.is_file():
+                continue
+            try:
+                inst_raw = json.loads(inst_manifest_path.read_text(encoding="utf-8"))
+                inst_ver = str(inst_raw.get("version") or "0.0.0")
+            except Exception:
+                inst_ver = "0.0.0"
+
+            if _parse_semver(pkg_manifest.version) <= _parse_semver(inst_ver):
+                continue
+
+            with self._lock:
+                was_enabled = bool((self._state.get(pkg_manifest.plugin_id) or {}).get("enabled", False))
+            ok, msg, _ = self.install_from_package(pkg, enable=False)
+            if ok:
+                with self._lock:
+                    st_entry = self._state.setdefault(pkg_manifest.plugin_id, {})
+                    st_entry["enabled"] = was_enabled
+                    self._save_state()
+                if pkg_manifest.plugin_id in self._plugins:
+                    self._plugins[pkg_manifest.plugin_id].enabled = was_enabled
+                upgraded.append(f"{pkg_manifest.plugin_id}: {inst_ver} -> {pkg_manifest.version}")
+                logger.info(f"Auto-upgraded bundled first-party plugin {pkg_manifest.plugin_id} ({inst_ver} -> {pkg_manifest.version})")
+                self._log_security_event(
+                    "plugin_upgraded",
+                    "info",
+                    f"Upgraded bundled plugin '{pkg_manifest.name}' {inst_ver} -> {pkg_manifest.version}",
+                    details={"plugin_id": pkg_manifest.plugin_id, "old_version": inst_ver, "new_version": pkg_manifest.version},
+                )
+            else:
+                logger.warning(f"Bundled plugin upgrade failed for {pkg_manifest.plugin_id}: {msg}")
+        return upgraded
 
     # ── Installation (Package .zip/.caplugin or Folder) ──────────────
 
@@ -1023,6 +1096,20 @@ class PluginManager:
         self._log_security_event("plugin_disabled", "info", f"Disabled plugin '{pl.manifest.name}' ({plugin_id})")
         return True, f"Plugin '{pl.manifest.name}' disabled."
 
+    @staticmethod
+    def _rmtree_force(path: Path) -> None:
+        def _clear_readonly(func: Any, target: str, _exc: Any) -> None:
+            try:
+                os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+            func(target)
+
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_clear_readonly)
+        else:
+            shutil.rmtree(path, onerror=_clear_readonly)
+
     def uninstall_plugin(self, plugin_id: str, purge_data: bool = False) -> Tuple[bool, str]:
         with self._lock:
             pl = self._plugins.get(plugin_id)
@@ -1033,12 +1120,19 @@ class PluginManager:
 
         self._unload_plugin(plugin_id)
         try:
+            plugins_base = self.plugins_dir.resolve()
             if install_dir.exists():
-                shutil.rmtree(install_dir)
+                if not install_dir.resolve().is_relative_to(plugins_base) or install_dir.resolve() == plugins_base:
+                    return False, f"Refused to remove path outside plugins store: {install_dir}"
+                self._rmtree_force(install_dir)
             if purge_data:
-                data_dir = self.data_root / plugin_id
-                if data_dir.exists():
-                    shutil.rmtree(data_dir, ignore_errors=True)
+                data_base = self.data_root.resolve()
+                data_dir = (data_base / plugin_id).resolve()
+                if data_dir.exists() and data_dir.is_relative_to(data_base) and data_dir != data_base:
+                    try:
+                        self._rmtree_force(data_dir)
+                    except OSError as exc:
+                        logger.warning(f"Could not purge plugin data for {plugin_id}: {exc}")
         except Exception as exc:
             return False, f"Could not remove plugin directory: {exc}"
 
@@ -1046,8 +1140,9 @@ class PluginManager:
             self._plugins.pop(plugin_id, None)
             self._state.pop(plugin_id, None)
             self._save_state()
-        self._log_security_event("plugin_uninstalled", "info", f"Uninstalled plugin '{name}' ({plugin_id})")
-        return True, f"Uninstalled '{name}'."
+        msg_suffix = " (including saved data)" if purge_data else ""
+        self._log_security_event("plugin_uninstalled", "info", f"Removed plugin '{name}' ({plugin_id}){msg_suffix}")
+        return True, f"Removed '{name}'{msg_suffix}."
 
     def shutdown_all(self) -> None:
         with self._lock:

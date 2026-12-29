@@ -274,7 +274,7 @@ class GhostGateEngine:
         kernel32.IsWow64Process.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
         kernel32.IsWow64Process.restype = wintypes.BOOL
         kernel32.VirtualQueryEx.argtypes = [
-            wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(MEMORY_BASIC_INFORMATION), ctypes.c_size_t
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t
         ]
         kernel32.VirtualQueryEx.restype = ctypes.c_size_t
         if hasattr(kernel32, "Wow64SuspendThread"):
@@ -396,6 +396,12 @@ class GhostGateEngine:
             kernel32.ResumeThread.restype = wintypes.DWORD
             kernel32.GetThreadContext.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
             kernel32.GetThreadContext.restype = wintypes.BOOL
+            if hasattr(kernel32, "Wow64SuspendThread"):
+                kernel32.Wow64SuspendThread.argtypes = [wintypes.HANDLE]
+                kernel32.Wow64SuspendThread.restype = wintypes.DWORD
+            if hasattr(kernel32, "Wow64GetThreadContext"):
+                kernel32.Wow64GetThreadContext.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+                kernel32.Wow64GetThreadContext.restype = wintypes.BOOL
 
         suspend_fn = kernel32.SuspendThread
         if is_wow64 and hasattr(kernel32, "Wow64SuspendThread") and hasattr(kernel32, "Wow64GetThreadContext"):

@@ -292,19 +292,23 @@ def _verify_windows_catalog(resolved_path: str) -> Tuple[bool, str]:
                             bHash = (ctypes.c_ubyte * cbHash.value)()
                             if _wintrust.CryptCATAdminCalcHashFromFileHandle2(hCatAdmin, hFile, ctypes.byref(cbHash), bHash, 0):
                                 prev_ctx = wintypes.HANDLE(0)
-                                while True:
-                                    hCatInfo = _wintrust.CryptCATAdminEnumCatalogFromHash(
-                                        hCatAdmin, bHash, cbHash.value, 0, ctypes.byref(prev_ctx)
-                                    )
-                                    if not hCatInfo:
-                                        break
-                                    prev_ctx = hCatInfo
-                                    if _verify_catalog_handle(
-                                        hCatAdmin, hCatInfo, hFile, resolved_path, bHash, cbHash.value,
-                                        _WINTRUST_ACTION_GENERIC_VERIFY_V2,
-                                    ):
-                                        _wintrust.CryptCATAdminReleaseCatalogContext(hCatAdmin, hCatInfo, 0)
-                                        return True, "Valid Windows Catalog Signature (SHA-256)"
+                                try:
+                                    while True:
+                                        hCatInfo = _wintrust.CryptCATAdminEnumCatalogFromHash(
+                                            hCatAdmin, bHash, cbHash.value, 0, ctypes.byref(prev_ctx)
+                                        )
+                                        if not hCatInfo:
+                                            prev_ctx = wintypes.HANDLE(0)
+                                            break
+                                        prev_ctx = wintypes.HANDLE(hCatInfo)
+                                        if _verify_catalog_handle(
+                                            hCatAdmin, prev_ctx, hFile, resolved_path, bHash, cbHash.value,
+                                            _WINTRUST_ACTION_GENERIC_VERIFY_V2,
+                                        ):
+                                            return True, "Valid Windows Catalog Signature (SHA-256)"
+                                finally:
+                                    if prev_ctx.value:
+                                        _wintrust.CryptCATAdminReleaseCatalogContext(hCatAdmin, prev_ctx, 0)
                 finally:
                     if hCatAdmin.value:
                         _wintrust.CryptCATAdminReleaseContext(hCatAdmin, 0)
@@ -319,19 +323,23 @@ def _verify_windows_catalog(resolved_path: str) -> Tuple[bool, str]:
                     bHash = (ctypes.c_ubyte * cbHash.value)()
                     if _wintrust.CryptCATAdminCalcHashFromFileHandle(hFile, ctypes.byref(cbHash), bHash, 0):
                         prev_ctx = wintypes.HANDLE(0)
-                        while True:
-                            hCatInfo = _wintrust.CryptCATAdminEnumCatalogFromHash(
-                                hCatAdmin, bHash, cbHash.value, 0, ctypes.byref(prev_ctx)
-                            )
-                            if not hCatInfo:
-                                break
-                            prev_ctx = hCatInfo
-                            if _verify_catalog_handle(
-                                hCatAdmin, hCatInfo, hFile, resolved_path, bHash, cbHash.value,
-                                _WINTRUST_ACTION_GENERIC_VERIFY_V2,
-                            ):
-                                _wintrust.CryptCATAdminReleaseCatalogContext(hCatAdmin, hCatInfo, 0)
-                                return True, "Valid Windows Catalog Signature"
+                        try:
+                            while True:
+                                hCatInfo = _wintrust.CryptCATAdminEnumCatalogFromHash(
+                                    hCatAdmin, bHash, cbHash.value, 0, ctypes.byref(prev_ctx)
+                                )
+                                if not hCatInfo:
+                                    prev_ctx = wintypes.HANDLE(0)
+                                    break
+                                prev_ctx = wintypes.HANDLE(hCatInfo)
+                                if _verify_catalog_handle(
+                                    hCatAdmin, prev_ctx, hFile, resolved_path, bHash, cbHash.value,
+                                    _WINTRUST_ACTION_GENERIC_VERIFY_V2,
+                                ):
+                                    return True, "Valid Windows Catalog Signature"
+                        finally:
+                            if prev_ctx.value:
+                                _wintrust.CryptCATAdminReleaseCatalogContext(hCatAdmin, prev_ctx, 0)
         finally:
             if hCatAdmin.value:
                 _wintrust.CryptCATAdminReleaseContext(hCatAdmin, 0)
@@ -541,7 +549,12 @@ def _match_ransom_note_heuristics(low_buf: bytes) -> bool:
     return ext_hits >= 3 or (ext_hits >= 2 and pay_hits >= 1) or (ext_hits >= 1 and pay_hits >= 2)
 
 
-def _match_corroborated_heuristics(buf: bytes, is_pe: bool, ext_lower: str) -> Optional[Tuple[str, str, str]]:
+def _match_corroborated_heuristics(
+    buf: bytes,
+    is_pe: bool,
+    ext_lower: str,
+    low_buf: Optional[bytes] = None,
+) -> Optional[Tuple[str, str, str]]:
     """
     Multi-signal heuristic detector for Cryptominers and Infostealers.
     Never fires on bare Stratum, Discord Webhook, Telegram Bot URLs, or generic JSON keys alone.
@@ -549,7 +562,7 @@ def _match_corroborated_heuristics(buf: bytes, is_pe: bool, ext_lower: str) -> O
     """
     if not buf or (not is_pe and ext_lower not in EXECUTABLE_SCRIPT_EXTS and not buf.startswith(b"#!")):
         return None
-    low = buf.lower()
+    low = low_buf if low_buf is not None else buf.lower()
 
     # 1. Corroborated Cryptominer detection (Stratum/pool + JSON-RPC or explicit miner engine markers)
     has_stratum = any(s in low for s in _STRATUM_SCHEME_BYTES)
@@ -747,14 +760,21 @@ def _open_read_shared(file_path: Any):
                 None,
             )
             if h_file not in (None, 0, -1, INVALID_HANDLE_VALUE):
+                fd = None
                 try:
                     fd = msvcrt.open_osfhandle(int(h_file), os.O_RDONLY | os.O_BINARY)
                     return os.fdopen(fd, "rb")
                 except Exception:
-                    try:
-                        k32.CloseHandle(h_file)
-                    except Exception:
-                        pass
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            k32.CloseHandle(h_file)
+                        except Exception:
+                            pass
         except Exception:
             pass
     return open(path_str, "rb")
@@ -1139,11 +1159,11 @@ def is_antivirus_process(proc: Any) -> bool:
             if proc_name == "antigravity.exe":
                 if not is_path_in_untrusted_staging_dir(proc_exe) and is_trusted_signed_binary_cached(proc_exe):
                     return True
-            return False
+            if os.path.basename(exe_low) not in {"python.exe", "pythonw.exe", "python3.exe", "py.exe", "pyw.exe", "python"}:
+                return False
 
         # Fallback when exe path is unreadable (e.g., PPL-protected Defender service)
-        if proc_name in {"msmpeng.exe", "nissrv.exe", "securityhealthservice.exe"}:
-            return True
+        if not proc_exe and proc_name in {"msmpeng.exe", "nissrv.exe", "securityhealthservice.exe"}:
             return True
 
         # 4. Process command line inspect (e.g. python.exe running main_win.py, setup_win.py, etc.)
@@ -1298,6 +1318,13 @@ class QuarantineManager:
 
             crypt32 = ctypes.windll.crypt32
             k32 = ctypes.windll.kernel32
+            crypt32.CryptProtectData.argtypes = [
+                ctypes.POINTER(DATA_BLOB), wintypes.LPCWSTR, ctypes.POINTER(DATA_BLOB),
+                ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DATA_BLOB),
+            ]
+            crypt32.CryptProtectData.restype = wintypes.BOOL
+            k32.LocalFree.argtypes = [ctypes.c_void_p]
+            k32.LocalFree.restype = ctypes.c_void_p
             in_buf = (ctypes.c_ubyte * len(raw_bytes)).from_buffer_copy(raw_bytes)
             ent_bytes = b"CrazyAlchemyQuarantineVaultV2"
             ent_buf = (ctypes.c_ubyte * len(ent_bytes)).from_buffer_copy(ent_bytes)
@@ -1327,6 +1354,13 @@ class QuarantineManager:
 
             crypt32 = ctypes.windll.crypt32
             k32 = ctypes.windll.kernel32
+            crypt32.CryptUnprotectData.argtypes = [
+                ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.POINTER(DATA_BLOB),
+                ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DATA_BLOB),
+            ]
+            crypt32.CryptUnprotectData.restype = wintypes.BOOL
+            k32.LocalFree.argtypes = [ctypes.c_void_p]
+            k32.LocalFree.restype = ctypes.c_void_p
             in_buf = (ctypes.c_ubyte * len(enc_bytes)).from_buffer_copy(enc_bytes)
             ent_bytes = b"CrazyAlchemyQuarantineVaultV2"
             ent_buf = (ctypes.c_ubyte * len(ent_bytes)).from_buffer_copy(ent_bytes)
@@ -2275,7 +2309,9 @@ class AntivirusEngine:
         self.ghostgate = GhostGateEngine()
 
         self.api_key: Optional[str] = None
+        self._yara_lock = threading.Lock()
         self._yara_rules = None
+        self._large_file_sem = threading.Semaphore(2)
         self._scan_tls = threading.local()
         self._db_pool_lock = threading.Lock()
         self._db_pool_conns: Dict[int, tuple] = {}
@@ -2376,8 +2412,9 @@ class AntivirusEngine:
                     rule_files[yar.stem] = str(yar)
             if not rule_files:
                 return
+            compiled = None
             try:
-                self._yara_rules = yara.compile(filepaths=rule_files)
+                compiled = yara.compile(filepaths=rule_files)
                 logger.info(f"Loaded {len(rule_files)} YARA rule bundles.")
             except Exception as bundle_err:
                 logger.warning(f"YARA bundle compile failed ({bundle_err}); validating rules individually...")
@@ -2389,8 +2426,11 @@ class AntivirusEngine:
                     except Exception as fe:
                         logger.error(f"Skipping invalid YARA rule file {p}: {fe}")
                 if valid_files:
-                    self._yara_rules = yara.compile(filepaths=valid_files)
+                    compiled = yara.compile(filepaths=valid_files)
                     logger.info(f"Loaded {len(valid_files)}/{len(rule_files)} valid YARA rule bundles.")
+            if compiled is not None:
+                with self._yara_lock:
+                    self._yara_rules = compiled
         except Exception as e:
             logger.error(f"Failed to compile YARA rules: {e}")
 
@@ -2398,7 +2438,8 @@ class AntivirusEngine:
         """Public thread-safe reload wrapper used by AlchemyMesh™ YARA sync."""
         try:
             self._load_yara_rules()
-            return self._yara_rules is not None
+            with self._yara_lock:
+                return self._yara_rules is not None
         except Exception as exc:
             logger.debug(f"YARA reload notice: {exc}")
             return False
@@ -2413,14 +2454,30 @@ class AntivirusEngine:
                 md5.update(chunk)
         return sha256.hexdigest().lower(), md5.hexdigest().lower()
 
+    def _create_scan_pool(self) -> Dict[str, Any]:
+        return {"conns": {}, "lock": threading.Lock()}
+
+    def _close_scan_pool(self, pool: Optional[Dict[str, Any]]) -> None:
+        if not pool:
+            return
+        with pool["lock"]:
+            conns = list(pool["conns"].values())
+            pool["conns"].clear()
+        for entry in conns:
+            try:
+                entry[0].close()
+            except Exception:
+                pass
+
     def _get_pooled_hash_db(self) -> Optional[tuple]:
-        """Returns a per-thread cached SQLite connection while a directory scan is active."""
-        with self._db_pool_lock:
-            if self._active_dir_scans <= 0 or not self.db_path.exists():
-                return None
-            tid = threading.get_ident()
-            db_str = str(self.db_path)
-            entry = self._db_pool_conns.get(tid)
+        """Returns a per-thread cached SQLite connection scoped strictly to the active scan pool."""
+        pool = getattr(self._scan_tls, "pool", None)
+        if pool is None or not self.db_path.exists():
+            return None
+        tid = threading.get_ident()
+        db_str = str(self.db_path)
+        with pool["lock"]:
+            entry = pool["conns"].get(tid)
             if entry is not None:
                 if entry[1] == db_str:
                     return entry
@@ -2428,23 +2485,20 @@ class AntivirusEngine:
                     entry[0].close()
                 except Exception:
                     pass
-                self._db_pool_conns.pop(tid, None)
+                pool["conns"].pop(tid, None)
 
         try:
-            conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+            conn = sqlite3.connect(db_str, timeout=15.0)
             try:
                 conn.execute("PRAGMA busy_timeout=10000")
             except Exception:
                 pass
-            entry = (conn, str(self.db_path), [None])
-            with self._db_pool_lock:
-                if self._active_dir_scans > 0:
-                    self._db_pool_conns[threading.get_ident()] = entry
-                    return entry
-            conn.close()
+            entry = (conn, db_str, [None])
+            with pool["lock"]:
+                pool["conns"][tid] = entry
+            return entry
         except Exception:
-            pass
-        return None
+            return None
 
     def _close_pooled_hash_dbs_locked(self):
         """Closes all pooled signature DB connections (caller must hold self._db_pool_lock)."""
@@ -2455,11 +2509,14 @@ class AntivirusEngine:
                 pass
         self._db_pool_conns.clear()
 
-    def _begin_hash_pool_session(self) -> None:
+    def _begin_hash_pool_session(self) -> Dict[str, Any]:
+        pool = self._create_scan_pool()
         with self._db_pool_lock:
             self._active_dir_scans += 1
+        return pool
 
-    def _end_hash_pool_session(self) -> None:
+    def _end_hash_pool_session(self, pool: Optional[Dict[str, Any]] = None) -> None:
+        self._close_scan_pool(pool)
         with self._db_pool_lock:
             self._active_dir_scans = max(0, self._active_dir_scans - 1)
             if self._active_dir_scans == 0:
@@ -2542,13 +2599,15 @@ class AntivirusEngine:
                 return self._query_hash_cursor(cur, sha_q, md5_q, schema_holder, include_source=include_source)
             except Exception as e:
                 logger.debug(f"Pooled DB lookup error (retrying unpooled): {e}")
-                with self._db_pool_lock:
-                    bad = self._db_pool_conns.pop(threading.get_ident(), None)
-                if bad is not None:
-                    try:
-                        bad[0].close()
-                    except Exception:
-                        pass
+                pool = getattr(self._scan_tls, "pool", None)
+                if pool is not None:
+                    with pool["lock"]:
+                        bad = pool["conns"].pop(threading.get_ident(), None)
+                    if bad is not None:
+                        try:
+                            bad[0].close()
+                        except Exception:
+                            pass
 
         conn = None
         try:
@@ -2668,11 +2727,18 @@ class AntivirusEngine:
                 return None
 
             ext_lower = p.suffix.lower()
-            # Single-pass file read for files <= 16 MB; for 16-50 MB stream hashes and optionally buffer scannable files cleanly
+            with self._yara_lock:
+                yara_rules = self._yara_rules
+            # Single-pass file read for files <= 16 MB; larger files stream hashes to avoid multi-thread RAM spikes
             file_data: Optional[bytes] = None
             if file_size <= 16 * 1024 * 1024:
-                with _open_read_shared(file_path) as f_in:
-                    file_data = f_in.read()
+                if file_size > 8 * 1024 * 1024:
+                    with self._large_file_sem:
+                        with _open_read_shared(file_path) as f_in:
+                            file_data = f_in.read()
+                else:
+                    with _open_read_shared(file_path) as f_in:
+                        file_data = f_in.read()
                 if not file_data:
                     return None
                 sha256 = hashlib.sha256(file_data).hexdigest().lower()
@@ -2683,7 +2749,6 @@ class AntivirusEngine:
                 md5_h = hashlib.md5()
                 header_chunks = []
                 header_remaining = 1048576
-                yara_chunks: Optional[List[bytes]] = None
                 with _open_read_shared(file_path) as f_in:
                     first_chunk = f_in.read(65536)
                     if not first_chunk:
@@ -2692,10 +2757,6 @@ class AntivirusEngine:
                     md5_h.update(first_chunk)
                     header_chunks.append(first_chunk)
                     header_remaining -= len(first_chunk)
-                    if file_size <= 50 * 1024 * 1024 and self._yara_rules:
-                        _pe0, _scan0, _note0 = _classify_scan_target(file_path, ext_lower, first_chunk)
-                        if _scan0 or _note0:
-                            yara_chunks = [first_chunk]
                     while chunk := f_in.read(65536):
                         sha256_h.update(chunk)
                         md5_h.update(chunk)
@@ -2703,13 +2764,9 @@ class AntivirusEngine:
                             part = chunk[:header_remaining]
                             header_chunks.append(part)
                             header_remaining -= len(part)
-                        if yara_chunks is not None:
-                            yara_chunks.append(chunk)
                 sha256 = sha256_h.hexdigest().lower()
                 md5 = md5_h.hexdigest().lower()
                 header = b"".join(header_chunks)
-                if yara_chunks is not None:
-                    file_data = b"".join(yara_chunks)
 
             # Check if hash is in exclusions without re-running path traversal
             if self.quarantine.is_hash_excluded(sha256):
@@ -2752,15 +2809,33 @@ class AntivirusEngine:
             # Engine 2: YARA heuristic rules (scoped strictly to PEs, scripts, or ransom notes;
             # exempts validly Authenticode/Catalog signed executables unless rule forces bypass)
             is_pe, is_scannable, allow_ransom_note_only = _classify_scan_target(file_path, ext_lower, header)
-            if self._yara_rules and (is_scannable or allow_ransom_note_only):
+            if yara_rules and (is_scannable or allow_ransom_note_only):
                 try:
+                    matches = []
                     if file_data is not None:
-                        matches = self._yara_rules.match(data=file_data)
+                        matches = yara_rules.match(data=file_data, timeout=15)
                     elif file_size <= 50 * 1024 * 1024:
-                        with _open_read_shared(file_path) as f_yar:
-                            matches = self._yara_rules.match(data=f_yar.read())
+                        with self._large_file_sem:
+                            with _open_read_shared(file_path) as f_yar:
+                                y_buf = f_yar.read()
+                            matches = yara_rules.match(data=y_buf, timeout=15)
+                            del y_buf
                     else:
-                        matches = self._yara_rules.match(file_path)
+                        # Stream large (>50 MB) files in overlapping 8 MB chunks via _open_read_shared instead
+                        # of yara.match(file_path), avoiding MapViewOfFile SEH crashes on volatile/network
+                        # files and Unicode path failures on Windows.
+                        with self._large_file_sem:
+                            with _open_read_shared(file_path) as f_yar:
+                                tail = b""
+                                while True:
+                                    chunk = f_yar.read(8 * 1024 * 1024)
+                                    if not chunk:
+                                        break
+                                    window = tail + chunk if tail else chunk
+                                    matches = yara_rules.match(data=window, timeout=10)
+                                    if matches:
+                                        break
+                                    tail = window[-1048576:] if len(window) > 1048576 else window
                     if matches and allow_ransom_note_only:
                         # Plain text/HTML/RTF files should only match ransom-note extortion rules
                         matches = [m for m in matches if m.rule == "Ransomware_Generic_Note_Patterns"]
@@ -2855,7 +2930,7 @@ class AntivirusEngine:
                             signature_status="Unsigned"
                         )
 
-                    corr = _match_corroborated_heuristics(scan_buf, is_pe, ext_lower)
+                    corr = _match_corroborated_heuristics(scan_buf, is_pe, ext_lower, low_buf=low_scan_buf)
                     if corr:
                         threat_label, corr_cat, sev = corr
                         is_signed, _ = self.get_file_signature_info(file_path)
@@ -2920,6 +2995,9 @@ class AntivirusEngine:
             except Exception:
                 pass
 
+            return None
+        except MemoryError:
+            logger.warning(f"Skipped file due to memory pressure during scan: {file_path}")
             return None
         except (PermissionError, FileNotFoundError, OSError):
             return None
@@ -3009,6 +3087,8 @@ class AntivirusEngine:
                     continue
                 if sub_norm in explicit_norms:
                     continue
+                if os.path.islink(sub_path) or (hasattr(os.path, "isjunction") and os.path.isjunction(sub_path)):
+                    continue
                 if root_norm != folder_norm.rstrip("\\"):
                     if (
                         is_signature_or_rule_file(sub_path)
@@ -3043,18 +3123,22 @@ class AntivirusEngine:
             nonlocal done_count, last_progress_time
             if cancel_event and cancel_event.is_set():
                 return None
+            prev_pool = getattr(self._scan_tls, "pool", None)
+            self._scan_tls.pool = scan_pool
             try:
                 threat = self.scan_file(file_path, _prechecked_path_excl=True)
             except Exception as e:
                 logger.debug(f"Scan error on {file_path}: {e}")
                 threat = None
+            finally:
+                self._scan_tls.pool = prev_pool
 
             with lock:
                 done_count += 1
                 cur_done = done_count
                 now = time.time()
-                # Report progress immediately on first files, at end, or throttled every ~40ms / 5 files
-                if progress_cb and (cur_done <= 5 or cur_done == total or (now - last_progress_time) >= 0.04 or cur_done % 5 == 0):
+                # Report progress immediately on first file, at end, or throttled every ~80ms
+                if progress_cb and (cur_done == 1 or cur_done == total or (now - last_progress_time) >= 0.08):
                     last_progress_time = now
                     progress_cb(cur_done, total, file_path)
 
@@ -3065,7 +3149,7 @@ class AntivirusEngine:
                     threat_cb(threat)
             return threat
 
-        self._begin_hash_pool_session()
+        scan_pool = self._begin_hash_pool_session()
         try:
             if total <= 10:
                 for f_path in all_files:
@@ -3090,7 +3174,7 @@ class AntivirusEngine:
                     elif pending:
                         concurrent.futures.wait(pending)
         finally:
-            self._end_hash_pool_session()
+            self._end_hash_pool_session(scan_pool)
 
         if progress_cb and not (cancel_event and cancel_event.is_set()):
             progress_cb(total, total, "Scan complete")
@@ -3149,11 +3233,13 @@ class AntivirusEngine:
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
             k32.OpenProcess.restype = wintypes.HANDLE
-            k32.VirtualQueryEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(MEMORY_BASIC_INFORMATION), ctypes.c_size_t]
+            # Use c_void_p for arg 3 so sibling threads using distinct MBI Structure classes do not collide
+            k32.VirtualQueryEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
             k32.VirtualQueryEx.restype = ctypes.c_size_t
             k32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
             k32.ReadProcessMemory.restype = wintypes.BOOL
             k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
 
             h_proc = k32.OpenProcess(0x0400 | 0x0010, False, int(pid))
             if not h_proc:
@@ -3185,9 +3271,11 @@ class AntivirusEngine:
                         if k32.ReadProcessMemory(h_proc, ctypes.c_void_p(mbi.BaseAddress), buf, to_read, ctypes.byref(bytes_read)) and bytes_read.value > 0:
                             chunk = buf.raw[:bytes_read.value]
                             total_read += len(chunk)
-                            if self._yara_rules:
+                            with self._yara_lock:
+                                yara_rules = self._yara_rules
+                            if yara_rules:
                                 try:
-                                    matches = self._yara_rules.match(data=chunk)
+                                    matches = yara_rules.match(data=chunk, timeout=5)
                                     if matches:
                                         top_rule = matches[0]
                                         return ThreatDetection(
@@ -3262,7 +3350,9 @@ class AntivirusEngine:
 
         total = len(procs)
         scanned_exe_cache: Dict[str, Optional[ThreatDetection]] = {}
-        self._begin_hash_pool_session()
+        scan_pool = self._begin_hash_pool_session()
+        prev_pool = getattr(self._scan_tls, "pool", None)
+        self._scan_tls.pool = scan_pool
         try:
             for i, p in enumerate(procs):
                 if cancel_event and cancel_event.is_set():
@@ -3300,7 +3390,8 @@ class AntivirusEngine:
                 except Exception:
                     continue
         finally:
-            self._end_hash_pool_session()
+            self._scan_tls.pool = prev_pool
+            self._end_hash_pool_session(scan_pool)
 
         if progress_cb:
             progress_cb(total, total, "Process binary & memory scan complete")
@@ -3401,7 +3492,7 @@ class AntivirusEngine:
         try:
             mb_data = urllib.parse.urlencode({"query": "get_info", "hash": clean}).encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/4.1.0 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/4.2.4 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -3439,7 +3530,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/4.1.0 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/4.2.4 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -3479,7 +3570,7 @@ class AntivirusEngine:
             uh_key = "sha256_hash" if len(clean) == 64 else "md5_hash"
             uh_payload = urllib.parse.urlencode({uh_key: clean}).encode('utf-8')
             uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/4.1.0 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/4.2.4 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:

@@ -285,7 +285,7 @@ class FleetClientAgent:
             "node_name": sanitize_node_name(node_name or self.policy.fleet_node_name, "CLIENT"),
             "hostname": socket.gethostname(),
             "os_version": f"{platform.system()} {platform.release()}",
-            "app_version": "4.1.0",
+            "app_version": "4.2.4",
             "hw_id": hashlib.sha256(f"{socket.gethostname()}|{platform.machine()}".encode("utf-8")).hexdigest()[:32],
             "csr_pem": csr_pem.decode("utf-8") if csr_pem else "",
             "client_nonce": secrets.token_hex(16),
@@ -450,7 +450,7 @@ class FleetClientAgent:
         hb_payload = {
             "hostname": socket.gethostname(),
             "os_version": f"{platform.system()} {platform.release()}",
-            "app_version": "4.1.0",
+            "app_version": "4.2.4",
             "hash_count": counts["hash_count"],
             "domain_count": counts["domain_count"],
             "yara_digest": counts["yara_digest"],

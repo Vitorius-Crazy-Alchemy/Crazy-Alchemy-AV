@@ -17,6 +17,7 @@ import re
 import time
 import logging
 import threading
+import concurrent.futures
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Set, Callable, Tuple
 from dataclasses import dataclass
@@ -91,6 +92,14 @@ class EmailAttachmentHandler:
         self.shield = email_shield
         self._recently_scanned: Dict[str, float] = {}
         self._lock = threading.Lock()
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="email-attach-scan")
+
+    def shutdown(self):
+        with self._lock:
+            ex = self._executor
+            self._executor = None
+        if ex is not None:
+            ex.shutdown(wait=False, cancel_futures=True)
 
     def process_path(self, file_path: str, client_name: str = "Email Client"):
         if not file_path or not os.path.isfile(file_path):
@@ -107,13 +116,15 @@ class EmailAttachmentHandler:
                 self._recently_scanned = {
                     p: ts for p, ts in self._recently_scanned.items() if ts >= cutoff
                 }
+            ex = self._executor
+            if ex is None:
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="email-attach-scan")
+                self._executor = ex
 
-        threading.Thread(
-            target=self._scan_attachment_worker,
-            args=(file_path, client_name),
-            daemon=True,
-            name="email-attach-scan"
-        ).start()
+        try:
+            ex.submit(self._scan_attachment_worker, file_path, client_name)
+        except RuntimeError:
+            pass
 
     def _scan_attachment_worker(self, file_path: str, client_name: str):
         time.sleep(0.2)  # Brief wait for mail client to finish writing attachment bytes
@@ -548,6 +559,7 @@ class EmailClientShield:
                 poll_t.join(timeout=3)
             except Exception:
                 pass
+        self._handler.shutdown()
 
         logger.info("Email Client Antivirus Shield STOPPED.")
 

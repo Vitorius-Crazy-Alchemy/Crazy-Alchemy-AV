@@ -223,6 +223,15 @@ class AegisMindAgent:
             "release_cluster": {"mutating": True, "desc": "Release and train-safe a contained cluster_id."},
             "run_reflection": {"mutating": False, "desc": "Run sleep-cycle cognitive memory consolidation."},
             "save_suggestion": {"mutating": False, "desc": "Save a Crazy Alchemy improvement idea to SQLite backlog."},
+            "whatif_cluster": {"mutating": False, "desc": "Run counterfactual signal ablation / tipping-point analysis on a cluster_id."},
+            "get_causal_graph": {"mutating": False, "desc": "Inspect learned 5-phase Markov causal transition graph."},
+            "get_policy_matrix": {"mutating": False, "desc": "Inspect contextual RL action policy weights and rewards."},
+            "get_dna_profiles": {"mutating": False, "desc": "List Welford statistical behavioral DNA profiles."},
+            "get_sensor_summary": {"mutating": False, "desc": "Get telemetry summary across all deception, syscall, and agentic sensors."},
+            "get_symbiosis_state": {"mutating": False, "desc": "Get Alchemy Symbiosis autonomy mode, online agents, missions, verdicts & receipts."},
+            "confirm_threat": {"mutating": True, "desc": "Confirm a cluster as malicious in Bayesian brain and optionally contain it."},
+            "train_cluster_safe": {"mutating": True, "desc": "Train AegisMind that a legitimate cluster is safe and release it."},
+            "rollback_receipt": {"mutating": True, "desc": "Undo a reversible Symbiosis autonomous action by receipt_id."},
         }
 
     def list_tool_names(self) -> List[str]:
@@ -310,6 +319,41 @@ class AegisMindAgent:
         if name == "release_cluster":
             cid = str(params.get("cluster_id") or self.memory.last_cluster_id or "").strip()
             return adv._handle_slash_command(f"/release {cid}") if cid else ("Provide a cluster_id from `/threats`.", {})
+        if name == "whatif_cluster":
+            cid = str(params.get("cluster_id") or self.memory.last_cluster_id or "").strip()
+            wo = str(params.get("without_signal") or "").strip()
+            q = f"{cid} without {wo}".strip() if wo else cid
+            return self.format_whatif(q), {"suggestions": [f"/trace {cid}".strip(), f"/playbook {cid}".strip()]}
+        if name == "get_causal_graph":
+            return json.dumps(eng.get_causal_graph(), indent=2, ensure_ascii=False) if eng else "Engine unavailable.", {}
+        if name == "get_policy_matrix":
+            return json.dumps({"policy": eng.get_policy_matrix(limit=40)}, indent=2, ensure_ascii=False) if eng else "Engine unavailable.", {}
+        if name == "get_dna_profiles":
+            return json.dumps({"profiles": eng.get_entity_dna_profiles(limit=40)}, indent=2, ensure_ascii=False) if eng else "Engine unavailable.", {}
+        if name == "get_sensor_summary":
+            return json.dumps(eng.get_sensor_telemetry_summary(), indent=2, ensure_ascii=False) if eng else "Engine unavailable.", {}
+        if name == "get_symbiosis_state":
+            hub = getattr(adv.main_win, "symbiosis_hub", None) or getattr(eng, "symbiosis_hub", None)
+            return json.dumps(hub.get_state_snapshot(), indent=2, ensure_ascii=False, default=str) if hub else "SymbiosisHub unavailable.", {}
+        if name == "confirm_threat":
+            cid = str(params.get("cluster_id") or self.memory.last_cluster_id or "").strip()
+            if not eng or not cid:
+                return "Provide a cluster_id from `/threats`.", {}
+            if not adv._authorize(f"confirm threat & contain cluster {cid}"):
+                return "Action canceled — admin authorization required.", {}
+            ok, msg = eng.confirm_threat(cluster_id=cid, contain=bool(params.get("contain", True)), notes=str(params.get("notes") or "Agent confirmed"))
+            return f"{'Confirmed' if ok else 'Notice'}: {msg}", {"refresh_ui": True}
+        if name == "train_cluster_safe":
+            cid = str(params.get("cluster_id") or self.memory.last_cluster_id or "").strip()
+            if not eng or not cid:
+                return "Provide a cluster_id from `/threats`.", {}
+            if not adv._authorize(f"train safe & release cluster {cid}"):
+                return "Action canceled — admin authorization required.", {}
+            ok, msg = eng.train_cluster_safe(cluster_id=cid, notes=str(params.get("notes") or "Agent trained safe"))
+            return f"{'TrainedSafe' if ok else 'Notice'}: {msg}", {"refresh_ui": True}
+        if name == "rollback_receipt":
+            rid = str(params.get("receipt_id") or "").strip()
+            return adv._handle_slash_command(f"/rollback {rid}") if rid else ("Provide a receipt_id from `/receipts`.", {})
         return "Unhandled tool.", {}
 
     # ── Live Read-Only Host Threat Hunter ────────────────────────────────────
@@ -799,7 +843,7 @@ class AegisMindAgent:
                 ("4. Verify Persistence", "Audit scheduled tasks, Run keys, services, and DLL search paths."),
                 ("5. Record & Learn", "Confirm true threats inside **Causal Observatory** so AegisMind™ strengthens Bayesian recall."),
             ]
-        elif any(k in raw for k in ("agent", "mcp", "phantom", "loop", "ai")):
+        elif any(k in raw for k in ("agent", "mcp", "phantom", "loop")) or re.search(r"\bai\b", raw):
             title = "Autonomous AI-Agent / MCP Intrusion Playbook (T1046 / T1059)"
             steps = [
                 ("1. Attribute Peer", "Check `/warnings` and **Causal Observatory** for the exact local PID hitting the Phantom MCP decoy."),
@@ -859,10 +903,58 @@ class AegisMindAgent:
         if profs and hasattr(profs, "get_setting"):
             return {
                 "enabled": bool(profs.get_setting("aegismind_llm_enabled", False)),
-                "endpoint": str(profs.get_setting("aegismind_llm_endpoint", "http://localhost:11434/v1/chat/completions") or "").strip(),
+                "endpoint": str(profs.get_setting("aegismind_llm_endpoint", "http://127.0.0.1:11434/api/chat") or "").strip(),
                 "model": str(profs.get_setting("aegismind_llm_model", "") or "").strip(),
+                "model_fast": str(profs.get_setting("aegismind_llm_model_fast", "") or "").strip(),
+                "model_court": str(profs.get_setting("aegismind_llm_model_court", "") or "").strip(),
+                "timeout_s": max(15.0, min(300.0, float(profs.get_setting("aegismind_llm_timeout_s", 120.0) or 120.0))),
             }
-        return {"enabled": False, "endpoint": "http://localhost:11434/v1/chat/completions", "model": ""}
+        return {
+            "enabled": False,
+            "endpoint": "http://127.0.0.1:11434/api/chat",
+            "model": "",
+            "model_fast": "",
+            "model_court": "",
+            "timeout_s": 120.0,
+        }
+
+    def discover_ollama_models(self, endpoint: str) -> Tuple[List[str], str]:
+        """Explicit user-triggered query to list installed Ollama models from base/chat URL."""
+        ok, err = self._validate_llm_endpoint(endpoint)
+        if not ok:
+            return [], err
+        parsed = urllib.parse.urlparse(endpoint)
+        base = f"{parsed.scheme}://{parsed.netloc}"
+        req = urllib.request.Request(f"{base}/api/tags", headers={"Accept": "application/json"}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=8.0) as resp:
+                data = json.loads(resp.read(1024 * 1024).decode("utf-8", errors="replace"))
+            names = [str(m.get("name") or "").strip() for m in (data.get("models") or []) if isinstance(m, dict) and m.get("name")]
+            return names, ""
+        except Exception as exc:
+            return [], f"Could not query Ollama /api/tags at {base}: {exc}"
+
+    @staticmethod
+    def _strip_thinking_tags(text: str) -> str:
+        cleaned = re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.DOTALL | re.IGNORECASE).strip()
+        if "<think>" in cleaned.lower():
+            cleaned = cleaned[: cleaned.lower().find("<think>")].strip()
+        return cleaned
+
+    def _get_symbiosis_hub(self) -> Optional[Any]:
+        mw = self.advisor.main_win
+        eng = self.advisor.engine
+        return (getattr(mw, "symbiosis_hub", None) if mw else None) or (getattr(eng, "symbiosis_hub", None) if eng else None)
+
+    def _get_plugin_manager(self) -> Optional[Any]:
+        mw = self.advisor.main_win
+        pm = getattr(mw, "plugin_manager", None) if mw else None
+        if pm is None and mw is not None and hasattr(mw, "get_subsystem"):
+            try:
+                pm = mw.get_subsystem("plugin_manager")
+            except Exception:
+                pm = None
+        return pm
 
     def _validate_llm_endpoint(self, url: str) -> Tuple[bool, str]:
         try:
@@ -905,56 +997,200 @@ class AegisMindAgent:
             "open_app_suggestions": [f"#{i['id']} {i['title']}" for i in ideas],
             "available_tools": self.list_tool_names(),
         }
+        ctx["firewall"] = {
+            "blocked_ips": snap.get("blocked_ips", 0),
+            "open_ports": snap.get("open_ports", 0),
+            "live_conns": snap.get("live_conns", 0),
+            "default_zone": snap.get("default_zone", "—"),
+            "panic_mode": snap.get("panic_mode", False),
+            "quarantined_cnt": snap.get("quarantined_cnt", 0),
+            "dw_breached": snap.get("dw_breached", 0),
+        }
+        hub = self._get_symbiosis_hub()
+        if hub is not None:
+            sym_snap = hub.get_state_snapshot()
+            ctx["symbiosis"] = {
+                "autonomy_mode": sym_snap.get("autonomy_mode"),
+                "online_agents": sym_snap.get("online_agents", 0),
+                "pending_missions": sym_snap.get("pending_missions", 0),
+                "agents": [
+                    {
+                        "id": a["agent_id"], "name": a["name"], "role": a["role"],
+                        "pid": a["pid"], "status": a["status"], "trust": a["trust_state"],
+                        "model": a["model"], "activity": a["activity"],
+                    }
+                    for a in (sym_snap.get("agents") or [])[:10]
+                ],
+                "verdicts_count": len(sym_snap.get("verdicts") or []),
+                "receipts_count": len(sym_snap.get("receipts") or []),
+            }
+        pm = self._get_plugin_manager()
+        if pm is not None and hasattr(pm, "list_plugins"):
+            pl_list = []
+            for p in pm.list_plugins()[:12]:
+                item: Dict[str, Any] = {
+                    "id": p.manifest.plugin_id,
+                    "version": p.manifest.version,
+                    "enabled": p.enabled,
+                    "loaded": p.loaded,
+                }
+                if p.manifest.plugin_id == "com.crazyalchemy.ai-swarm-launcher" and p.instance and hasattr(p.instance, "get_status_dict"):
+                    try:
+                        sd = p.instance.get_status_dict()
+                        sw = sd.get("swarm_status") or {}
+                        item["swarm_running"] = bool(sd.get("running"))
+                        item["swarm_pid"] = int(sd.get("pid") or 0)
+                        item["gateway_symbiosis_mode"] = sw.get("symbiosis_mode")
+                    except Exception:
+                        pass
+                pl_list.append(item)
+            ctx["plugins"] = pl_list
         return json.dumps(ctx, ensure_ascii=False)
 
-    def _call_local_llm(self, user_text: str, endpoint: str, model: str) -> Tuple[Optional[str], str]:
+    def _call_local_llm(self, user_text: str, endpoint: str, model: str, *, system_override: str = "", json_mode: bool = False, timeout_s: Optional[float] = None) -> Tuple[Optional[str], str]:
         ok, err = self._validate_llm_endpoint(endpoint)
         if not ok:
             return None, err
         if not model:
             return None, "No local LLM model name configured."
+        eff_timeout = float(timeout_s or self._get_llm_config().get("timeout_s", 120.0) or 120.0)
+        hub = self._get_symbiosis_hub()
+        sym_brief = f"\n{hub.get_epistemic_brief(max_chars=900)}" if hub is not None else ""
 
-        sys_prompt = (
+        sys_prompt = system_override or (
             "You are AegisMind™, an elite Principal Security Engineer and Tier-3 SOC Incident Commander "
             "embedded locally inside Crazy Alchemy on Windows 11. Answer concisely, accurately, and strictly "
             "grounded in the LIVE_CONTEXT JSON below—never invent IPs, PIDs, or detections. "
             "If the user explicitly asks to execute a live action (hunt, deploy/disarm traps, block public IP, "
-            "contain/release cluster, switch mode, acknowledge warnings, map mitre, build playbook, save suggestion), "
+            "contain/release cluster, switch mode, acknowledge warnings, map mitre, build playbook, whatif, save suggestion), "
             'reply ONLY with a single JSON object: {"tool":"<tool_name>","args":{...},"note":"short reason"}. '
-            f"LIVE_CONTEXT={self._build_llm_context_summary()}"
+            f"LIVE_CONTEXT={self._build_llm_context_summary()}{sym_brief}"
         )
         msgs = [{"role": "system", "content": sys_prompt}]
-        for h in self.advisor.get_history(limit=8):
-            r = "assistant" if h["role"] == "advisor" else "user"
-            msgs.append({"role": r, "content": str(h["text"])[:800]})
-        msgs.append({"role": "user", "content": user_text[:1500]})
+        if not system_override:
+            for h in self.advisor.get_history(limit=8):
+                r = "assistant" if h["role"] == "advisor" else "user"
+                msgs.append({"role": r, "content": str(h["text"])[:800]})
+        msgs.append({"role": "user", "content": user_text[:2500]})
 
-        payload = json.dumps({
+        is_native_ollama = "/api/chat" in endpoint.lower()
+        body: Dict[str, Any] = {
             "model": model,
             "messages": msgs,
-            "temperature": 0.25,
-            "max_tokens": 700,
             "stream": False,
-        }).encode("utf-8")
+        }
+        if is_native_ollama:
+            body["think"] = False
+            body["keep_alive"] = "15m"
+            if json_mode:
+                body["format"] = "json"
+            body["options"] = {"temperature": 0.2, "num_ctx": 8192, "num_predict": 560}
+        else:
+            body["temperature"] = 0.25
+            body["max_tokens"] = 900
+            if json_mode:
+                body["response_format"] = {"type": "json_object"}
 
         req = urllib.request.Request(
             endpoint,
-            data=payload,
+            data=json.dumps(body).encode("utf-8"),
             headers={"Content-Type": "application/json", "Accept": "application/json"},
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=22.0) as resp:
-                raw = resp.read(512 * 1024).decode("utf-8", errors="replace")
+            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+                raw = resp.read(1024 * 1024).decode("utf-8", errors="replace")
             data = json.loads(raw)
-            content = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+            if is_native_ollama:
+                ai_m = data.get("message") if isinstance(data.get("message"), dict) else {}
+                content = self._strip_thinking_tags(ai_m.get("content") or "")
+                if not content and ai_m.get("thinking"):
+                    content = str(ai_m.get("thinking") or "").strip()[:1500]
+            else:
+                ai_m = ((data.get("choices") or [{}])[0].get("message") or {})
+                content = self._strip_thinking_tags(ai_m.get("content") or "")
             if not content:
                 return None, "Local LLM returned an empty response."
             return content, ""
         except urllib.error.HTTPError as exc:
+            err_b = ""
+            try:
+                err_b = exc.read(512).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            if is_native_ollama and exc.code == 400 and "think" in err_b.lower():
+                body.pop("think", None)
+                try:
+                    req2 = urllib.request.Request(endpoint, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json", "Accept": "application/json"}, method="POST")
+                    with urllib.request.urlopen(req2, timeout=eff_timeout) as resp2:
+                        data2 = json.loads(resp2.read(1024 * 1024).decode("utf-8", errors="replace"))
+                    c2 = self._strip_thinking_tags((data2.get("message") or {}).get("content") or "")
+                    if c2:
+                        return c2, ""
+                except Exception:
+                    pass
             return None, f"LLM HTTP error {exc.code}"
         except Exception as exc:
             return None, f"LLM connection failed: {exc}"
+
+    def run_in_app_court(self, target_id: str = "", target_type: str = "cluster") -> Tuple[bool, str, Dict[str, Any]]:
+        """Runs the Adversarial Dual-Brain Security Court directly inside the Crazy Alchemy app."""
+        cfg = self._get_llm_config()
+        model = cfg.get("model_court") or cfg.get("model") or ""
+        if not model:
+            return False, "No local LLM model configured. Click 'AI Brain' and pick an Ollama model.", {}
+        eng = self.advisor.engine
+        hub = self._get_symbiosis_hub()
+        tid = str(target_id or self.memory.last_cluster_id or "").strip()
+        if not tid and eng and target_type == "cluster":
+            cls = eng.get_active_clusters(limit=1, min_score=0.18)
+            if cls:
+                tid = str(cls[0].get("cluster_id") or "")
+        if not tid:
+            return False, "No active threat cluster found for Security Court.", {}
+        foren = self.format_cluster_forensics(tid) if target_type == "cluster" else self.format_deep_ip(tid)
+        whatif = self.format_whatif(tid) if target_type == "cluster" else "IP target."
+        ev = f"TARGET={target_type}:{tid}\nFORENSICS:\n{foren[:3500]}\n\nCOUNTERFACTUAL:\n{whatif[:2000]}"
+
+        def _parse_j(txt: Optional[str], fallback: Dict[str, Any]) -> Dict[str, Any]:
+            if not txt:
+                return fallback
+            s = txt.find("{")
+            e = txt.rfind("}")
+            if s != -1 and e > s:
+                try:
+                    o = json.loads(txt[s : e + 1])
+                    if isinstance(o, dict):
+                        return o
+                except Exception:
+                    pass
+            return fallback
+
+        p_txt, p_err = self._call_local_llm(ev, cfg["endpoint"], model, system_override='PROSECUTOR: Output STRICT JSON {"claim":"...","severity":"high|medium|low","evidence":["..."],"recommended_action":"CONTAIN|WATCH_AND_TRAP|BLOCK_IP"}', json_mode=True)
+        prosecutor = _parse_j(p_txt, {"claim": p_err or "Prosecutor unavailable", "severity": "medium", "evidence": [], "recommended_action": "WATCH_AND_TRAP"})
+        d_txt, d_err = self._call_local_llm(f"{ev}\nPROSECUTOR={json.dumps(prosecutor)}", cfg["endpoint"], model, system_override='DEFENDER (Devil\'s Advocate): Output STRICT JSON {"claim":"...","false_positive_risk":0.5,"counter_evidence":["..."],"recommended_action":"RELEASE_AND_TRAIN_SAFE|WATCH_AND_TRAP|NO_ACTION"}', json_mode=True)
+        defender = _parse_j(d_txt, {"claim": d_err or "Defender unavailable", "false_positive_risk": 0.5, "counter_evidence": [], "recommended_action": "WATCH_AND_TRAP"})
+        j_txt, j_err = self._call_local_llm(f"{ev}\nPROSECUTOR={json.dumps(prosecutor)}\nDEFENDER={json.dumps(defender)}", cfg["endpoint"], model, system_override='JUDGE: Output STRICT JSON {"decision":"CONTAIN|CONFIRM_THREAT|WATCH_AND_TRAP|RELEASE_AND_TRAIN_SAFE|BLOCK_IP|ESCALATE_HUMAN|NO_ACTION","confidence":0.5,"rationale":"..."}', json_mode=True)
+        judge = _parse_j(j_txt, {"decision": "WATCH_AND_TRAP", "confidence": 0.5, "rationale": j_err or "Judge fallback"})
+        decision = str(judge.get("decision") or "WATCH_AND_TRAP").upper()
+        try:
+            conf = max(0.0, min(1.0, float(judge.get("confidence", 0.5))))
+        except (TypeError, ValueError):
+            conf = 0.5
+        verdict = {}
+        if hub is not None:
+            verdict = hub.record_verdict(
+                target_type=target_type, target_id=tid, decision=decision, confidence=conf,
+                prosecutor=prosecutor, defender=defender, judge=judge, counterfactual={"summary": whatif[:1500]},
+            )
+        md = (
+            f"**⚖️ Adversarial Security Court Verdict: `{decision}` ({int(conf * 100)}%)**\n"
+            f"- **Target:** `{target_type}:{tid}` | Model: `{model}`\n"
+            f"- **Prosecutor:** {prosecutor.get('claim', '')}\n"
+            f"- **Defender:** {defender.get('claim', '')} _(FP risk: {defender.get('false_positive_risk', '?')})_\n"
+            f"- **Judge Rationale:** {judge.get('rationale', '')}"
+        )
+        return True, md, {"verdict": verdict, "prosecutor": prosecutor, "defender": defender, "judge": judge}
 
     def test_llm_connection(self, endpoint: str, model: str) -> Tuple[bool, str]:
         """Explicit user-triggered ping to verify a configured local LLM server."""
@@ -1007,8 +1243,8 @@ class AegisMindAgent:
         low = text.lower().strip()
         mem = self.memory
 
-        # Live threat hunting
-        if any(k in low for k in ("threat hunt", "hunt ", "hunt my", "scan live", "investigate my system", "check running process", "find suspicious", "active compromise")):
+        # Live threat hunting (word-boundary safe!)
+        if re.search(r"\bhunt\b", low) or any(k in low for k in ("scan live", "investigate my system", "check running process", "find suspicious", "active compromise")):
             scope = "all"
             if "unsigned" in low or "staging" in low:
                 scope = "unsigned"

@@ -1509,7 +1509,7 @@ class EnterpriseAuditEngine:
 
         dossier = {
             "generated_at": local_now_iso(timespec="seconds"),
-            "app": "Crazy Alchemy Audit Enterprise v4.1.0 BrainDamage",
+            "app": "Crazy Alchemy Audit Enterprise v4.2.4 Symbiosis",
             "summary": summary,
             "telemetry_posture": self.telemetry_shield.get_privacy_posture(include_os_audit=False),
             "baseline_drift": drift,

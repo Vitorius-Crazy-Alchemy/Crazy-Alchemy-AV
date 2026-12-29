@@ -83,6 +83,36 @@ _CONCEPT_EXPLANATIONS: Dict[str, str] = {
         "**Counterfactual Time-Machine Lab** lets you replay any cluster or scenario step-by-step, flip environment "
         "knobs or mute individual signals, and see the exact Bayesian waterfall and tipping point without affecting live defense."
     ),
+    "symbiosis": (
+        "**Alchemy Symbiosis™** is Crazy Alchemy's dual-sovereign control plane linking AegisMind™'s deterministic "
+        "security kernel with local/external AI swarm agents via immune-identity PID attestation, reverse mission "
+        "dispatch, Adversarial Security Court verdicts, and reversible Digital Twin action receipts."
+    ),
+    "swarm": (
+        "**CrazyAlchemyAI Swarm** runs 5 cooperative personas (`CA-Researcher`, `CA-SecurityCourt`, `CA-Planner`, "
+        "`CA-Executor`, `CA-Evolver`) managed by the AI Swarm Launcher plugin. It auto-links with Symbiosis directly "
+        "in-process and via the encrypted Ollama Gateway (`https://127.0.0.1:49410`)."
+    ),
+    "court": (
+        "**Adversarial Dual-Brain Security Court** runs a Prosecutor / Defender (Devil's Advocate) / Chief Judge "
+        "debate grounded in real cluster forensics and counterfactual `whatif` ablation before approving high-impact actions."
+    ),
+    "receipt": (
+        "**Digital Twin Action Receipts** capture pre-state, post-state, posture delta, and an exact undo spec for "
+        "every autonomous mutation so you can roll it back anytime with `/rollback <receipt_id>`."
+    ),
+    "autonomy": (
+        "**Symbiosis Autonomy Modes**: `ADVISORY` (read/propose only), `CO_PILOT` (Court verdict required for high-impact "
+        "tools), `DUAL_AUTONOMOUS` (both act under hard invariants + receipts), `SWARM_LEAD`, and `AEGIS_OVERRIDE` (kill-switch)."
+    ),
+    "gateway": (
+        "**Ollama Encrypted AI Agent Gateway** hosts a TLS 1.2+/1.3 HTTPS server on `https://127.0.0.1:49410` bridging "
+        "external AI agents to Ollama and all 36 AegisMind™ + Symbiosis tools."
+    ),
+    "aegismind": (
+        "**AegisMind™** is Crazy Alchemy's deterministic Bayesian + Welford DNA + causal Markov security engine, "
+        "paired with TrapNet decoys, indirect-syscall stack auditing, and Alchemy Symbiosis™ AI coordination."
+    ),
 }
 
 _CATEGORY_KEYWORDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
@@ -760,6 +790,14 @@ class AegisMindAdvisor:
                 "/playbook [topic|cluster_id]     Tier-3 Incident Commander response playbook\n"
                 "/memory                          Show active investigation working memory\n"
                 "/llm [status|off]                Optional local LLM brain status\n"
+                "/symbiosis                       Dual-sovereign autonomy status & online agents\n"
+                "/agents  |  /swarm               Show live Symbiosis & AI Swarm plugin agents\n"
+                "/plugins                         Show installed plugins, versions & gateway state\n"
+                "/autonomy <mode>                 Set ADVISORY|CO_PILOT|DUAL_AUTONOMOUS|SWARM_LEAD|AEGIS_OVERRIDE\n"
+                "/court [cluster_id]              Convene Adversarial Dual-Brain Security Court\n"
+                "/missions                        List pending & recent autonomous missions\n"
+                "/receipts                        List reversible action receipts (Digital Twin Undo)\n"
+                "/rollback <receipt_id>           Undo a reversible autonomous AI action\n"
                 "/threats                         Active elevated & contained clusters\n"
                 "/warnings                        Unacknowledged & recent trap/defense warnings\n"
                 "/ack                             Acknowledge all warnings & clear badge\n"
@@ -1012,6 +1050,71 @@ class AegisMindAdvisor:
             self.clear_history()
             return "Chat history cleared (your saved app suggestions remain safe).", {"clear_done": True, "refresh_ui": True}
 
+        if cmd in ("/symbiosis", "/agents", "/swarm"):
+            return self._fmt_symbiosis(), {"suggestions": ["/plugins", "/missions", "/receipts", "/court"]}
+
+        if cmd == "/plugins":
+            return self._fmt_plugins(), {"suggestions": ["/agents", "/symbiosis", "/status"]}
+
+        if cmd == "/autonomy":
+            hub = self.agent._get_symbiosis_hub()
+            if not hub:
+                return "Alchemy Symbiosis™ hub is not initialized.", {}
+            if not args:
+                return f"Current autonomy mode: **`{hub.get_autonomy_mode()}`**. Options: `ADVISORY`, `CO_PILOT`, `DUAL_AUTONOMOUS`, `SWARM_LEAD`, `AEGIS_OVERRIDE`.", {}
+            new_mode = args[0].upper()
+            if new_mode != "AEGIS_OVERRIDE" and not self._authorize(f"switch Symbiosis autonomy mode to {new_mode}"):
+                return "Action canceled — admin authorization required.", {}
+            ok, msg = hub.set_autonomy_mode(new_mode, actor="advisor_operator")
+            return msg, {"refresh_ui": ok, "suggestions": ["/symbiosis", "/missions", "/receipts"]}
+
+        if cmd == "/court":
+            cid = args[0] if args else ""
+            ok, md, meta_c = self.agent.run_in_app_court(target_id=cid, target_type="cluster")
+            return md, {"refresh_ui": ok, "suggestions": ["/symbiosis", "/receipts", "/threats"]}
+
+        if cmd == "/missions":
+            hub = self.agent._get_symbiosis_hub()
+            if not hub:
+                return "Alchemy Symbiosis™ hub is not initialized.", {}
+            ms = hub.list_missions(limit=10)
+            if not ms:
+                return "No autonomous missions queued right now.", {"suggestions": ["/symbiosis", "/hunt"]}
+            lines = [f"**Autonomous Symbiosis Missions ({len(ms)} shown):**"]
+            for m in ms:
+                lines.append(f"- `[{m['priority']}]` **{m['status']}** `{m['mission_type']}` — {m['title']} _({m['mission_id']})_")
+            return "\n".join(lines), {"suggestions": ["/symbiosis", "/court"]}
+
+        if cmd == "/receipts":
+            hub = self.agent._get_symbiosis_hub()
+            if not hub:
+                return "Alchemy Symbiosis™ hub is not initialized.", {}
+            rs = hub.list_receipts(limit=10)
+            if not rs:
+                return "No autonomous action receipts recorded yet.", {"suggestions": ["/symbiosis"]}
+            lines = [f"**Digital Twin Action Receipts ({len(rs)} shown):**"]
+            for r in rs:
+                undo = f" (undo: `/rollback {r['receipt_id']}`)" if r["reversible"] else ""
+                lines.append(f"- `{r['receipt_id']}` **{r['tool_name']}** [{r['status']}] Δposture `{r['posture_delta']:+d}`{undo}")
+            return "\n".join(lines), {"suggestions": ["/symbiosis"]}
+
+        if cmd == "/rollback":
+            hub = self.agent._get_symbiosis_hub()
+            if not hub or not args:
+                return "Usage: `/rollback <receipt_id>` (see `/receipts`)", {}
+            rid = args[0]
+            if not self._authorize(f"roll back Symbiosis receipt {rid}"):
+                return "Action canceled — admin authorization required.", {}
+            def _undo(u_tool: str, u_args: Dict[str, Any]) -> Tuple[bool, str]:
+                out_u, meta_u = self.agent.execute_tool(u_tool, u_args)
+                low_u = str(out_u or "").strip().lower()
+                failed = (isinstance(meta_u, dict) and meta_u.get("ok") is False) or any(
+                    low_u.startswith(p) for p in ("notice:", "action canceled", "error", "refused", "invalid", "unhandled", "unavailable", "could not")
+                )
+                return (not failed), str(out_u or "")
+            ok, msg, _ = hub.execute_rollback(rid, _undo, actor="advisor_operator")
+            return msg, {"refresh_ui": ok, "suggestions": ["/receipts", "/status"]}
+
         return (
             f"Unknown command `{cmd}`. Type `/help` for all commands, or just ask me in plain English!",
             {"suggestions": ["/help", "/status", "/advise"]},
@@ -1020,7 +1123,7 @@ class AegisMindAdvisor:
     # ── Natural-Language Router ─────────────────────────────────────────────
 
     def _handle_natural_language(self, text: str) -> Tuple[str, Dict[str, Any]]:
-        low = text.lower()
+        low = text.lower().strip()
 
         # Natural suggestion saving ALWAYS handled deterministically first
         sug_match = re.match(
@@ -1036,6 +1139,37 @@ class AegisMindAdvisor:
                 f"> {item['title']}\n\n"
                 "Want more ideas based on your live setup? Run `/advise`.",
                 {"refresh_ui": True, "suggestions": ["/suggestions", "/advise"]},
+            )
+
+        # Instant, 100%-grounded live queries for Symbiosis / AI Swarm / Plugins / Gateway
+        # (never hallucinated and never waits for slow LLM generation!)
+        if re.search(r"\b(?:explain|what\s+is|what\s+does|how\s+does)\b", low):
+            for key, explanation in _CONCEPT_EXPLANATIONS.items():
+                if key in low:
+                    return explanation, {"suggestions": ["/symbiosis", "/agents", "/status", "/help"]}
+
+        if any(k in low for k in ("running agent", "online agent", "ai swarm", "swarm agent", "connected agent", "recognize agent", "recognise agent", "see agent")) or re.search(r"\b(?:agents|swarm|symbiosis)\b", low):
+            return self._fmt_symbiosis(), {"suggestions": ["/plugins", "/missions", "/receipts", "/court"]}
+
+        if re.search(r"\b(?:plugins?|gateway|legacy_v1|49410)\b", low):
+            return self._fmt_plugins(), {"suggestions": ["/agents", "/symbiosis", "/status"]}
+
+        if re.search(r"\b(?:missions?|mission\s+queue)\b", low):
+            return self._handle_slash_command("/missions")
+
+        if re.search(r"\b(?:receipts?|rollbacks?|undo)\b", low):
+            return self._handle_slash_command("/receipts")
+
+        if re.search(r"\b(?:verdicts?|security\s+court)\b", low):
+            return self._fmt_verdicts(), {"suggestions": ["/court", "/symbiosis", "/receipts"]}
+
+        if re.search(r"\b(?:autonomy|aegis_override|aegis\s+override|dual_autonomous|co_pilot|swarm_lead|advisory\s+mode)\b", low):
+            hub = self.agent._get_symbiosis_hub()
+            cur_mode = hub.get_autonomy_mode() if hub else "UNAVAILABLE"
+            return (
+                f"Current Symbiosis autonomy mode: **`{cur_mode}`**.\n"
+                "Switch anytime with `/autonomy <ADVISORY|CO_PILOT|DUAL_AUTONOMOUS|SWARM_LEAD|AEGIS_OVERRIDE>`.",
+                {"suggestions": ["/symbiosis", "/autonomy DUAL_AUTONOMOUS", "/autonomy AEGIS_OVERRIDE"]},
             )
 
         # Optional user-enabled Local LLM Brain (with safe tool calling & seamless offline fallback)
@@ -1057,8 +1191,8 @@ class AegisMindAdvisor:
 
         # Block/unblock IP in plain English
         ip_m = _IP_RE.search(text)
-        if ip_m and any(k in low for k in ("block", "ban")):
-            if "unblock" in low or "unban" in low:
+        if ip_m and re.search(r"\b(?:block|ban|unblock|unban)\b", low):
+            if re.search(r"\b(?:unblock|unban)\b", low):
                 return self._exec_unblock_ip(ip_m.group(0))
             return self._exec_block_ip(ip_m.group(0))
 
@@ -1077,17 +1211,29 @@ class AegisMindAdvisor:
         if any(k in low for k in ("acknowledge", "clear warning", "dismiss warning")):
             return self._handle_slash_command("/ack")
 
-        # Help
-        if any(k in low for k in ("help", "what can you do", "commands")):
+        # Help / identity / version
+        if any(k in low for k in ("what can you do", "who are you", "what are you")) or re.search(r"\b(?:help|commands|version)\b", low):
             return self._handle_slash_command("/help")
 
-        # Explain concepts / phases
-        for key, explanation in _CONCEPT_EXPLANATIONS.items():
-            if (
-                key in low
-                and any(w in low for w in ("what is", "explain", "how does", "mean", "tell me about", "what does"))
-            ) or low.strip() == key:
-                return explanation, {"suggestions": ["/brain", "/status", "/help"]}
+        # Explain bare concept keys
+        if low in _CONCEPT_EXPLANATIONS:
+            return _CONCEPT_EXPLANATIONS[low], {"suggestions": ["/brain", "/symbiosis", "/status"]}
+
+        # Ollama / LLM / model status
+        if re.search(r"\b(?:ollama|llm|models?|qwen|gemma)\b", low):
+            return self._handle_slash_command("/llm")
+
+        # Firewall / profile / ports / zone / panic
+        if re.search(r"\b(?:firewall|blocked\s+ips?|open\s+ports?|profile|zone|panic|gaming)\b", low):
+            return self._fmt_firewall(), {"suggestions": ["/status", "/hunt network", "/traps"]}
+
+        # Antivirus / quarantine / DarkWeb
+        if re.search(r"\b(?:antivirus|quarantine|dark\s*web|breach(?:es|ed)?|malware\s+scan)\b", low):
+            return self._fmt_protection_summary(), {"suggestions": ["/status", "/hunt", "/brief"]}
+
+        # Recent events / logs
+        if re.search(r"\b(?:recent\s+events?|logs?|history|activity)\b", low):
+            return self._fmt_recent_events(), {"suggestions": ["/warnings", "/threats", "/symbiosis"]}
 
         # Suggestions / roadmap / what to build next
         if any(k in low for k in ("build next", "suggest", "improve", "roadmap", "recommend", "what need", "feature", "missing", "gap")):
@@ -1109,20 +1255,145 @@ class AegisMindAdvisor:
         if any(k in low for k in ("threat", "attack", "hack", "cluster", "suspicious", "malware", "virus", "compromis", "freeze", "contain")):
             return self._fmt_threats(), {"suggestions": ["/status", "/warnings", "/traps"]}
 
-        # System overview / status
-        if any(k in low for k in ("status", "going on", "safe", "ok", "okay", "overview", "brief", "health", "summary", "how is", "report", "hi", "hello", "hey")):
-            return self._fmt_status(), {"suggestions": ["/threats", "/traps", "/warnings", "/advise"]}
+        # System overview / status (word-boundary safe: avoids matching "this", "token", "blocked", "they", "high"!)
+        if any(k in low for k in ("going on", "how is", "am i safe", "am i ok", "is it safe")) or re.search(
+            r"\b(?:status|safe|ok|okay|overview|brief|health|summary|report|hi|hello|hey|sup|yo)\b", low
+        ):
+            return self._fmt_status(), {"suggestions": ["/agents", "/threats", "/traps", "/advise"]}
 
-        # Fallback: helpful status + command pointers
+        # Fallback: helpful status + command pointers (including live agents & plugins!)
         snap = self.collect_snapshot()
+        hub = self.agent._get_symbiosis_hub()
+        online_ag = len(hub.list_agents(include_stale=False)) if hub else 0
         return (
             f"Your system is currently **{snap['posture_grade']} ({snap['posture_score']}/100)** with "
-            f"**{snap['am'].get('elevated_clusters', 0)}** elevated threat cluster(s) and "
+            f"**{online_ag}** online Symbiosis agent(s), "
+            f"**{snap['am'].get('elevated_clusters', 0)}** elevated threat cluster(s), and "
             f"**{snap['am'].get('unack_warnings_count', 0)}** unacknowledged warning(s).\n\n"
-            "Try asking about *threats*, *traps*, *warnings*, *brain memory*, *what to build next*, "
-            "paste `/analyze <command>`, or save an idea with `/suggest <your idea>`.",
-            {"suggestions": ["/status", "/advise", "/traps", "/help"]},
+            "Try asking about *running agents*, *plugins/gateway*, *threats*, *firewall*, *traps*, *warnings*, "
+            "*brain memory*, *ollama*, *what to build next*, or run `/help`.",
+            {"suggestions": ["/agents", "/plugins", "/status", "/help"]},
         )
+
+    def _fmt_symbiosis(self) -> str:
+        hub = self.agent._get_symbiosis_hub()
+        pm = self.agent._get_plugin_manager()
+        lines: List[str] = []
+        if hub:
+            snap = hub.get_state_snapshot()
+            lines.append(f"**Alchemy Symbiosis™ Status — Mode: `{snap['autonomy_mode']}`**")
+            lines.append(
+                f"- Online Agents: **{snap['online_agents']}** | Pending Missions: **{snap['pending_missions']}** | "
+                f"Verdicts: **{len(snap['verdicts'])}** | Receipts: **{len(snap['receipts'])}** | Event Seq: `#{snap['latest_event_seq']}`"
+            )
+            agents = snap.get("agents") or []
+            if agents:
+                for a in agents[:10]:
+                    lines.append(
+                        f"- `{a['agent_id']}` **{a['name']}** ({a['role']}, PID `{a['pid']}`, model `{a['model'] or '—'}`) — "
+                        f"`{a['status']}` / `{a['trust_state']}` _({a['activity']})_"
+                    )
+            else:
+                lines.append("- _No agents registered in SymbiosisHub yet._")
+        else:
+            lines.append("Alchemy Symbiosis™ hub is not initialized.")
+
+        if pm and hasattr(pm, "get_plugin"):
+            launcher = pm.get_plugin("com.crazyalchemy.ai-swarm-launcher")
+            if launcher and launcher.instance and hasattr(launcher.instance, "get_status_dict"):
+                try:
+                    lst = launcher.instance.get_status_dict()
+                    sw = lst.get("swarm_status") or {}
+                    gw_sym = str(sw.get("symbiosis_mode") or "?")
+                    pid_tag = f" (PID `{lst.get('pid')}`)" if lst.get("pid") else ""
+                    lines.append(
+                        f"\n**AI Swarm Launcher Plugin (`v{launcher.manifest.version}`):** "
+                        f"{'RUNNING' if lst.get('running') else 'STOPPED'}{pid_tag} "
+                        f"| Gateway Symbiosis: `{gw_sym}` | Model: `{sw.get('pinned_model') or '—'}`"
+                    )
+                    if gw_sym == "LEGACY_V1":
+                        lines.append("- **Cause detected:** Running Ollama Gateway plugin is outdated (v1.0.x lacks `/v1/symbiosis/*`). Restart Crazy Alchemy or install the bundled v1.1.2 `.caplugin`.")
+                    elif gw_sym == "AUTH_ERROR":
+                        lines.append("- **Cause detected:** Gateway rejected Bearer token (HTTP 401/403). Update tokens in the Launcher plugin and run **Verify Integrity Now**.")
+                except Exception:
+                    pass
+            gw_pl = pm.get_plugin("com.crazyalchemy.ollama-agent-gateway")
+            if gw_pl:
+                gw_running = bool(gw_pl.instance and getattr(gw_pl.instance, "gateway", None) and gw_pl.instance.gateway.is_running())
+                lines.append(f"**Ollama Gateway Plugin (`v{gw_pl.manifest.version}`):** loaded=`{gw_pl.loaded}`, listening=`{gw_running}`")
+        return "\n".join(lines)
+
+    def _fmt_plugins(self) -> str:
+        pm = self.agent._get_plugin_manager()
+        if not pm or not hasattr(pm, "list_plugins"):
+            return "Plugin Manager is not available."
+        plugins = pm.list_plugins()
+        if not plugins:
+            return "No plugins installed."
+        lines = [f"**Installed Plugins ({len(plugins)}):**"]
+        for p in plugins:
+            state = "LOADED" if p.loaded else ("ERROR" if p.last_error else ("ENABLED" if p.enabled else "DISABLED"))
+            extra = ""
+            if p.manifest.plugin_id == "com.crazyalchemy.ollama-agent-gateway" and p.instance and getattr(p.instance, "gateway", None):
+                extra = f" | listening=`{p.instance.gateway.is_running()}`"
+            elif p.manifest.plugin_id == "com.crazyalchemy.ai-swarm-launcher" and p.instance and hasattr(p.instance, "get_status_dict"):
+                try:
+                    sd = p.instance.get_status_dict()
+                    extra = f" | swarm=`{'RUNNING PID ' + str(sd['pid']) if sd.get('running') else 'STOPPED'}`"
+                except Exception:
+                    pass
+            lines.append(f"- **{p.manifest.name}** (`{p.manifest.plugin_id}`) `v{p.manifest.version}` — **{state}**{extra}")
+            if p.last_error:
+                lines.append(f"  _Last error: {p.last_error[:140]}_")
+        return "\n".join(lines)
+
+    def _fmt_verdicts(self) -> str:
+        hub = self.agent._get_symbiosis_hub()
+        if not hub:
+            return "Alchemy Symbiosis™ hub is not initialized."
+        vs = hub.list_verdicts(limit=10)
+        if not vs:
+            return "No Security Court verdicts recorded yet. Run `/court` when a threat cluster is active."
+        lines = [f"**Recent Security Court Verdicts ({len(vs)} shown):**"]
+        for v in vs:
+            rat = str((v.get("judge") or {}).get("rationale") or "")[:120]
+            lines.append(f"- `[{v['created_str']}]` `{v['target_id']}` → **{v['decision']}** ({int(v['confidence'] * 100)}%) — _{rat}_")
+        return "\n".join(lines)
+
+    def _fmt_firewall(self) -> str:
+        s = self.collect_snapshot()
+        return (
+            f"**Firewall & Network Snapshot:**\n"
+            f"- Profile: **{s['active_profile']}** | Zone: `{s['default_zone']}` | Panic Lockdown: `{'ON' if s['panic_mode'] else 'OFF'}`\n"
+            f"- Live Sockets: **{s['live_conns']}** | Blocked IPs: **{s['blocked_ips']}** | Open Ports: **{s['open_ports']}**\n"
+            f"- DarkWeb Breached: **{s['dw_breached']}** | ChainGuard Alerts: **{s['cg_active']}**"
+        )
+
+    def _fmt_protection_summary(self) -> str:
+        s = self.collect_snapshot()
+        am = s["am"]
+        return (
+            f"**Protection Summary (Posture `{s['posture_score']}/100` — {s['posture_grade']}):**\n"
+            f"- Quarantined Files: **{s['quarantined_cnt']}** | DarkWeb Breaches: **{s['dw_breached']}**\n"
+            f"- AegisMind™: `{'ACTIVE' if am.get('is_enabled') else 'PAUSED'}` | Traps: `{'ON' if am.get('brain_traps_enabled') else 'OFF'}` | Elevated Clusters: **{am.get('elevated_clusters', 0)}**"
+        )
+
+    def _fmt_recent_events(self) -> str:
+        hub = self.agent._get_symbiosis_hub()
+        lines: List[str] = []
+        if hub:
+            evts = hub.list_events(limit=8)
+            if evts:
+                lines.append("**Recent Symbiosis Events:**")
+                for e in evts:
+                    lines.append(f"- `[{e['time_str']}]` **{e['kind']}** ({e['source']}) — {e['summary'][:130]}")
+        if self.engine:
+            a_evts = self.engine.get_recent_events(limit=6)
+            if a_evts:
+                lines.append("\n**Recent AegisMind™ Signals:**")
+                for e in a_evts:
+                    lines.append(f"- `[{e.get('timestamp_str', '')}]` `{e.get('signal_type', '')}` ({e.get('process_name', '')}) → {e.get('action_taken', '')}")
+        return "\n".join(lines) if lines else "No recent events recorded."
 
     # ── Formatted Live Replies ──────────────────────────────────────────────
 

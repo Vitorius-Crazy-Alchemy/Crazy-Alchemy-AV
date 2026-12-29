@@ -1063,6 +1063,7 @@ class AegisMindEngine:
         data_dir: Optional[Path] = None,
         db_path: Optional[Path] = None,
         av_engine: Optional[Any] = None,
+        symbiosis_hub: Optional[Any] = None,
     ):
         self.fw_core = fw_core
         self.fw_logger = fw_logger
@@ -1071,6 +1072,7 @@ class AegisMindEngine:
         self.enterprise_audit = enterprise_audit
         self.profiles = profiles
         self.av_engine = av_engine
+        self.symbiosis_hub = symbiosis_hub
         self.alert_callback = alert_callback
         self.warning_callback = warning_callback
 
@@ -1219,6 +1221,9 @@ class AegisMindEngine:
 
     def set_av_engine(self, av_engine: Any) -> None:
         self.av_engine = av_engine
+
+    def set_symbiosis_hub(self, hub: Any) -> None:
+        self.symbiosis_hub = hub
 
     # ── Persistent Training & Behavioral Baseline DB ─────────────────
 
@@ -2160,6 +2165,19 @@ class AegisMindEngine:
                 not cl_already_contained
                 and assessment.recommended_action in (ACTION_SUSPEND_THREAT, ACTION_QUARANTINE_ARTIFACT)
             )
+            # Symbiotic Immune-Identity: never auto-contain a verified, actively heartbeating
+            # sibling AI agent strictly for burst/mutation cadence signals (hard-critical/deception
+            # signals immediately revoke trust and enforce full containment).
+            if self.symbiosis_hub is not None:
+                try:
+                    suppress_fp, sym_aid = self.symbiosis_hub.is_trusted_agent_pid(
+                        pid, create_time=create_time, signal_type=signal_type
+                    )
+                    if not is_hard_critical and suppress_fp and sym_aid:
+                        should_contain = False
+                        cl.verdict = "SYMBIOSIS_AGENT_VERIFIED"
+                except Exception:
+                    pass
             if not should_contain and (conv_score >= 0.55 or assessment.threat_probability >= 0.65) and cl.verdict == "MONITORING":
                 cl.verdict = "TRAINING_OBSERVED" if is_training else "ELEVATED"
 
@@ -2259,6 +2277,11 @@ class AegisMindEngine:
             if self.alert_callback:
                 try:
                     self.alert_callback(evt)
+                except Exception:
+                    pass
+            if self.symbiosis_hub is not None:
+                try:
+                    self.symbiosis_hub.ingest_aegismind_event(evt)
                 except Exception:
                     pass
             elif self.fw_logger and should_contain and not is_training:
@@ -4226,7 +4249,7 @@ class AegisMindEngine:
         kernel32.ResumeThread.restype = wintypes.DWORD
         kernel32.GetThreadContext.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
         kernel32.GetThreadContext.restype = wintypes.BOOL
-        kernel32.VirtualQueryEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(MBI), ctypes.c_size_t]
+        kernel32.VirtualQueryEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
         kernel32.VirtualQueryEx.restype = ctypes.c_size_t
         kernel32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
         kernel32.ReadProcessMemory.restype = wintypes.BOOL

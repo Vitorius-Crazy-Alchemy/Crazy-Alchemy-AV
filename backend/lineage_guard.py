@@ -281,7 +281,7 @@ class LineageGuardEngine:
             )
 
         kernel32.VirtualQueryEx.argtypes = [
-            wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(MEMORY_BASIC_INFORMATION), ctypes.c_size_t
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t
         ]
         kernel32.VirtualQueryEx.restype = ctypes.c_size_t
 
