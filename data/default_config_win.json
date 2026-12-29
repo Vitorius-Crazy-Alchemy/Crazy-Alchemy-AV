@@ -1,6 +1,6 @@
 {
-  "version": "4.1.0 BrainDamage",
-  "app_name": "Crazy Alchemy v4.1.0 BrainDamage",
+  "version": "4.2.4 Symbiosis",
+  "app_name": "Crazy Alchemy v4.2.4 Symbiosis",
   "developer": "Crazy Alchemy",
   "license": "MIT",
   "profiles": {
@@ -163,6 +163,11 @@
     "aegismind_auto_contain": true,
     "aegismind_localhost_decoy": true,
     "aegismind_stackwalk_enabled": true,
+    "aegismind_llm_timeout_s": 120,
+    "symbiosis_enabled": true,
+    "symbiosis_autonomy_mode": "DUAL_AUTONOMOUS",
+    "symbiosis_max_actions_per_min": 20,
+    "symbiosis_auto_rollback_drop": 15,
     "plugins_enabled": true,
     "plugins_auto_load": true
   }
