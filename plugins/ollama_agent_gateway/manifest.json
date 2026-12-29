@@ -1,0 +1,23 @@
+{
+  "id": "com.crazyalchemy.ollama-agent-gateway",
+  "name": "Ollama Encrypted AI Agent Gateway",
+  "version": "1.1.2",
+  "author": "Crazy Alchemy",
+  "description": "Hosts a TLS 1.2+/1.3 encrypted HTTPS gateway connecting Ollama and external AI agent swarms to all 36 AegisMind™ tools plus the Alchemy Symbiosis™ dual-sovereign control plane (missions, adversarial court, digital-twin receipts, rollback, immune identity, and long-poll event push).",
+  "category": "AI / Remote Gateway",
+  "min_app_version": "4.1.0",
+  "max_app_version": "5.99.99",
+  "plugin_api_version": 1,
+  "entry_point": "plugin.py",
+  "permissions": [
+    "network_listener",
+    "ollama_bridge",
+    "aegismind_events",
+    "aegismind_tools",
+    "aegismind_admin",
+    "firewall_control",
+    "read_telemetry",
+    "ui_panel"
+  ],
+  "homepage": ""
+}

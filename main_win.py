@@ -13,12 +13,12 @@ from pathlib import Path
 from typing import Any, Dict
 import logging
 
-__version__ = '4.1.0'
-__codename__ = 'BrainDamage'
+__version__ = '4.2.4'
+__codename__ = 'Symbiosis'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v4.1.0 BrainDamage'
+__full_title__ = 'Crazy Alchemy v4.2.4 Symbiosis'
 
 if not getattr(sys, "frozen", False):
     _entry_root = str(Path(__file__).resolve().parent)
@@ -709,6 +709,22 @@ def main():
         )
         aegismind_ref["engine"] = aegismind_engine
         fw_core.aegismind_engine = aegismind_engine
+
+        # Alchemy Symbiosis™ Dual-Sovereign Control Plane
+        symbiosis_hub = None
+        try:
+            from backend.symbiosis import SymbiosisHub
+            symbiosis_hub = SymbiosisHub(
+                data_dir=runtime_data_dir,
+                profiles=profiles,
+                aegismind_engine=aegismind_engine,
+                fw_logger=fw_logger,
+            )
+            aegismind_engine.set_symbiosis_hub(symbiosis_hub)
+            started_subsystems.append(symbiosis_hub)
+        except Exception as _sym_err:
+            logger.debug(f"SymbiosisHub startup notice: {_sym_err}")
+
         if profiles.get_setting("aegismind_enabled", True):
             aegismind_engine.start()
             started_subsystems.append(aegismind_engine)
@@ -764,6 +780,7 @@ def main():
                 "email_shield": email_shield,
                 "exploit_shield": exploit_shield,
                 "aegismind_engine": aegismind_engine,
+                "symbiosis_hub": symbiosis_hub,
                 "enterprise_audit": enterprise_audit,
                 "telemetry_shield": telemetry_shield,
                 "browser_shield": browser_shield,
@@ -780,11 +797,18 @@ def main():
                     pass
             _dispatch_plugin_hook("on_aegismind_event", evt)
         aegismind_engine.alert_callback = _am_alert_bridge
+        if symbiosis_hub is not None and hasattr(symbiosis_hub, "set_mission_callback"):
+            symbiosis_hub.set_mission_callback(lambda m: _dispatch_plugin_hook("on_symbiosis_mission", m))
         auto_load_plugins = (
             bool(profiles.get_setting("plugins_enabled", True))
             and bool(profiles.get_setting("plugins_auto_load", True))
             and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
         )
+        plugin_manager.attach_subsystems(plugin_manager=plugin_manager)
+        try:
+            plugin_manager.sync_bundled_first_party_plugins(PROJECT_DIR / "plugins")
+        except Exception as _psync_err:
+            logger.debug(f"Bundled plugin sync notice: {_psync_err}")
         plugin_manager.discover_plugins(auto_load_enabled=auto_load_plugins)
 
         # Install global exception hook to prevent crash-to-desktop from unhandled slot exceptions
@@ -842,6 +866,7 @@ def main():
             aegismind_engine=aegismind_engine,
             plugin_manager=plugin_manager,
             fleet_manager=fleet_manager,
+            symbiosis_hub=symbiosis_hub,
         )
         if fleet_manager is not None and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
             try:
@@ -898,6 +923,11 @@ def main():
         try:
             if plugin_manager is not None:
                 plugin_manager.shutdown_all()
+        except Exception:
+            pass
+        try:
+            if symbiosis_hub is not None:
+                symbiosis_hub.stop()
         except Exception:
             pass
         try:

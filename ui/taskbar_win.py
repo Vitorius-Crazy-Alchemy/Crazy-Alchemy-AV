@@ -18,7 +18,7 @@ TBPF_NORMAL = 0x00000002        # Green progress bar
 TBPF_ERROR = 0x00000004         # Red progress bar
 TBPF_PAUSED = 0x00000008        # Yellow progress bar
 
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.4.1.0"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.4.2.4"
 
 
 def set_app_user_model_id():
@@ -153,6 +153,8 @@ class WindowsTaskbarProgress:
     def __init__(self, hwnd: Optional[int] = None):
         self.hwnd = hwnd
         self._taskbar = None
+        self._last_state: Optional[int] = None
+        self._last_progress: Optional[tuple] = None
         self._init_taskbar()
 
     def _init_taskbar(self):
@@ -235,13 +237,20 @@ class WindowsTaskbarProgress:
         self.hwnd = int(hwnd) if hwnd else None
 
     def set_progress(self, current: int, total: int = 100):
-        """Update native Windows 11 taskbar progress value and green bar."""
+        """Update native Windows 11 taskbar progress value and bar state without redundant COM calls."""
         if not self.hwnd or not self._taskbar or total <= 0:
             return
+        clamped = max(0, min(int(current), int(total)))
+        prog_key = (clamped, int(total))
+        if prog_key == self._last_progress:
+            return
         try:
-            # Set state to normal (green)
-            self._taskbar.contents.lpVtbl.contents.SetProgressState(self._taskbar, self.hwnd, TBPF_NORMAL)
-            self._taskbar.contents.lpVtbl.contents.SetProgressValue(self._taskbar, self.hwnd, max(0, current), total)
+            # Preserve TBPF_ERROR state if a threat was already detected during the active scan
+            if self._last_state not in (TBPF_NORMAL, TBPF_ERROR):
+                self._taskbar.contents.lpVtbl.contents.SetProgressState(self._taskbar, self.hwnd, TBPF_NORMAL)
+                self._last_state = TBPF_NORMAL
+            self._taskbar.contents.lpVtbl.contents.SetProgressValue(self._taskbar, self.hwnd, clamped, int(total))
+            self._last_progress = prog_key
         except Exception as e:
             logger.debug(f"Taskbar progress error: {e}")
 
@@ -249,8 +258,13 @@ class WindowsTaskbarProgress:
         """Set taskbar progress state: TBPF_NORMAL, TBPF_ERROR, TBPF_PAUSED, TBPF_NOPROGRESS."""
         if not self.hwnd or not self._taskbar:
             return
+        if state_flag == self._last_state:
+            return
         try:
             self._taskbar.contents.lpVtbl.contents.SetProgressState(self._taskbar, self.hwnd, state_flag)
+            self._last_state = state_flag
+            if state_flag == TBPF_NOPROGRESS:
+                self._last_progress = None
         except Exception as e:
             logger.debug(f"Taskbar state error: {e}")
 

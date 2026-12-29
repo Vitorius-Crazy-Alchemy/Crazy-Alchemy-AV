@@ -58,6 +58,7 @@ _LAZY_PAGE_SPECS = (
     ("plugins", "ui.pages.plugins", "PluginsPage"),
     ("fleet", "ui.pages.fleet", "FleetPage"),
     ("logs", "ui.pages.logs", "LogsPage"),
+    ("device_options", "ui.pages.device_options", "DeviceOptionsPage"),
     ("settings", "ui.pages.settings", "SettingsPage"),
 )
 
@@ -143,7 +144,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                  honeypot_mgr=None, chainguard_engine=None, appprint_engine=None, realtime_shield=None,
                  offline_scanner=None, darkweb_monitor=None, email_shield=None, exploit_shield=None,
                  defender_mgr=None, browser_shield=None, telemetry_shield=None, enterprise_audit=None,
-                 aegismind_engine=None, plugin_manager=None, fleet_manager=None):
+                 aegismind_engine=None, plugin_manager=None, fleet_manager=None, symbiosis_hub=None):
         if HAS_PYQT6:
             super().__init__()
 
@@ -167,6 +168,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self.aegismind_engine = aegismind_engine
         self.plugin_manager = plugin_manager
         self.fleet_manager = fleet_manager
+        self.symbiosis_hub = symbiosis_hub
         self._force_quit = False
         self._panic_toggle_busy = False
 
@@ -234,6 +236,22 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                 self.aegismind_engine.warning_callback = self._enqueue_aegismind_warning
             except Exception:
                 pass
+        if self.symbiosis_hub is None and self.aegismind_engine is not None:
+            try:
+                from backend.symbiosis import SymbiosisHub
+                self.symbiosis_hub = SymbiosisHub(
+                    profiles=self.profiles,
+                    aegismind_engine=self.aegismind_engine,
+                    fw_logger=self.fw_logger,
+                )
+                self.aegismind_engine.set_symbiosis_hub(self.symbiosis_hub)
+            except Exception as _sym_e:
+                logger.debug(f"SymbiosisHub window init notice: {_sym_e}")
+        elif self.symbiosis_hub is not None and self.aegismind_engine is not None:
+            try:
+                self.aegismind_engine.set_symbiosis_hub(self.symbiosis_hub)
+            except Exception:
+                pass
         self._last_tray_msg_is_aegismind = False
 
         # Browser Web Shield & Crazy-Style AdBlock Companion
@@ -284,6 +302,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             "email_shield": self.email_shield,
             "exploit_shield": self.exploit_shield,
             "aegismind_engine": self.aegismind_engine,
+            "symbiosis_hub": self.symbiosis_hub,
             "enterprise_audit": self.enterprise_audit,
             "telemetry_shield": self.telemetry_shield,
             "browser_shield": self.browser_shield,
@@ -293,7 +312,12 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             try:
                 from backend.plugins import PluginManager
                 self.plugin_manager = PluginManager(subsystems=subsystem_map)
+                self.plugin_manager.attach_subsystems(plugin_manager=self.plugin_manager)
                 created_plugin_mgr = True
+                try:
+                    self.plugin_manager.sync_bundled_first_party_plugins(self.project_dir / "plugins")
+                except Exception as _psync_e:
+                    logger.debug(f"Bundled plugin sync notice: {_psync_e}")
                 auto_load = (
                     bool(self.profiles.get_setting("plugins_enabled", True))
                     and bool(self.profiles.get_setting("plugins_auto_load", True))
@@ -305,6 +329,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                 self.plugin_manager = None
         else:
             try:
+                subsystem_map["plugin_manager"] = self.plugin_manager
                 self.plugin_manager.attach_subsystems(**subsystem_map)
             except Exception:
                 pass
@@ -483,6 +508,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             ("plugins", "🧩 Plugins"),
             ("fleet", "🌐 LAN Fleet"),
             ("logs", "📜 Event Log"),
+            ("device_options", "🛠️ Device Options"),
             ("settings", "⚙️ Settings"),
         ]
 
@@ -857,10 +883,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v4.1.0 BrainDamage</h2>"
+            "<h2>Crazy Alchemy v4.2.4 Symbiosis</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
-            "<p>Featuring AegisMind™ AI Guard, Versioned Plugins, ALCHEMAP™ Gibson 3D Map, 167 Forensics, Audit Enterprise, Telemetry Shield, TrapNet Deception, ChainGuard Ancestry, and AppPrint DNA.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 4.1.0 BrainDamage<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p>Featuring AegisMind™ AI Guard, Versioned Plugins, ALCHEMAP™ Gibson 3D Map, 167 Forensics, Audit Enterprise, Telemetry Shield, TrapNet Deception, ChainGuard Ancestry, AppPrint DNA, and Device Options Suite.</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 4.2.4 Symbiosis<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
@@ -1196,7 +1222,9 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         self.activateWindow()
         self.navigate_to("antivirus")
         if "antivirus" in self.pages and hasattr(self.pages["antivirus"], "start_quick_scan"):
-            self.pages["antivirus"].start_quick_scan()
+            av_page = self.pages["antivirus"]
+            if not getattr(av_page, "_scan_in_progress", False):
+                av_page.start_quick_scan()
 
     def showEvent(self, event):
         if HAS_PYQT6:

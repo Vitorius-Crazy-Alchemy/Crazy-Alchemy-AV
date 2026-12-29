@@ -18,6 +18,7 @@ _LAZY_PAGE_MODULES = {
     'AuditEnterprisePage': 'ui.pages.audit_enterprise',
     'PluginsPage': 'ui.pages.plugins',
     'FleetPage': 'ui.pages.fleet',
+    'DeviceOptionsPage': 'ui.pages.device_options',
 }
 
 
@@ -51,4 +52,5 @@ __all__ = [
     'AuditEnterprisePage',
     'PluginsPage',
     'FleetPage',
+    'DeviceOptionsPage',
 ]

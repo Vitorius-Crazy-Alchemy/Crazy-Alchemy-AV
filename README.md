@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v4.1.0 BrainDamage
+# ⚡ Crazy Alchemy v4.2.4 Symbiosis
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,83 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v4.1.0 BrainDamage** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, LAN fleet management (**AlchemyMesh™**), and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v4.2.4 Symbiosis** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, LAN fleet management (**AlchemyMesh™**), PC maintenance & DNS hardening (**Device Options**), and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station or older dual-core workstation requiring responsive low-overhead protection, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without stalling the desktop UI.
 
 ---
 
-## 🚀 What's New in Version 4.1.0 BrainDamage
+## 🚀 What's New in Version 4.2.4 Symbiosis
+
+- 🛠️ **New `🛠️ Device Options` PC Maintenance & Hardening Suite ([`backend/device_options.py`](backend/device_options.py), [`ui/pages/device_options.py`](ui/pages/device_options.py), [`backend/network_safeguards.py`](backend/network_safeguards.py)):**
+  - Added a dedicated 7-tab **Device Options** view in the left sidebar (with lazy loading and PyInstaller bundling in [`build/build_win.spec`](build/build_win.spec)): **Temp Cleaner** (10 junk/cache categories), **Optimize Win 11** (10 reversible performance/privacy tweaks, Power Plan selector & Hibernation toggle), **Registry Cleaner** (conservative stale-key scan with automatic `.reg` backup & restore), **Secure DNS (DoH/DoT)**, **Windows Logs** (`wevtutil` clear all / selected Event Logs), **DISM & Repair** (streaming DISM, SFC, CHKDSK, SMART health & SSD TRIM), and **PC Maintenance** (Startup Programs Manager, Network Stack Repair & Reset, Pending Reboot check, System Restore Point creator, Icon Cache rebuild, Battery Report & live System Health snapshot).
+  - **13 Secure DNS Presets with Descriptions, DoH/DoT & Benchmarking:** Includes **Cloudflare** (`1.1.1.1`, `1.1.1.2`, `1.1.1.3`), **Quad9** (`9.9.9.9`, `9.9.9.10`), **Google** (`8.8.8.8`), **Control D** (`p0`, `p1`, `p2`, `family`), **OpenDNS** (`Home`, `FamilyShield`), and **Comodo Secure DNS** (`8.26.56.26` / `8.20.247.20`, IPv4 UDP/TCP 53 only), plus native Windows 11 DNS-over-HTTPS (`Add/Set-DnsClientDohServerAddress`) and DNS-over-TLS (`netsh dns add/set encryption` / `global dot=yes`) configuration and live latency testing. Updated `PUBLIC_DNS_RESOLVERS` in [`backend/network_safeguards.py`](backend/network_safeguards.py) so firewall safeguards recognize all new resolver IPs.
+- 🛡️ **Malware Scan Stability & Crash Fixes ([`backend/antivirus.py`](backend/antivirus.py), [`backend/ghostgate.py`](backend/ghostgate.py), [`backend/lineage_guard.py`](backend/lineage_guard.py), [`backend/aegismind.py`](backend/aegismind.py), [`backend/email_shield.py`](backend/email_shield.py), [`ui/pages/antivirus.py`](ui/pages/antivirus.py), [`ui/taskbar_win.py`](ui/taskbar_win.py), [`ui/app_win.py`](ui/app_win.py)):**
+  - Fixed Win32 catalog handle corruption/leaks in `_verify_windows_catalog`, double-close risk in `_open_read_shared`, missing `argtypes`/`restype` on DPAPI (`CryptProtectData`, `CryptUnprotectData`, `LocalFree`) and `CloseHandle`, `Wow64SuspendThread`/`Wow64GetThreadContext` prototypes, and `VirtualQueryEx` `c_void_p` parameter alignment across antivirus, GhostGate, LineageGuard, and AegisMind memory scanners.
+  - Added YARA locking (`_yara_lock`), explicit scan timeouts, large-file concurrency throttling (`Semaphore(2)`), overlapping 8 MB chunk streaming for files over 50 MB, `MemoryError` resilience, per-scan thread-local SQLite connection pools, symlink/NTFS junction skipping, and Python self-process command-line detection in `is_antivirus_process`.
+  - Replaced unbounded thread spawning in `EmailAttachmentHandler` with a bounded `ThreadPoolExecutor(max_workers=4)`, added scan re-entry guards (`_scan_in_progress`), coalesced quarantine table refreshes (150 ms), and deduplicated taskbar COM progress updates while preserving `TBPF_ERROR`.
+- 🏷️ **Release Alignment (`v4.2.4 Symbiosis`):** Bumped app metadata, launcher manifest/binary (`CrazyAlchemy.exe`), Web Shield extension (`manifest.json` & `popup.html`), Inno Setup installer, uninstall markers (preserving prior `4.2.3`/`4.2.2` cleanup entries), `requirements.txt`, `backend/fleet/client.py`, signature DB metadata, and documentation to `4.2.4`.
+
+<details>
+<summary>📋 Earlier Highlights from v4.2.3, v4.2.2, v4.2.1 & v4.2.0 Symbiosis</summary>
+
+### Version 4.2.3 Symbiosis
+
+- ⚡ **Symbiosis Speed & SQLite Optimization ([`backend/symbiosis.py`](backend/symbiosis.py)):**
+  - Replaced per-call SQLite open/close + 3 `PRAGMA` cycles with a persistent WAL connection + `PRAGMA data_version` cross-process sync, cutting `get_state_snapshot()` from 19 connects down to a single read transaction (`~0.03 ms`/snapshot) and making `is_trusted_agent_pid()` pure O(1) RAM.
+  - Added `mark_agent_offline()` / `mark_agents_offline_for_pid()` and suppressed duplicate `agent_registered` event spam.
+- 🔄 **Automatic Bundled First-Party Plugin Upgrades ([`backend/plugins.py`](backend/plugins.py), [`backend/updater.py`](backend/updater.py), [`main_win.py`](main_win.py)):**
+  - Added `sync_bundled_first_party_plugins()` to upgrade already-installed `com.crazyalchemy.*` plugins when a newer `.caplugin` ships while preserving enabled state, config, and `_data/` secrets/PKI.
+  - Added `"plugins"` to `CODE_COPY_ITEMS` so `update.bat` ships the latest bundled `.caplugin` packages.
+- 🤖 **Direct AI Swarm ↔ Symbiosis Link (`v1.1.2`):**
+  - `com.crazyalchemy.ai-swarm-launcher` v1.1.2 directly registers & heartbeats managed swarms (and cmdline-verified external swarms) with `SymbiosisHub`, marks them `OFFLINE` on stop/exit, skips invisible/unchanged UI redraws, and surfaces `LEGACY_V1` / `AUTH_ERROR`.
+  - `com.crazyalchemy.ollama-agent-gateway` v1.1.2 caches Ollama `health()`/`list_models()`/`get_running_models()`, prefers already-loaded `<= 16B` VRAM models, enforces `think=False` + `num_ctx=8192` + `keep_alive="15m"` across every chat/court step, and exposes `version`/`symbiosis_api` in `/v1/health`.
+- 💬 **AegisMind™ Advisor Recognition & Async UI ([`backend/aegismind_advisor.py`](backend/aegismind_advisor.py), [`backend/aegismind_agent.py`](backend/aegismind_agent.py), [`ui/pages/aegismind.py`](ui/pages/aegismind.py)):**
+  - Added `/agents`, `/swarm`, `/plugins` and word-boundary natural-language handlers for running agents, swarm, Symbiosis, plugins, gateway, missions, verdicts, receipts, autonomy, firewall, antivirus/DarkWeb, Ollama/models, recent events, and concept explanations.
+  - Fixed `"hi"`/`"ok"`/`"hey"`/`"ai"`/`"hunt "` substring misfires, enriched LLM context with live Symbiosis agents & plugin states, and moved Ollama Discover/Test off the Qt UI thread.
+
+### Version 4.2.2 Symbiosis
+
+- 🔐 **AI Swarm Launcher Token Validation & Live Symbiosis Probe (`plugins/crazyalchemy_ai_launcher/` v1.1.1 & `CA_AI` v1.2.1):**
+  - Normalizes pasted Bearer tokens (strips whitespace, accidental quotes, trailing commas, and leading `Bearer `) and rejects `k_...` Key IDs or truncated values before saving.
+  - Adds `probe_gateway_auth()` (single-shot on HTTP `404`/`429`, deduplicates identical read/admin tokens) and a terminal `probe` command; **Verify Integrity Now** now checks live gateway auth and immediately distinguishes `401 invalid_or_revoked_token` from `404 LEGACY_V1` (outdated gateway plugin) and `429` temp bans.
+  - Updates the launcher status strip to surface `AUTH_ERROR`, `LEGACY_V1`, `RATE_LIMITED`, and `OFFLINE` with actionable hints.
+- 🤖 **Swarm Registration & Ban-Prevention Hardening (`CrazyAlchemyAI/agents/swarm.py`, `ca_client.py`):**
+  - Checks HTTP status on every `/v1/symbiosis/register` and `/v1/symbiosis/heartbeat` call, stops immediately on `401`/`403`/`404`/`429`/`0`, auto-re-registers on `404 agent_not_registered`, and skips shutdown heartbeats when Symbiosis is not connected so failed auth never trips the gateway's 8-failure temp ban.
+  - Stops overwriting `AUTH_ERROR`/`RATE_LIMITED` with `OFFLINE`, adds explicit startup `AUTH_ERROR` guidance, and backs off polling on `401`/`403`.
+- 🏷️ **Release Alignment (`v4.2.2 Symbiosis`):** Bumped app metadata, launcher manifest/binary (`CrazyAlchemy.exe`), Web Shield extension, Inno Setup installer, uninstall markers, signature DB metadata, and repackaged `.caplugin` archives to `4.2.2`.
+
+### Version 4.2.1 Symbiosis
+
+- 🛠️ **Symbiosis Reliability & Security Fixes ([`backend/symbiosis.py`](backend/symbiosis.py), [`backend/aegismind.py`](backend/aegismind.py), [`backend/aegismind_advisor.py`](backend/aegismind_advisor.py), [`ui/pages/aegismind.py`](ui/pages/aegismind.py)):**
+  - Fixed `plugins/ollama_agent_gateway/server.py` (v1.1.1) dropping `think=False` on `/api/chat`, which caused thinking models (`qwen3.5:4b`, `gemma4`, `qwen3.8`) to burn token budgets and return empty replies.
+  - Fixed `CO_PILOT` verdict-decision matching so `RELEASE_AND_TRAIN_SAFE`/`WATCH_AND_TRAP` verdicts can never authorize `contain_cluster`/`block_ip`.
+  - Fixed rollback `_undo` handlers silently returning `True` on failure; fixed `AgentBridge.execute_tool` recording `APPLIED` on failed mutations; linked `verdict_id` back to `receipt_id` & `executed_action`; fixed `posture_score=0` handling.
+  - Fixed `list_agents()` opening N SQLite connections per refresh, throttled `blackboard_list()` TTL pruning & `expire_stale_leases()`, enforced autonomy lease expiration, reset stale `create_time` on PID change in `heartbeat()`, added read-only `lookup_agent_by_pid()`, fixed `wait_events()` stale `since_seq` hang, wired `on_symbiosis_mission` callback in `main_win.py`, and hardened hard-critical trust revocation + Court UI error handling.
+- 🧩 **New Plugin Tool — CrazyAlchemyAI Swarm Launcher ([`plugins/crazyalchemy_ai_launcher/`](plugins/crazyalchemy_ai_launcher/)):**
+  - Manage `CrazyAlchemyAI` directly inside **Plugins** with a **folder picker** (store inside or next to the app), **auto-start on app launch**, **DPAPI-protected key/token/HMAC pasting**, **CA cert SHA-256 pinning**, **folder SHA-256 file integrity verification**, and live `swarm.log` telemetry.
+- 🏷️ **Release Alignment (`v4.2.1 Symbiosis`):** Clean copy built with updated metadata, compiled `CrazyAlchemy.exe`, and repackaged `.caplugin` archives.
+
+### Version 4.2.0 Symbiosis
+
+- ⚡ **Alchemy Symbiosis™ Dual-Sovereign AI Control Plane ([`backend/symbiosis.py`](backend/symbiosis.py), [`ui/pages/aegismind.py`](ui/pages/aegismind.py))**:
+  - **Bidirectional Autonomous Control:** Crazy Alchemy and local/external Ollama AI agent swarms operate as dual-sovereign partners under five selectable modes (`ADVISORY`, `CO_PILOT`, `DUAL_AUTONOMOUS`, `SWARM_LEAD`, and instant kill-switch `AEGIS_OVERRIDE`), backed by SQLite WAL (`symbiosis.db`).
+  - **Reverse Mission Dispatch:** AegisMind™ autonomously posts deduplicated missions (`INVESTIGATE_CLUSTER`, `TRAP_ATTRIBUTION`, `POST_CONTAIN_AUDIT`, `HUNT_ANOMALY`) waking long-polling AI swarms in milliseconds.
+  - **Symbiotic Immune-Identity (Zero Self-Attack):** Registered AI agents attest PID + `create_time` + heartbeats so pure cadence/burst signals never cause false-positive self-containment — while any hard-critical/deception signal immediately revokes trust and restores full hostile enforcement.
+  - **Digital Twin Action Receipts & Rollback Stack:** Every autonomous mutation logs pre/post state, posture delta, and a deterministic undo spec for 1-click or automatic regression rollback.
+  - **New `⚡ Symbiosis AI` Command Deck Tab:** Live view and controls for Autonomy Mode, Registered Agents, Missions, Adversarial Court Verdicts, Digital Twin Receipts, and one-click `AEGIS OVERRIDE`.
+- ⚖️ **Adversarial Dual-Brain Security Court & Ollama 0.40+ Upgrade ([`plugins/ollama_agent_gateway/`](plugins/ollama_agent_gateway/), [`backend/aegismind_agent.py`](backend/aegismind_agent.py), [`backend/aegismind_advisor.py`](backend/aegismind_advisor.py))**:
+  - **Prosecutor + Defender + Judge Debate:** Grounds autonomous containment/release decisions in real AegisMind counterfactual (`whatif_cluster`) signal ablation and sibling-agent identity checks.
+  - **Thinking-Model Fix (`gemma4`, `qwen3.5`, `qwen3.8`):** Cleanly strips/extracts `message.thinking` & `<think>` tags and performs a `think=False` synthesis fallback so tool calls never return `(empty reply)`.
+  - **36 Gateway Tools & Tiered Model Routing:** Expands the Encrypted Ollama Agent Gateway to **v1.1.0** with 36 tools (19 read + 17 admin), `/v1/models/tiers`, `/v1/events/wait`, full 12 KB tool outputs, and `/v1/symbiosis/*` endpoints.
+  - **In-App Discovery & Slash Commands:** Upgraded **AI Brain** config dialog with live Ollama model discovery + `Deep/Fast/Court` tier dropdowns, plus `/symbiosis`, `/autonomy`, `/court`, `/missions`, `/receipts`, and `/rollback`.
+- 🏷️ **Release Alignment (`v4.2.0 Symbiosis`):** Updated application metadata, native launcher manifest/source, Manifest V3 Web Shield extension, Inno Setup installer, uninstall markers, documentation, and baseline signature DB metadata to `4.2.0` (`Symbiosis`).
+
+</details>
+
+<details>
+<summary>📋 Earlier Highlights from v4.1.0 BrainDamage</summary>
+
 
 - 🌐 **`AlchemyMesh™` Zero-Broker LAN Fleet Control Plane ([`backend/fleet/`](backend/fleet/), [`ui/pages/fleet.py`](ui/pages/fleet.py))**:
   - **One Codebase, Three Roles (`Standalone` / `Server Hub` / `Client Agent`):** Deploy Crazy Alchemy locally as `standalone` (default, zero LAN listeners), as a **`server`** hub managing LAN endpoints (and running locally too), or as a **`client`** agent connected outbound to your Server Hub — switchable during install or later in **LAN Fleet** (`authorize_admin_change()` gated).
@@ -33,6 +103,8 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
   - **LAN-Only Firewall & Upgrade Safety:** Auto-provisions `CrazyAlchemy_FleetServer_TCP`, `CrazyAlchemy_WhisperPair_UDP`, and `CrazyAlchemy_LanRelay_TCP` strictly on `profile=private,domain` + `remoteip=LocalSubnet`, preserves `data\fleet` across upgrades, cleans rules on uninstall, and guards fleet identity on factory reset unless explicitly requested.
   - **Background Service Hosting:** Hosts `FleetServerHub` or `FleetClientAgent` inside `CoreServiceDaemon` when the Windows service is active (with `FLEET_STATUS`, `FLEET_SYNC_NOW`, and `FLEET_PUBLISH_AV` Named Pipe actions), or seamlessly in-process otherwise.
 - 🏷️ **Release Alignment (`v4.1.0 BrainDamage`):** Updated application metadata, `CrazyAlchemy.exe` native launcher resources, Manifest V3 Web Shield extension, Inno Setup installer, uninstall markers, documentation, and baseline signature DB metadata to `4.1.0` (`BrainDamage`).
+
+</details>
 
 <details>
 <summary>📋 Earlier Highlights from v4.0.2 BrainDamage</summary>
@@ -613,7 +685,8 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 
 | Component | Technical Implementation |
 | :--- | :--- |
-| **GUI Framework** | PyQt6 with custom dynamic QSS stylesheet engine (11 desktop views including Audit Enterprise & Plugins) |
+| **GUI Framework** | PyQt6 with custom dynamic QSS stylesheet engine (14 desktop views including Audit Enterprise, Plugins, LAN Fleet & Device Options) |
+| **Device Options Suite** | Temp Cleaner, Win 11 Optimizer, Registry Cleaner (`.reg` backup/restore), Secure DNS (DoH/DoT & latency benchmark), Event Log Cleaner, DISM/SFC/CHKDSK/TRIM Repair & PC Maintenance (`device_options.py`) |
 | **AegisMind™ AI Guard** | Online Bayesian/DNA/episodic super-learning core (`AegisCognitiveBrain`), Markov causal phase predictor, graduated actions, `NtSuspendProcess` containment, indirect-syscall stack walk & localhost MCP decoy (`aegismind.py`, `aegismind_brain.py`) |
 | **Plugin SDK** | Versioned `.caplugin`/folder runtime, SHA-256 verification, ZIP-slip guard & lifecycle hooks (`plugins.py`, `ui/pages/plugins.py`) |
 | **3D Telemetry Map** | OpenGL-free software 3D `QPainter` canvas, IP Visibility Filter HUD & World Map (`cyber_map.py`, `cyber_map_engine.py`) |
@@ -637,7 +710,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_4_1_0/
+CrazyAlchemy_4_2_4/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -647,10 +720,10 @@ CrazyAlchemy_4_1_0/
 ├── build_setup_exe.bat          # Native standalone setup.exe builder
 ├── requirements.txt             # Runtime Python dependencies (+ Npcap guide)
 ├── requirements-build.txt       # PyInstaller build dependency
-├── backend/                     # AV engine, AlchemyMesh™ Fleet, AegisMind™ Super-Learning, Plugins, Audit Enterprise, Telemetry Shield, Factory Reset, cyber map & shields
+├── backend/                     # AV engine, AlchemyMesh™ Fleet, AegisMind™ Super-Learning, Plugins, Audit Enterprise, Telemetry Shield, Device Options, Factory Reset, cyber map & shields
 ├── data/                        # Default config, browser extension, icons, YARA rules & clean seed DBs
 ├── service/                     # LocalSystem Windows service & named pipe IPC daemon
-├── ui/                          # PyQt6 main window, tray, LAN Fleet, Plugins, Audit Enterprise, Gibson 3D Map & 167 Forensics UI
+├── ui/                          # PyQt6 main window, tray, LAN Fleet, Plugins, Audit Enterprise, Device Options, Gibson 3D Map & 167 Forensics UI
 └── build/                       # PyInstaller specs, Inno Setup script & installer engine
 ```
 
@@ -659,7 +732,7 @@ CrazyAlchemy_4_1_0/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `E:\Vitorius\CrazyAlchemy_4_1_0`).
+1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_4_2_4`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 4. To upgrade an older installation in-place without losing settings, profiles, quarantine vaults, or signature databases, double-click `update.bat` or run `python main_win.py --update`.
@@ -667,7 +740,7 @@ CrazyAlchemy_4_1_0/
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd E:\Vitorius\CrazyAlchemy_4_1_0
+cd D:\Vitorius\CrazyAlchemy_4_2_4
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -675,7 +748,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v4.1.0 BrainDamage
+# 4. Launch Crazy Alchemy v4.2.4 Symbiosis
 python main_win.py
 ```
 
@@ -705,5 +778,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v4.1.0 BrainDamage
+- **Edition:** Crazy Alchemy v4.2.4 Symbiosis
 - **License:** Released under the [MIT License](LICENSE).

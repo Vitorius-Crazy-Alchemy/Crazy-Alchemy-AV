@@ -4,10 +4,14 @@ from ui.pages.common import *
 from backend.plugins import PLUGIN_API_VERSION
 
 try:
-    from PyQt6.QtWidgets import QAbstractItemView, QGroupBox
+    from PyQt6.QtGui import QKeySequence, QShortcut
+    from PyQt6.QtWidgets import QAbstractItemView, QGroupBox, QMenu
 except ImportError:
     QAbstractItemView = object  # type: ignore
     QGroupBox = object  # type: ignore
+    QMenu = None  # type: ignore
+    QKeySequence = None  # type: ignore
+    QShortcut = None  # type: ignore
 
 
 class PluginsPage(QWidget if HAS_PYQT6 else object):
@@ -120,6 +124,12 @@ class PluginsPage(QWidget if HAS_PYQT6 else object):
             hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         self.table_plugins.itemSelectionChanged.connect(self._update_action_buttons)
         self.table_plugins.doubleClicked.connect(lambda _idx: self._inspect_selected())
+        self.table_plugins.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table_plugins.customContextMenuRequested.connect(self._show_plugin_context_menu)
+        if QShortcut is not None and QKeySequence is not None:
+            self._del_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), self.table_plugins)
+            self._del_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            self._del_shortcut.activated.connect(lambda: self._uninstall_selected())
         layout.addWidget(self.table_plugins, stretch=1)
 
         # Row Operations & Future SDK Developer Bar
@@ -136,9 +146,10 @@ class PluginsPage(QWidget if HAS_PYQT6 else object):
         self.btn_inspect.clicked.connect(self._inspect_selected)
         a_lay.addWidget(self.btn_inspect)
 
-        self.btn_uninstall = QPushButton("🗑️ Uninstall")
+        self.btn_uninstall = QPushButton("🗑️ Remove Plugin")
         self.btn_uninstall.setProperty("class", "destructive-action")
-        self.btn_uninstall.clicked.connect(self._uninstall_selected)
+        self.btn_uninstall.setToolTip("Unload and remove the selected plugin (with option to delete saved plugin data).")
+        self.btn_uninstall.clicked.connect(lambda _checked=False: self._uninstall_selected())
         a_lay.addWidget(self.btn_uninstall)
 
         a_lay.addStretch()
@@ -290,7 +301,7 @@ class PluginsPage(QWidget if HAS_PYQT6 else object):
         runtime_note = "" if plugins_enabled else " • Runtime: Disabled"
         self.lbl_summary.setText(
             f"Plugin API v{st.get('plugin_api_version', PLUGIN_API_VERSION)} • "
-            f"Host App v{st.get('app_version', '4.1.0')} • "
+            f"Host App v{st.get('app_version', '4.2.4')} • "
             f"Installed: {st.get('total', 0)} • Active: {st.get('loaded', 0)}{runtime_note} • "
             f"Store: {st.get('plugins_dir', '')}"
         )
@@ -523,35 +534,69 @@ class PluginsPage(QWidget if HAS_PYQT6 else object):
         self._render_sig = None
         self.refresh()
 
-    def _uninstall_selected(self):
-        if not HAS_PYQT6:
+    def _show_plugin_context_menu(self, pos: Any) -> None:
+        if not HAS_PYQT6 or QMenu is None:
             return
         mgr = self._get_manager()
+        idx = self.table_plugins.indexAt(pos)
+        if idx.isValid():
+            self.table_plugins.selectRow(idx.row())
         pid = self._selected_plugin_id()
         if not mgr or not pid:
-            QMessageBox.information(self, "Uninstall Plugin", "Select an installed plugin row first.")
             return
         pl = mgr.get_plugin(pid)
         if not pl:
             return
+        menu = QMenu(self)
+        act_toggle = menu.addAction("⏸️ Disable Plugin" if pl.enabled else "⚡ Enable Plugin")
+        act_inspect = menu.addAction("🔍 Inspect / Open Panel")
+        menu.addSeparator()
+        act_remove = menu.addAction("🗑️ Remove Plugin...")
+        chosen = menu.exec(self.table_plugins.viewport().mapToGlobal(pos))
+        if chosen == act_toggle:
+            self._toggle_selected()
+        elif chosen == act_inspect:
+            self._inspect_selected()
+        elif chosen == act_remove:
+            self._uninstall_selected(pid)
+
+    def _uninstall_selected(self, plugin_id: Optional[str] = None) -> bool:
+        if not HAS_PYQT6:
+            return False
+        mgr = self._get_manager()
+        pid = plugin_id or self._selected_plugin_id()
+        if not mgr or not pid:
+            QMessageBox.information(self, "Remove Plugin", "Select an installed plugin row first.")
+            return False
+        pl = mgr.get_plugin(pid)
+        if not pl:
+            return False
         if hasattr(self.main_win, "authorize_admin_change") and not self.main_win.authorize_admin_change(
-            f"uninstall plugin '{pl.manifest.name}'"
+            f"remove plugin '{pl.manifest.name}'"
         ):
-            return
-        ans = QMessageBox.question(
-            self,
-            "Uninstall Plugin",
-            f"Remove '{pl.manifest.name}' ({pid}) from {pl.install_dir}?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if ans != QMessageBox.StandardButton.Yes:
-            return
-        ok, msg = mgr.uninstall_plugin(pid)
+            return False
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Remove Plugin")
+        box.setText(f"Remove '{pl.manifest.name}' ({pid}) from {pl.install_dir}?")
+        data_dir = mgr.data_root / pid
+        chk_purge = None
+        if data_dir.exists():
+            chk_purge = QCheckBox("Also delete saved plugin data, settings & keys")
+            chk_purge.setChecked(False)
+            box.setCheckBox(chk_purge)
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return False
+        purge_data = bool(chk_purge.isChecked()) if chk_purge is not None else False
+        ok, msg = mgr.uninstall_plugin(pid, purge_data=purge_data)
         if not ok:
-            QMessageBox.warning(self, "Uninstall Failed", msg)
+            QMessageBox.warning(self, "Remove Failed", msg)
+            return False
         self._render_sig = None
         self.refresh()
+        return True
 
     def _inspect_selected(self):
         if not HAS_PYQT6:
@@ -615,9 +660,19 @@ class PluginsPage(QWidget if HAS_PYQT6 else object):
             except Exception as exc:
                 lay.addWidget(QLabel(f"Plugin UI panel error: {exc}"))
 
+        btn_row = QHBoxLayout()
+        btn_remove = QPushButton("🗑️ Remove Plugin")
+        btn_remove.setProperty("class", "destructive-action")
+        def _remove_and_close() -> None:
+            if self._uninstall_selected(pid):
+                dlg.accept()
+        btn_remove.clicked.connect(_remove_and_close)
+        btn_row.addWidget(btn_remove)
+        btn_row.addStretch()
         btn_close = QPushButton("Close")
         btn_close.clicked.connect(dlg.accept)
-        lay.addWidget(btn_close, alignment=Qt.AlignmentFlag.AlignRight)
+        btn_row.addWidget(btn_close)
+        lay.addLayout(btn_row)
         dlg.exec()
 
     def _export_starter_template(self):

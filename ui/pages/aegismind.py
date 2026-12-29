@@ -1543,7 +1543,7 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         self.warn_banner.setVisible(False)
         root.addWidget(self.warn_banner)
 
-        # ── 6 Main Cognitive Tabs ──
+        # ── 7 Main Cognitive & Dual-Sovereign Tabs ──
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_observatory_tab(), "🎯 Causal Observatory")
         self.tabs.addTab(self._build_advisor_tab(), "💬 AI Advisor")
@@ -1551,6 +1551,7 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         self.tabs.addTab(self._build_brain_tab(), "🌌 Brain & Memory")
         self.tabs.addTab(self._build_dna_tab(), "🧬 DNA & Baselines")
         self.tabs.addTab(self._build_sensors_tab(), "🪤 Traps & Sensors")
+        self.tabs.addTab(self._build_symbiosis_tab(), "⚡ Symbiosis AI")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.tabs, stretch=1)
 
@@ -1968,7 +1969,7 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         low = clean.lower()
         llm_cfg = adv.agent._get_llm_config()
         is_sug_nl = bool(re.match(r"^(?:i\s+suggest|suggestion\s*:|feature\s+request\s*:|we\s+should\s+(?:add|make|build)|please\s+(?:add|make|build)|idea\s*:|todo\s*:)\s+", clean, re.IGNORECASE))
-        is_async_cmd = low.startswith(("/hunt", "/brief", "/mitre"))
+        is_async_cmd = low.startswith(("/hunt", "/brief", "/mitre", "/court"))
         use_async_llm = bool(not clean.startswith("/") and not is_sug_nl and llm_cfg.get("enabled") and llm_cfg.get("model"))
 
         if is_async_cmd or use_async_llm:
@@ -2079,14 +2080,14 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
             return
         cfg = adv.agent._get_llm_config()
         dlg = QDialog(self)
-        dlg.setWindowTitle("AegisMind™ AI Brain Configuration (Optional Local LLM)")
-        dlg.setMinimumWidth(460)
+        dlg.setWindowTitle("AegisMind™ AI Brain Configuration (Ollama & Symbiosis Tiers)")
+        dlg.setMinimumWidth(520)
         dl = QVBoxLayout(dlg)
-        dl.setSpacing(10)
+        dl.setSpacing(9)
 
         note = QLabel(
-            "By default, AegisMind™ runs 100% on its built-in Local Genius Core (zero network calls).\n"
-            "Optionally connect your own local OpenAI-compatible LLM server (e.g. Ollama, LM Studio, llama.cpp):"
+            "Connect Ollama natively (/api/chat) for thinking-model support (gemma4, qwen3.5, qwen3.8), "
+            "model-tier routing, multi-step tools, and the Adversarial Security Court:"
         )
         note.setWordWrap(True)
         note.setProperty("class", "subtitle-text")
@@ -2096,26 +2097,120 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         chk_en.setChecked(bool(cfg["enabled"]))
         dl.addWidget(chk_en)
 
-        dl.addWidget(QLabel("Endpoint URL (OpenAI-compatible /v1/chat/completions):"))
+        dl.addWidget(QLabel("Endpoint URL (Ollama /api/chat recommended, or /v1/chat/completions):"))
         inp_url = QLineEdit(cfg["endpoint"])
         dl.addWidget(inp_url)
 
-        dl.addWidget(QLabel("Model Name (e.g. qwen2.5:14b, llama3.1:8b, mistral):"))
-        inp_mod = QLineEdit(cfg["model"])
-        inp_mod.setPlaceholderText("Enter installed local model name...")
-        dl.addWidget(inp_mod)
+        disc_row = QHBoxLayout()
+        btn_discover = QPushButton("🔍 Discover Installed Ollama Models")
+        lbl_disc = QLabel("")
+        lbl_disc.setStyleSheet("font-size: 11px;")
+        disc_row.addWidget(btn_discover)
+        disc_row.addWidget(lbl_disc, stretch=1)
+        dl.addLayout(disc_row)
+
+        dl.addWidget(QLabel("Primary / Deep Reasoning Model:"))
+        cmb_mod = QComboBox()
+        cmb_mod.setEditable(True)
+        cmb_mod.setEditText(cfg["model"])
+        dl.addWidget(cmb_mod)
+
+        dl.addWidget(QLabel("Fast Triage Model (optional — falls back to primary):"))
+        cmb_fast = QComboBox()
+        cmb_fast.setEditable(True)
+        cmb_fast.setEditText(cfg.get("model_fast", ""))
+        dl.addWidget(cmb_fast)
+
+        dl.addWidget(QLabel("Security Court Judge Model (optional — falls back to primary):"))
+        cmb_court = QComboBox()
+        cmb_court.setEditable(True)
+        cmb_court.setEditText(cfg.get("model_court", ""))
+        dl.addWidget(cmb_court)
+
+        t_row = QHBoxLayout()
+        t_row.addWidget(QLabel("Timeout (seconds):"))
+        spn_timeout = QSpinBox()
+        spn_timeout.setRange(15, 300)
+        spn_timeout.setValue(int(float(cfg.get("timeout_s", 120.0))))
+        t_row.addWidget(spn_timeout)
+        t_row.addStretch()
+        dl.addLayout(t_row)
 
         lbl_test = QLabel("")
         lbl_test.setWordWrap(True)
         lbl_test.setStyleSheet("font-size: 11px;")
         dl.addWidget(lbl_test)
 
+        def _make_async_runner(on_done):
+            from PyQt6.QtCore import QObject
+            class _Bridge(QObject):
+                finished = pyqtSignal(object)
+            b = _Bridge(dlg)
+            b.finished.connect(on_done)
+            return b
+
+        def _do_discover():
+            btn_discover.setEnabled(False)
+            lbl_disc.setStyleSheet("font-size: 11px;")
+            lbl_disc.setText("Querying /api/tags...")
+            url_now = inp_url.text().strip()
+            br = _make_async_runner(lambda res: _on_discover_done(res, br))
+            def _work():
+                try:
+                    names, err = adv.agent.discover_ollama_models(url_now)
+                except Exception as exc:
+                    names, err = [], str(exc)
+                try:
+                    br.finished.emit((names, err))
+                except RuntimeError:
+                    pass
+            threading.Thread(target=_work, daemon=True, name="aegismind-ollama-discover").start()
+
+        def _on_discover_done(res, br):
+            br.deleteLater()
+            if not dlg.isVisible():
+                return
+            names, err = res
+            btn_discover.setEnabled(True)
+            if err or not names:
+                lbl_disc.setStyleSheet("font-size: 11px; color: #f85149;")
+                lbl_disc.setText(err or "No models found.")
+                return
+            lbl_disc.setStyleSheet("font-size: 11px; color: #10b981;")
+            lbl_disc.setText(f"Found {len(names)} model(s).")
+            for c in (cmb_mod, cmb_fast, cmb_court):
+                cur = c.currentText().strip()
+                c.clear()
+                c.addItems(names)
+                c.setEditText(cur if cur in names else names[0])
+
+        btn_discover.clicked.connect(_do_discover)
+
         btns = QHBoxLayout()
         btn_test = QPushButton("🔌 Test Connection")
         def _do_test():
             btn_test.setEnabled(False)
+            lbl_test.setStyleSheet("font-size: 11px;")
             lbl_test.setText("Testing endpoint...")
-            ok, msg = adv.agent.test_llm_connection(inp_url.text().strip(), inp_mod.text().strip())
+            url_now = inp_url.text().strip()
+            mod_now = cmb_mod.currentText().strip()
+            br = _make_async_runner(lambda res: _on_test_done(res, br))
+            def _work():
+                try:
+                    ok, msg = adv.agent.test_llm_connection(url_now, mod_now)
+                except Exception as exc:
+                    ok, msg = False, str(exc)
+                try:
+                    br.finished.emit((ok, msg))
+                except RuntimeError:
+                    pass
+            threading.Thread(target=_work, daemon=True, name="aegismind-ollama-test").start()
+
+        def _on_test_done(res, br):
+            br.deleteLater()
+            if not dlg.isVisible():
+                return
+            ok, msg = res
             btn_test.setEnabled(True)
             lbl_test.setStyleSheet(f"font-size: 11px; color: {'#10b981' if ok else '#f85149'};")
             lbl_test.setText(("✓ Connected: " if ok else "✗ Failed: ") + msg)
@@ -2140,7 +2235,10 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
             updates = {
                 "aegismind_llm_enabled": bool(chk_en.isChecked()),
                 "aegismind_llm_endpoint": url,
-                "aegismind_llm_model": inp_mod.text().strip(),
+                "aegismind_llm_model": cmb_mod.currentText().strip(),
+                "aegismind_llm_model_fast": cmb_fast.currentText().strip(),
+                "aegismind_llm_model_court": cmb_court.currentText().strip(),
+                "aegismind_llm_timeout_s": int(spn_timeout.value()),
             }
             if getattr(self.main_win, "profiles", None):
                 self.main_win.profiles.update_settings(updates)
@@ -3106,6 +3204,8 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
             self._refresh_dna()
         elif idx == 5:
             self._refresh_sensors()
+        elif idx == 6:
+            self._refresh_symbiosis()
 
     def _refresh_observatory(self) -> None:
         am = self._get_aegismind()
@@ -4070,6 +4170,338 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
                     self.table_sensor_events.setItem(r, 3, QTableWidgetItem(str(e.get("action_taken", ""))))
                     self.table_sensor_events.setItem(r, 4, QTableWidgetItem(str(e.get("details", ""))))
             self._with_preserved_scroll(self.table_sensor_events, _pop_se)
+
+    # ── Tab 7: Alchemy Symbiosis™ Dual-Sovereign Control Plane ──────────────
+
+    def _get_symbiosis(self):
+        hub = getattr(self.main_win, "symbiosis_hub", None)
+        if hub is None:
+            am = self._get_aegismind()
+            hub = getattr(am, "symbiosis_hub", None) if am else None
+        return hub
+
+    def _build_symbiosis_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 8, 6, 4)
+        lay.setSpacing(8)
+
+        ctrl_card = QFrame()
+        ctrl_card.setProperty("class", "stat-card")
+        cl = QVBoxLayout(ctrl_card)
+        cl.setContentsMargins(12, 10, 12, 10)
+        cl.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.lbl_sym_status = QLabel("Alchemy Symbiosis™ initializing...")
+        self.lbl_sym_status.setStyleSheet("font-weight: bold; color: #38bdf8; font-size: 12px;")
+        self.lbl_sym_status.setWordWrap(True)
+        top.addWidget(self.lbl_sym_status, stretch=1)
+
+        self.combo_sym_mode = QComboBox()
+        for m_name in ("ADVISORY", "CO_PILOT", "DUAL_AUTONOMOUS", "SWARM_LEAD", "AEGIS_OVERRIDE"):
+            self.combo_sym_mode.addItem(m_name, m_name)
+        top.addWidget(self.combo_sym_mode)
+
+        btn_apply_mode = QPushButton("Apply Mode")
+        btn_apply_mode.setProperty("class", "suggested-action")
+        btn_apply_mode.clicked.connect(self._sym_apply_mode)
+        top.addWidget(btn_apply_mode)
+
+        btn_override = QPushButton("🛑 AEGIS OVERRIDE")
+        btn_override.setProperty("class", "destructive-action")
+        btn_override.setToolTip("Instant kill-switch: freeze all external AI agent mutations and reclaim full deterministic control.")
+        btn_override.clicked.connect(self._sym_override_now)
+        top.addWidget(btn_override)
+        cl.addLayout(top)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        btn_hunt_m = QPushButton("🎯 Dispatch Hunt Mission")
+        btn_hunt_m.clicked.connect(self._sym_dispatch_hunt)
+        act_row.addWidget(btn_hunt_m)
+
+        btn_court_run = QPushButton("⚖️ Convene Security Court")
+        btn_court_run.setToolTip("Run Adversarial Prosecutor / Defender / Judge debate over local Ollama for the top active cluster.")
+        btn_court_run.clicked.connect(self._sym_convene_court)
+        act_row.addWidget(btn_court_run)
+
+        btn_restore_ag = QPushButton("🔓 Restore Agent Trust")
+        btn_restore_ag.clicked.connect(self._sym_restore_agent_trust)
+        act_row.addWidget(btn_restore_ag)
+
+        btn_rollback = QPushButton("↩ Rollback Selected Receipt")
+        btn_rollback.clicked.connect(self._sym_rollback_selected)
+        act_row.addWidget(btn_rollback)
+
+        act_row.addStretch()
+        btn_sym_ref = QPushButton("🔄 Refresh")
+        btn_sym_ref.clicked.connect(lambda: (self._invalidate_render("sym_agents", "sym_missions", "sym_verdicts", "sym_receipts"), self._refresh_symbiosis()))
+        act_row.addWidget(btn_sym_ref)
+        cl.addLayout(act_row)
+        lay.addWidget(ctrl_card)
+
+        mid_split = QSplitter(Qt.Orientation.Horizontal)
+
+        # Registered Agents
+        ag_box = QWidget()
+        al = QVBoxLayout(ag_box)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.addWidget(QLabel("<b>Registered AI Agents (Immune-Identity)</b>"))
+        self.table_sym_agents = QTableWidget(0, 7)
+        self.table_sym_agents.setHorizontalHeaderLabels(["Agent", "Role", "PID", "Status", "Trust", "Tasks/Acts", "Agent ID"])
+        self.table_sym_agents.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table_sym_agents.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table_sym_agents.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table_sym_agents.verticalHeader().setVisible(False)
+        self.table_sym_agents.verticalHeader().setDefaultSectionSize(23)
+        al.addWidget(self.table_sym_agents)
+        mid_split.addWidget(ag_box)
+
+        # Autonomous Missions
+        ms_box = QWidget()
+        ml = QVBoxLayout(ms_box)
+        ml.setContentsMargins(0, 0, 0, 0)
+        ml.addWidget(QLabel("<b>Autonomous Mission Queue (Reverse Dispatch)</b>"))
+        self.table_sym_missions = QTableWidget(0, 5)
+        self.table_sym_missions.setHorizontalHeaderLabels(["Pri", "Type", "Status", "Title", "Agent"])
+        self.table_sym_missions.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        mh = self.table_sym_missions.horizontalHeader()
+        mh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table_sym_missions.verticalHeader().setVisible(False)
+        self.table_sym_missions.verticalHeader().setDefaultSectionSize(23)
+        ml.addWidget(self.table_sym_missions)
+        mid_split.addWidget(ms_box)
+        lay.addWidget(mid_split, stretch=1)
+
+        bot_split = QSplitter(Qt.Orientation.Horizontal)
+
+        # Adversarial Court Verdicts
+        vd_box = QWidget()
+        vl = QVBoxLayout(vd_box)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.addWidget(QLabel("<b>Adversarial Security Court Verdicts</b>"))
+        self.table_sym_verdicts = QTableWidget(0, 5)
+        self.table_sym_verdicts.setHorizontalHeaderLabels(["Time", "Target", "Decision", "Conf", "Judge Rationale"])
+        self.table_sym_verdicts.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        vh = self.table_sym_verdicts.horizontalHeader()
+        vh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.table_sym_verdicts.verticalHeader().setVisible(False)
+        self.table_sym_verdicts.verticalHeader().setDefaultSectionSize(23)
+        vl.addWidget(self.table_sym_verdicts)
+        bot_split.addWidget(vd_box)
+
+        # Digital Twin Receipts
+        rc_box = QWidget()
+        rl = QVBoxLayout(rc_box)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.addWidget(QLabel("<b>Digital Twin Action Receipts (Undo Stack)</b>"))
+        self.table_sym_receipts = QTableWidget(0, 5)
+        self.table_sym_receipts.setHorizontalHeaderLabels(["Time", "Tool", "ΔPosture", "Status", "Receipt ID"])
+        self.table_sym_receipts.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table_sym_receipts.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table_sym_receipts.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table_sym_receipts.verticalHeader().setVisible(False)
+        self.table_sym_receipts.verticalHeader().setDefaultSectionSize(23)
+        rl.addWidget(self.table_sym_receipts)
+        bot_split.addWidget(rc_box)
+        lay.addWidget(bot_split, stretch=1)
+        return w
+
+    def _refresh_symbiosis(self) -> None:
+        hub = self._get_symbiosis()
+        if not hub:
+            self.lbl_sym_status.setText("Alchemy Symbiosis™ hub not initialized.")
+            return
+        snap = hub.get_state_snapshot()
+        mode = str(snap.get("autonomy_mode") or "DUAL_AUTONOMOUS")
+        mode_color = "#f85149" if mode == "AEGIS_OVERRIDE" else ("#10b981" if mode in ("DUAL_AUTONOMOUS", "SWARM_LEAD") else "#f59e0b")
+        if getattr(self, "_last_sym_mode_color", None) != mode_color:
+            self._last_sym_mode_color = mode_color
+            self.lbl_sym_status.setStyleSheet(f"font-weight: bold; color: {mode_color}; font-size: 12px;")
+
+        # Surface gateway mismatch diagnostics directly if launcher sees LEGACY_V1 / AUTH_ERROR
+        gw_warn = ""
+        pm = getattr(self.main_win, "plugin_manager", None)
+        if pm is not None and hasattr(pm, "get_plugin"):
+            launcher = pm.get_plugin("com.crazyalchemy.ai-swarm-launcher")
+            if launcher and launcher.instance and hasattr(launcher.instance, "get_status_dict"):
+                try:
+                    sw = (launcher.instance.get_status_dict() or {}).get("swarm_status") or {}
+                    gws = str(sw.get("symbiosis_mode") or "")
+                    if gws == "LEGACY_V1":
+                        gw_warn = "  •  ⚠ Gateway v1.0.x (upgrade to v1.1.2)"
+                    elif gws == "AUTH_ERROR":
+                        gw_warn = "  •  ⚠ Gateway Token Error (401/403)"
+                except Exception:
+                    pass
+
+        set_text_if_changed(
+            self.lbl_sym_status,
+            f"Mode: {mode}  •  Online Agents: {snap.get('online_agents', 0)}  •  "
+            f"Pending Missions: {snap.get('pending_missions', 0)}  •  Verdicts: {len(snap.get('verdicts') or [])}  •  "
+            f"Receipts: {len(snap.get('receipts') or [])}  •  Event Seq: #{snap.get('latest_event_seq', 0)}{gw_warn}",
+        )
+        m_idx = self.combo_sym_mode.findData(mode)
+        if m_idx >= 0 and self.combo_sym_mode.currentIndex() != m_idx:
+            self.combo_sym_mode.blockSignals(True)
+            self.combo_sym_mode.setCurrentIndex(m_idx)
+            self.combo_sym_mode.blockSignals(False)
+
+        agents = snap.get("agents") or []
+        a_sig = tuple((a["agent_id"], a["pid"], a["status"], a["trust_state"], a["tasks_completed"], a["actions_executed"], a["activity"], a.get("model")) for a in agents)
+        if self._should_render("sym_agents", a_sig):
+            self.table_sym_agents.setRowCount(len(agents))
+            for r, a in enumerate(agents):
+                vals = [
+                    a["name"], a["role"], str(a["pid"]), a["status"],
+                    a["trust_state"], f"{a['tasks_completed']}/{a['actions_executed']}", a["agent_id"],
+                ]
+                tip = f"Model: {a.get('model') or '—'}\nActivity: {a.get('activity') or '—'}\nLast HB: {a.get('last_heartbeat_str') or '—'}"
+                for c, v in enumerate(vals):
+                    it = QTableWidgetItem(str(v))
+                    it.setToolTip(tip)
+                    if c == 4 and a["trust_state"] == "REVOKED":
+                        it.setForeground(QColor("#f85149"))
+                    elif c == 3 and a["status"] == "ONLINE":
+                        it.setForeground(QColor("#10b981"))
+                    elif c == 3 and a["status"] in ("OFFLINE", "STALE"):
+                        it.setForeground(QColor("#f59e0b"))
+                    self.table_sym_agents.setItem(r, c, it)
+
+        missions = snap.get("missions") or []
+        m_sig = tuple((m["mission_id"], m["status"], m["assigned_agent_id"], m["title"]) for m in missions)
+        if self._should_render("sym_missions", m_sig):
+            self.table_sym_missions.setRowCount(len(missions))
+            for r, m in enumerate(missions):
+                for c, v in enumerate([m["priority"], m["mission_type"], m["status"], m["title"], m["assigned_agent_id"]]):
+                    self.table_sym_missions.setItem(r, c, QTableWidgetItem(str(v)))
+
+        verdicts = snap.get("verdicts") or []
+        v_sig = tuple((v["verdict_id"], v["decision"], v["confidence"]) for v in verdicts)
+        if self._should_render("sym_verdicts", v_sig):
+            self.table_sym_verdicts.setRowCount(len(verdicts))
+            for r, v in enumerate(verdicts):
+                rat = str((v.get("judge") or {}).get("rationale") or "")
+                vals = [v["created_str"], v["target_id"], v["decision"], f"{int(v['confidence'] * 100)}%", rat[:140]]
+                for c, val in enumerate(vals):
+                    it = QTableWidgetItem(str(val))
+                    if c == 4:
+                        it.setToolTip(rat)
+                    self.table_sym_verdicts.setItem(r, c, it)
+
+        receipts = snap.get("receipts") or []
+        r_sig = tuple((x["receipt_id"], x["status"], x["posture_delta"], x.get("reversible")) for x in receipts)
+        if self._should_render("sym_receipts", r_sig):
+            self.table_sym_receipts.setRowCount(len(receipts))
+            for r, x in enumerate(receipts):
+                st_lbl = f"{x['status']} (undo)" if (x.get("reversible") and x["status"] == "APPLIED") else x["status"]
+                vals = [x["created_str"], x["tool_name"], f"{x['posture_delta']:+d}", st_lbl, x["receipt_id"]]
+                for c, val in enumerate(vals):
+                    it = QTableWidgetItem(str(val))
+                    if c == 3 and x["status"] == "ROLLED_BACK":
+                        it.setForeground(QColor("#f59e0b"))
+                    elif c == 3 and x["status"] in ("FAILED", "ROLLBACK_FAILED"):
+                        it.setForeground(QColor("#f85149"))
+                    self.table_sym_receipts.setItem(r, c, it)
+
+    def _sym_apply_mode(self) -> None:
+        hub = self._get_symbiosis()
+        if not hub:
+            return
+        mode = str(self.combo_sym_mode.currentData() or "DUAL_AUTONOMOUS")
+        if mode != "AEGIS_OVERRIDE" and not self.main_win.authorize_admin_change(f"switch Alchemy Symbiosis™ mode to {mode}"):
+            return
+        ok_m, msg_m = hub.set_autonomy_mode(mode, actor="gui_operator")
+        if not ok_m:
+            QMessageBox.warning(self, "Symbiosis Mode", msg_m)
+        self._invalidate_render("sym_agents", "sym_missions", "sym_verdicts", "sym_receipts")
+        self._refresh_symbiosis()
+
+    def _sym_override_now(self) -> None:
+        hub = self._get_symbiosis()
+        if not hub:
+            return
+        hub.set_autonomy_mode("AEGIS_OVERRIDE", actor="gui_kill_switch")
+        self._invalidate_render("sym_agents", "sym_missions", "sym_verdicts", "sym_receipts")
+        self._refresh_symbiosis()
+        QMessageBox.information(self, "AEGIS OVERRIDE Active", "External AI agent mutations have been frozen. Crazy Alchemy holds full deterministic control.")
+
+    def _sym_dispatch_hunt(self) -> None:
+        hub = self._get_symbiosis()
+        if not hub:
+            return
+        hub.create_mission(
+            mission_type="HUNT_ANOMALY",
+            priority="P1",
+            title="Operator-dispatched full host threat hunt & court review",
+            created_by="gui_operator",
+            dedup_window_sec=5.0,
+        )
+        self._invalidate_render("sym_missions")
+        self._refresh_symbiosis()
+
+    def _sym_convene_court(self) -> None:
+        adv = self._get_advisor()
+        if not adv:
+            QMessageBox.information(self, "Security Court", "AegisMind™ Advisor is not ready yet.")
+            return
+        cid = self._selected_cluster_id()
+        self.lbl_sym_status.setText("⚖️ Security Court debating via local Ollama...")
+        def _worker():
+            try:
+                ok, md, _ = adv.agent.run_in_app_court(target_id=cid, target_type="cluster")
+                payload = {"kind": "reply", "text": md, "meta": {"refresh_ui": True, "court_ok": ok}}
+            except Exception as exc:
+                payload = {"kind": "reply", "text": f"Security Court notice: {exc}", "meta": {"refresh_ui": True, "court_ok": False}}
+            if self.advisor_task_done:
+                try:
+                    self.advisor_task_done.emit(payload)
+                except RuntimeError:
+                    pass
+        threading.Thread(target=_worker, daemon=True, name="symbiosis-court-worker").start()
+
+    def _sym_restore_agent_trust(self) -> None:
+        hub = self._get_symbiosis()
+        row = self.table_sym_agents.currentRow()
+        if not hub or row < 0:
+            QMessageBox.information(self, "Restore Agent Trust", "Select an agent row first.")
+            return
+        aid_it = self.table_sym_agents.item(row, 6)
+        if not aid_it:
+            return
+        aid = aid_it.text().strip()
+        if not self.main_win.authorize_admin_change(f"restore Symbiosis trust for agent {aid}"):
+            return
+        hub.restore_agent_trust(aid, actor="gui_operator")
+        self._invalidate_render("sym_agents")
+        self._refresh_symbiosis()
+
+    def _sym_rollback_selected(self) -> None:
+        hub = self._get_symbiosis()
+        adv = self._get_advisor()
+        row = self.table_sym_receipts.currentRow()
+        if not hub or not adv or row < 0:
+            QMessageBox.information(self, "Receipt Rollback", "Select a receipt row first.")
+            return
+        rid_it = self.table_sym_receipts.item(row, 4)
+        if not rid_it:
+            return
+        rid = rid_it.text().strip()
+        if not self.main_win.authorize_admin_change(f"roll back Symbiosis action receipt {rid}"):
+            return
+        def _undo(u_tool: str, u_args: Dict[str, Any]) -> Tuple[bool, str]:
+            out_u, meta_u = adv.agent.execute_tool(u_tool, u_args)
+            low_u = str(out_u or "").strip().lower()
+            failed = (isinstance(meta_u, dict) and meta_u.get("ok") is False) or any(
+                low_u.startswith(p) for p in ("notice:", "action canceled", "error", "refused", "invalid", "unhandled", "unavailable", "could not")
+            )
+            return (not failed), str(out_u or "")
+        ok, msg, _ = hub.execute_rollback(rid, _undo, actor="gui_operator")
+        QMessageBox.information(self, "Receipt Rollback", msg if ok else f"Notice: {msg}")
+        self._invalidate_render("sym_receipts", "sym_agents")
+        self._refresh_symbiosis()
 
     # ── Export Forensic Dossier ─────────────────────────────────────────────
 

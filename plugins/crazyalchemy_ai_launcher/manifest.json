@@ -1,0 +1,20 @@
+{
+  "id": "com.crazyalchemy.ai-swarm-launcher",
+  "name": "CrazyAlchemyAI Swarm Launcher",
+  "version": "1.1.2",
+  "author": "Crazy Alchemy",
+  "description": "Plugin tool to host, verify, auto-launch, and interact with CrazyAlchemyAI inside an embedded CMD-style live terminal. Includes a folder picker, startup toggle, DPAPI-protected keys/tokens/HMAC, and SHA-256 hash pinning.",
+  "category": "AI / Swarm Orchestration",
+  "min_app_version": "4.1.0",
+  "max_app_version": "5.99.99",
+  "plugin_api_version": 1,
+  "entry_point": "plugin.py",
+  "permissions": [
+    "process_launcher",
+    "local_secrets",
+    "integrity_verifier",
+    "read_telemetry",
+    "ui_panel"
+  ],
+  "homepage": ""
+}

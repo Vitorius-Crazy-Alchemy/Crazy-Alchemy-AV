@@ -105,6 +105,10 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         self.av_engine = main_win.av_engine
         self.updater = main_win.av_updater
         self._cancel_scan = threading.Event()
+        self._threat_cb_lock = threading.Lock()
+        self._scan_in_progress = False
+        self._q_refresh_pending = False
+        self._last_taskbar_pct = -1
         self._scan_quarantined_count = 0
         self._scan_detected_count = 0
         self._scan_pending_reboot_count = 0
@@ -608,19 +612,28 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             self.lbl_scan_file.setText(f"{path}{suffix}")
         else:
             self.lbl_scan_file.setText(f"Scanning: {path}{suffix}")
-        if hasattr(self.main_win, 'taskbar') and self.main_win.taskbar:
+        if hasattr(self.main_win, 'taskbar') and self.main_win.taskbar and pct != getattr(self, '_last_taskbar_pct', -1):
+            self._last_taskbar_pct = pct
             self.main_win.taskbar.set_progress(pct, 100)
+
+    def _flush_deferred_quarantine_refresh(self):
+        if not getattr(self, '_q_refresh_pending', False):
+            return
+        self._q_refresh_pending = False
+        self.refresh_quarantine(force=True)
+        if self.table_q.rowCount() > 0:
+            chk = self.table_q.item(0, 0)
+            if chk:
+                chk.setCheckState(Qt.CheckState.Checked)
 
     def _on_threat_detected(self, threat_name: str, file_path: str, quarantined: bool):
         """Immediately updates Quarantine Vault and status banner live during any active scan."""
         self._scan_detected_count = getattr(self, '_scan_detected_count', 0) + 1
         if quarantined:
             self._scan_quarantined_count = getattr(self, '_scan_quarantined_count', 0) + 1
-            self.refresh_quarantine(force=True)
-            if self.table_q.rowCount() > 0:
-                chk = self.table_q.item(0, 0)
-                if chk:
-                    chk.setCheckState(Qt.CheckState.Checked)
+            if HAS_PYQT6 and not getattr(self, '_q_refresh_pending', False):
+                self._q_refresh_pending = True
+                QTimer.singleShot(150, self._flush_deferred_quarantine_refresh)
         q_cnt = getattr(self, '_scan_quarantined_count', 0)
         if quarantined:
             self.lbl_av_title.setText(f"⚠️ Scanning — {q_cnt} Threat(s) Isolated in Quarantine")
@@ -633,6 +646,8 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
 
     def _on_scan_finished(self, threat_count: int):
         self._scan_in_progress = False
+        self._q_refresh_pending = False
+        self._last_taskbar_pct = -1
         self._set_scan_buttons_enabled(True)
         self.btn_cancel.setEnabled(False)
         was_cancelled = self._cancel_scan.is_set()
@@ -888,9 +903,13 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         initial_status: Optional[str] = None,
         from_context_menu: bool = False,
         scan_targets: Optional[List[str]] = None,
-    ):
+    ) -> bool:
+        if getattr(self, "_scan_in_progress", False):
+            return False
         self._cancel_scan.clear()
         self._scan_in_progress = True
+        self._q_refresh_pending = False
+        self._last_taskbar_pct = -1
         self._scan_from_context_menu = bool(from_context_menu)
         self._scan_targets = [str(t) for t in (scan_targets or []) if t]
         self._scan_summary = {"inspected": 0, "skipped": 0, "missing": []}
@@ -907,6 +926,7 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             self.lbl_scan_file.setText(initial_status)
         if hasattr(self.main_win, 'taskbar') and self.main_win.taskbar:
             self.main_win.taskbar.set_state(TBPF_NORMAL)
+        return True
 
     def _pause_trapnet_for_scan(self) -> bool:
         """Temporarily pauses TrapNet decoy listeners during active scans when configured."""
@@ -932,26 +952,27 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             pass
 
     def _handle_scan_threat(self, threat, event_quarantined: str, event_detected: str, log_msg: str):
-        quarantined = self.av_engine.quarantine.quarantine_file(threat.file_path, threat)
-        removal_mode = getattr(self.av_engine.quarantine, "last_removal_mode", "")
-        q_err = getattr(self.av_engine.quarantine, "last_error", "")
-        sev = "critical" if threat.severity == "critical" else "warning"
+        with self._threat_cb_lock:
+            quarantined = self.av_engine.quarantine.quarantine_file(threat.file_path, threat)
+            removal_mode = getattr(self.av_engine.quarantine, "last_removal_mode", "")
+            q_err = getattr(self.av_engine.quarantine, "last_error", "")
+            sev = "critical" if threat.severity == "critical" else "warning"
 
-        if quarantined:
-            if removal_mode == "pending_reboot":
-                self._scan_pending_reboot_count = getattr(self, '_scan_pending_reboot_count', 0) + 1
-                final_msg = f"{log_msg} (Reboot required to delete OS-locked original)"
+            if quarantined:
+                if removal_mode == "pending_reboot":
+                    self._scan_pending_reboot_count = getattr(self, '_scan_pending_reboot_count', 0) + 1
+                    final_msg = f"{log_msg} (Reboot required to delete OS-locked original)"
+                else:
+                    final_msg = log_msg
             else:
-                final_msg = log_msg
-        else:
-            fpath = str(getattr(threat, "file_path", "") or "")
-            if fpath and not fpath.startswith(("Memory://", r"\\.\PhysicalDrive")):
-                failed_list = getattr(self, '_scan_failed_quarantines', None)
-                if failed_list is None:
-                    self._scan_failed_quarantines = []
-                    failed_list = self._scan_failed_quarantines
-                failed_list.append((str(threat.threat_name), fpath, q_err))
-            final_msg = f"Detected (Not Quarantined): {threat.threat_name} in {fpath}" + (f" — {q_err}" if q_err else "")
+                fpath = str(getattr(threat, "file_path", "") or "")
+                if fpath and not fpath.startswith(("Memory://", r"\\.\PhysicalDrive")):
+                    failed_list = getattr(self, '_scan_failed_quarantines', None)
+                    if failed_list is None:
+                        self._scan_failed_quarantines = []
+                        failed_list = self._scan_failed_quarantines
+                    failed_list.append((str(threat.threat_name), fpath, q_err))
+                final_msg = f"Detected (Not Quarantined): {threat.threat_name} in {fpath}" + (f" — {q_err}" if q_err else "")
 
         self.main_win.fw_logger.log_event(
             event_quarantined if quarantined else event_detected,
@@ -969,7 +990,8 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             self.threat_detected.emit(str(threat.threat_name), str(threat.file_path), bool(quarantined))
 
     def start_rootkit_scan(self):
-        self._begin_scan_ui("Initializing Rootkit & Bootkit Deep Analysis...")
+        if not self._begin_scan_ui("Initializing Rootkit & Bootkit Deep Analysis..."):
+            return
 
         def worker():
             threats = []
@@ -1002,7 +1024,8 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         threading.Thread(target=worker, daemon=True, name="av-rootkit-scan").start()
 
     def start_chronostasis_scan(self):
-        self._begin_scan_ui("Initializing ChronoStasis™ Latent Threat & Stego-Polyglot Scan...")
+        if not self._begin_scan_ui("Initializing ChronoStasis™ Latent Threat & Stego-Polyglot Scan..."):
+            return
 
         def worker():
             threats = []
@@ -1045,7 +1068,8 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         scan_type: str = "custom",
         from_context_menu: bool = False,
     ):
-        self._begin_scan_ui(from_context_menu=from_context_menu, scan_targets=target_dirs)
+        if not self._begin_scan_ui(from_context_menu=from_context_menu, scan_targets=target_dirs):
+            return
 
         def worker():
             total_threats = []
@@ -1125,7 +1149,8 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
         threading.Thread(target=worker, daemon=True, name="av-scan-worker").start()
 
     def _start_process_scan(self):
-        self._begin_scan_ui("Scanning active process memory and executable modules...")
+        if not self._begin_scan_ui("Scanning active process memory and executable modules..."):
+            return
 
         def worker():
             threats = []
