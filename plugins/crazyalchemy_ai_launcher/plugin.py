@@ -961,8 +961,9 @@ class Plugin(CrazyAlchemyPlugin):
         if sys.platform == "win32":
             sec, _ = self.get_secrets()
             env = self._build_env(cfg, sec, embedded=False)
+            safe_title_folder = re.sub(r'[&|<>^"%!()\r\n]', '', str(folder))
             subprocess.Popen(
-                ["cmd.exe", "/k", f"title CrazyAlchemyAI — {folder}"],
+                ["cmd.exe", "/k", f"title CrazyAlchemyAI - {safe_title_folder}"],
                 cwd=str(folder),
                 env=env,
                 shell=False,

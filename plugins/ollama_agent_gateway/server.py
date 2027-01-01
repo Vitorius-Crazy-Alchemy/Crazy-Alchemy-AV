@@ -520,12 +520,25 @@ class _GatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
             header_aid = str(payload.get("agent_id") or self.headers.get("X-CA-Agent-Id") or "").strip()[:64]
             if route == "/v1/symbiosis/register":
+                if not principal.is_admin():
+                    self._send_json(403, {"error": "Admin-scoped token required to register trusted Symbiosis agents."})
+                    return
                 try:
                     reg_pid = int(payload.get("pid") or 0)
                     reg_ct = float(payload.get("create_time") or 0.0)
                 except (TypeError, ValueError):
                     self._send_json(400, {"error": "Invalid pid/create_time value."})
                     return
+                import math as _math
+                if not _math.isfinite(reg_ct):
+                    self._send_json(400, {"error": "Invalid create_time value."})
+                    return
+                if reg_pid > 0:
+                    try:
+                        import psutil as _psutil
+                        reg_ct = float(_psutil.Process(reg_pid).create_time())
+                    except Exception:
+                        reg_ct = 0.0
                 ag = hub.register_agent(
                     name=str(payload.get("name") or header_aid or "external-agent"),
                     role=str(payload.get("role") or "general"),
@@ -541,12 +554,21 @@ class _GatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"agent": ag, "autonomy_mode": hub.get_autonomy_mode(), "epistemic_brief": hub.get_epistemic_brief()})
                 return
             if route == "/v1/symbiosis/heartbeat":
+                if not principal.is_admin():
+                    self._send_json(403, {"error": "Admin-scoped token required to update Symbiosis agent heartbeats."})
+                    return
                 try:
                     hb_pid = int(payload["pid"]) if "pid" in payload and payload["pid"] is not None else None
                     hb_ct = float(payload["create_time"]) if "create_time" in payload and payload["create_time"] is not None else None
                 except (TypeError, ValueError):
                     self._send_json(400, {"error": "Invalid pid/create_time value."})
                     return
+                if hb_pid is not None and hb_pid > 0:
+                    try:
+                        import psutil as _psutil
+                        hb_ct = float(_psutil.Process(hb_pid).create_time())
+                    except Exception:
+                        hb_ct = 0.0
                 ag = hub.heartbeat(
                     header_aid,
                     activity=str(payload.get("activity") or ""),
@@ -591,14 +613,21 @@ class _GatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200 if ok_m else 404, {"ok": ok_m, "mission": m_obj, "message": msg_m})
                 return
             if route == "/v1/symbiosis/verdicts":
+                if not principal.is_admin():
+                    self._send_json(403, {"error": "Admin-scoped token required to record Security Court verdicts."})
+                    return
                 v_tid = str(payload.get("target_id") or "").strip()
                 if not v_tid:
                     self._send_json(400, {"error": "Field 'target_id' is required."})
                     return
+                import math as _math
                 try:
                     v_conf = float(payload.get("confidence", 0.5))
                 except (TypeError, ValueError):
                     self._send_json(400, {"error": "Invalid confidence value."})
+                    return
+                if not _math.isfinite(v_conf):
+                    self._send_json(400, {"error": "Confidence must be a finite number."})
                     return
                 v_obj = hub.record_verdict(
                     target_type=str(payload.get("target_type") or "cluster"),
@@ -629,15 +658,22 @@ class _GatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(st_ct, res_ct)
                 return
             if route == "/v1/symbiosis/blackboard":
+                if not principal.is_admin():
+                    self._send_json(403, {"error": "Admin-scoped token required to write to the Symbiosis blackboard."})
+                    return
                 key = str(payload.get("key") or "").strip()
                 if not key:
                     self._send_json(400, {"error": "Field 'key' is required."})
                     return
+                import math as _math
                 try:
                     bb_conf = float(payload.get("confidence", 0.8))
                     bb_ttl = float(payload.get("ttl_sec", 0.0))
                 except (TypeError, ValueError):
                     self._send_json(400, {"error": "Invalid confidence/ttl_sec value."})
+                    return
+                if not (_math.isfinite(bb_conf) and _math.isfinite(bb_ttl)):
+                    self._send_json(400, {"error": "confidence and ttl_sec must be finite numbers."})
                     return
                 entry = hub.blackboard_put(
                     key,

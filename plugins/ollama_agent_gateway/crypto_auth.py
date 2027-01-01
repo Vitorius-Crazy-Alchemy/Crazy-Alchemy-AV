@@ -238,6 +238,9 @@ class ReplayCache:
         self._seen: Dict[str, float] = {}
 
     def check_and_record(self, key_id: str, ts_val: float, nonce: str) -> Tuple[bool, str]:
+        import math
+        if not math.isfinite(ts_val):
+            return False, "invalid_timestamp"
         now = time.time()
         if abs(now - ts_val) > self.max_age_sec:
             return False, "timestamp_skew"
@@ -938,13 +941,15 @@ class TokenStore:
                 return None, "missing_hmac_headers"
             if not hmac.compare_digest(hdr_kid, key_id):
                 return None, "hmac_key_id_mismatch"
+            import math
             try:
                 ts_val = float(ts_str)
             except ValueError:
                 return None, "invalid_hmac_timestamp"
-            ok_rep, rep_err = self._replay.check_and_record(key_id, ts_val, nonce)
-            if not ok_rep:
-                return None, rep_err
+            if not math.isfinite(ts_val):
+                return None, "invalid_hmac_timestamp"
+            if abs(time.time() - ts_val) > self._replay.max_age_sec:
+                return None, "timestamp_skew"
             expected_sig = sign_hmac_request(
                 matched_entry["hmac_secret_hex"],
                 method,
@@ -956,6 +961,9 @@ class TokenStore:
             )["X-CA-Signature"]
             if not hmac.compare_digest(sig_hdr.lower(), expected_sig.lower()):
                 return None, "bad_hmac_signature"
+            ok_rep, rep_err = self._replay.check_and_record(key_id, ts_val, nonce)
+            if not ok_rep:
+                return None, rep_err
             hmac_verified = True
 
         now = time.time()

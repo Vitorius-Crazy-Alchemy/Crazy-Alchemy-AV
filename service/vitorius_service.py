@@ -69,22 +69,29 @@ class CoreServiceDaemon:
 
     def __init__(self):
         self.running = False
-        self.fw_core = WindowsFirewallCore()
-        self.fw_core._running_in_service = True
         self.profiles = None
         self.fw_logger = None
+        _disabled_rules = set()
+        _active_prof = ""
         try:
             from backend.profiles_win import FirewallLogger, WindowsProfileManager
             from backend.network_safeguards import set_global_active_profile
             self.fw_logger = FirewallLogger()
             _prof_mgr = WindowsProfileManager()
             self.profiles = _prof_mgr
-            _active_prof = _prof_mgr.get_active_profile()
+            _disabled_rules = set(_prof_mgr.get_setting("disabled_firewall_rules", []) or ())
+            _active_prof = _prof_mgr.get_active_profile() or ""
             if _active_prof:
                 set_global_active_profile(_active_prof)
-                self.fw_core.set_active_profile_context(_active_prof)
         except Exception as _prof_exc:
             logger.debug(f"Service active profile load notice: {_prof_exc}")
+        self.fw_core = WindowsFirewallCore(disabled_rules=_disabled_rules)
+        self.fw_core._running_in_service = True
+        if _active_prof:
+            try:
+                self.fw_core.set_active_profile_context(_active_prof)
+            except Exception:
+                pass
         self.av_engine = AntivirusEngine(data_dir=ensure_seeded_data())
         self.shield = RealtimeShield(self.av_engine, on_threat_cb=self._on_threat)
         self.fleet_manager = None
@@ -267,7 +274,14 @@ class CoreServiceDaemon:
                         except Exception:
                             pass
                         return None
-                nbytes = win32file.GetOverlappedResult(pipe, ol, True)
+                try:
+                    nbytes = win32file.GetOverlappedResult(pipe, ol, True)
+                except pywintypes.error as e:
+                    if e.winerror == winerror.ERROR_MORE_DATA:
+                        more = True
+                        nbytes = len(buf)
+                    else:
+                        raise
                 chunks.append(bytes(buf[:nbytes]))
                 total += nbytes
                 if not more:
@@ -348,18 +362,29 @@ class CoreServiceDaemon:
             logger.error("Refusing to open service IPC pipe without explicit restrictive security descriptor.")
             return
 
+        first_instance = True
         while self.running:
             pipe = None
             ol_event = None
             handed_off = False
             try:
+                open_flags = win32pipe.PIPE_ACCESS_DUPLEX | win32file.FILE_FLAG_OVERLAPPED
+                if first_instance:
+                    open_flags |= 0x00080000  # FILE_FLAG_FIRST_PIPE_INSTANCE
+                pipe_mode = (
+                    win32pipe.PIPE_TYPE_MESSAGE
+                    | win32pipe.PIPE_READMODE_MESSAGE
+                    | win32pipe.PIPE_WAIT
+                    | 0x00000008  # PIPE_REJECT_REMOTE_CLIENTS
+                )
                 pipe = win32pipe.CreateNamedPipe(
                     PIPE_NAME,
-                    win32pipe.PIPE_ACCESS_DUPLEX | win32file.FILE_FLAG_OVERLAPPED,
-                    win32pipe.PIPE_TYPE_MESSAGE | win32pipe.PIPE_READMODE_MESSAGE | win32pipe.PIPE_WAIT,
+                    open_flags,
+                    pipe_mode,
                     win32pipe.PIPE_UNLIMITED_INSTANCES,
                     65536, 65536, 0, sa
                 )
+                first_instance = False
                 ol_event = win32event.CreateEvent(None, 1, 0, None)
                 ol = pywintypes.OVERLAPPED()
                 ol.hEvent = ol_event
@@ -479,8 +504,14 @@ class CoreServiceDaemon:
         return False
 
     def _authenticate_admin_credentials(self, username: str, password: str) -> dict:
-        """Validates Windows Administrator credentials with per-account throttling and issues an ephemeral token."""
-        user_key = (username or "").strip().lower() or "<empty>"
+        """Validates Windows Administrator credentials with canonicalized per-account & global throttling."""
+        raw_user = (username or "").strip().lower()
+        if "\\" in raw_user:
+            user_key = raw_user.rsplit("\\", 1)[-1].strip() or "<empty>"
+        elif "@" in raw_user:
+            user_key = raw_user.split("@", 1)[0].strip() or "<empty>"
+        else:
+            user_key = raw_user or "<empty>"
         now = time.time()
         with self._auth_lock:
             # Prune expired tracking entries across accounts to keep memory bounded
@@ -493,7 +524,9 @@ class CoreServiceDaemon:
 
             recent = [t for t in self._failed_auth_by_user.get(user_key, []) if now - t <= 60.0]
             self._failed_auth_by_user[user_key] = recent
-            if len(recent) >= 5:
+            global_recent = [t for t in self._failed_auth_by_user.get("<global>", []) if now - t <= 60.0]
+            self._failed_auth_by_user["<global>"] = global_recent
+            if len(recent) >= 5 or len(global_recent) >= 20:
                 return {"status": "rate_limited", "message": "Too many failed authentication attempts. Wait 60 seconds."}
 
         from backend.admin_auth import verify_windows_admin_credentials
@@ -503,14 +536,18 @@ class CoreServiceDaemon:
                 if len(self._failed_auth_by_user) > 256:
                     # Evict oldest idle usernames ONLY rather than wiping active admin lockouts on username spray
                     oldest_users = sorted(
-                        self._failed_auth_by_user.items(),
+                        [(k, v) for k, v in self._failed_auth_by_user.items() if k != "<global>"],
                         key=lambda kv: max(kv[1]) if kv[1] else 0.0,
                     )[:128]
                     for old_k, _ in oldest_users:
                         self._failed_auth_by_user.pop(old_k, None)
-                lst = [t for t in self._failed_auth_by_user.get(user_key, []) if time.time() - t <= 60.0]
-                lst.append(time.time())
+                ts_now = time.time()
+                lst = [t for t in self._failed_auth_by_user.get(user_key, []) if ts_now - t <= 60.0]
+                lst.append(ts_now)
                 self._failed_auth_by_user[user_key] = lst
+                glst = [t for t in self._failed_auth_by_user.get("<global>", []) if ts_now - t <= 60.0]
+                glst.append(ts_now)
+                self._failed_auth_by_user["<global>"] = glst
             if self.ipc_anomaly_callback:
                 try:
                     self.ipc_anomaly_callback("ServiceIPC.AuthFailure", f"Failed admin authentication for '{user_key}'")
@@ -522,7 +559,14 @@ class CoreServiceDaemon:
         ttl_sec = 900
         with self._auth_lock:
             self._failed_auth_by_user.pop(user_key, None)
-            self._auth_tokens[token] = time.time() + ttl_sec
+            now_tok = time.time()
+            expired_toks = [k for k, exp in self._auth_tokens.items() if exp <= now_tok]
+            for k in expired_toks:
+                self._auth_tokens.pop(k, None)
+            if len(self._auth_tokens) >= 64:
+                oldest_tok = min(self._auth_tokens.items(), key=lambda kv: kv[1])[0]
+                self._auth_tokens.pop(oldest_tok, None)
+            self._auth_tokens[token] = now_tok + ttl_sec
         return {"status": "ok", "auth_token": token, "ttl_seconds": ttl_sec}
 
     def _handle_ipc_request(self, request_str: str, caller_is_admin: bool = False) -> dict:
@@ -634,11 +678,21 @@ class CoreServiceDaemon:
                 fm = self.fleet_manager
                 if fm is None:
                     return {"status": "ok", "role": "standalone", "running": False}
+                token_valid = self._validate_auth_token(str(req.get("auth_token", "")))
+                is_priv = bool(caller_is_admin or token_valid)
+                running_flag = bool(getattr(fm, "is_running", False))
+                role_val = str(getattr(getattr(fm, "policy", None), "fleet_role", "standalone") or "standalone")
+                if not is_priv:
+                    return {"status": "ok", "role": role_val, "running": running_flag}
                 if hasattr(fm, "get_fleet_overview"):
-                    return {"status": "ok", **fm.get_fleet_overview()}
+                    ov = dict(fm.get_fleet_overview())
+                    ov.setdefault("running", running_flag)
+                    return {"status": "ok", **ov}
                 if hasattr(fm, "get_status"):
-                    return {"status": "ok", **fm.get_status()}
-                return {"status": "ok", "running": False}
+                    st = dict(fm.get_status())
+                    st.setdefault("running", running_flag)
+                    return {"status": "ok", **st}
+                return {"status": "ok", "role": role_val, "running": running_flag}
             elif action == "FLEET_SYNC_NOW":
                 if self.fleet_manager is not None and hasattr(self.fleet_manager, "sync_once"):
                     return {"status": "ok", **self.fleet_manager.sync_once()}

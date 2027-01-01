@@ -17,6 +17,8 @@ from ui.pages import (
     LogsPage,
     SettingsPage,
     AuditEnterprisePage,
+    PluginsPage,
+    FleetPage,
     DeviceOptionsPage,
 )
 
@@ -34,5 +36,7 @@ __all__ = [
     'LogsPage',
     'SettingsPage',
     'AuditEnterprisePage',
+    'PluginsPage',
+    'FleetPage',
     'DeviceOptionsPage',
 ]

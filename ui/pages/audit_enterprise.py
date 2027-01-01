@@ -787,11 +787,11 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         posture = self.telemetry_shield.get_privacy_posture(include_os_audit=True)
         # Keep Telemetry control checkboxes/combo in sync with persisted settings
         tel_en = bool(self.profiles.get_setting("telemetry_protection_enabled", True))
-        tel_mode = str(posture.get("mode") or self.profiles.get_setting("telemetry_mode", "block") or "block").lower()
+        tel_mode = str(posture.get("mode") or self.profiles.get_setting("telemetry_protection_mode", "strict") or "strict").lower()
         for w, checked in (
             (getattr(self, "chk_tel_enabled", None), tel_en),
-            (getattr(self, "chk_tel_os", None), bool(self.profiles.get_setting("telemetry_block_windows_os", True))),
-            (getattr(self, "chk_tel_vendor", None), bool(self.profiles.get_setting("telemetry_block_vendor_sdks", True))),
+            (getattr(self, "chk_tel_os", None), bool(self.profiles.get_setting("telemetry_block_os_domains", True))),
+            (getattr(self, "chk_tel_vendor", None), bool(self.profiles.get_setting("telemetry_block_vendor_trackers", True))),
             (getattr(self, "chk_tel_browser", None), bool(self.profiles.get_setting("telemetry_block_browser_beacons", True))),
         ):
             if w is not None and w.isChecked() != checked:

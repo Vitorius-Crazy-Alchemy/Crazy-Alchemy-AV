@@ -883,10 +883,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v4.2.4 Symbiosis</h2>"
+            "<h2>Crazy Alchemy v4.3.1 Symbiosis</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
             "<p>Featuring AegisMind™ AI Guard, Versioned Plugins, ALCHEMAP™ Gibson 3D Map, 167 Forensics, Audit Enterprise, Telemetry Shield, TrapNet Deception, ChainGuard Ancestry, AppPrint DNA, and Device Options Suite.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 4.2.4 Symbiosis<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 4.3.1 Symbiosis<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str):
@@ -1205,9 +1205,13 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             self._prewarm_in_flight = False
 
     def _on_timer_prewarm_ready(self, _seq: int):
+        if getattr(self, "_force_quit", False):
+            return
         self._on_timer_tick()
 
     def _on_timer_tick(self):
+        if getattr(self, "_force_quit", False):
+            return
         self._update_status_ui()
         if not self.isVisible() or self.isMinimized():
             return
@@ -1409,10 +1413,18 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                 event.ignore()
                 return
             self.safe_exit()
+            event.accept()
 
     def safe_exit(self):
         self._force_quit = True
         logger.info("Executing safe application exit for Crazy Alchemy...")
+
+        # 0. Stop refresh timer immediately so no tick fires against shutting-down subsystems
+        if HAS_PYQT6 and hasattr(self, 'refresh_timer') and self.refresh_timer:
+            try:
+                self.refresh_timer.stop()
+            except Exception:
+                pass
 
         # 1. Immediately hide and destroy system tray icon so it disappears from taskbar
         if hasattr(self, 'tray') and self.tray:

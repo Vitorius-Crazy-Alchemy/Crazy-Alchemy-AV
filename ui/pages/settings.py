@@ -1428,13 +1428,19 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         bridge.sync_done.connect(on_sync_done)
         bridge.err.connect(on_err)
 
+        def _safe_emit(sig, *args):
+            try:
+                sig.emit(*args)
+            except RuntimeError:
+                pass
+
         def do_check_single(target_email):
             def worker():
                 try:
                     breaches = monitor.check_email_live(target_email)
-                    bridge.single_done.emit(target_email, breaches)
+                    _safe_emit(bridge.single_done, target_email, breaches)
                 except Exception as exc:
-                    bridge.err.emit(f"Failed live check for {target_email}: {exc}")
+                    _safe_emit(bridge.err, f"Failed live check for {target_email}: {exc}")
             threading.Thread(target=worker, daemon=True, name="dw-modal-single").start()
 
         def do_sync_all():
@@ -1447,9 +1453,9 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
                 try:
                     res = monitor.check_all_monitored_live()
                     total_b = res.get("total_breaches", 0) if isinstance(res, dict) else 0
-                    bridge.sync_done.emit(len(emails), int(total_b))
+                    _safe_emit(bridge.sync_done, len(emails), int(total_b))
                 except Exception as exc:
-                    bridge.err.emit(f"Failed DarkWeb sync: {exc}")
+                    _safe_emit(bridge.err, f"Failed DarkWeb sync: {exc}")
             threading.Thread(target=worker, daemon=True, name="dw-modal-sync").start()
 
         txt_email.returnPressed.connect(do_add)
@@ -1470,9 +1476,10 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         d_lay.addLayout(bottom_bar)
 
         dialog.exec()
-        if hasattr(self.main_win, "pages") and "monitor" in self.main_win.pages:
-            m = self.main_win.pages["monitor"]
-            if hasattr(m, "_refresh_darkweb"):
+        if hasattr(self.main_win, "pages"):
+            get_loaded = getattr(self.main_win.pages, "get_if_loaded", self.main_win.pages.get)
+            m = get_loaded("monitor")
+            if m is not None and hasattr(m, "_refresh_darkweb"):
                 m._refresh_darkweb()
 
     def _on_exploit_shield_toggled(self, checked: bool):

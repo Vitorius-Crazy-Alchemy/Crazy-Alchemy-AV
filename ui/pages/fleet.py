@@ -580,6 +580,7 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
         nodes = fm.db.list_nodes()
         self.nodes_table.setRowCount(len(nodes))
         prev_tgt = self.edit_target_combo.currentData()
+        self.edit_target_combo.blockSignals(True)
         self.edit_target_combo.clear()
         self.edit_target_combo.addItem("All Online Clients", "__all__")
         prev_lg = self.lg_node_combo.currentData()
@@ -599,6 +600,7 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
         idx = self.edit_target_combo.findData(prev_tgt)
         if idx >= 0:
             self.edit_target_combo.setCurrentIndex(idx)
+        self.edit_target_combo.blockSignals(False)
         idx_l = self.lg_node_combo.findData(prev_lg)
         if idx_l >= 0:
             self.lg_node_combo.setCurrentIndex(idx_l)
@@ -673,6 +675,7 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
             except Exception:
                 pass
 
+        prev_hp = bool(getattr(getattr(old_fm, "policy", None), "fleet_herdpulse_auto_inoculate", False))
         pol = FleetPolicy(
             fleet_role=new_role,
             fleet_port=int(self.setup_port_spin.value()) if hasattr(self, "setup_port_spin") else 49400,
@@ -680,6 +683,7 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
             fleet_discovery_enabled=bool(self.setup_discovery_chk.isChecked()) if hasattr(self, "setup_discovery_chk") else True,
             fleet_lan_relay_enabled=bool(self.setup_relay_chk.isChecked()) if hasattr(self, "setup_relay_chk") else True,
             fleet_managed_lock=bool(self.setup_lock_chk.isChecked()) if hasattr(self, "setup_lock_chk") else False,
+            fleet_herdpulse_auto_inoculate=prev_hp,
         )
         save_fleet_policy(pol)
         provision_fleet_firewall_rules(pol)
@@ -728,7 +732,10 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
         row = self.pending_table.currentRow()
         if not fm or row < 0:
             return
-        req_id = self.pending_table.item(row, 4).text()
+        item = self.pending_table.item(row, 4)
+        if item is None:
+            return
+        req_id = item.text()
         if approve:
             ok, info = fm.approve_enrollment(req_id)
             if not ok:
@@ -751,7 +758,10 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
         row = self.nodes_table.currentRow()
         if not fm or row < 0:
             return
-        nid = self.nodes_table.item(row, 8).text()
+        item = self.nodes_table.item(row, 8)
+        if item is None:
+            return
+        nid = item.text()
         fm.dispatch_remote_command(cmd_type, payload, [nid])
         self.refresh()
 
@@ -760,7 +770,10 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
         row = self.nodes_table.currentRow()
         if not fm or row < 0:
             return
-        nid = self.nodes_table.item(row, 8).text()
+        item = self.nodes_table.item(row, 8)
+        if item is None:
+            return
+        nid = item.text()
         if QMessageBox.question(self, "Revoke Node", f"Revoke client '{nid}' certificate and block access?") == QMessageBox.StandardButton.Yes:
             fm.db.revoke_node(nid)
             self.refresh()
@@ -857,13 +870,19 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
         fm = self._fm()
         if fm and hasattr(fm, "herdpulse"):
             fm.herdpulse.auto_inoculate = bool(checked)
+        if fm and getattr(fm, "policy", None) is not None:
+            fm.policy.fleet_herdpulse_auto_inoculate = bool(checked)
+            save_fleet_policy(fm.policy)
 
     def _srv_inoculate_selected(self):
         fm = self._fm()
         row = self.hp_table.currentRow()
         if not fm or row < 0:
             return
-        ioc_id = self.hp_table.item(row, 6).text()
+        item = self.hp_table.item(row, 6)
+        if item is None:
+            return
+        ioc_id = item.text()
         ok, msg = fm.herdpulse.inoculate_now(ioc_id)
         (QMessageBox.information if ok else QMessageBox.warning)(self, "HerdPulse™", msg)
         self.refresh()
@@ -873,7 +892,10 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
         row = self.hp_table.currentRow()
         if not fm or row < 0:
             return
-        fm.db.set_herdpulse_status(self.hp_table.item(row, 6).text(), "dismissed")
+        item = self.hp_table.item(row, 6)
+        if item is None:
+            return
+        fm.db.set_herdpulse_status(item.text(), "dismissed")
         self.refresh()
 
     def _srv_export_logs(self):
@@ -882,12 +904,16 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
             return
         fp, _ = QFileDialog.getSaveFileName(self, "Export Fleet Logs", "alchemymesh_fleet_logs.csv", "CSV (*.csv)")
         if fp:
-            fm.db.export_logs_csv(
+            ok = fm.db.export_logs_csv(
                 Path(fp),
                 node_id=str(self.lg_node_combo.currentData() or "all"),
                 severity=self.lg_sev_combo.currentText(),
                 search=self.lg_search.text().strip(),
             )
+            if ok:
+                QMessageBox.information(self, "Export Fleet Logs", f"Exported fleet logs to:\n{fp}")
+            else:
+                QMessageBox.warning(self, "Export Failed", f"Could not write fleet log CSV to:\n{fp}")
 
     # ── Client Action Slots ───────────────────────────────────────────
 

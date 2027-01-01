@@ -13,12 +13,12 @@ from pathlib import Path
 from typing import Any, Dict
 import logging
 
-__version__ = '4.2.4'
+__version__ = '4.3.1'
 __codename__ = 'Symbiosis'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v4.2.4 Symbiosis'
+__full_title__ = 'Crazy Alchemy v4.3.1 Symbiosis'
 
 if not getattr(sys, "frozen", False):
     _entry_root = str(Path(__file__).resolve().parent)
@@ -112,8 +112,11 @@ def check_and_request_elevation() -> bool:
             try:
                 import ctypes
                 params = subprocess.list2cmdline([str(arg) for arg in sys.argv[1:]])
-                script_path = str(Path(sys.argv[0]).resolve())
-                arg_str = f'{subprocess.list2cmdline([script_path])} {params}'.strip()
+                if getattr(sys, "frozen", False):
+                    arg_str = params
+                else:
+                    script_path = str(Path(sys.argv[0]).resolve())
+                    arg_str = f'{subprocess.list2cmdline([script_path])} {params}'.strip()
                 ret = ctypes.windll.shell32.ShellExecuteW(
                     None, "runas", sys.executable, arg_str, None, 1
                 )
@@ -324,6 +327,7 @@ def main():
 
     started_subsystems = []
     plugin_manager = None
+    symbiosis_hub = None
     win = None
     try:
         def _dispatch_plugin_hook(hook_name: str, *args, **kwargs):
@@ -477,6 +481,7 @@ def main():
             api_key_provider=profiles.get_threat_feed_api_key,
             fw_core=fw_core,
             allow_internet_sync_cb=_allow_direct_internet_sig_sync,
+            av_engine=av_engine,
         )
         if fleet_manager is not None and hasattr(fleet_manager, "av_updater"):
             fleet_manager.av_updater = av_updater
@@ -489,11 +494,18 @@ def main():
             fw_logger.log_event("threat_shield", "critical", f"Shield quarantined: {t.threat_name}")
             _dispatch_plugin_hook("on_threat_detected", t)
             if fleet_manager is not None and hasattr(fleet_manager, "report_ioc"):
-                sha = str(getattr(t, "sha256", "") or "")
+                sha = str(getattr(t, "hash_sha256", "") or getattr(t, "sha256", "") or "").strip().lower()
+                md5 = str(getattr(t, "hash_md5", "") or getattr(t, "md5", "") or "").strip().lower()
                 if sha:
                     threading.Thread(
                         target=fleet_manager.report_ioc,
                         args=("sha256", sha, str(getattr(t, "threat_name", "RealtimeShield")), "critical", True),
+                        daemon=True,
+                    ).start()
+                elif md5:
+                    threading.Thread(
+                        target=fleet_manager.report_ioc,
+                        args=("md5", md5, str(getattr(t, "threat_name", "RealtimeShield")), "critical", True),
                         daemon=True,
                     ).start()
             _fuse_to_aegismind(
@@ -880,6 +892,11 @@ def main():
                 logger.debug(f"AlchemyMesh start notice: {_fl_st_err}")
         if hasattr(win, "notify_signature_sync_completed"):
             def _sig_sync_bridge(ok: bool, msg: str, count: int):
+                if ok and hasattr(av_engine, "invalidate_hash_db_cache"):
+                    try:
+                        av_engine.invalidate_hash_db_cache()
+                    except Exception:
+                        pass
                 win.notify_signature_sync_completed(ok, msg, count)
                 if ok and fleet_manager is not None and hasattr(fleet_manager, "publish_hashes_artifact"):
                     threading.Thread(target=fleet_manager.publish_hashes_artifact, daemon=True).start()

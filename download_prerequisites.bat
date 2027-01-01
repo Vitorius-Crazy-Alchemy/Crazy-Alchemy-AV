@@ -1,10 +1,10 @@
 @echo off
 setlocal enabledelayedexpansion
-title Crazy Alchemy v4.2.4 - Prerequisites Downloader
+title Crazy Alchemy v4.3.1 - Prerequisites Downloader
 color 0B
 
 echo ===============================================================================
-echo   Crazy Alchemy v4.2.4 Symbiosis - Prerequisites Downloader
+echo   Crazy Alchemy v4.3.1 Symbiosis - Prerequisites Downloader
 echo   Downloads Python 3.12 installer and all offline wheels for air-gapped setups
 echo ===============================================================================
 echo.
@@ -38,7 +38,9 @@ if exist "%PY_INSTALLER%" (
     if !errorlevel! equ 0 (
         curl.exe --fail -L --progress-bar -o "%PY_INSTALLER%" "%PY_URL%"
     ) else (
-        powershell -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object System.Net.WebClient).DownloadFile('%PY_URL%', '%PY_INSTALLER%')"
+        set "CA_DL_URL=%PY_URL%"
+        set "CA_DL_OUT=%PY_INSTALLER%"
+        powershell -NoProfile -NonInteractive -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object System.Net.WebClient).DownloadFile($env:CA_DL_URL, $env:CA_DL_OUT)"
     )
     if !errorlevel! neq 0 del /q "%PY_INSTALLER%" 2>nul
     if exist "%PY_INSTALLER%" (
@@ -59,7 +61,9 @@ if exist "%NPCAP_INSTALLER%" (
     if !errorlevel! equ 0 (
         curl.exe --fail -L --progress-bar -o "%NPCAP_INSTALLER%" "%NPCAP_URL%"
     ) else (
-        powershell -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object System.Net.WebClient).DownloadFile('%NPCAP_URL%', '%NPCAP_INSTALLER%')"
+        set "CA_DL_URL=%NPCAP_URL%"
+        set "CA_DL_OUT=%NPCAP_INSTALLER%"
+        powershell -NoProfile -NonInteractive -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object System.Net.WebClient).DownloadFile($env:CA_DL_URL, $env:CA_DL_OUT)"
     )
     if !errorlevel! neq 0 del /q "%NPCAP_INSTALLER%" 2>nul
     if exist "%NPCAP_INSTALLER%" (
@@ -142,14 +146,17 @@ if defined PYTHON_EXE (
     echo [*] Using: "!PYTHON_EXE!"
     echo [*] Downloading runtime packages: PyQt6, psutil, watchdog, yara-python, pywin32...
     "!PYTHON_EXE!" -m pip download -r "%REQ_FILE%" -d "%WHEELS_DIR%" --only-binary=:all:
+    if !errorlevel! neq 0 echo [!] Warning: One or more runtime wheels failed to download.
     
     if exist "%REQ_BUILD%" (
         echo [*] Downloading packaging and build packages: pyinstaller...
         "!PYTHON_EXE!" -m pip download -r "%REQ_BUILD%" -d "%WHEELS_DIR%" --only-binary=:all:
+        if !errorlevel! neq 0 echo [!] Warning: One or more build wheels failed to download.
     )
 
     echo [*] Downloading helper packages: wheel, setuptools...
     "!PYTHON_EXE!" -m pip download wheel setuptools -d "%WHEELS_DIR%" --only-binary=:all:
+    if !errorlevel! neq 0 echo [!] Warning: Helper wheel download returned an error.
 ) else (
     echo [!] Python not available to download wheels via pip.
     echo Please install Python using %PY_INSTALLER% and run this script again.

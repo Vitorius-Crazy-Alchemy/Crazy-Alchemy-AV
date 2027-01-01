@@ -1377,6 +1377,7 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         self._advisor: Optional[AegisMindAdvisor] = None
         self._advisor_chip_btns: List[QPushButton] = []
         self._advisor_busy: bool = False
+        self._court_busy: bool = False
 
         self._init_ui()
         if HAS_PYQT6 and self.advisor_task_done:
@@ -1758,6 +1759,12 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         btn_mitre.clicked.connect(lambda: self._send_advisor_text("/mitre"))
         hdr.addWidget(btn_mitre)
 
+        btn_triage = QPushButton("🔬 Triage")
+        btn_triage.setProperty("class", "table-action")
+        btn_triage.setToolTip("Run Tier-3 competing-hypothesis triage & falsification analysis on the active cluster")
+        btn_triage.clicked.connect(lambda: self._send_advisor_text("/triage"))
+        hdr.addWidget(btn_triage)
+
         btn_llm_cfg = QPushButton("⚙️ AI Brain")
         btn_llm_cfg.setProperty("class", "table-action")
         btn_llm_cfg.setToolTip("Optionally connect a local LLM server (Ollama / LM Studio / OpenAI-compatible) — OFF by default")
@@ -1969,14 +1976,16 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         low = clean.lower()
         llm_cfg = adv.agent._get_llm_config()
         is_sug_nl = bool(re.match(r"^(?:i\s+suggest|suggestion\s*:|feature\s+request\s*:|we\s+should\s+(?:add|make|build)|please\s+(?:add|make|build)|idea\s*:|todo\s*:)\s+", clean, re.IGNORECASE))
-        is_async_cmd = low.startswith(("/hunt", "/brief", "/mitre", "/court"))
-        use_async_llm = bool(not clean.startswith("/") and not is_sug_nl and llm_cfg.get("enabled") and llm_cfg.get("model"))
+        is_async_cmd = low.startswith(("/hunt", "/brief", "/mitre", "/court", "/triage"))
+        is_fastpath = adv.is_grounded_fastpath(clean) if hasattr(adv, "is_grounded_fastpath") else False
+        use_async_llm = bool(not clean.startswith("/") and not is_sug_nl and not is_fastpath and llm_cfg.get("enabled") and llm_cfg.get("model"))
 
         if is_async_cmd or use_async_llm:
             self._advisor_busy = True
             if hasattr(self, "lbl_advisor_busy"):
+                t_lbl = llm_cfg.get("model_fast") or llm_cfg["model"]
                 self.lbl_advisor_busy.setText(
-                    f"⚡ Querying local LLM ({llm_cfg['model']})..." if use_async_llm else "🔎 Running live threat intelligence pass..."
+                    f"⚡ Investigating with local LLM ({t_lbl} → {llm_cfg['model']})..." if use_async_llm else "🔎 Running live threat intelligence pass..."
                 )
                 self.lbl_advisor_busy.setVisible(True)
             adv._append_message("user", clean)
@@ -1987,12 +1996,12 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
                 payload: Dict[str, Any] = {"kind": "reply", "text": "", "meta": {}}
                 try:
                     if use_async_llm:
-                        content, err = adv.agent._call_local_llm(clean, llm_cfg["endpoint"], llm_cfg["model"])
-                        if not err and content:
-                            payload = {"kind": "llm_raw", "content": content, "model": llm_cfg["model"], "orig_text": clean}
+                        react_res, err = adv.agent.run_in_app_react(clean, max_hops=3, allow_mutations=False)
+                        if react_res is not None:
+                            payload = react_res
                         else:
-                            # Seamless fallback to local genius core (never leaves user hanging!)
-                            fb_out = adv.agent.handle_followup_or_genius_nl(clean)
+                            # Seamless fallback to local genius core (never runs Qt dialogs from worker!)
+                            fb_out = adv.agent.handle_followup_or_genius_nl(clean, allow_mutations=False)
                             if fb_out is not None:
                                 payload = {"kind": "reply", "text": fb_out[0], "meta": dict(fb_out[1], llm_fallback=err)}
                             else:
@@ -2024,43 +2033,61 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
             self._set_advisor_chips(list(meta["suggestions"]))
 
     def _on_advisor_task_done(self, payload: object) -> None:
-        self._advisor_busy = False
-        if hasattr(self, "lbl_advisor_busy"):
-            self.lbl_advisor_busy.setVisible(False)
+        is_court = isinstance(payload, dict) and payload.get("source") == "court"
+        if is_court:
+            self._court_busy = False
+        else:
+            self._advisor_busy = False
+            if hasattr(self, "lbl_advisor_busy"):
+                self.lbl_advisor_busy.setVisible(False)
         adv = self._get_advisor()
         if not adv or not isinstance(payload, dict):
             return
         meta: Dict[str, Any] = {}
-        if payload.get("kind") == "llm_raw":
+        if payload.get("kind") == "llm_pending_tool":
+            # Executes mutating LLM tool request safely on GUI main thread (so admin prompt works!)
+            t_name = str(payload.get("tool") or "")
+            t_args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
+            t_note = str(payload.get("note") or "")
+            model = str(payload.get("model") or "")
+            trace = list(payload.get("react_steps") or [])
+            out_t, meta = adv.agent.execute_tool(t_name, t_args)
+            tr_pfx = f"_🔎 ReAct Trace: {' → '.join(trace)}_\n" if trace else ""
+            prefix = f"{tr_pfx}⚡ **LLM Agent → `{t_name}`**{f' _({t_note})_' if t_note else ''}\n\n"
+            meta = dict(meta or {})
+            meta["llm_model"] = model
+            adv._append_message("advisor", prefix + out_t, meta=meta)
+        elif payload.get("kind") == "llm_raw":
             content = str(payload.get("content") or "")
             model = str(payload.get("model") or "")
-            stripped = content.strip()
-            if stripped.startswith("```"):
-                stripped = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", stripped, flags=re.DOTALL).strip()
+            obj = adv.agent._extract_tool_call_json(content)
             executed = False
-            if stripped.startswith("{") and stripped.endswith("}"):
+            if obj is not None:
                 try:
-                    obj = json.loads(stripped)
-                    if isinstance(obj, dict) and "tool" in obj:
-                        # Runs safely on GUI thread so admin auth dialogs work!
-                        out_t, meta = adv.agent.execute_tool(
-                            str(obj.get("tool") or ""),
-                            obj.get("args") if isinstance(obj.get("args"), dict) else {},
-                        )
-                        note = str(obj.get("note") or "")
-                        prefix = f"⚡ **LLM Agent → `{obj.get('tool')}`**{f' _({note})_' if note else ''}\n\n"
-                        meta = dict(meta or {})
-                        meta["llm_model"] = model
-                        adv._append_message("advisor", prefix + out_t, meta=meta)
-                        executed = True
+                    out_t, meta = adv.agent.execute_tool(
+                        str(obj.get("tool") or ""),
+                        obj.get("args") if isinstance(obj.get("args"), dict) else {},
+                    )
+                    note = str(obj.get("note") or "")
+                    prefix = f"⚡ **LLM Agent → `{obj.get('tool')}`**{f' _({note})_' if note else ''}\n\n"
+                    meta = dict(meta or {})
+                    meta["llm_model"] = model
+                    adv._append_message("advisor", prefix + out_t, meta=meta)
+                    executed = True
                 except Exception:
                     pass
             if not executed:
-                meta = {"llm_model": model, "suggestions": ["/hunt", "/mitre", "/brief", "/advise"]}
+                meta = {"llm_model": model, "suggestions": ["/hunt", "/triage", "/mitre", "/brief", "/advise"]}
                 adv._append_message("advisor", content, meta=meta)
         else:
             text_out = str(payload.get("text") or "")
             meta = dict(payload.get("meta") or {})
+            pending_cmd = str(meta.pop("pending_slash_cmd", "") or "").strip()
+            if pending_cmd:
+                # Executes deferred coreference mutation safely on Qt main thread
+                cmd_out, cmd_meta = adv._handle_slash_command(pending_cmd)
+                text_out = cmd_out
+                meta.update(cmd_meta or {})
             if meta.get("llm_fallback"):
                 text_out = f"_⚠️ Local LLM offline ({meta['llm_fallback']}) — answered by Local Genius Core:_\n\n" + text_out
             adv._append_message("advisor", text_out, meta=meta)
@@ -3261,8 +3288,9 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         if focus_cl is not None:
             self._render_cluster_forensics(str(focus_cl.get("cluster_id") or ""))
         else:
-            self.lbl_forensics_title.setText("Cluster Causal Forensics")
-            self.txt_forensics.setPlainText("No elevated lineage clusters right now. Use the Time-Machine Lab to simulate attacks, test commands, or inspect past episodes.")
+            if self._should_render("forensics", ("empty",)):
+                self.lbl_forensics_title.setText("Cluster Causal Forensics")
+                self.txt_forensics.setPlainText("No elevated lineage clusters right now. Use the Time-Machine Lab to simulate attacks, test commands, or inspect past episodes.")
 
         # Event stream
         sev_flt = self.combo_ev_sev.currentText() if hasattr(self, "combo_ev_sev") else "All Severities"
@@ -3314,7 +3342,7 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         self._invalidate_render("clusters", "events")
         self._refresh_observatory()
 
-    def _selected_cluster_id(self) -> str:
+    def _get_selected_cluster_id(self) -> str:
         row = self.table_clusters.currentRow()
         if row < 0:
             return ""
@@ -3322,7 +3350,7 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         return item.text().strip() if item else ""
 
     def _on_cluster_selected(self) -> None:
-        cid = self._selected_cluster_id()
+        cid = self._get_selected_cluster_id()
         self._selected_cluster_id = cid
         focus_cl = next((c for c in self._cached_clusters if c.get("cluster_id") == cid), None)
         self.causal_canvas.set_focus_cluster(focus_cl)
@@ -3335,18 +3363,36 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
             return
         foren = am.get_cluster_forensics(cluster_id)
         if not foren:
-            self.lbl_forensics_title.setText("Cluster Causal Forensics")
-            self.txt_forensics.setPlainText("Cluster is no longer active.")
+            if self._should_render("forensics", ("missing", cluster_id)):
+                self.lbl_forensics_title.setText("Cluster Causal Forensics")
+                self.txt_forensics.setPlainText("Cluster is no longer active.")
             return
         cl = foren["cluster"]
         exp = foren["explanation"]
+        foren_sig = (
+            cluster_id,
+            cl.get("verdict"),
+            cl.get("convergence_score"),
+            cl.get("contained"),
+            exp.get("threat_pct"),
+            exp.get("recommended_action"),
+            len(foren.get("timeline") or []),
+            tuple(exp.get("top_factors") or []),
+            tuple(foren.get("remote_ips") or []),
+        )
+        if not self._should_render("forensics", foren_sig):
+            return
         self.lbl_forensics_title.setText(
             f"Forensics: {cl.get('root_name', '?')} (PID {cl.get('root_pid', 0)})  •  AI {exp.get('threat_pct', 0)}% ({exp.get('recommended_action', 'OBSERVE')})"
         )
+        cont_pct = int(round(float(exp.get("containment_confidence", 0.0) or 0.0) * 100.0))
+        mitre_list = list(exp.get("mitre_techniques") or [])
         lines = [
             f"Verdict: {cl.get('verdict')}   |   Convergence: {cl.get('convergence_score')}   |   Logit: {exp.get('total_logit', 0):+.2f}   |   DNA Z: {exp.get('dna_anomaly_z', 0.0):.2f}σ",
-            f"Policy Context: {exp.get('policy_context_key', '—')}   |   RL Bias: {exp.get('policy_bias', 0.0):+.3f}",
+            f"Policy Context: {exp.get('policy_context_key', '—')}   |   RL Bias: {exp.get('policy_bias', 0.0):+.3f}   |   Contain Conf: {cont_pct}%",
         ]
+        if mitre_list:
+            lines.append(f"MITRE ATT&CK: {', '.join(mitre_list)} ({', '.join(exp.get('mitre_tactics') or [])})")
         if cl.get("predicted_next_phase"):
             lines.append(f"Predicted Next: {_short_phase(cl['predicted_next_phase'])} ({int(float(cl.get('predicted_next_prob', 0)) * 100)}%) | Escalation Risk: {int(float(cl.get('escalation_risk', 0)) * 100)}%")
         if cl.get("recalled_episode_id"):
@@ -3368,13 +3414,17 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         lines.append(f"\n── Signal Timeline ({len(foren.get('timeline') or [])} events) ──")
         for s in (foren.get("timeline") or [])[-16:]:
             lines.append(f"  [{s['time_str']}] {_PHASE_META.get(s['phase'], (s['phase'],))[0]} w={s['weight']:.2f} {s['signal_type']} (PID {s['pid']}) — {s['details']}")
+        vbar = self.txt_forensics.verticalScrollBar()
+        vpos = vbar.value() if vbar else 0
         self.txt_forensics.setPlainText("\n".join(lines))
+        if vbar:
+            vbar.setValue(min(vpos, vbar.maximum()))
 
     # ── Cluster & Event Actions ─────────────────────────────────────────────
 
     def _deep_inspect_cluster(self) -> None:
         am = self._get_aegismind()
-        cid = self._selected_cluster_id()
+        cid = self._get_selected_cluster_id()
         if not am or not cid:
             QMessageBox.information(self, "Select Cluster", "Select a cluster row first.")
             return
@@ -3385,7 +3435,7 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
 
     def _confirm_cluster_threat(self) -> None:
         am = self._get_aegismind()
-        cid = self._selected_cluster_id()
+        cid = self._get_selected_cluster_id()
         if not am or not cid:
             QMessageBox.information(self, "Select Cluster", "Select a cluster row first.")
             return
@@ -3398,7 +3448,7 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
 
     def _contain_cluster(self) -> None:
         am = self._get_aegismind()
-        cid = self._selected_cluster_id()
+        cid = self._get_selected_cluster_id()
         if not am or not cid:
             QMessageBox.information(self, "Select Cluster", "Select a cluster row first.")
             return
@@ -3411,7 +3461,7 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
 
     def _release_cluster(self) -> None:
         am = self._get_aegismind()
-        cid = self._selected_cluster_id()
+        cid = self._get_selected_cluster_id()
         if not am or not cid:
             QMessageBox.information(self, "Select Cluster", "Select a cluster row first.")
             return
@@ -3514,7 +3564,7 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
 
     def _load_selected_cluster_into_tm(self) -> None:
         am = self._get_aegismind()
-        cid = self._selected_cluster_id()
+        cid = self._get_selected_cluster_id()
         if not am or not cid:
             QMessageBox.information(self, "Select Cluster", "Select a live cluster row first.")
             return
@@ -4447,14 +4497,17 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         if not adv:
             QMessageBox.information(self, "Security Court", "AegisMind™ Advisor is not ready yet.")
             return
-        cid = self._selected_cluster_id()
+        if self._court_busy:
+            return
+        self._court_busy = True
+        cid = self._get_selected_cluster_id()
         self.lbl_sym_status.setText("⚖️ Security Court debating via local Ollama...")
         def _worker():
             try:
                 ok, md, _ = adv.agent.run_in_app_court(target_id=cid, target_type="cluster")
-                payload = {"kind": "reply", "text": md, "meta": {"refresh_ui": True, "court_ok": ok}}
+                payload = {"kind": "reply", "source": "court", "text": md, "meta": {"refresh_ui": True, "court_ok": ok}}
             except Exception as exc:
-                payload = {"kind": "reply", "text": f"Security Court notice: {exc}", "meta": {"refresh_ui": True, "court_ok": False}}
+                payload = {"kind": "reply", "source": "court", "text": f"Security Court notice: {exc}", "meta": {"refresh_ui": True, "court_ok": False}}
             if self.advisor_task_done:
                 try:
                     self.advisor_task_done.emit(payload)

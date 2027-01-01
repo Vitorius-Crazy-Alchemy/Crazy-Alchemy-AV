@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v4.2.4 Symbiosis
+# ⚡ Crazy Alchemy v4.3.1 Symbiosis
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,38 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v4.2.4 Symbiosis** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, LAN fleet management (**AlchemyMesh™**), PC maintenance & DNS hardening (**Device Options**), and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v4.3.1 Symbiosis** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, LAN fleet management (**AlchemyMesh™**), PC maintenance & DNS hardening (**Device Options**), and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station or older dual-core workstation requiring responsive low-overhead protection, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without stalling the desktop UI.
 
 ---
 
-## 🚀 What's New in Version 4.2.4 Symbiosis
+## 🚀 What's New in Version 4.3.1 Symbiosis
+
+- 🩹 **Hotfix — Update Self-Quarantine & Startup Crash Prevention ([`backend/antivirus.py`](backend/antivirus.py), [`backend/updater.py`](backend/updater.py)):**
+  - Replaced the two remaining literal `b"vssadmin.exe delete shadows"` checks in `backend/antivirus.py` with the import-time reversed marker `_VSS_EXE_SHADOW_PREFIX` so prior versions' Real-Time Shield cannot quarantine `backend/antivirus.py` from an unpacked update package on Desktop/Downloads.
+  - Hardened `verify_deployed_code_modules()` in `backend/updater.py` to validate unconditional local module imports against `source_dir` (preventing missing/quarantined source files from silently leaving older incompatible modules behind) and verify SHA-256 byte-for-byte parity between `source_dir` and `target_dir` after deployment.
+  - Bumped release metadata, native launcher (`CrazyAlchemy.exe`, `build/launcher_win.cs`, `build/launcher.manifest`), browser extension (`manifest.json`, `popup.html`), Inno Setup installer, uninstall cleanup markers (retaining `4.3.0` and earlier), and docs to `4.3.1`.
+
+<details>
+<summary>📋 Earlier Highlights from v4.3.0, v4.2.4, v4.2.3, v4.2.2, v4.2.1 & v4.2.0 Symbiosis</summary>
+
+### Version 4.3.0 Symbiosis
+
+- 🧬 **Antivirus Downloaded-Hash & Archive Correlation ([`backend/antivirus.py`](backend/antivirus.py), [`backend/antivirus_updater.py`](backend/antivirus_updater.py), [`backend/offline_scanner.py`](backend/offline_scanner.py), [`backend/realtime_shield.py`](backend/realtime_shield.py), [`backend/paths.py`](backend/paths.py), [`backend/fleet/sync_adapters.py`](backend/fleet/sync_adapters.py), [`main_win.py`](main_win.py)):**
+  - **MD5 & SHA-1 Hash Correlation Fixes:** Fixed `lookup_hash()` excluding records with a populated 64-char `hash_sha256` during local MD5 lookups, prioritized curated feeds (`MalwareBazaar`, `ThreatFox`, `URLhaus`, `CORE`, `Fleet`) over generic mirror rows, and added end-to-end 40-char SHA-1 feed ingestion (`hash_sha1` column, `idx_sig_sha1` index, MalwareBazaar CSV/API `sha1_hash`, and `sources/*.sha1.txt` mirrors).
+  - **ZIP Inner-Payload & Mark-of-the-Web (`Zone.Identifier`) Scanning:** Added bounded, in-memory `.zip` member hash & YARA inspection (`_scan_zip_archive_members`) for executable/script/macro-doc entries, plus NTFS `Zone.Identifier` (`ZoneId >= 3`) download-origin annotation and `malware_domains.db` correlation for unsigned internet downloads.
+  - **Live Cache Invalidation & Sibling DB Adoption:** Added `invalidate_hash_db_cache()` and `signature_generation` tracking across `SignatureUpdater`, `OfflineScanManager`, Fleet `apply_hashes_bundle()`, `FleetServerHub.add_custom_hash_and_publish()`, `AntivirusPage`, and `AegisMindEngine._cached_av_scan`. Upgraded `ensure_seeded_data()` sibling DB adoption (with `PRAGMA quick_check` and WAL/SHM sidecar cleanup) and added read-only sibling fallback lookup across standard runtime stores.
+  - **Downloads Resolution, Partial-Download Deferral & HerdPulse IOC Fix:** Shared Windows Shell `Downloads` folder resolution (`{374DE290-123F-4565-9164-39C4925E467B}`), skipped incomplete browser staging files (`.crdownload`, `.part`, `.opdownload`, `.partial`, `.download`) until rename completion, and fixed `_on_realtime_shield_threat` in `main_win.py` to read `ThreatDetection.hash_sha256` (with `hash_md5` fallback) so HerdPulse fleet IOC correlation fires properly.
+- 🧠 **AegisMind™ AI Brain & Security-Expert Upgrades ([`backend/aegismind_brain.py`](backend/aegismind_brain.py), [`backend/aegismind.py`](backend/aegismind.py), [`backend/aegismind_advisor.py`](backend/aegismind_advisor.py), [`backend/aegismind_agent.py`](backend/aegismind_agent.py), [`ui/pages/aegismind.py`](ui/pages/aegismind.py)):**
+  - Improved episodic recall persistence, Train Safe SQLite override deletion, Beta-smoothed priors, chain priors, multi-action bandit scoring, CLI Base64/caret deobfuscation, Python AST inspection, MITRE mapping, `/whatif` & `/triage` grounding, and GUI-thread ReAct tool execution.
+- 🌆 **ALCHEMAP™ Gibson 3D Cyber-City Map Security & Stability Fixes ([`backend/cyber_map_engine.py`](backend/cyber_map_engine.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py)):**
+  - Hardened CGNAT / IPv6 `_subnet_prefix`, DNS entropy & beacon parsing, blast-radius hub isolation, full telemetry fusion (Exfil, Fleet, HerdPulse, Symbiosis, DNS Tunnel, Plaintext, Watchlist, TelemetryShield), and fixed `_cached_hit_nodes` leaks with expanded security controls.
+- 🔒 **Suite-Wide Security & Reliability Fixes:**
+  - Hardened Fleet/Gateway HMAC (`NaN`/`inf` + ReplayCache poisoning prevention), atomic token handling and tamper-evident `LedgerLog`, `apply_exclusions_bundle` hashless guard, Symbiosis `NaN` clamping & `CO_PILOT` verdict binding, `ExploitShield` ASR GUID injection rejection, `BrowserShield` spoofed-domain blocking, `BeaconEntropyShaper` expiry, `Profiles` CSV/factory-reset ordering, `AdaptiveProfiles` lease validation, and `Antivirus` memory scan safety.
+- 🏷️ **Release Alignment (`v4.3.0 Symbiosis`):** Bumped app metadata, launcher manifest/source (`build/launcher_win.cs`, `build/launcher.manifest`), Web Shield extension (`manifest.json`, `popup.html`), Inno Setup installer, uninstall markers (preserving `4.2.4` and earlier cleanup entries), `requirements.txt`, `backend/fleet/client.py`, signature DB metadata, and documentation to `4.3.0`.
+
+### Version 4.2.4 Symbiosis
 
 - 🛠️ **New `🛠️ Device Options` PC Maintenance & Hardening Suite ([`backend/device_options.py`](backend/device_options.py), [`ui/pages/device_options.py`](ui/pages/device_options.py), [`backend/network_safeguards.py`](backend/network_safeguards.py)):**
   - Added a dedicated 7-tab **Device Options** view in the left sidebar (with lazy loading and PyInstaller bundling in [`build/build_win.spec`](build/build_win.spec)): **Temp Cleaner** (10 junk/cache categories), **Optimize Win 11** (10 reversible performance/privacy tweaks, Power Plan selector & Hibernation toggle), **Registry Cleaner** (conservative stale-key scan with automatic `.reg` backup & restore), **Secure DNS (DoH/DoT)**, **Windows Logs** (`wevtutil` clear all / selected Event Logs), **DISM & Repair** (streaming DISM, SFC, CHKDSK, SMART health & SSD TRIM), and **PC Maintenance** (Startup Programs Manager, Network Stack Repair & Reset, Pending Reboot check, System Restore Point creator, Icon Cache rebuild, Battery Report & live System Health snapshot).
@@ -27,9 +52,6 @@ Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-
   - Added YARA locking (`_yara_lock`), explicit scan timeouts, large-file concurrency throttling (`Semaphore(2)`), overlapping 8 MB chunk streaming for files over 50 MB, `MemoryError` resilience, per-scan thread-local SQLite connection pools, symlink/NTFS junction skipping, and Python self-process command-line detection in `is_antivirus_process`.
   - Replaced unbounded thread spawning in `EmailAttachmentHandler` with a bounded `ThreadPoolExecutor(max_workers=4)`, added scan re-entry guards (`_scan_in_progress`), coalesced quarantine table refreshes (150 ms), and deduplicated taskbar COM progress updates while preserving `TBPF_ERROR`.
 - 🏷️ **Release Alignment (`v4.2.4 Symbiosis`):** Bumped app metadata, launcher manifest/binary (`CrazyAlchemy.exe`), Web Shield extension (`manifest.json` & `popup.html`), Inno Setup installer, uninstall markers (preserving prior `4.2.3`/`4.2.2` cleanup entries), `requirements.txt`, `backend/fleet/client.py`, signature DB metadata, and documentation to `4.2.4`.
-
-<details>
-<summary>📋 Earlier Highlights from v4.2.3, v4.2.2, v4.2.1 & v4.2.0 Symbiosis</summary>
 
 ### Version 4.2.3 Symbiosis
 
@@ -710,7 +732,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_4_2_4/
+CrazyAlchemy_4_3_0/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -732,7 +754,7 @@ CrazyAlchemy_4_2_4/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_4_2_4`).
+1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_4_3_0`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 4. To upgrade an older installation in-place without losing settings, profiles, quarantine vaults, or signature databases, double-click `update.bat` or run `python main_win.py --update`.
@@ -740,7 +762,7 @@ CrazyAlchemy_4_2_4/
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd D:\Vitorius\CrazyAlchemy_4_2_4
+cd D:\Vitorius\CrazyAlchemy_4_3_0
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -748,7 +770,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v4.2.4 Symbiosis
+# 4. Launch Crazy Alchemy v4.3.1 Symbiosis
 python main_win.py
 ```
 
@@ -778,5 +800,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v4.2.4 Symbiosis
+- **Edition:** Crazy Alchemy v4.3.1 Symbiosis
 - **License:** Released under the [MIT License](LICENSE).

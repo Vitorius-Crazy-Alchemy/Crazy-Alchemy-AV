@@ -113,7 +113,8 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         title_box.setSpacing(3)
         lbl_title = QLabel("Device Options & Windows 11 Maintenance")
         lbl_title.setObjectName("HeroTitle")
-        self.lbl_hero_sub = QLabel("Temp Cleaner • Optimize Windows 11 • Registry Cleaner • Secure DNS (DoH / DoT) • DISM & SFC Repair")
+        self._default_hero_sub = "Temp Cleaner • Optimize Windows 11 • Registry Cleaner • Secure DNS (DoH / DoT) • DISM & SFC Repair"
+        self.lbl_hero_sub = QLabel(self._default_hero_sub)
         self.lbl_hero_sub.setObjectName("HeroSub")
         self.lbl_hero_pills = QLabel("Loading live device health snapshot...")
         self.lbl_hero_pills.setObjectName("HeroPills")
@@ -1322,7 +1323,10 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
 
         def worker():
             ok, msg = dev_ops.create_restore_point("Crazy Alchemy Device Maintenance")
-            self._action_notice.emit(ok, "System Restore Point", msg)
+            try:
+                self._action_notice.emit(ok, "System Restore Point", msg)
+            except RuntimeError:
+                pass
             self._log_event("device_restore_point", "info" if ok else "warning", msg)
 
         threading.Thread(target=worker, daemon=True, name="devopt-restore-point").start()
@@ -1334,10 +1338,13 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
     def _battery_report(self):
         def worker():
             ok, msg = dev_ops.generate_battery_report()
-            if ok:
-                self._action_notice.emit(True, "Battery Report Generated", f"Saved battery health report to:\n{msg}")
-            else:
-                self._action_notice.emit(False, "Battery Report", msg)
+            try:
+                if ok:
+                    self._action_notice.emit(True, "Battery Report Generated", f"Saved battery health report to:\n{msg}")
+                else:
+                    self._action_notice.emit(False, "Battery Report", msg)
+            except RuntimeError:
+                pass
 
         threading.Thread(target=worker, daemon=True, name="devopt-battery").start()
 
@@ -1407,4 +1414,6 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
             QMessageBox.warning(self, "Startup Manager", msg)
 
     def _show_action_notice(self, ok: bool, title: str, msg: str):
+        if hasattr(self, "lbl_hero_sub") and hasattr(self, "_default_hero_sub") and title == "System Restore Point":
+            self.lbl_hero_sub.setText(self._default_hero_sub)
         (QMessageBox.information if ok else QMessageBox.warning)(self, title, msg)

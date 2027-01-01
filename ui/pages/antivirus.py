@@ -141,6 +141,11 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
             self.btn_update.setEnabled(True)
             if hasattr(self, 'btn_full_update') and self.btn_full_update:
                 self.btn_full_update.setEnabled(True)
+            if (ok or count > 0) and hasattr(self.av_engine, "invalidate_hash_db_cache"):
+                try:
+                    self.av_engine.invalidate_hash_db_cache()
+                except Exception:
+                    pass
 
             if ok:
                 msg_low = msg.lower()
@@ -771,16 +776,13 @@ class AntivirusPage(QScrollArea if HAS_PYQT6 else object):
 
     def _get_downloads_dir(self) -> str:
         """Resolves the user's Downloads directory across Windows and Linux environments."""
-        if sys.platform == "win32":
-            try:
-                import winreg
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
-                    val, _ = winreg.QueryValueEx(k, "{374DE290-123F-4565-9164-39C4925E467B}")
-                    expanded = os.path.expandvars(val)
-                    if os.path.isdir(expanded):
-                        return expanded
-            except Exception:
-                pass
+        try:
+            from backend.antivirus import get_windows_downloads_dir
+            win_dl = get_windows_downloads_dir()
+            if win_dl is not None:
+                return str(win_dl)
+        except Exception:
+            pass
         std = os.path.expanduser("~/Downloads")
         return std if os.path.exists(std) else os.path.expanduser("~")
 

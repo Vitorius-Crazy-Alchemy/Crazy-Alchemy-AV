@@ -549,12 +549,19 @@ class AgentBridge:
 
         hub = self.get_symbiosis_hub()
         if is_admin and hub is not None and name != "rollback_receipt":
+            target_id_hint = str(
+                clean_args.get("cluster_id")
+                or clean_args.get("target_id")
+                or clean_args.get("ip")
+                or ""
+            ).strip()
             sym_ok, sym_reason = hub.check_action_permitted(
                 name,
                 is_mutating=True,
                 scope=principal.scope,
                 verdict_id=verdict_id,
                 is_rollback=is_rollback,
+                target_id=target_id_hint,
             )
             if not sym_ok:
                 self._audit("symbiosis_denied", "warning", f"Symbiosis blocked '{name}': {sym_reason}", client_ip=principal.client_ip, key_id=principal.key_id, tool=name)

@@ -164,6 +164,7 @@ class LogsPage(QWidget if HAS_PYQT6 else object):
             filtered.append(e)
 
         render_sig = (
+            src_mode if 'src_mode' in locals() else 'local',
             search_txt,
             sev_filter,
             len(events),
