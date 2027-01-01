@@ -1,6 +1,6 @@
 {
-  "version": "4.3.1 Symbiosis",
-  "app_name": "Crazy Alchemy v4.3.1 Symbiosis",
+  "version": "4.3.3 Symbiosis",
+  "app_name": "Crazy Alchemy v4.3.3 Symbiosis",
   "developer": "Crazy Alchemy",
   "license": "MIT",
   "profiles": {
@@ -38,11 +38,11 @@
       "allowed_services": ["DNS", "HTTPS", "HTTP", "SSH", "CorporateWork", "CoreNetworking", "NTP"],
       "blocked_ports": [],
       "allowed_ports": [
-        {"port": "443", "protocol": "tcp"},
-        {"port": "80", "protocol": "tcp"},
-        {"port": "22", "protocol": "tcp"},
-        {"port": "8443", "protocol": "tcp"},
-        {"port": "8080", "protocol": "tcp"}
+        {"port": "443", "protocol": "tcp", "direction": "out"},
+        {"port": "80", "protocol": "tcp", "direction": "out"},
+        {"port": "22", "protocol": "tcp", "direction": "out"},
+        {"port": "8443", "protocol": "tcp", "direction": "out"},
+        {"port": "8080", "protocol": "tcp", "direction": "out"}
       ],
       "logging": "full",
       "icmp_block": true,
@@ -72,10 +72,10 @@
       "allowed_services": ["DNS", "HTTPS", "HTTP", "CoreNetworking", "Loopback"],
       "blocked_ports": [],
       "allowed_ports": [
-        {"port": "443", "protocol": "tcp"},
-        {"port": "80", "protocol": "tcp"},
-        {"port": "53", "protocol": "udp"},
-        {"port": "53", "protocol": "tcp"}
+        {"port": "443", "protocol": "tcp", "direction": "out"},
+        {"port": "80", "protocol": "tcp", "direction": "out"},
+        {"port": "53", "protocol": "udp", "direction": "out"},
+        {"port": "53", "protocol": "tcp", "direction": "out"}
       ],
       "logging": "full",
       "icmp_block": true,
