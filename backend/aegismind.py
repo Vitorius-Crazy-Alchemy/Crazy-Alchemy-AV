@@ -66,6 +66,7 @@ from backend.aegismind_brain import (
     ACTION_SUSPEND_THREAT,
     AegisCognitiveBrain,
     CognitiveAssessment,
+    _deobfuscate_command_line,
 )
 from backend.network_safeguards import (
     DYNAMIC_JIT_AND_OVERLAY_MODULE_MARKERS,
@@ -727,6 +728,7 @@ class LineageThreatCluster:
     exe_paths: Dict[int, str] = field(default_factory=dict)
     script_targets: Dict[int, str] = field(default_factory=dict)
     phase_scores: Dict[str, float] = field(default_factory=dict)
+    phase_last_seen: Dict[str, float] = field(default_factory=dict)
     signals: Deque[BehavioralSignal] = field(default_factory=lambda: deque(maxlen=96))
     spawn_timestamps: Deque[float] = field(default_factory=lambda: deque(maxlen=48))
     spawned_tool_names: Deque[str] = field(default_factory=lambda: deque(maxlen=48))
@@ -846,6 +848,7 @@ class LineageThreatCluster:
             "frozen_pids": list(self.frozen_pids),
             "blocked_apps": list(self.blocked_apps),
             "blocked_ips": list(self.blocked_ips),
+            "remote_ips_seen": sorted(str(ip) for ip in (self.remote_ips_seen or ()))[:24],
             "quarantined_files": list(self.quarantined_files),
             "cross_engine_hits": self.cross_engine_hits,
             "ai_threat_prob": round(assess.threat_probability, 3) if assess else 0.0,
@@ -861,6 +864,9 @@ class LineageThreatCluster:
             "recommended_action": assess.recommended_action if assess else ACTION_OBSERVE,
             "last_action_executed": self.last_action_executed,
             "ai_reasoning": list(assess.top_factors) if assess else [],
+            "mitre_techniques": list(getattr(assess, "mitre_techniques", []) or []) if assess else [],
+            "mitre_tactics": list(getattr(assess, "mitre_tactics", []) or []) if assess else [],
+            "containment_confidence": round(float(getattr(assess, "containment_confidence", 0.0) or 0.0), 3) if assess else 0.0,
             "last_updated": self.last_updated,
             "last_updated_str": time.strftime("%H:%M:%S", time.localtime(self.last_updated)),
             "recent_summary": recent_sigs[-1].details if recent_sigs else "",
@@ -1115,6 +1121,7 @@ class AegisMindEngine:
         self._clusters: Dict[str, LineageThreatCluster] = {}
         self._pid_to_cluster: Dict[int, str] = {}
         self._seen_procs: Dict[int, float] = {}  # pid -> create_time
+        self._seen_proc_names: Dict[int, str] = {}  # fallback for AccessDenied create_time == 0.0
         self._seen_seeded: bool = False
         self._proc_meta_cache: Dict[int, Tuple[float, str, str, int, float]] = {}
         self._allowlisted_lineages: Set[str] = set()
@@ -2057,6 +2064,7 @@ class AegisMindEngine:
                 file_path=file_path,
             )
             cl.signals.append(sig)
+            cl.phase_last_seen[phase] = now
             decayed_map = cl.decayed_phase_scores(now)
             for ph_k in list(cl.phase_scores.keys()):
                 if ph_k not in decayed_map:
@@ -2069,7 +2077,10 @@ class AegisMindEngine:
             self._total_signals += 1
 
             conv_score, active_phases = cl.convergence_score(now)
-            active_phase_names = [p for p in ALL_PHASES if p in decayed_map]
+            active_phase_names = sorted(
+                (p for p in ALL_PHASES if p in decayed_map),
+                key=lambda p: (cl.phase_last_seen.get(p, 0.0), ALL_PHASES.index(p)),
+            )
             sig_tuples = [(s.signal_type, s.phase, s.weight) for s in cl.signals]
             remote_ports_snap = [
                 int(ep.rsplit(":", 1)[1]) for ep in cl.remote_endpoint_timestamps.keys() if ":" in ep
@@ -2284,7 +2295,7 @@ class AegisMindEngine:
                     self.symbiosis_hub.ingest_aegismind_event(evt)
                 except Exception:
                     pass
-            elif self.fw_logger and should_contain and not is_training:
+            if self.fw_logger and should_contain and not is_training:
                 try:
                     self.fw_logger.log_event(
                         "aegismind_containment",
@@ -2531,11 +2542,12 @@ class AegisMindEngine:
             sig = (int(st.st_mtime_ns), int(st.st_size))
         except OSError:
             return None
+        sig_gen = int(getattr(self.av_engine, "signature_generation", 0) or 0)
         norm = os.path.normcase(os.path.normpath(cleaned))
         with self._lock:
             cached = self._av_scan_cache.get(norm)
-            if cached and cached[0] == sig[0] and cached[1] == sig[1]:
-                return cached[2]
+            if cached and cached[0] == sig[0] and cached[1] == sig[1] and len(cached) >= 4 and cached[2] == sig_gen:
+                return cached[3]
         hit_dict: Optional[Dict[str, Any]] = None
         try:
             threat = self.av_engine.scan_file(cleaned)
@@ -2551,7 +2563,7 @@ class AegisMindEngine:
         with self._lock:
             if len(self._av_scan_cache) >= 512:
                 self._av_scan_cache.clear()
-            self._av_scan_cache[norm] = (sig[0], sig[1], hit_dict)
+            self._av_scan_cache[norm] = (sig[0], sig[1], sig_gen, hit_dict)
         return hit_dict
 
     def _pre_arm_chronovault(self, cl: LineageThreatCluster) -> int:
@@ -2750,6 +2762,7 @@ class AegisMindEngine:
         trigger_sig: BehavioralSignal,
         conv_score: float,
         active_phases: List[str],
+        manual_override: bool = False,
     ) -> str:
         """
         Deterministically neutralizes an active AI-agent / unknown-exploit attack cluster:
@@ -2757,17 +2770,17 @@ class AegisMindEngine:
         2. Blocks standalone untrusted binaries & external attacker IPs (never blocks shared OS interpreters/LAN/DNS).
         3. Records incident in Audit Enterprise & elevates AegisChameleon EAPM.
         """
-        if is_gaming_profile_active(self.profiles):
+        if is_gaming_profile_active(self.profiles) and not manual_override:
             with self._lock:
                 cl.verdict = "ALERT_ONLY (Gaming)"
             return "Alert-Only (Gaming Posture)"
 
-        if self.is_training_mode():
+        if self.is_training_mode() and not manual_override:
             with self._lock:
                 cl.verdict = "TRAINING_OBSERVED"
             return "Observed (Training Mode - Audit Only)"
 
-        if not self.is_auto_contain_enabled():
+        if not self.is_auto_contain_enabled() and not manual_override:
             with self._lock:
                 cl.verdict = "ALERT_ONLY"
             return "Detected (Alert-Only Mode)"
@@ -2794,99 +2807,103 @@ class AegisMindEngine:
                 cl.verdict = "ALERT_ONLY (Browser Protected)"
             return "Alert-Only (Verified Browser Protected)"
 
-        def _collect_children(seed_pids: List[int]) -> List[int]:
-            added: List[int] = []
-            if not HAS_PSUTIL:
+        completed_ok = False
+        try:
+            def _collect_children(seed_pids: List[int]) -> List[int]:
+                added: List[int] = []
+                if not HAS_PSUTIL:
+                    return added
+                for tpid in list(seed_pids):
+                    try:
+                        proc = psutil.Process(tpid)
+                        for child in proc.children(recursive=True):
+                            if child.pid > 4 and child.pid != os.getpid():
+                                if child.pid not in target_pids:
+                                    target_pids.append(child.pid)
+                                    added.append(child.pid)
+                                names_map[child.pid] = (child.name() or "").lower()
+                                try:
+                                    exes_map[child.pid] = child.exe() or ""
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
                 return added
-            for tpid in list(seed_pids):
-                try:
-                    proc = psutil.Process(tpid)
-                    for child in proc.children(recursive=True):
-                        if child.pid > 4 and child.pid != os.getpid():
-                            if child.pid not in target_pids:
-                                target_pids.append(child.pid)
-                                added.append(child.pid)
-                            names_map[child.pid] = (child.name() or "").lower()
-                            try:
-                                exes_map[child.pid] = child.exe() or ""
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
-            return added
 
-        _collect_children(target_pids)
+            _collect_children(target_pids)
 
-        # Pass 1: Suspend parents/root first to eliminate fork-race escapes
-        for tpid in list(target_pids):
-            pname = names_map.get(tpid, "")
-            pexe = exes_map.get(tpid, "")
-            if (
-                _is_protected_os_or_suite_process(pname, pexe, tpid)
-                or is_gaming_or_anticheat_process(pname, pexe)
-                or is_trusted_web_browser_process(pname, pexe)
-            ):
-                continue
-            if _suspend_or_resume_pid_win32(tpid, suspend=True):
-                frozen_pids.append(tpid)
-
-        # Pass 2: Catch & freeze any children spawned milliseconds before root suspension completed
-        late_children = _collect_children(target_pids)
-        for lpid in late_children:
-            pname = names_map.get(lpid, "")
-            pexe = exes_map.get(lpid, "")
-            if (
-                _is_protected_os_or_suite_process(pname, pexe, lpid)
-                or is_gaming_or_anticheat_process(pname, pexe)
-                or is_trusted_web_browser_process(pname, pexe)
-            ):
-                continue
-            if _suspend_or_resume_pid_win32(lpid, suspend=True):
-                frozen_pids.append(lpid)
-
-        # Pass 3: Block standalone untrusted binaries & external attacker IPs (never global system interpreters/browsers)
-        for tpid in target_pids:
-            pname = names_map.get(tpid, "")
-            pexe = exes_map.get(tpid, "")
-            if (
-                _is_protected_os_or_suite_process(pname, pexe, tpid)
-                or is_gaming_or_anticheat_process(pname, pexe)
-                or is_trusted_web_browser_process(pname, pexe)
-            ):
-                continue
-            if (
-                self.fw_core
-                and pexe
-                and pname not in SHARED_SYSTEM_INTERPRETERS
-                and os.path.isfile(pexe)
-                and not is_trusted_signed_binary_cached(pexe, allow_staging=True)
-            ):
-                try:
-                    if self.fw_core.block_app(pname or os.path.basename(pexe), pexe):
-                        blocked_apps.append(pexe)
-                except Exception:
-                    pass
-
-        if self.fw_core and not root_is_browser:
-            for rip in ips_to_block[:6]:
-                if is_protected_gaming_ip(rip) or is_non_routable_or_critical_ip(rip, include_private=True):
+            # Pass 1: Suspend parents/root first to eliminate fork-race escapes
+            for tpid in list(target_pids):
+                pname = names_map.get(tpid, "")
+                pexe = exes_map.get(tpid, "")
+                if (
+                    _is_protected_os_or_suite_process(pname, pexe, tpid)
+                    or is_gaming_or_anticheat_process(pname, pexe)
+                    or is_trusted_web_browser_process(pname, pexe)
+                ):
                     continue
-                try:
-                    if self.fw_core.block_ip(rip, reason=f"AegisMind Containment ({trigger_sig.signal_type})"):
-                        blocked_ips.append(rip)
-                except Exception:
-                    pass
+                if _suspend_or_resume_pid_win32(tpid, suspend=True):
+                    frozen_pids.append(tpid)
 
-        now = time.time()
-        with self._lock:
-            cl._containing = False
-            cl.contained = True
-            cl.contained_at = now
-            cl.frozen_pids = frozen_pids
-            cl.blocked_apps = blocked_apps
-            cl.blocked_ips = blocked_ips
-            cl.verdict = "CONTAINED"
-            self._total_containments += 1
+            # Pass 2: Catch & freeze any children spawned milliseconds before root suspension completed
+            late_children = _collect_children(target_pids)
+            for lpid in late_children:
+                pname = names_map.get(lpid, "")
+                pexe = exes_map.get(lpid, "")
+                if (
+                    _is_protected_os_or_suite_process(pname, pexe, lpid)
+                    or is_gaming_or_anticheat_process(pname, pexe)
+                    or is_trusted_web_browser_process(pname, pexe)
+                ):
+                    continue
+                if _suspend_or_resume_pid_win32(lpid, suspend=True):
+                    frozen_pids.append(lpid)
+
+            # Pass 3: Block standalone untrusted binaries & external attacker IPs (never global system interpreters/browsers)
+            for tpid in target_pids:
+                pname = names_map.get(tpid, "")
+                pexe = exes_map.get(tpid, "")
+                if (
+                    _is_protected_os_or_suite_process(pname, pexe, tpid)
+                    or is_gaming_or_anticheat_process(pname, pexe)
+                    or is_trusted_web_browser_process(pname, pexe)
+                ):
+                    continue
+                if (
+                    self.fw_core
+                    and pexe
+                    and pname not in SHARED_SYSTEM_INTERPRETERS
+                    and os.path.isfile(pexe)
+                    and not is_trusted_signed_binary_cached(pexe, allow_staging=True)
+                ):
+                    try:
+                        if self.fw_core.block_app(pname or os.path.basename(pexe), pexe):
+                            blocked_apps.append(pexe)
+                    except Exception:
+                        pass
+
+            if self.fw_core and not root_is_browser:
+                for rip in ips_to_block[:6]:
+                    if is_protected_gaming_ip(rip) or is_non_routable_or_critical_ip(rip, include_private=True):
+                        continue
+                    try:
+                        if self.fw_core.block_ip(rip, reason=f"AegisMind Containment ({trigger_sig.signal_type})"):
+                            blocked_ips.append(rip)
+                    except Exception:
+                        pass
+            completed_ok = True
+        finally:
+            now = time.time()
+            with self._lock:
+                cl._containing = False
+                if completed_ok:
+                    cl.contained = True
+                    cl.contained_at = now
+                    cl.frozen_pids = frozen_pids
+                    cl.blocked_apps = blocked_apps
+                    cl.blocked_ips = blocked_ips
+                    cl.verdict = "CONTAINED"
+                    self._total_containments += 1
 
         # Push telemetry to EnterpriseAudit & AegisChameleon EAPM
         if self.enterprise_audit and hasattr(self.enterprise_audit, "record_file_access"):
@@ -3198,7 +3215,7 @@ class AegisMindEngine:
                     details=notes,
                     timestamp=time.time(),
                 )
-                act = self._contain_cluster(cl, trig, max(1.2, conv_score), active_phases or [PHASE_P4_EVASION_MEM])
+                act = self._contain_cluster(cl, trig, max(1.2, conv_score), active_phases or [PHASE_P4_EVASION_MEM], manual_override=True)
                 msg_parts.append(act)
             if quarantine:
                 target_q = eff_exe or eff_script
@@ -3259,7 +3276,7 @@ class AegisMindEngine:
         was_training = self.is_training_mode()
         if was_training:
             return False, "Disable Training Sandbox mode (or use Confirm Threat) before freezing processes."
-        res = self._contain_cluster(cl, trig, max(1.25, conv_score), phases)
+        res = self._contain_cluster(cl, trig, max(1.25, conv_score), phases, manual_override=True)
         return True, res
 
     def inspect_cluster_deeply(self, cluster_id: str) -> Tuple[bool, str]:
@@ -3348,7 +3365,7 @@ class AegisMindEngine:
             is_safe_skip = (
                 is_non_routable_or_critical_ip(remote_ip, include_private=True)
                 or is_protected_gaming_ip(remote_ip)
-                or is_gaming_profile_active()
+                or is_gaming_profile_active(self.profiles)
             )
             if self.is_training_mode():
                 action_label = f"Brain Trap Alert Only (Training Sandbox) — {remote_ip}"
@@ -3633,6 +3650,29 @@ class AegisMindEngine:
                 signals=(eff_sig,),
                 notes=notes,
             )
+        feats, motifs, toks = self.brain.extract_features(
+            process_name=p_low,
+            exe_path=cleaned_exe,
+            signals=[(eff_sig, PHASE_P1_RECON, 0.2)] if eff_sig and eff_sig != "*" else [],
+            is_signed=bool(is_trusted_signed_binary_cached(cleaned_exe, allow_staging=True)),
+            is_staging=bool(_is_extended_staging(cleaned_exe)),
+        )
+        file_sha = _sha256_file(Path(cleaned_exe))
+        self.brain.learn_from_episode(
+            episode_id=f"safe_app_{hashlib.sha1(ek.encode('utf-8', errors='ignore')).hexdigest()[:12]}",
+            label="safe",
+            confidence=0.96,
+            root_name=p_low,
+            root_exe=cleaned_exe,
+            file_sha256=file_sha,
+            signals=[eff_sig] if eff_sig and eff_sig != "*" else [],
+            feature_keys=feats,
+            motifs=motifs,
+            tokens=toks,
+            action_taken="User Trained Safe App",
+            outcome="user_trained_safe",
+            summary=notes or f"User trained safe app: {os.path.basename(cleaned_exe) or p_low}",
+        )
         return True, f"Trained AegisMind to trust '{os.path.basename(cleaned_exe) or p_low}'."
 
     def get_learned_baselines(self) -> List[Dict[str, Any]]:
@@ -3651,9 +3691,10 @@ class AegisMindEngine:
             return False
         conn: Optional[sqlite3.Connection] = None
         deleted = False
+        removed_meta: Optional[Dict[str, Any]] = None
         with self._lock:
             self._allowlisted_lineages.discard(baseline_key)
-            self._baselines.pop(baseline_key, None)
+            removed_meta = self._baselines.pop(baseline_key, None)
             try:
                 conn = self._connect_baseline_db()
                 cur = conn.execute("DELETE FROM learned_baselines WHERE baseline_key = ?", (baseline_key,))
@@ -3668,25 +3709,32 @@ class AegisMindEngine:
                         conn.close()
                     except Exception:
                         pass
+        if deleted and removed_meta:
+            self.brain.forget_safe_baseline(
+                exe_path=str(removed_meta.get("exe_path") or ""),
+                process_name=str(removed_meta.get("lineage_label") or removed_meta.get("display_name") or ""),
+            )
         return deleted
 
     def clear_baselines(self, user_only: bool = False) -> int:
         """Clears stored baselines (all, or user-trained rules only)."""
         conn: Optional[sqlite3.Connection] = None
         removed = 0
+        removed_metas: List[Tuple[str, str]] = []
         with self._lock:
             try:
                 conn = self._connect_baseline_db()
                 if user_only:
-                    user_keys = [
-                        r[0] for r in conn.execute(
-                            "SELECT baseline_key FROM learned_baselines WHERE trust_state = 'user_trained_safe'"
-                        ).fetchall()
-                    ]
+                    rows = conn.execute(
+                        "SELECT baseline_key, exe_path, lineage_label FROM learned_baselines WHERE trust_state = 'user_trained_safe'"
+                    ).fetchall()
                     cur = conn.execute("DELETE FROM learned_baselines WHERE trust_state = 'user_trained_safe'")
-                    for uk in user_keys:
-                        self._allowlisted_lineages.discard(uk)
+                    for r in rows:
+                        self._allowlisted_lineages.discard(r[0])
+                        removed_metas.append((str(r[1] or ""), str(r[2] or "")))
                 else:
+                    rows = conn.execute("SELECT exe_path, lineage_label FROM learned_baselines").fetchall()
+                    removed_metas = [(str(r[0] or ""), str(r[1] or "")) for r in rows]
                     cur = conn.execute("DELETE FROM learned_baselines")
                     self._allowlisted_lineages.clear()
                     self._benign_learn_seen.clear()
@@ -3701,6 +3749,8 @@ class AegisMindEngine:
                         conn.close()
                     except Exception:
                         pass
+        for ep, ll in removed_metas:
+            self.brain.forget_safe_baseline(exe_path=ep, process_name=ll)
         return removed
 
     def reset_to_defaults(self) -> None:
@@ -3880,17 +3930,22 @@ class AegisMindEngine:
                 details=f"Discovery tool '{p_low}' executed by '{parent_name}' ({cmd_str[:120]})",
             ) or last_evt
 
-        # D. Inline Exploit / Obfuscation / Tampering Markers (covers python/node/powershell/etc.)
+        # D. Inline Exploit / Obfuscation / Tampering Markers (covers python/node/powershell/etc. + decoded CLI)
+        canon_cmd, dec_cli_chunks, was_cli_obf = _deobfuscate_command_line(cmd_str)
+        effective_cmd_low = f"{canon_cmd} {' '.join(dec_cli_chunks)}".lower() if (dec_cli_chunks or was_cli_obf) else cmd_low
         is_python_test_runner = (
             p_low in {"python.exe", "pythonw.exe", "py.exe"}
             and not (exe_path and _is_extended_staging(exe_path))
             and any(t in cmd_low for t in (" -m pytest", " -m unittest", " -m ruff", " -m mypy"))
         )
+        matched_inline = False
         if not is_benign_dev_tool and not is_python_test_runner:
             for marker, phase, tag, weight in INLINE_EXPLOIT_MARKERS:
-                if marker in cmd_low:
-                    if tag == "SuiteServiceTampering" and not any(v in cmd_low for v in _SERVICE_TAMPER_VERBS):
+                if marker in effective_cmd_low:
+                    if tag == "SuiteServiceTampering" and not any(v in effective_cmd_low for v in _SERVICE_TAMPER_VERBS):
                         continue
+                    matched_inline = True
+                    dec_note = " (inside deobfuscated/Base64 payload)" if (marker not in cmd_low) else ""
                     last_evt = self._record_signal(
                         pid=pid,
                         process_name=p_low,
@@ -3900,8 +3955,22 @@ class AegisMindEngine:
                         signal_type=f"Command.{tag}",
                         phase=phase,
                         weight=weight,
-                        details=f"Detected '{marker}' inside {p_low} command line",
+                        details=f"Detected '{marker}' inside {p_low} command line{dec_note}",
+                        cmdline=cmdline,
                     ) or last_evt
+            if was_cli_obf and dec_cli_chunks and not matched_inline and not is_browser_proc:
+                last_evt = self._record_signal(
+                    pid=pid,
+                    process_name=p_low,
+                    exe_path=exe_path,
+                    ppid=ppid,
+                    create_time=create_time,
+                    signal_type="Command.ObfuscatedBase64Payload",
+                    phase=PHASE_P2_MUTATION,
+                    weight=0.50,
+                    details=f"De-obfuscated Base64/caret/backtick payload in {p_low}: {dec_cli_chunks[0][:100]}",
+                    cmdline=cmdline,
+                ) or last_evt
 
         # E. High-entropy encoded blob / inline script payload (ignore filesystem paths, CLI flags & URLs)
         b64_match = _BASE64_BLOB_RE.search(cmd_str)
@@ -4050,6 +4119,7 @@ class AegisMindEngine:
         if not HAS_PSUTIL:
             return
         active_seen: Dict[int, float] = {}
+        active_names: Dict[int, str] = {}
         new_procs: List[Tuple[Any, dict, float]] = []
         pid_names: Dict[int, str] = {}
         passive_cands: List[Tuple[int, str, str]] = []
@@ -4067,15 +4137,19 @@ class AegisMindEngine:
             pid_names[pid] = name
             ct = float(info.get("create_time") or 0.0)
             active_seen[pid] = ct
+            active_names[pid] = name.lower()
             if exe_p and name:
                 passive_cands.append((pid, name.lower(), exe_p))
-            if self._seen_procs.get(pid) == ct and ct > 0.0:
-                continue
+            if pid in self._seen_procs:
+                prev_ct = self._seen_procs[pid]
+                if (ct > 0.0 and prev_ct == ct) or (ct == 0.0 and prev_ct == 0.0 and self._seen_proc_names.get(pid) == name.lower()):
+                    continue
             new_procs.append((proc, info, ct))
 
         is_initial_seed = not self._seen_seeded
         self._seen_seeded = True
         self._seen_procs = active_seen
+        self._seen_proc_names = active_names
         for proc, info, ct in new_procs:
             pid = int(info.get("pid") or 0)
             name = info.get("name") or ""
@@ -4146,12 +4220,9 @@ class AegisMindEngine:
                     signals=("Staging.UnsignedBinary", "Recon.SystemDiscoveryTool"),
                     notes="Signed clean process passive baseline",
                 )
-            self.brain.observe_entity_dna(
-                entity_key=ek,
-                display_name=os.path.basename(pexe) or pname,
-                is_clean=True,
-                learn_update=False,
-            )
+                cid2 = self._pid_to_cluster.get(pid)
+                cl2 = self._clusters.get(cid2) if cid2 else None
+                obs_spawn_rate = float(sum(1 for t in cl2.spawn_timestamps if (now - t) <= 25.0)) if cl2 else 0.0
             # Only feed Welford statistical DNA from actual observed CLI/socket telemetry (never synthetic constants),
             # and skip verified browsers whose tab/URL lengths and CDN fanout vary continuously by design.
             if HAS_PSUTIL and not is_trusted_web_browser_process(pname, pexe):
@@ -4170,7 +4241,7 @@ class AegisMindEngine:
                         self.brain.observe_entity_dna(
                             entity_key=ek,
                             display_name=os.path.basename(pexe) or pname,
-                            spawn_rate=1.0,
+                            spawn_rate=obs_spawn_rate,
                             cmd_entropy=_shannon_entropy_str(obs_str),
                             cmd_len=float(len(obs_str)),
                             net_ep_count=net_cnt,
@@ -4346,35 +4417,39 @@ class AegisMindEngine:
                 wow64_get_ctx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
                 wow64_get_ctx.restype = wintypes.BOOL
 
-            ptr_step = 4 if target_is_wow64 else 8
+            use_x86_ctx = target_is_wow64 or (not is_64bit)
+            ptr_step = 4 if use_x86_ctx else 8
             for t_info in threads:
                 h_th = kernel32.OpenThread(THREAD_ACCESS, False, t_info.id)
                 if not h_th:
                     continue
                 try:
-                    if not is_64bit:
-                        continue
                     rip = 0
                     rsp = 0
                     stack_bytes = b""
-                    if target_is_wow64:
-                        # WOW64_CONTEXT (716 bytes) requires 16-byte alignment just like x64 CONTEXT
+                    if use_x86_ctx:
+                        # WOW64_CONTEXT / x86 CONTEXT (716 bytes) requires 16-byte alignment
                         raw_w = (ctypes.c_ubyte * (716 + 16))()
                         aligned_w = (ctypes.addressof(raw_w) + 15) & ~15
                         ctypes.c_uint32.from_address(aligned_w).value = 0x00010001  # WOW64_CONTEXT_CONTROL
-                        if wow64_suspend(h_th) == 0xFFFFFFFF:
+                        susp_fn = wow64_suspend if target_is_wow64 else kernel32.SuspendThread
+                        get_fn = wow64_get_ctx if target_is_wow64 else kernel32.GetThreadContext
+                        res_fn = getattr(kernel32, "Wow64ResumeThread", None) if target_is_wow64 else kernel32.ResumeThread
+                        if res_fn is None:
+                            res_fn = kernel32.ResumeThread
+                        if susp_fn(h_th) == 0xFFFFFFFF:
                             continue
                         try:
-                            if wow64_get_ctx(h_th, ctypes.c_void_p(aligned_w)):
+                            if get_fn(h_th, ctypes.c_void_p(aligned_w)):
                                 rip = int(ctypes.c_uint32.from_address(aligned_w + 0xB8).value)
                                 rsp = int(ctypes.c_uint32.from_address(aligned_w + 0xC4).value)
                                 if rsp > 0x10000:
-                                    sbuf = (ctypes.c_ubyte * 96)()
+                                    sbuf = (ctypes.c_ubyte * 128)()
                                     nread = ctypes.c_size_t(0)
-                                    if kernel32.ReadProcessMemory(h_proc, ctypes.c_void_p(rsp), sbuf, 96, ctypes.byref(nread)):
+                                    if kernel32.ReadProcessMemory(h_proc, ctypes.c_void_p(rsp), sbuf, 128, ctypes.byref(nread)):
                                         stack_bytes = bytes(sbuf[: int(nread.value)])
                         finally:
-                            kernel32.ResumeThread(h_th)
+                            res_fn(h_th)
                     else:
                         raw_buf = (ctypes.c_ubyte * (1232 + 16))()
                         aligned_addr = (ctypes.addressof(raw_buf) + 15) & ~15
@@ -4387,9 +4462,9 @@ class AegisMindEngine:
                                 rip = int(ctypes.c_uint64.from_address(aligned_addr + 0xF8).value)
                                 rsp = int(ctypes.c_uint64.from_address(aligned_addr + 0x98).value)
                                 if rsp > 0x10000:
-                                    sbuf = (ctypes.c_ubyte * 128)()
+                                    sbuf = (ctypes.c_ubyte * 256)()
                                     nread = ctypes.c_size_t(0)
-                                    if kernel32.ReadProcessMemory(h_proc, ctypes.c_void_p(rsp), sbuf, 128, ctypes.byref(nread)):
+                                    if kernel32.ReadProcessMemory(h_proc, ctypes.c_void_p(rsp), sbuf, 256, ctypes.byref(nread)):
                                         stack_bytes = bytes(sbuf[: int(nread.value)])
                         finally:
                             kernel32.ResumeThread(h_th)
@@ -4415,7 +4490,7 @@ class AegisMindEngine:
                     # Skip JIT targets and signed non-interpreter desktop/game binaries (which legitimately use ATL/WRL/GPU/overlay thunks).
                     is_native_signed_app = is_signed_host and p_low_name not in DYNAMIC_SCRIPT_AND_LOLBINS
                     if rip_mtype == MEM_IMAGE and stack_bytes and len(stack_bytes) >= ptr_step and not is_jit_target and not is_native_signed_app:
-                        scan_limit = min(len(stack_bytes), 8 * ptr_step)
+                        scan_limit = min(len(stack_bytes), 32 * ptr_step)
                         for off in range(0, scan_limit - (ptr_step - 1), ptr_step):
                             ret_ptr = int.from_bytes(stack_bytes[off: off + ptr_step], "little")
                             ret_unbacked, ret_mtype, ret_prot = _is_unbacked_exec(ret_ptr)
@@ -4589,7 +4664,8 @@ class AegisMindEngine:
                         except Exception:
                             pass
                 elif not prev_h:
-                    self._config_hashes[p_str] = cur_h
+                    with self._lock:
+                        self._config_hashes[p_str] = cur_h
 
         # 2. Sample open handles across suspicious clusters + round-robin live processes (catches zero-burst silent credential thieves)
         canary_paths = self._get_active_canary_paths()
@@ -5264,7 +5340,10 @@ class AegisMindEngine:
             summary = cl.to_dict(now=now)
             decayed = cl.decayed_phase_scores(now)
             conv_score, _ = cl.convergence_score(now)
-            active_phases = [p for p in ALL_PHASES if p in decayed]
+            active_phases = sorted(
+                (p for p in ALL_PHASES if p in decayed),
+                key=lambda p: (cl.phase_last_seen.get(p, 0.0), ALL_PHASES.index(p)),
+            )
             sigs_raw = list(cl.signals)
             sigs_timeline = [
                 {
@@ -5312,7 +5391,7 @@ class AegisMindEngine:
             is_browser = is_trusted_web_browser_process(root_name, root_exe)
             training_mode = self._training_mode
             auto_contain = self._auto_contain
-            spawn_rate = float(len(cl.spawn_timestamps))
+            spawn_rate = float(sum(1 for t in cl.spawn_timestamps if (now - t) <= 25.0))
 
         sig_tuples = [(s["signal_type"], s["phase"], s["weight"]) for s in sigs_timeline]
         remote_ports = []
@@ -6202,3 +6281,7 @@ class AegisMindEngine:
             self._control_plane_probes = 0
             self._indirect_syscalls_caught = 0
             self._agentic_bursts_caught = 0
+            self._total_containments = 0
+            self._trap_auto_blocks = 0
+            self._warnings.clear()
+            self._unack_warning_count = 0

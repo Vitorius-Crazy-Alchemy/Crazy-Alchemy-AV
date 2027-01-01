@@ -120,6 +120,9 @@ class ReplayCache:
         self._seen: Dict[str, float] = {}
 
     def check_and_record(self, node_id: str, ts_val: float, nonce: str) -> Tuple[bool, str]:
+        import math
+        if not math.isfinite(ts_val):
+            return False, "invalid_timestamp"
         now = time.time()
         if abs(now - ts_val) > self.max_age_sec:
             return False, "timestamp_skew"
@@ -178,19 +181,24 @@ def verify_hmac_request(
     got_sig = headers.get("x-fleet-signature", "")
     if not (node_id and ts_str and nonce and got_sig):
         return False, "missing_auth_headers"
+    import math
     try:
         ts_val = float(ts_str)
     except ValueError:
         return False, "invalid_timestamp"
-    if replay_cache is not None:
-        ok, err = replay_cache.check_and_record(node_id, ts_val, nonce)
-        if not ok:
-            return False, err
+    if not math.isfinite(ts_val):
+        return False, "invalid_timestamp"
+    if abs(time.time() - ts_val) > (replay_cache.max_age_sec if replay_cache is not None else 120):
+        return False, "timestamp_skew"
     expected = sign_hmac_request(
         node_secret_hex, method, path, body_bytes, node_id, timestamp=int(ts_val), nonce=nonce
     )["X-Fleet-Signature"]
     if not hmac.compare_digest(got_sig.lower(), expected.lower()):
         return False, "bad_signature"
+    if replay_cache is not None:
+        ok, err = replay_cache.check_and_record(node_id, ts_val, nonce)
+        if not ok:
+            return False, err
     return True, "ok"
 
 

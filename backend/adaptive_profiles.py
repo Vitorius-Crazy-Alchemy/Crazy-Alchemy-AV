@@ -102,9 +102,18 @@ class AegisChameleonEngine:
             self._thread = threading.Thread(target=self._orchestration_loop, daemon=True, name="aegis-chameleon")
             self._thread.start()
 
+    def _init_lock_check(self):
+        pass
+
     def stop(self):
         with self._lock:
             self._running = False
+            active_leases = [l for l in self._leases.values() if l.is_active]
+        for lease in active_leases:
+            try:
+                self.revoke_dev_port_lease(lease.lease_id)
+            except Exception:
+                pass
         if self._thread:
             self._thread.join(timeout=2)
             self._thread = None
@@ -143,9 +152,11 @@ class AegisChameleonEngine:
 
     def set_financial_bastion(self, active: bool, reason: str = "Manual User Toggle") -> bool:
         """Enforces or releases Financial Bastion Mode without redundant profile re-application."""
-        if not hasattr(self, "_bastion_op_lock"):
-            self._bastion_op_lock = threading.Lock()
-        with self._bastion_op_lock:
+        with self._lock:
+            if not hasattr(self, "_bastion_op_lock"):
+                self._bastion_op_lock = threading.Lock()
+            op_lock = self._bastion_op_lock
+        with op_lock:
             want_active = bool(active)
             with self._lock:
                 if want_active == self._financial_bastion_active:
@@ -182,6 +193,11 @@ class AegisChameleonEngine:
                         raise RuntimeError(f"apply_profile('{target_profile}') returned False")
                 except Exception as e:
                     logger.error(f"Failed to apply profile '{target_profile}' during Financial Bastion toggle: {e}")
+                    if hasattr(self.profile_mgr, "set_active_profile"):
+                        try:
+                            self.profile_mgr.set_active_profile(cur_profile)
+                        except Exception:
+                            pass
                     with self._lock:
                         self._financial_bastion_active = prev_active
                         self._bastion_triggered_by = prev_trigger
@@ -203,11 +219,19 @@ class AegisChameleonEngine:
         Grants a cryptographically timed temporary firewall rule lease.
         The rule is registered in Windows Firewall and automatically expunged when the timer expires.
         """
+        try:
+            duration_sec = int(duration_sec)
+        except (TypeError, ValueError):
+            duration_sec = 0
+        if duration_sec <= 0:
+            logger.warning(f"Rejected Dev-Port Lease with non-positive duration: {duration_sec}")
+            return ""
         with self._lock:
             self._lease_counter += 1
-            lease_id = f"devlease_{int(time.time())}_{self._lease_counter}"
-            # Include lease counter in rule_name so overlapping leases on the same port cannot collide
-            rule_name = f"VitoriusFW_DevLease_{port}_{protocol.upper()}_{self._lease_counter}"
+            ts_tag = int(time.time())
+            lease_id = f"devlease_{ts_tag}_{self._lease_counter}"
+            # Include timestamp + counter in rule_name so restarts/overlapping leases cannot collide
+            rule_name = f"VitoriusFW_DevLease_{port}_{protocol.upper()}_{ts_tag}_{self._lease_counter}"
 
             lease = DevPortLease(
                 lease_id=lease_id,
@@ -236,10 +260,14 @@ class AegisChameleonEngine:
                     logger.warning(f"Dev-Port Lease firewall rule creation returned False for {port}/{protocol}")
                     with self._lock:
                         lease.is_active = False
+                        self._leases.pop(lease_id, None)
+                    return ""
             except Exception as e:
                 logger.error(f"Failed to add dev port lease rule: {e}")
                 with self._lock:
                     lease.is_active = False
+                    self._leases.pop(lease_id, None)
+                return ""
 
         return lease_id
 

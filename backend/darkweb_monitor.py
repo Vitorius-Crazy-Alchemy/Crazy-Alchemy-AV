@@ -326,7 +326,7 @@ class DarkWebMonitor:
         try:
             req = urllib.request.Request(
                 XPOSEDORNOT_BREACHES_API,
-                headers={"User-Agent": "Crazy-Alchemy-Enterprise/4.2.4"}
+                headers={"User-Agent": "Crazy-Alchemy-Enterprise/4.3.1"}
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
@@ -370,8 +370,6 @@ class DarkWebMonitor:
                     finally:
                         conn.close()
 
-                    conn.commit()
-                    conn.close()
                     logger.info(f"Synchronized {len(breach_list)} updated dark web breach definitions.")
         except Exception as e:
             logger.debug(f"Breach catalog synchronization notice: {e}")
@@ -396,7 +394,7 @@ class DarkWebMonitor:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Crazy-Alchemy-Enterprise/4.2.4",
+                "User-Agent": "Crazy-Alchemy-Enterprise/4.3.1",
                 "Accept": "application/json"
             }
         )

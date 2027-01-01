@@ -1606,6 +1606,11 @@ class HoneypotManager:
 
                     threading.Thread(target=_run_intruder, daemon=True, name=f"trap-client-{port}").start()
         finally:
+            for s in bound_socks:
+                try:
+                    s.close()
+                except Exception:
+                    pass
             with self._lock:
                 self._starting_ports.discard(port)
                 self._active_trapped_ports.discard(port)
@@ -1815,10 +1820,18 @@ class HoneypotManager:
                 # Raw Banner & Payload Sniffer (use protocol catalog banner when available)
                 with self._lock:
                     banner = self.trap_ports.get(trap_port, "Service Ready\r\n")
-                cat_entry = DECOY_CATALOG.get(trap_port) if "DECOY_CATALOG" in globals() else None
+                cat_entry = None
+                if "DECOY_CATALOG" in globals():
+                    for _items in DECOY_CATALOG.values():
+                        for _it in _items:
+                            if isinstance(_it, dict) and int(_it.get("default_port") or _it.get("port") or 0) == trap_port:
+                                cat_entry = _it
+                                break
+                        if cat_entry is not None:
+                            break
                 if isinstance(cat_entry, dict) and cat_entry.get("banner"):
                     banner = cat_entry["banner"]
-                elif protocol == "ssh" and isinstance(banner, str) and not banner.startswith("SSH-"):
+                elif (protocol == "ssh" or trap_port == 22) and isinstance(banner, str) and not banner.startswith("SSH-"):
                     banner = f"SSH-2.0-{banner}\r\n"
                 if isinstance(banner, bytes):
                     send_bytes = banner
@@ -1849,8 +1862,10 @@ class HoneypotManager:
             logger.debug(f"Protocol emulation notice on port {trap_port}: {e}")
         finally:
             try:
-                linger_fmt = 'hh' if sys.platform == "win32" else 'ii'
-                client_sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(linger_fmt, 1, 0))
+                client_sock.shutdown(socket.SHUT_WR)
+            except Exception:
+                pass
+            try:
                 client_sock.close()
             except Exception:
                 pass

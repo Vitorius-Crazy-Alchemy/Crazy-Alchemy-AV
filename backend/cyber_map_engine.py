@@ -11,6 +11,7 @@ a unified 3D spatial city graph.
 from __future__ import annotations
 
 import bisect
+from collections import OrderedDict, deque
 import hashlib
 import ipaddress
 import logging
@@ -118,16 +119,104 @@ def _is_loopback_or_unspecified(ip: str) -> bool:
     return clean in ("", "*", "0.0.0.0", "::", "127.0.0.1", "::1") or clean.startswith("127.")
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+# Purely local, zero-network-query security heuristics for Gibson 3D
+_RISKY_WAN_PORTS: Dict[int, str] = {
+    21: "FTP (Cleartext)",
+    23: "Telnet (Cleartext)",
+    110: "POP3 (Cleartext)",
+    143: "IMAP (Cleartext)",
+    389: "LDAP (Cleartext)",
+    445: "SMB (Admin/Lateral)",
+    1433: "MSSQL (DB Exposed)",
+    3306: "MySQL (DB Exposed)",
+    3389: "RDP (Remote Admin)",
+    5432: "PostgreSQL (DB Exposed)",
+    5900: "VNC (Remote Admin)",
+    5985: "WinRM HTTP (Remote Admin)",
+    5986: "WinRM HTTPS (Remote Admin)",
+    6379: "Redis (Unauth DB)",
+    27017: "MongoDB (Unauth DB)",
+}
+_LATERAL_ADMIN_PORTS: Set[int] = {135, 139, 445, 3389, 5900, 5985, 5986}
+_EXPOSED_LISTENER_PORTS: Set[int] = {21, 22, 23, 135, 139, 445, 1433, 3306, 3389, 5432, 5900, 5985, 6379, 27017}
+
+
+def _shannon_entropy_local(text: str) -> float:
+    if not text:
+        return 0.0
+    freq: Dict[str, int] = {}
+    for ch in text:
+        freq[ch] = freq.get(ch, 0) + 1
+    n = float(len(text))
+    return -sum((c / n) * math.log2(c / n) for c in freq.values())
+
+
+def _is_high_entropy_dns_host(hostname: str) -> Tuple[bool, float, str]:
+    """Detects DNS-tunneling-like long high-entropy subdomain labels purely locally."""
+    h = str(hostname or "").strip().lower().rstrip(".")
+    if not h or "." not in h:
+        return False, 0.0, ""
+    labels = h.split(".")
+    # Inspect subdomain labels (skip TLD + registrable domain when >2 labels)
+    cands = labels[:-2] if len(labels) >= 3 else labels[:1]
+    for lbl in cands:
+        if len(lbl) >= 24 and not lbl.startswith("xn--"):
+            ent = _shannon_entropy_local(lbl)
+            if ent >= 3.85:
+                return True, round(ent, 2), lbl
+    return False, 0.0, ""
+
+
+def _parse_beacon_endpoint_full(endpoint: str) -> Tuple[str, str, int]:
+    """Extracts (proc_lower, normalized_ip, port) from 'proc|ip:port' or '[ipv6]:port'."""
+    ep = str(endpoint or "").strip()
+    proc_part, addr_part = ep.split("|", 1) if "|" in ep else ("", ep)
+    addr_part = addr_part.strip()
+    proc_clean = proc_part.strip().lower()
+    port_val = 0
+    if not addr_part:
+        return proc_clean, "", 0
+    if addr_part.startswith("["):
+        if "]:" in addr_part:
+            ip_raw, p_raw = addr_part[1:].split("]:", 1)
+            try:
+                port_val = int(p_raw)
+            except ValueError:
+                port_val = 0
+        else:
+            ip_raw = addr_part[1:].split("]", 1)[0]
+    else:
+        try:
+            ipaddress.ip_address(addr_part.split("%", 1)[0])
+            ip_raw = addr_part
+        except ValueError:
+            if ":" in addr_part:
+                ip_raw, p_raw = addr_part.rsplit(":", 1)
+                try:
+                    port_val = int(p_raw)
+                except ValueError:
+                    port_val = 0
+            else:
+                ip_raw = addr_part
+    return proc_clean, _normalize_ip(ip_raw), port_val
+
+
 @lru_cache(maxsize=8192)
 def _is_private_or_lan_cached(clean: str) -> bool:
     try:
         if "/" in clean:
             obj = ipaddress.ip_network(clean, strict=False)
+            if obj.version == 4 and obj.subnet_of(_CGNAT_NET):
+                return True
         else:
             obj = ipaddress.ip_address(clean)
+            if obj.version == 4 and obj in _CGNAT_NET:
+                return True
         return obj.is_private or obj.is_link_local or obj.is_loopback or obj.is_multicast
     except ValueError:
-        return clean.lower().startswith(("10.", "192.168.", "172.16.", "127.", "fe80:"))
+        return clean.lower().startswith(("10.", "192.168.", "172.16.", "127.", "100.64.", "fe80:"))
 
 
 def _is_private_or_lan(ip: str) -> bool:
@@ -141,8 +230,12 @@ def _is_private_or_lan(ip: str) -> bool:
 def _subnet_prefix(ip: str) -> str:
     clean = _normalize_ip(ip)
     if ":" in clean:
-        parts = [p for p in clean.split(":") if p]
-        return ":".join(parts[:2]) if len(parts) >= 2 else clean
+        try:
+            parts = ipaddress.IPv6Address(clean).exploded.split(":")
+            return ":".join(parts[:3])
+        except ValueError:
+            parts = [p for p in clean.split(":") if p]
+            return ":".join(parts[:2]) if len(parts) >= 2 else clean
     parts = clean.split(".")
     if len(parts) >= 2:
         return f"{parts[0]}.{parts[1]}"
@@ -406,16 +499,26 @@ class CyberMapTelemetryEngine:
         self.main_win = main_win
         self.subsystems = subsystems
         self._lock = threading.RLock()
-        self._node_angle_cache: Dict[str, float] = {}
-        self._pid_meta_cache: Dict[int, Tuple[float, str, str, int, str]] = {}
+        self._pid_meta_cache: Dict[int, Tuple[float, float, str, str, int, str]] = {}
+        self._exe_trust_cache: Dict[str, Tuple[float, bool, bool]] = {}
         self._browser_detect_cache: Tuple[float, Dict[str, Any]] = (0.0, {})
+        self._ea_cache: Tuple[float, List[Dict[str, Any]], int] = (0.0, [], 0)
         self._last_snapshot: Optional[CyberCitySnapshot] = None
         self.packet_tap_provider: Optional[Any] = None
         self.ip_history = subsystems.get("ip_history") or get_ip_history_store()
         self._pinned_recent_ips: Dict[str, float] = {}
-        self._recorded_threat_keys: Set[str] = set()
+        self._watchlist_ips: Set[str] = set()
+        self._recorded_threat_keys: "OrderedDict[str, None]" = OrderedDict()
         self._fallback_rule_cache_sig: Any = None
         self._fallback_rule_cache_data: Optional[Dict[str, Any]] = None
+        # Passive rolling trackers (zero external queries): lateral movement & port scans
+        self._scan_out_history: deque = deque(maxlen=4096)  # (ts, pid, rip, rport, is_lan)
+        self._scan_in_history: deque = deque(maxlen=2048)   # (ts, sip, lport)
+
+    def set_watchlist_ips(self, ips: Set[str]) -> None:
+        clean = {_normalize_ip(x) for x in (ips or ()) if _normalize_ip(x)}
+        with self._lock:
+            self._watchlist_ips = clean
 
     def pin_ip(self, ip: str, duration_sec: float = 45.0) -> None:
         """Keeps an IP visible on the Gibson map temporarily (e.g. immediately after unblocking)."""
@@ -428,10 +531,11 @@ class CyberMapTelemetryEngine:
     def _record_threat_history_once(self, dedup_key: str, raw_ip: str, **kwargs: Any) -> None:
         with self._lock:
             if dedup_key in self._recorded_threat_keys:
+                self._recorded_threat_keys.move_to_end(dedup_key)
                 return
-            if len(self._recorded_threat_keys) > 2000:
-                self._recorded_threat_keys.clear()
-            self._recorded_threat_keys.add(dedup_key)
+            self._recorded_threat_keys[dedup_key] = None
+            while len(self._recorded_threat_keys) > 2500:
+                self._recorded_threat_keys.popitem(last=False)
         try:
             self.ip_history.record_observation(raw_ip, **kwargs)
         except Exception:
@@ -442,42 +546,82 @@ class CyberMapTelemetryEngine:
             return getattr(self.main_win, name)
         return self.subsystems.get(name)
 
+    def _get_exe_trust_flags(self, exe_path: str) -> Tuple[bool, bool]:
+        """Returns (in_staging_dir, is_trusted_signed) with a 120s cache."""
+        if not exe_path:
+            return False, False
+        norm = os.path.normcase(os.path.normpath(exe_path))
+        now = time.time()
+        with self._lock:
+            hit = self._exe_trust_cache.get(norm)
+        if hit and (now - hit[0]) < 120.0:
+            return hit[1], hit[2]
+        in_staging = False
+        is_signed = False
+        try:
+            from backend.network_safeguards import is_path_in_untrusted_staging_dir
+            in_staging = bool(is_path_in_untrusted_staging_dir(exe_path))
+        except Exception:
+            pass
+        try:
+            from backend.aegismind import is_trusted_signed_binary_cached
+            is_signed = bool(is_trusted_signed_binary_cached(exe_path, allow_staging=True))
+        except Exception:
+            is_signed = False
+        with self._lock:
+            if len(self._exe_trust_cache) > 1024:
+                self._exe_trust_cache = {k: v for k, v in self._exe_trust_cache.items() if (now - v[0]) < 180.0}
+            self._exe_trust_cache[norm] = (now, in_staging, is_signed)
+        return in_staging, is_signed
+
     def _get_process_meta(self, pid: int) -> Tuple[str, str, int, str]:
-        """Returns (proc_name, exe_path, ppid, parent_name) with short-lived cache."""
+        """Returns (proc_name, exe_path, ppid, parent_name) validated against process create_time."""
         if not HAS_PSUTIL or not pid or pid <= 4:
             return ("System", "", 0, "")
         now = time.time()
+        live_ct = 0.0
+        proc = None
+        try:
+            proc = psutil.Process(pid)
+            live_ct = round(float(proc.create_time()), 1)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            proc = None
         with self._lock:
             cached = self._pid_meta_cache.get(pid)
-        if cached and (now - cached[0]) < 10.0:
-            return cached[1], cached[2], cached[3], cached[4]
+        if cached and (now - cached[0]) < 10.0 and (live_ct == 0.0 or abs(cached[1] - live_ct) < 0.5):
+            return cached[2], cached[3], cached[4], cached[5]
 
         name = "Unknown"
         exe_path = ""
         ppid = 0
         parent_name = ""
-        try:
-            proc = psutil.Process(pid)
-            name = proc.name() or "Unknown"
+        if proc is not None:
             try:
-                exe_path = proc.exe() or ""
-            except Exception:
-                exe_path = ""
-            try:
-                ppid = proc.ppid() or 0
-                if ppid > 4 and ppid != pid:
-                    parent_name = psutil.Process(ppid).name() or ""
-            except Exception:
+                name = proc.name() or "Unknown"
+                try:
+                    exe_path = proc.exe() or ""
+                except Exception:
+                    exe_path = ""
+                try:
+                    cand_ppid = proc.ppid() or 0
+                    if cand_ppid > 4 and cand_ppid != pid:
+                        par = psutil.Process(cand_ppid)
+                        par_ct = float(par.create_time())
+                        # Guard against PID-reuse inverted parent links
+                        if live_ct <= 0.0 or par_ct <= (live_ct + 2.0):
+                            ppid = cand_ppid
+                            parent_name = par.name() or ""
+                except Exception:
+                    pass
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
 
         with self._lock:
             if len(self._pid_meta_cache) > 1024:
                 self._pid_meta_cache = {
                     k: v for k, v in self._pid_meta_cache.items() if (now - v[0]) < 15.0
                 }
-            self._pid_meta_cache[pid] = (now, name, exe_path, ppid, parent_name)
+            self._pid_meta_cache[pid] = (now, live_ct, name, exe_path, ppid, parent_name)
         return name, exe_path, ppid, parent_name
 
     def _get_cached_browsers(self) -> Dict[str, Any]:
@@ -506,11 +650,9 @@ class CyberMapTelemetryEngine:
         min_sep: float = 28.0,
     ) -> Tuple[float, float]:
         """Deterministically places a node on a cyber-city ring while avoiding overlaps."""
-        with self._lock:
-            if node_key not in self._node_angle_cache:
-                u = _stable_unit_hash(node_key)
-                self._node_angle_cache[node_key] = sector_start + u * sector_span
-            base_angle = self._node_angle_cache[node_key]
+        # Pure deterministic hash (no unbounded cache, and sector changes move nodes immediately!)
+        u = _stable_unit_hash(node_key)
+        base_angle = sector_start + u * sector_span
         r_frac = _stable_unit_hash(node_key + ":rad")
         base_r = radius_min + r_frac * max(1.0, radius_max - radius_min)
 
@@ -610,7 +752,7 @@ class CyberMapTelemetryEngine:
                 fb_sig = (
                     vitorius_rules_cnt,
                     tuple(
-                        (r.get("name", ""), bool(r.get("enabled", True)), r.get("action", ""), r.get("remote_ip", ""), r.get("program", ""), r.get("port", ""))
+                        (r.get("name", ""), bool(r.get("enabled", True)), r.get("action", ""), r.get("direction", ""), r.get("protocol", ""), r.get("remote_ip", ""), r.get("program", ""), r.get("port", ""))
                         for r in vitorius_rules
                     ),
                 )
@@ -733,15 +875,47 @@ class CyberMapTelemetryEngine:
                 mirage_attackers = honeypot_mgr.miragenet.get_deanonymized_attackers(limit=20)
                 mirage_sessions = honeypot_mgr.miragenet.get_shell_sessions(limit=20)
 
-        # ChainGuard & LineageGuard
+        # ChainGuard & LineageGuard (newest-first lists: use setdefault + PID>4 + recency TTL)
+        def _alert_matches_pid(pid_val: Any, proc_hint: str = "", ts_val: Any = 0.0, max_age: float = 1800.0) -> bool:
+            try:
+                p_i = int(pid_val or 0)
+            except (TypeError, ValueError):
+                return False
+            if p_i <= 4:
+                return False
+            if ts_val:
+                try:
+                    t_f = float(ts_val)
+                    if t_f > 0 and (now - t_f) > max_age:
+                        return False
+                except (TypeError, ValueError):
+                    pass
+            if proc_hint and HAS_PSUTIL:
+                try:
+                    live_n = (psutil.Process(p_i).name() or "").strip().lower()
+                    if live_n and live_n != proc_hint.strip().lower():
+                        return False
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    return False
+            return True
+
         cg_suspicious = chainguard.get_suspicious_chains() if chainguard and hasattr(chainguard, "get_suspicious_chains") else []
-        cg_by_pid = {c.pid: c for c in cg_suspicious}
+        cg_by_pid: Dict[int, Any] = {}
+        for c in cg_suspicious:
+            cpid = int(getattr(c, "pid", 0) or 0)
+            cname = str(getattr(c, "process_name", "") or "")
+            if _alert_matches_pid(cpid, cname):
+                cg_by_pid.setdefault(cpid, c)
         cg_stats = chainguard.get_stats() if chainguard and hasattr(chainguard, "get_stats") else {}
 
         lineage_guard = getattr(fw_core, "lineage_guard", None) if fw_core else None
         lg_stats = lineage_guard.get_stats() if lineage_guard and hasattr(lineage_guard, "get_stats") else {}
         lg_events = lineage_guard.get_recent_events(limit=25) if lineage_guard and hasattr(lineage_guard, "get_recent_events") else []
-        lg_by_pid = {e.get("process_id"): e for e in lg_events if e.get("process_id")}
+        lg_by_pid: Dict[int, Dict[str, Any]] = {}
+        for e in lg_events:
+            epid = int(e.get("process_id") or 0)
+            if _alert_matches_pid(epid, str(e.get("process_name") or ""), e.get("timestamp", 0.0)):
+                lg_by_pid.setdefault(epid, e)
 
         # AegisMind™ Counter-Agentic & Unknown-Exploit Engine
         aegismind = self._get("aegismind_engine") or (getattr(fw_core, "aegismind_engine", None) if fw_core else None)
@@ -755,16 +929,103 @@ class CyberMapTelemetryEngine:
                     if not prev_cl or float(cl.get("convergence_score", 0.0)) > float(prev_cl.get("convergence_score", 0.0)):
                         am_by_pid[cl_pid] = cl
 
+        # Symbiosis Dual-Sovereign Control Plane (agents & active missions)
+        symbiosis_hub = self._get("symbiosis_hub") or (getattr(aegismind, "symbiosis_hub", None) if aegismind else None)
+        sym_agents: List[Dict[str, Any]] = []
+        sym_missions: List[Dict[str, Any]] = []
+        sym_agent_by_pid: Dict[int, Dict[str, Any]] = {}
+        if symbiosis_hub is not None:
+            try:
+                if hasattr(symbiosis_hub, "list_agents"):
+                    sym_agents = list(symbiosis_hub.list_agents(include_stale=False) or [])
+                    for ag in sym_agents:
+                        apid = int(ag.get("pid") or 0)
+                        actime = float(ag.get("create_time") or 0.0)
+                        if apid > 4 and HAS_PSUTIL:
+                            try:
+                                live_ct = float(psutil.Process(apid).create_time())
+                                if actime > 0 and abs(live_ct - actime) > 2.0:
+                                    continue
+                            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                                continue
+                            sym_agent_by_pid[apid] = ag
+                if hasattr(symbiosis_hub, "list_missions"):
+                    sym_missions = [
+                        m for m in (symbiosis_hub.list_missions(limit=30) or [])
+                        if str(m.get("status") or "").upper() in ("QUEUED", "CLAIMED", "IN_PROGRESS", "ACTIVE")
+                    ]
+            except Exception:
+                pass
+
+        # EnterpriseAudit™ EXFIL_TOXIC_COMBO Incidents (4s cache keeps SQLite cheap)
+        enterprise_audit = self._get("enterprise_audit")
+        exfil_incidents: List[Dict[str, Any]] = []
+        sensitive_access_cnt = 0
+        if enterprise_audit is not None and hasattr(enterprise_audit, "query_incidents"):
+            with self._lock:
+                ea_ts, ea_cached, ea_sens_cached = self._ea_cache
+            if (now - ea_ts) < 4.0:
+                exfil_incidents, sensitive_access_cnt = ea_cached, ea_sens_cached
+            else:
+                try:
+                    raw_incs = enterprise_audit.query_incidents(limit=40, include_contained=False) or []
+                    exfil_incidents = [
+                        inc for inc in raw_incs
+                        if str(inc.get("incident_type") or "").upper() in ("EXFIL_TOXIC_COMBO", "SENSITIVE_EXFIL")
+                    ]
+                    if hasattr(enterprise_audit, "get_enterprise_summary"):
+                        esum = enterprise_audit.get_enterprise_summary() or {}
+                        sensitive_access_cnt = int(esum.get("sensitive_file_accesses", 0) or 0)
+                except Exception:
+                    exfil_incidents = []
+                with self._lock:
+                    self._ea_cache = (now, exfil_incidents, sensitive_access_cnt)
+        exfil_by_pid: Dict[int, List[Dict[str, Any]]] = {}
+        exfil_by_ip: Dict[str, List[Dict[str, Any]]] = {}
+        for inc in exfil_incidents:
+            ipid = int(inc.get("pid") or 0)
+            iip = _normalize_ip(str(inc.get("remote_ip") or ""))
+            if ipid > 4:
+                exfil_by_pid.setdefault(ipid, []).append(inc)
+            if iip:
+                exfil_by_ip.setdefault(iip, []).append(inc)
+
+        # AlchemyMesh™ Fleet Constellation & HerdPulse™ IOCs
+        fleet_mgr = self._get("fleet_manager")
+        fleet_nodes: List[Dict[str, Any]] = []
+        herdpulse_ip_iocs: Dict[str, Dict[str, Any]] = {}
+        if fleet_mgr is not None:
+            try:
+                if hasattr(fleet_mgr, "get_constellation_snapshot"):
+                    fleet_nodes = list(fleet_mgr.get_constellation_snapshot() or [])
+                fdb = getattr(fleet_mgr, "db", None)
+                if fdb is not None and hasattr(fdb, "list_herdpulse_iocs"):
+                    for ioc in (fdb.list_herdpulse_iocs(limit=100) or []):
+                        if str(ioc.get("ioc_type") or "").lower() == "ip":
+                            ival = _normalize_ip(str(ioc.get("ioc_value") or ""))
+                            if ival and str(ioc.get("status") or "").lower() != "dismissed":
+                                herdpulse_ip_iocs[ival] = ioc
+            except Exception:
+                pass
+
         # BeaconEntropyShaper
         beacon_shaper = getattr(fw_core, "beacon_shaper", None) if fw_core else None
         bs_stats = beacon_shaper.get_stats() if beacon_shaper and hasattr(beacon_shaper, "get_stats") else {}
         active_beacons = beacon_shaper.get_active_beacons() if beacon_shaper and hasattr(beacon_shaper, "get_active_beacons") else []
         beacon_by_ip: Dict[str, Dict[str, Any]] = {}
+        beacon_list_by_ip: Dict[str, List[Dict[str, Any]]] = {}
         beacon_by_proc: Dict[str, List[Dict[str, Any]]] = {}
         for b in active_beacons:
-            proc_part, ip_part = _parse_beacon_endpoint(str(b.get("endpoint", "")))
+            proc_part, ip_part, port_part = _parse_beacon_endpoint_full(str(b.get("endpoint", "")))
+            if b.get("remote_port") is None and port_part:
+                b = dict(b, remote_port=port_part)
+            if not b.get("process_name") and proc_part:
+                b = dict(b, process_name=proc_part)
             if ip_part:
-                beacon_by_ip[ip_part] = b
+                beacon_list_by_ip.setdefault(ip_part, []).append(b)
+                prev_b = beacon_by_ip.get(ip_part)
+                if not prev_b or float(b.get("spectral_peak", 0.0)) >= float(prev_b.get("spectral_peak", 0.0)):
+                    beacon_by_ip[ip_part] = b
             if proc_part and proc_part != "unknown":
                 beacon_by_proc.setdefault(proc_part, []).append(b)
 
@@ -785,10 +1046,15 @@ class CyberMapTelemetryEngine:
         cv_alerts = av_engine.chronovault.get_recent_alerts(limit=15) if av_engine and hasattr(av_engine, "chronovault") else []
         gg_stats = av_engine.ghostgate.get_stats() if av_engine and hasattr(av_engine, "ghostgate") else {}
         gg_findings = av_engine.ghostgate.get_findings(limit=20) if av_engine and hasattr(av_engine, "ghostgate") else []
-        gg_by_pid = {f.get("process_id"): f for f in gg_findings if f.get("process_id")}
+        gg_by_pid: Dict[int, Dict[str, Any]] = {}
+        for f in gg_findings:
+            fpid = int(f.get("process_id") or 0)
+            if _alert_matches_pid(fpid, str(f.get("process_name") or ""), f.get("timestamp", 0.0)):
+                gg_by_pid.setdefault(fpid, f)
         quarantined_items = av_engine.quarantine.list_quarantined() if av_engine and hasattr(av_engine, "quarantine") else []
         quarantined_paths: Set[str] = set()
         pending_quarantine_items: List[Dict[str, Any]] = []
+        pending_email_quarantine = False
         for q_item in quarantined_items:
             if not isinstance(q_item, dict):
                 continue
@@ -797,6 +1063,9 @@ class CyberMapTelemetryEngine:
                 quarantined_paths.add(os.path.normcase(os.path.normpath(orig_p)))
             if str(q_item.get("removal_status") or "").lower() == "pending_reboot":
                 pending_quarantine_items.append(q_item)
+                src_l = (str(q_item.get("detection_engine") or "") + " " + orig_p).lower()
+                if any(tok in src_l for tok in ("email", "outlook", "thunderbird", "mailbird", "emclient", "winmail")):
+                    pending_email_quarantine = True
         if av_engine and hasattr(av_engine, "get_recent_infected_paths"):
             try:
                 for p_inf in av_engine.get_recent_infected_paths() or []:
@@ -806,7 +1075,11 @@ class CyberMapTelemetryEngine:
                 pass
 
         ex_stats = exploit_shield.get_stats() if exploit_shield and hasattr(exploit_shield, "get_stats") else {}
-        ex_by_pid = {e.get("pid"): e for e in ex_stats.get("recent_events", []) if e.get("pid")}
+        ex_by_pid: Dict[int, Dict[str, Any]] = {}
+        for e in ex_stats.get("recent_events", []):
+            epid = int(e.get("pid") or 0)
+            if _alert_matches_pid(epid, str(e.get("process_name") or ""), e.get("timestamp", 0.0)):
+                ex_by_pid.setdefault(epid, e)
 
         em_stats = email_shield.get_stats() if email_shield and hasattr(email_shield, "get_stats") else {}
         dw_stats = darkweb.get_stats() if darkweb and hasattr(darkweb, "get_stats") else {}
@@ -885,7 +1158,7 @@ class CyberMapTelemetryEngine:
         # Inner Shield Bastion Pods (ChronoVault, Browser Bridge, Email Shield, HoneyToken Canaries, AegisMind™)
         cv_infected = bool(cv_stats.get("total_rollbacks", 0) > 0 or cv_alerts)
         gg_ex_infected = bool(gg_findings or ex_stats.get("exploits_intercepted", 0) > 0)
-        em_infected = bool(em_stats.get("threats_intercepted", 0) > 0 or pending_quarantine_items)
+        em_infected = bool(em_stats.get("threats_intercepted", 0) > 0 or pending_email_quarantine)
         am_infected = bool(
             am_stats.get("contained_clusters", 0) > 0
             or am_stats.get("elevated_clusters", 0) > 0
@@ -894,7 +1167,7 @@ class CyberMapTelemetryEngine:
         pod_specs = [
             (
                 "pod:browser_shield",
-                "BROWSER SHIELD :49211",
+                f"BROWSER SHIELD :{browser_port}",
                 f"{browser_threats} Threats • {browser_ads} Ads • {browser_domains:,} IOCs",
                 46.0, 0.45,
                 "browser" if browser_active else "warning",
@@ -1033,13 +1306,15 @@ class CyberMapTelemetryEngine:
         raw_conns = monitor.get_connections() if monitor and hasattr(monitor, "get_connections") else []
         self_pid = os.getpid()
 
-        # First pass: index local LISTEN ports -> owner node_id (and exclude TrapNet sockets owned by self_pid)
-        listen_port_owner: Dict[int, str] = {}
+        # First pass: index local LISTEN ports -> owner node_id keyed by (proto, port) (and exclude TrapNet sockets owned by self_pid)
+        listen_port_owner: Dict[Tuple[str, int], str] = {}
+        listen_port_any_owner: Dict[int, str] = {}
         listen_tcp_by_proc: Set[Tuple[str, int]] = set()
         listen_tcp_by_pid_port: Set[Tuple[int, int]] = set()
         listen_tcp_ports: Set[int] = set()
         listen_udp_ports: Set[int] = set()
         listening_ports: Set[int] = set()
+        exposed_listen_ports: Set[int] = set()
         trap_owned_sockets: List[Any] = []
         proc_buckets: Dict[str, Dict[str, Any]] = {}
         pid_alive_cache: Dict[int, bool] = {}
@@ -1078,14 +1353,20 @@ class CyberMapTelemetryEngine:
             is_udp_listen = (proto == "UDP" and not rip and lport > 0)
             if state == "LISTEN" and lport > 0:
                 listening_ports.add(lport)
-                listen_port_owner[lport] = p_key
+                listen_port_owner[(proto, lport)] = p_key
+                listen_port_any_owner[lport] = p_key
                 listen_tcp_by_proc.add((p_key, lport))
                 listen_tcp_by_pid_port.add((pid, lport))
                 listen_tcp_ports.add(lport)
+                if lport in _EXPOSED_LISTENER_PORTS and lip not in ("127.0.0.1", "::1"):
+                    exposed_listen_ports.add(lport)
             elif is_udp_listen:
                 listening_ports.add(lport)
-                listen_port_owner.setdefault(lport, p_key)
+                listen_port_owner.setdefault((proto, lport), p_key)
+                listen_port_any_owner.setdefault(lport, p_key)
                 listen_udp_ports.add(lport)
+                if lport in _EXPOSED_LISTENER_PORTS and lip not in ("127.0.0.1", "::1"):
+                    exposed_listen_ports.add(lport)
 
             bucket = proc_buckets.setdefault(p_key, {
                 "pid": pid,
@@ -1234,12 +1515,40 @@ class CyberMapTelemetryEngine:
             if gg_f:
                 infection_reasons.append("GhostGate Memory Intrusion")
             if am_cl:
-                infection_reasons.append(f"AegisMind™ AI/Exploit ({am_cl.get('active_phases_count', 1)} phases)")
+                ai_pct = int(am_cl.get("ai_threat_pct", 0) or 0)
+                pred_p = str(am_cl.get("predicted_next_phase") or "")
+                am_desc = f"AegisMind™ AI/Exploit ({am_cl.get('active_phases_count', 1)} phases"
+                if ai_pct:
+                    am_desc += f", AI={ai_pct}%"
+                if pred_p:
+                    am_desc += f", next→{pred_p}"
+                infection_reasons.append(am_desc + ")")
+            proc_exfil = exfil_by_pid.get(pid, [])
+            if proc_exfil:
+                infection_reasons.append(f"Exfil-DNA Toxic Combo ({len(proc_exfil)})")
             if proc_beacons:
                 infection_reasons.append("C2 Beacon Activity")
             if matched_quarantine:
                 infection_reasons.append("AV Quarantined / Infected Binary")
+            sym_ag = sym_agent_by_pid.get(pid)
+            sym_revoked = bool(sym_ag and str(sym_ag.get("trust_state") or "").upper() == "REVOKED")
+            if sym_revoked:
+                infection_reasons.append("Symbiosis Agent REVOKED")
             is_proc_infected = bool(infection_reasons)
+
+            # Check passive staging / unsigned binary talking to WAN (zero network calls)
+            has_wan_socket = any(
+                (not _is_loopback_or_unspecified(_normalize_ip(str(getattr(cx, "remote_ip", "") or ""))))
+                and (not _is_private_or_lan(_normalize_ip(str(getattr(cx, "remote_ip", "") or ""))))
+                for cx in bucket["conns"]
+                if getattr(cx, "remote_ip", "")
+            )
+            in_staging_wan = False
+            unsigned_wan = False
+            if has_wan_socket and exe_path and pid > 4 and p_low not in SYSTEM_EXES:
+                in_staging, is_signed = self._get_exe_trust_flags(exe_path)
+                in_staging_wan = in_staging and not is_signed
+                unsigned_wan = (not is_signed) and (p_low not in BROWSER_EXES)
 
             # Determine City Sector angle so related apps cluster aesthetically
             if is_proc_infected or is_blocked_app:
@@ -1300,6 +1609,28 @@ class CyberMapTelemetryEngine:
             else:
                 flags.append("ACTIVE" if conn_count > 0 else "IDLE")
 
+            if proc_exfil:
+                color_role = "infected"
+                risk = max(risk, 0.96)
+                flags.append("EXFIL COMBO")
+            if sym_ag:
+                t_st = str(sym_ag.get("trust_state") or "VERIFIED").upper()
+                flags.append(f"SYMBIOSIS:{t_st}")
+                if t_st == "REVOKED":
+                    color_role = "infected"
+                    risk = max(risk, 0.94)
+            if in_staging_wan:
+                risk = max(risk, 0.72)
+                if color_role not in ("infected", "blocked"):
+                    color_role = "warning"
+                flags.append("STAGING WAN")
+            elif unsigned_wan:
+                risk = max(risk, 0.42)
+                flags.append("UNSIGNED WAN")
+            proc_exposed_ports = sorted(p for p in bucket["listen_ports"] if p in exposed_listen_ports)
+            if proc_exposed_ports:
+                flags.append(f"EXPOSED:{len(proc_exposed_ports)}")
+
             if proc_beacons:
                 color_role = "infected"
                 risk = max(risk, 0.92)
@@ -1343,7 +1674,12 @@ class CyberMapTelemetryEngine:
                     "is_infected": is_proc_infected,
                     "infection_reasons": infection_reasons,
                     "listen_ports": sorted(list(bucket["listen_ports"])),
+                    "exposed_ports": proc_exposed_ports,
                     "conn_count": conn_count,
+                    "in_staging_wan": in_staging_wan,
+                    "unsigned_wan": unsigned_wan,
+                    "exfil_combos": proc_exfil[:5],
+                    "symbiosis_agent": sym_ag,
                     "appprint": fp,
                     "appprint_anomalies": anoms[:5],
                     "beacon": proc_beacons[0] if proc_beacons else None,
@@ -1403,15 +1739,17 @@ class CyberMapTelemetryEngine:
             pname = str(node.metadata.get("parent_name", "") or "").lower()
             cg = node.metadata.get("chainguard")
             target_parent_id = None
+            # Link strictly by live PPID (or singleton root explorer/services); never attach to arbitrary sibling process names
             if ppid > 4 and f"pid:{ppid}" in proc_by_name_map:
                 target_parent_id = proc_by_name_map[f"pid:{ppid}"]
-            elif pname and pname in proc_by_name_map:
+            elif pname in ("explorer.exe", "services.exe") and pname in proc_by_name_map:
                 target_parent_id = proc_by_name_map[pname]
 
             if target_parent_id and target_parent_id != p_key:
                 parent_inf = target_parent_id in infected_proc_keys
                 child_inf = p_key in infected_proc_keys
-                is_bad_chain = bool(cg or node.metadata.get("lineage_guard") or parent_inf or child_inf)
+                is_exact_ppid = (ppid > 4 and target_parent_id == proc_by_name_map.get(f"pid:{ppid}"))
+                is_bad_chain = bool(cg or node.metadata.get("lineage_guard") or (is_exact_ppid and (parent_inf or child_inf)))
                 e_id = f"ancestry:{target_parent_id}->{p_key}"
                 edges[e_id] = CyberEdge(
                     edge_id=e_id,
@@ -1553,12 +1891,25 @@ class CyberMapTelemetryEngine:
                     "trap_events": [],
                     "canary_poison": None,
                     "mirage_sessions": [],
+                    "programs": set(),
+                    "exe_paths": set(),
+                    "protocols": set(),
+                    "risky_ports": set(),
                     "connected_to_infected_proc": False,
                     "first_seen": 0.0,
                     "last_seen": 0.0,
                 }
                 remote_ip_info[clean] = info
             return info
+
+        # Prune passive rolling scan/lateral trackers (45s window)
+        scan_cutoff = now - 45.0
+        with self._lock:
+            while self._scan_out_history and self._scan_out_history[0][0] < scan_cutoff:
+                self._scan_out_history.popleft()
+            while self._scan_in_history and self._scan_in_history[0][0] < scan_cutoff:
+                self._scan_in_history.popleft()
+            wl_snapshot = set(self._watchlist_ips)
 
         # Aggregate socket flows cleanly so multiple tabs/sockets to same IP:port merge nicely
         edge_agg: Dict[Tuple[str, str, str, str, int, int], Dict[str, Any]] = {}
@@ -1612,10 +1963,14 @@ class CyberMapTelemetryEngine:
                 target_id = None
                 if rport == browser_port or lport == browser_port:
                     target_id = "pod:browser_shield"
-                elif rport in listen_port_owner and listen_port_owner[rport] != p_key:
-                    target_id = listen_port_owner[rport]
-                elif lport in listen_port_owner and listen_port_owner[lport] != p_key:
-                    target_id = listen_port_owner[lport]
+                elif (proto, rport) in listen_port_owner and listen_port_owner[(proto, rport)] != p_key:
+                    target_id = listen_port_owner[(proto, rport)]
+                elif (proto, lport) in listen_port_owner and listen_port_owner[(proto, lport)] != p_key:
+                    target_id = listen_port_owner[(proto, lport)]
+                elif rport in listen_port_any_owner and listen_port_any_owner[rport] != p_key:
+                    target_id = listen_port_any_owner[rport]
+                elif lport in listen_port_any_owner and listen_port_any_owner[lport] != p_key:
+                    target_id = listen_port_any_owner[lport]
                 else:
                     target_id = "core:citadel"
 
@@ -1643,16 +1998,27 @@ class CyberMapTelemetryEngine:
             is_inbound = (
                 c_dir == "INBOUND"
                 or state == "SYN_RECV"
-                or ((p_key, lport) in listen_tcp_by_proc)
+                or (proto == "TCP" and (p_key, lport) in listen_tcp_by_proc)
             )
             r_info = _ensure_remote_info(rip)
             r_info["hit_count"] += 1
             r_info["last_seen"] = max(r_info["last_seen"], now)
+            if prog:
+                r_info["programs"].add(prog)
+            r_info["protocols"].add(proto)
+            proc_node_cur = nodes.get(p_key)
+            if proc_node_cur and proc_node_cur.metadata.get("exe_path"):
+                r_info["exe_paths"].add(str(proc_node_cur.metadata["exe_path"]))
             if p_key in infected_proc_keys:
                 r_info["connected_to_infected_proc"] = True
             if is_inbound:
                 r_info["inbound_count"] += 1
                 r_info["ports"].add(lport)
+                if (not r_info["is_lan"]) and lport in _RISKY_WAN_PORTS:
+                    r_info["risky_ports"].add(lport)
+                if lport:
+                    with self._lock:
+                        self._scan_in_history.append((now, rip, lport))
                 proc_buckets[p_key]["inbound"] += 1
                 direction = "INBOUND"
                 src_id = f"ext:{rip}"
@@ -1661,6 +2027,11 @@ class CyberMapTelemetryEngine:
             else:
                 r_info["outbound_count"] += 1
                 r_info["ports"].add(rport)
+                if (not r_info["is_lan"]) and rport in _RISKY_WAN_PORTS:
+                    r_info["risky_ports"].add(rport)
+                if rport:
+                    with self._lock:
+                        self._scan_out_history.append((now, pid, rip, rport, bool(r_info["is_lan"])))
                 proc_buckets[p_key]["outbound"] += 1
                 direction = "OUTBOUND"
                 src_id = p_key
@@ -1721,8 +2092,10 @@ class CyberMapTelemetryEngine:
                 dst_id = f"decoy:{lport}"
             elif iev_pid > 0 and f"proc:pid:{iev_pid}" in nodes:
                 dst_id = f"proc:pid:{iev_pid}"
-            elif lport in listen_port_owner and listen_port_owner[lport] in nodes:
-                dst_id = listen_port_owner[lport]
+            elif (proto, lport) in listen_port_owner and listen_port_owner[(proto, lport)] in nodes:
+                dst_id = listen_port_owner[(proto, lport)]
+            elif lport in listen_port_any_owner and listen_port_any_owner[lport] in nodes:
+                dst_id = listen_port_any_owner[lport]
             else:
                 dst_id = "core:citadel"
 
@@ -1730,10 +2103,17 @@ class CyberMapTelemetryEngine:
             r_info["hit_count"] += hits
             r_info["inbound_count"] += hits
             r_info["last_seen"] = max(r_info["last_seen"], iev_last_seen or now)
+            if iev_prog:
+                r_info["programs"].add(iev_prog)
+            r_info["protocols"].add(proto)
             if dst_id in infected_proc_keys:
                 r_info["connected_to_infected_proc"] = True
             if lport:
                 r_info["ports"].add(lport)
+                if (not r_info["is_lan"]) and lport in _RISKY_WAN_PORTS:
+                    r_info["risky_ports"].add(lport)
+                with self._lock:
+                    self._scan_in_history.append((now, sip, lport))
             if act == "DROP" and live_blk:
                 r_info["fw_dropped_in"] = True
             if dst_id in proc_buckets:
@@ -1761,12 +2141,14 @@ class CyberMapTelemetryEngine:
         for tev in trap_events:
             sip = _normalize_ip(str(tev.get("source_ip", "") or ""))
             tport = int(tev.get("trap_port", 0) or 0)
-            if not sip or sip == "LOCAL_PROCESS_TRIPWIRE":
+            if not sip or sip == "LOCAL_PROCESS_TRIPWIRE" or _is_loopback_or_unspecified(sip):
                 continue
             r_info = _ensure_remote_info(sip)
             r_info["trap_events"].append(tev)
             r_info["inbound_count"] += 1
             r_info["hit_count"] += 1
+            if tport:
+                r_info["ports"].add(tport)
             r_info["last_seen"] = max(r_info["last_seen"], float(tev.get("timestamp", 0.0) or 0.0) or now)
             target_decoy = f"decoy:{tport}" if f"decoy:{tport}" in nodes else "core:citadel"
             tproto = str(tev.get("protocol", "TCP") or "TCP").upper()
@@ -1782,8 +2164,9 @@ class CyberMapTelemetryEngine:
                 "pids": set(),
             })
             rec["count"] += 1
-            tlabel = str(tev.get("decoy_label") or tev.get("label") or f"TrapNet :{tport}")
+            tlabel = str(tev.get("trap_service") or tev.get("decoy_label") or tev.get("label") or f"TrapNet :{tport}")
             rec["programs"].add(tlabel)
+            r_info["programs"].add(tlabel)
             tev_ts = float(tev.get("timestamp", 0.0) or 0.0)
             self._record_threat_history_once(
                 f"trap:{sip}:{tport}:{tsport}:{tev_ts}",
@@ -1803,15 +2186,17 @@ class CyberMapTelemetryEngine:
         # Add MirageNet CanaryPoison De-Anonymized Attackers
         for ma in mirage_attackers:
             aip = _normalize_ip(str(ma.get("attacker_ip", "") or ""))
-            if not aip:
+            if not aip or aip == "LOCAL_PROCESS_TRIPWIRE" or _is_loopback_or_unspecified(aip):
                 continue
             r_info = _ensure_remote_info(aip)
             r_info["canary_poison"] = ma
             r_info["inbound_count"] += 1
-            r_info["last_seen"] = max(r_info["last_seen"], float(ma.get("timestamp", 0.0) or 0.0) or now)
+            r_info["hit_count"] += 1
+            ma_ts = float(ma.get("triggered_at", ma.get("timestamp", 0.0)) or 0.0)
+            r_info["last_seen"] = max(r_info["last_seen"], ma_ts or now)
             agg_k = (f"ext:{aip}", "core:citadel", "INBOUND", "CANARY", 0, 0)
             rec = edge_agg.setdefault(agg_k, {
-                "count": 1,
+                "count": 0,
                 "state": "DE-ANONYMIZED",
                 "category": "canary",
                 "rip": aip,
@@ -1819,7 +2204,7 @@ class CyberMapTelemetryEngine:
                 "programs": {"MirageNet Canary"},
                 "pids": set(),
             })
-            ma_ts = float(ma.get("timestamp", 0.0) or 0.0)
+            rec["count"] += 1
             self._record_threat_history_once(
                 f"canary:{aip}:{ma_ts}",
                 aip,
@@ -1841,11 +2226,14 @@ class CyberMapTelemetryEngine:
             r_info["mirage_sessions"].append(ms)
             r_info["inbound_count"] += 1
             r_info["hit_count"] += 1
-            ms_ts_raw = float(ms.get("started_at", ms.get("timestamp", 0.0)) or 0.0)
+            ms_ts_raw = float(ms.get("connected_at", ms.get("started_at", ms.get("timestamp", 0.0))) or 0.0)
             r_info["last_seen"] = max(r_info["last_seen"], ms_ts_raw or now)
-            ms_port = int(ms.get("remote_port", 0) or 0)
-            target_decoy = f"decoy:{ms_port}" if f"decoy:{ms_port}" in nodes else "core:citadel"
-            agg_k = (f"ext:{ms_ip}", target_decoy, "INBOUND", "SSH/TEL", ms_port, ms_port)
+            ms_src_port = int(ms.get("remote_port", 0) or 0)
+            ms_local_port = int(ms.get("local_port", 0) or 0)
+            if ms_local_port:
+                r_info["ports"].add(ms_local_port)
+            target_decoy = f"decoy:{ms_local_port}" if (ms_local_port and f"decoy:{ms_local_port}" in nodes) else "core:citadel"
+            agg_k = (f"ext:{ms_ip}", target_decoy, "INBOUND", "SSH/TEL", ms_local_port, ms_src_port)
             rec = edge_agg.setdefault(
                 agg_k,
                 {
@@ -1859,13 +2247,14 @@ class CyberMapTelemetryEngine:
                 },
             )
             rec["count"] += 1
-            ms_ts = float(ms.get("started_at", ms.get("timestamp", 0.0)) or 0.0)
+            ms_ts = ms_ts_raw
             self._record_threat_history_once(
-                f"turing:{ms_ip}:{ms_port}:{ms_ts}",
+                f"turing:{ms_ip}:{ms_local_port}:{ms_src_port}:{ms_ts}",
                 ms_ip,
                 direction="INBOUND",
                 protocol="TCP",
-                local_port=ms_port,
+                local_port=ms_local_port,
+                remote_port=ms_src_port,
                 service="MirageNet Virtual Shell",
                 program="MirageNet Shell",
                 state="SHELL TRAPPED",
@@ -1877,9 +2266,14 @@ class CyberMapTelemetryEngine:
         for b_ip, b_data in list(beacon_by_ip.items())[:20]:
             if b_ip and not _is_loopback_or_unspecified(b_ip):
                 br_info = _ensure_remote_info(b_ip)
-                b_port = int((b_data or {}).get("remote_port", 0) or 0)
-                b_prog = str((b_data or {}).get("process_name", "") or "Unknown")
+                p_ep, _, port_ep = _parse_beacon_endpoint_full(str((b_data or {}).get("endpoint", "")))
+                b_port = int((b_data or {}).get("remote_port", 0) or port_ep or 0)
+                b_prog = str((b_data or {}).get("process_name", "") or p_ep or "Unknown")
                 b_ts = float((b_data or {}).get("last_seen", 0.0) or 0.0)
+                if b_port:
+                    br_info["ports"].add(b_port)
+                if b_prog and b_prog.lower() != "unknown":
+                    br_info["programs"].add(b_prog)
                 br_info["last_seen"] = max(br_info["last_seen"], b_ts or now)
                 self._record_threat_history_once(
                     f"beacon:{b_ip}:{b_port}:{b_prog}:{int(b_ts // 60)}",
@@ -1919,10 +2313,111 @@ class CyberMapTelemetryEngine:
             expired_pins = [pip for pip, exp in self._pinned_recent_ips.items() if now > exp]
             for pip in expired_pins:
                 self._pinned_recent_ips.pop(pip, None)
-            active_pins = list(self._pinned_recent_ips.keys())
+            active_pins = list(set(self._pinned_recent_ips.keys()) | wl_snapshot)
         for pip in active_pins:
             if pip and not _is_loopback_or_unspecified(pip):
                 _ensure_remote_info(pip)
+
+        # Ensure Exfil-DNA, HerdPulse, and AegisMind cluster target IPs stay materialized on the 3D map
+        for _eip in exfil_by_ip:
+            if _eip and not _is_loopback_or_unspecified(_eip):
+                _ensure_remote_info(_eip)
+        for _cl in am_clusters:
+            for _cip in (_cl.get("remote_ips_seen") or ())[:6]:
+                _ncip = _normalize_ip(str(_cip or ""))
+                if _ncip and not _is_loopback_or_unspecified(_ncip):
+                    _ensure_remote_info(_ncip)
+
+        # Passive rolling scan & lateral movement correlation (100% local, zero network calls)
+        out_ports_by_pid_ip: Dict[Tuple[int, str], Set[int]] = {}
+        out_hosts_by_pid_port: Dict[Tuple[int, int], Set[str]] = {}
+        out_lan_admin_by_pid: Dict[int, Set[str]] = {}
+        in_ports_by_ip: Dict[str, Set[int]] = {}
+        with self._lock:
+            for _ts, _pid, _rip, _rport, _is_lan in self._scan_out_history:
+                if _pid > 4 and _rport:
+                    out_ports_by_pid_ip.setdefault((_pid, _rip), set()).add(_rport)
+                    out_hosts_by_pid_port.setdefault((_pid, _rport), set()).add(_rip)
+                    if _is_lan and _rport in _LATERAL_ADMIN_PORTS:
+                        out_lan_admin_by_pid.setdefault(_pid, set()).add(_rip)
+            for _ts, _sip, _lport in self._scan_in_history:
+                if _sip and _lport:
+                    in_ports_by_ip.setdefault(_sip, set()).add(_lport)
+        port_scan_in_ips = {sip for sip, pset in in_ports_by_ip.items() if len(pset) >= 10}
+        port_scan_out_ips = {rip for (_pid, rip), pset in out_ports_by_pid_ip.items() if len(pset) >= 10}
+        lateral_move_pids = {pid for pid, hset in out_lan_admin_by_pid.items() if len(hset) >= 3}
+        sweep_out_pids = {pid for (pid, _p), hset in out_hosts_by_pid_port.items() if len(hset) >= 10}
+        for _lpid in lateral_move_pids | sweep_out_pids:
+            lp_key = f"proc:pid:{_lpid}"
+            if lp_key in nodes:
+                lnode = nodes[lp_key]
+                if _lpid in lateral_move_pids and "LATERAL MOVE" not in lnode.status_flags:
+                    lnode.status_flags.append("LATERAL MOVE")
+                    lnode.risk_score = max(lnode.risk_score, 0.88)
+                    lnode.color_role = "infected"
+                    infected_proc_keys.add(lp_key)
+                if _lpid in sweep_out_pids and "PORT SWEEP" not in lnode.status_flags:
+                    lnode.status_flags.append("PORT SWEEP")
+                    lnode.risk_score = max(lnode.risk_score, 0.82)
+                    if lnode.color_role not in ("infected", "blocked"):
+                        lnode.color_role = "warning"
+
+        # Materialize AlchemyMesh™ Fleet peer nodes directly inside the LAN ring when hosting Server Hub
+        fleet_tamper_alerts = 0
+        for fi, fnd in enumerate(fleet_nodes[:24]):
+            fn_id = f"fleet:{fnd.get('node_id') or fi}"
+            fn_ip = _normalize_ip(str(fnd.get("ip") or ""))
+            fn_st = str(fnd.get("status") or "offline").lower()
+            fn_tamper = bool(fnd.get("tamper"))
+            fn_panic = bool(fnd.get("panic"))
+            if fn_tamper or fn_panic:
+                fleet_tamper_alerts += 1
+            fx, fz = self._assign_ring_position(
+                fn_id, 290.0, 345.0, sector_start=0.0, sector_span=2.0 * math.pi,
+                used_points=used_lan_pts, min_sep=28.0
+            )
+            f_role = "infected" if (fn_tamper or fn_panic) else ("warning" if fn_st == "drifted" else ("lan" if fn_st == "online" else "system"))
+            f_flags = ["FLEET PEER", fn_st.upper()]
+            if fn_tamper:
+                f_flags.append("LEDGER TAMPER")
+            if fn_panic:
+                f_flags.append("PANIC")
+            nodes[fn_id] = CyberNode(
+                node_id=fn_id,
+                kind="fleet_node",
+                zone="LAN",
+                label=str(fnd.get("name") or fn_ip or "Fleet Peer"),
+                subtitle=f"{fn_ip or 'LAN'} • {fnd.get('profile') or '—'} • {fn_st.upper()}",
+                x=fx, y=0.0, z=fz,
+                width=18.0, depth=18.0, height=58.0 if (fn_tamper or fn_panic) else 44.0,
+                color_role=f_role,
+                risk_score=0.95 if (fn_tamper or fn_panic) else (0.6 if fn_st == "drifted" else 0.1),
+                status_flags=f_flags,
+                metadata={"ip": fn_ip, "fleet": fnd, "is_infected": bool(fn_tamper or fn_panic)},
+            )
+            edges[f"fleet:{fn_id}->core"] = CyberEdge(
+                edge_id=f"fleet:{fn_id}->core",
+                source_id=fn_id,
+                target_id="core:citadel",
+                direction="INTERNAL",
+                category="fleet_link",
+                protocol="mTLS",
+                state="TAMPER" if fn_tamper else ("PANIC" if fn_panic else fn_st.upper()),
+                severity="infected" if (fn_tamper or fn_panic) else ("warning" if fn_st == "drifted" else "normal"),
+                packet_rate=2.2 if (fn_tamper or fn_panic) else 0.9,
+                label=f"AlchemyMesh™ ({fnd.get('name') or 'peer'})",
+                metadata={"fleet_node_id": fnd.get("node_id")},
+            )
+
+        # Pull packet analyzer forensics once for passive DNS tunneling / exfil / beacon overlay
+        tap_info_once = self.packet_tap_provider() if callable(self.packet_tap_provider) else None
+        pkt_anoms_by_ip: Dict[str, List[Dict[str, Any]]] = {}
+        if isinstance(tap_info_once, dict):
+            for _pa in (tap_info_once.get("anomalies") or ())[:60]:
+                if isinstance(_pa, dict):
+                    _pa_ip = _normalize_ip(str(_pa.get("ip") or _pa.get("remote_ip") or ""))
+                    if _pa_ip:
+                        pkt_anoms_by_ip.setdefault(_pa_ip, []).append(_pa)
 
         try:
             from backend.net_intel import get_cached_ptr, get_cached_whois
@@ -1949,11 +2444,13 @@ class CyberMapTelemetryEngine:
 
         geo_attack_hits: List[Dict[str, Any]] = []
 
-        try:
-            from backend.telemetry_shield import get_telemetry_shield
-            tel_shield = get_telemetry_shield(fw_core=fw_core)
-        except Exception:
-            tel_shield = None
+        tel_shield = self._get("telemetry_shield")
+        if tel_shield is None:
+            try:
+                from backend.telemetry_shield import get_telemetry_shield
+                tel_shield = get_telemetry_shield(fw_core=fw_core)
+            except Exception:
+                tel_shield = None
 
         # Spawn External Horizon Monoliths (LAN vs WAN), prioritized and capped at 120 to keep FPS smooth
         sorted_remotes = sorted(
@@ -2088,6 +2585,31 @@ class CyberMapTelemetryEngine:
                 crole = "warning"
                 risk = 0.65
                 flags.append("APPPRINT DRIFT")
+            # New passive local threat tags (zero external lookups)
+            ip_exfil = exfil_by_ip.get(rip, [])
+            if ip_exfil:
+                crole = "infected"
+                risk = max(risk, 0.96)
+                flags.append(f"EXFIL COMBO ({len(ip_exfil)})")
+            hp_ioc = herdpulse_ip_iocs.get(rip)
+            if hp_ioc:
+                crole = "infected"
+                risk = max(risk, 0.95)
+                flags.append("HERDPULSE IOC")
+            if rip in port_scan_in_ips or rip in port_scan_out_ips:
+                if crole not in ("infected", "blocked", "geo_attack"):
+                    crole = "warning"
+                risk = max(risk, 0.80)
+                flags.append("PORT SCAN" if rip in port_scan_in_ips else "OUTBOUND SCAN")
+            risky_p = sorted(r_info.get("risky_ports") or ())
+            if risky_p and not is_lan:
+                if crole not in ("infected", "blocked", "geo_attack"):
+                    crole = "warning"
+                risk = max(risk, 0.68)
+                flags.append(f"PLAINTEXT/ADMIN :{risky_p[0]}")
+            is_watchlisted = rip in wl_snapshot
+            if is_watchlisted:
+                flags.append("PINNED WATCHLIST")
             if is_geo_attacker:
                 crole = "geo_attack"
                 risk = 1.0
@@ -2098,16 +2620,55 @@ class CyberMapTelemetryEngine:
             hist_records = list(hist_info.get("records") or [])
             blocked_at_ts = float(hist_info.get("blocked_at", 0.0) or 0.0)
 
+            # Passive observed SNI/DNS hostname (zero PTR/DNS queries!) + local entropy check
+            observed_host = ""
+            dns_tunnel_hit = False
+            dns_tunnel_ent = 0.0
+            if tel_shield is not None and hasattr(tel_shield, "get_observed_hostname"):
+                try:
+                    observed_host = str(tel_shield.get_observed_hostname(rip) or "").strip()
+                    if observed_host:
+                        dns_tunnel_hit, dns_tunnel_ent, _ = _is_high_entropy_dns_host(observed_host)
+                        if dns_tunnel_hit:
+                            risk = max(risk, 0.84)
+                            if crole not in ("infected", "blocked", "geo_attack"):
+                                crole = "warning"
+                            flags.append(f"DNS TUNNEL? H={dns_tunnel_ent}")
+                except Exception:
+                    observed_host = ""
+            ip_pkt_anoms = pkt_anoms_by_ip.get(rip, [])
+            if ip_pkt_anoms:
+                risk = max(risk, 0.78)
+                if crole not in ("infected", "blocked", "geo_attack"):
+                    crole = "warning"
+                flags.append(f"PKT ANOM ({len(ip_pkt_anoms)})")
+
+            # Pass SINGLE program names (never comma-joined trap labels!) to TelemetryShield
             tel_verdict = None
             if tel_shield is not None:
                 try:
-                    tel_verdict = tel_shield.classify_connection(
-                        ip=rip,
-                        program=", ".join(r_info.get("programs", ())) if r_info.get("programs") else "",
-                        is_blocked=bool(r_info["is_blocked"]),
-                        block_reason=str(hist_info.get("block_reason", "") or ""),
-                    )
-                    if tel_verdict.is_telemetry:
+                    cand_progs = [
+                        p for p in sorted(r_info.get("programs") or ())
+                        if p and not p.startswith("TrapNet ") and p not in ("MirageNet Canary", "MirageNet Shell")
+                    ]
+                    if not cand_progs:
+                        cand_progs = [""]
+                    cand_ports = sorted(p for p in r_info["ports"] if p)
+                    first_port = cand_ports[0] if cand_ports else 0
+                    first_proto = next(iter(r_info.get("protocols") or ()), "TCP")
+                    for single_prog in cand_progs[:4]:
+                        v = tel_shield.classify_connection(
+                            ip=rip,
+                            port=first_port,
+                            protocol=first_proto,
+                            program=single_prog,
+                            is_blocked=bool(r_info["is_blocked"]),
+                            block_reason=str(hist_info.get("block_reason", "") or ""),
+                        )
+                        if v.is_telemetry:
+                            tel_verdict = v
+                            break
+                    if tel_verdict is not None and tel_verdict.is_telemetry:
                         flags.append(
                             f"TELEMETRY {tel_verdict.action}: {tel_verdict.vendor}"
                         )
@@ -2222,6 +2783,15 @@ class CyberMapTelemetryEngine:
                     "canary_poison": poison,
                     "mirage_sessions": ms_list[:5],
                     "ptr_hostname": cached_ptr,
+                    "observed_hostname": observed_host,
+                    "dns_tunnel_suspect": dns_tunnel_hit,
+                    "dns_tunnel_entropy": dns_tunnel_ent,
+                    "risky_ports": risky_p,
+                    "port_scan_suspect": bool(rip in port_scan_in_ips or rip in port_scan_out_ips),
+                    "is_watchlisted": is_watchlisted,
+                    "herdpulse_ioc": hp_ioc,
+                    "exfil_combos": ip_exfil[:5],
+                    "packet_anomalies": ip_pkt_anoms[:5],
                     "org_name": org_name,
                     "asn": asn,
                     "country": country,
@@ -2265,8 +2835,12 @@ class CyberMapTelemetryEngine:
                 pulses.append(CyberPulseEvent(r_id, "critical", f"{rip}: {', '.join(flags)}", now, crole))
 
         # Spawn aggregate Quarantine Vault tower if idle blocked IPs exceeded the readable render cap
-        rendered_blocked_cnt = sum(1 for n in nodes.values() if n.kind == "remote_host" and n.metadata.get("is_blocked"))
-        hidden_blocked_overflow = max(0, len(blocked_ips_map) - rendered_blocked_cnt)
+        rendered_blocked_set = {
+            str(n.metadata.get("ip") or "")
+            for n in nodes.values()
+            if n.kind == "remote_host" and n.metadata.get("is_blocked") and n.metadata.get("ip") in blocked_ips_map
+        }
+        hidden_blocked_overflow = max(0, len(blocked_ips_map) - len(rendered_blocked_set))
         if hidden_blocked_overflow > 0:
             nodes["quarantine:overflow"] = CyberNode(
                 node_id="quarantine:overflow",
@@ -2288,13 +2862,81 @@ class CyberMapTelemetryEngine:
                 },
             )
 
+        # Direct AegisMind C2, EnterpriseAudit EXFIL_TOXIC_COMBO, and Symbiosis Mission edges
+        for _cl in am_clusters:
+            _c_pids = [p for p in (_cl.get("pids") or ()) if isinstance(p, int) and f"proc:pid:{p}" in nodes]
+            if not _c_pids:
+                continue
+            _src_p = f"proc:pid:{_c_pids[0]}"
+            for _cip in (_cl.get("remote_ips_seen") or ())[:6]:
+                _ncip = _normalize_ip(str(_cip or ""))
+                _dst_r = f"ext:{_ncip}"
+                if _ncip and _dst_r in nodes:
+                    _eid = f"am_c2:{_src_p}->{_dst_r}"
+                    if _eid not in edges:
+                        edges[_eid] = CyberEdge(
+                            edge_id=_eid,
+                            source_id=_src_p,
+                            target_id=_dst_r,
+                            direction="OUTBOUND",
+                            category="aegismind_c2",
+                            protocol="AI",
+                            state=str(_cl.get("verdict") or "TRACKED"),
+                            severity="infected",
+                            is_blocked=bool(nodes[_dst_r].metadata.get("is_blocked")),
+                            packet_rate=2.4,
+                            label=f"AegisMind™ AI={int(_cl.get('ai_threat_pct', 0) or 0)}% ({_cl.get('verdict')})",
+                            metadata={"remote_ip": _ncip, "cluster_id": _cl.get("cluster_id"), "is_infected": True},
+                        )
+
+        for _inc in exfil_incidents[:20]:
+            _epid = int(_inc.get("pid") or 0)
+            _eip = _normalize_ip(str(_inc.get("remote_ip") or ""))
+            _src_e = f"proc:pid:{_epid}" if (_epid > 4 and f"proc:pid:{_epid}" in nodes) else "core:citadel"
+            _dst_e = f"ext:{_eip}"
+            if _eip and _dst_e in nodes:
+                _eid = f"exfil:{_src_e}->{_dst_e}"
+                if _eid not in edges:
+                    _fpath = os.path.basename(str(_inc.get("file_path") or "")) or "sensitive file"
+                    edges[_eid] = CyberEdge(
+                        edge_id=_eid,
+                        source_id=_src_e,
+                        target_id=_dst_e,
+                        direction="OUTBOUND",
+                        category="exfil_combo",
+                        protocol="EXFIL",
+                        state="TOXIC COMBO",
+                        severity="infected",
+                        is_blocked=bool(nodes[_dst_e].metadata.get("is_blocked")),
+                        packet_rate=3.0,
+                        label=f"Exfil-DNA: {_fpath} → {_eip}",
+                        metadata={"remote_ip": _eip, "incident": _inc, "is_infected": True},
+                    )
+
+        for _ms in sym_missions[:12]:
+            _mip = _normalize_ip(str(_ms.get("target_ip") or ""))
+            if _mip and f"ext:{_mip}" in nodes:
+                _eid = f"sym_mission:{_ms.get('mission_id')}->{_mip}"
+                edges[_eid] = CyberEdge(
+                    edge_id=_eid,
+                    source_id="pod:aegismind" if "pod:aegismind" in nodes else "core:citadel",
+                    target_id=f"ext:{_mip}",
+                    direction="INTEL",
+                    category="symbiosis_mission",
+                    protocol="SYMBIOSIS",
+                    state=str(_ms.get("status") or "ACTIVE"),
+                    severity="elevated",
+                    packet_rate=1.3,
+                    label=f"Mission {_ms.get('priority', 'P2')}: {_ms.get('title', 'Investigate')[:28]}",
+                    metadata={"remote_ip": _mip, "mission": _ms},
+                )
+
         # Finalize connection edges
         outbound_total = 0
         inbound_total = 0
         inbound_blocked_total = 0
         internal_total = 0
         blocked_flows = 0
-        tap_info_once = self.packet_tap_provider() if callable(self.packet_tap_provider) else None
         tap_target_ip = str(tap_info_once.get("target_ip", "")) if isinstance(tap_info_once, dict) else ""
         tap_target_pps = float(tap_info_once.get("pps", 0.0) or 0.0) if isinstance(tap_info_once, dict) else 0.0
 
@@ -2482,6 +3124,21 @@ class CyberMapTelemetryEngine:
             "ghostgate_findings": len(gg_findings),
             "aegismind_clusters": int(am_stats.get("elevated_clusters", 0) or 0),
             "aegismind_contained": int(am_stats.get("total_containments", 0) or 0),
+            "aegismind_warnings": int(am_stats.get("unack_warnings_count", 0) or 0),
+            "symbiosis_agents": len(sym_agents),
+            "symbiosis_missions": len(sym_missions),
+            "exfil_combos": len(exfil_incidents),
+            "sensitive_file_accesses": sensitive_access_cnt,
+            "fleet_nodes_count": len(fleet_nodes),
+            "fleet_tamper_alerts": fleet_tamper_alerts,
+            "herdpulse_iocs": len(herdpulse_ip_iocs),
+            "exposed_ports_count": len(exposed_listen_ports),
+            "plaintext_wan_count": sum(1 for n in nodes.values() if n.kind == "remote_host" and n.metadata.get("risky_ports")),
+            "dns_tunnel_suspects": sum(1 for n in nodes.values() if n.metadata.get("dns_tunnel_suspect")),
+            "port_scan_count": len(port_scan_in_ips) + len(port_scan_out_ips),
+            "lateral_move_count": len(lateral_move_pids),
+            "truncated_remote_hosts": max(0, len(sorted_remotes) - len(selected_remotes)),
+            "watchlist_count": len(wl_snapshot),
             "chronovault_rollbacks": int(cv_stats.get("total_rollbacks", 0) or 0),
             "exploit_blocks": int(ex_stats.get("exploits_intercepted", 0) or 0),
             "browser_threats": browser_threats,
@@ -2525,13 +3182,18 @@ class CyberMapTelemetryEngine:
         root_edge_id: Optional[str] = None,
     ) -> Tuple[Set[str], Set[str]]:
         """
-        Traces the full causal inside+outside blast radius from a selected node or edge:
-        returns (highlighted_node_ids, highlighted_edge_ids) across up to 2 hops
-        (e.g. Grandparent -> Process -> Loopback Bridge / Remote IP -> Trap/Beacon).
+        Traces a causally constrained 2-hop blast radius from a selected node or edge:
+        never explodes through star-hub infrastructure (core:citadel, pod:*, orbit:*, quarantine:overflow),
+        ignores shield_bridge telemetry buses unless directly seeded, and walks ancestry causally.
         """
-        node_ids = {n.node_id for n in snapshot.nodes}
+        node_map = {n.node_id: n for n in snapshot.nodes}
         seed_nodes: Set[str] = set()
         edge_set: Set[str] = set()
+
+        def _is_non_expanding_hub(nid: str) -> bool:
+            if nid in ("core:citadel", "quarantine:overflow"):
+                return True
+            return nid.startswith(("pod:", "orbit:"))
 
         if root_edge_id:
             edge = next((e for e in snapshot.edges if e.edge_id == root_edge_id), None)
@@ -2539,19 +3201,46 @@ class CyberMapTelemetryEngine:
                 edge_set.add(edge.edge_id)
                 seed_nodes.update((edge.source_id, edge.target_id))
 
-        if not seed_nodes and root_node_id and root_node_id in node_ids:
+        if not seed_nodes and root_node_id and root_node_id in node_map:
             seed_nodes.add(root_node_id)
 
         if not seed_nodes:
             return set(), set()
 
+        adj: Dict[str, List[CyberEdge]] = {}
+        for e in snapshot.edges:
+            adj.setdefault(e.source_id, []).append(e)
+            adj.setdefault(e.target_id, []).append(e)
+
         node_set: Set[str] = set(seed_nodes)
-        for _ in range(2):
-            next_nodes: Set[str] = set(node_set)
-            for e in snapshot.edges:
-                if e.source_id in node_set or e.target_id in node_set:
+        frontier: Set[str] = set(seed_nodes)
+
+        for hop in range(2):
+            next_frontier: Set[str] = set()
+            for nid in frontier:
+                if hop > 0 and _is_non_expanding_hub(nid):
+                    continue
+                cur_edges = adj.get(nid, ())
+                is_high_fanout = len(cur_edges) > 16
+                cur_node = node_map.get(nid)
+                cur_is_risky = bool(cur_node and (cur_node.risk_score >= 0.55 or cur_node.metadata.get("is_infected")))
+                for e in cur_edges:
+                    if e.category == "shield_bridge" and nid not in seed_nodes:
+                        continue
+                    if e.category == "fleet_link" and hop > 0:
+                        continue
+                    other = e.target_id if e.source_id == nid else e.source_id
+                    if e.category == "ancestry" and e.target_id == nid:
+                        edge_set.add(e.edge_id)
+                        node_set.add(other)
+                        continue
+                    if is_high_fanout and hop > 0 and not cur_is_risky:
+                        if e.severity not in ("infected", "geo_attack", "critical", "warning", "blocked") and not e.is_beacon:
+                            continue
                     edge_set.add(e.edge_id)
-                    next_nodes.add(e.source_id)
-                    next_nodes.add(e.target_id)
-            node_set = next_nodes
+                    if other not in node_set:
+                        node_set.add(other)
+                        if not _is_non_expanding_hub(other):
+                            next_frontier.add(other)
+            frontier = next_frontier
         return node_set, edge_set

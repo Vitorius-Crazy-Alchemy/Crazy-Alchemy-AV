@@ -331,8 +331,8 @@ class GhostGateEngine:
                         is_unbacked = (mbi.Type == MEM_PRIVATE or mbi.Type == MEM_MAPPED)
 
                         # Legitimate signed binaries commonly map shared RX thunks (MEM_MAPPED + PAGE_EXECUTE_READ);
-                        # only treat MEM_MAPPED as suspicious on unsigned hosts or when RWX-writable.
-                        if mbi.Type == MEM_MAPPED and base_prot != PAGE_EXECUTE_READWRITE and is_signed_host:
+                        # only treat MEM_MAPPED as suspicious on unsigned hosts or when RWX/WCX-writable.
+                        if mbi.Type == MEM_MAPPED and base_prot not in (PAGE_EXECUTE_READWRITE, 0x80) and is_signed_host:
                             continue
 
                         # Threat Detection:

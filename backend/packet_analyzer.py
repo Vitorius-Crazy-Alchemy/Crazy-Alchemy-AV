@@ -1149,10 +1149,6 @@ def dissect_raw_packet(
                 ]
                 if dns["answers"]:
                     dns_rows.append(("Answers", " | ".join(dns["answers"][:6])))
-                layers.append((f"{protocol} ({'Response' if dns['is_response'] else 'Query'})", dns_rows))
-                content_tag = f"{protocol} {'Response' if dns['is_response'] else 'Query'}"
-                payload_preview = "\n".join([f"{k}: {v}" for k, v in dns_rows])
-                if dns["answers"]:
                     try:
                         from backend.geo_intel import lookup_geo_attack_ip
                         for ans_s in dns["answers"][:6]:
@@ -1165,6 +1161,9 @@ def dissect_raw_packet(
                                     break
                     except Exception:
                         pass
+                layers.append((f"{protocol} ({'Response' if dns['is_response'] else 'Query'})", dns_rows))
+                content_tag = f"{protocol} {'Response' if dns['is_response'] else 'Query'}"
+                payload_preview = "\n".join([f"{k}: {v}" for k, v in dns_rows])
 
         # 2. HTTP (Plaintext)
         if not content_tag and transport == "TCP":
@@ -1570,7 +1569,10 @@ def read_pcap_file(
     Supports little/big endian, microsecond/nanosecond resolution, and Ethernet / Null / Raw IP link types.
     Returns (link_type, records).
     """
-    raw_file = Path(path).read_bytes()
+    p_obj = Path(path)
+    if p_obj.stat().st_size > 256 * 1024 * 1024:
+        raise ValueError("PCAP file exceeds 256 MB safety limit.")
+    raw_file = p_obj.read_bytes()
     if len(raw_file) < 24:
         raise ValueError("File is too small to be a valid .pcap capture.")
     magic_le = struct.unpack("<I", raw_file[:4])[0]
@@ -2287,7 +2289,7 @@ class PacketCaptureSession:
 
         with self._lock:
             self._record_packet_locked(rec)
-        if rec.domain and rec.protocol not in ("DNS", "MDNS", "LLMNR"):
+        if rec.domain and (rec.protocol or "").upper() not in ("DNS", "MDNS", "LLMNR"):
             try:
                 from backend.telemetry_shield import get_telemetry_shield
                 remote_ep = rec.dst_ip if rec.direction == "OUT" else rec.src_ip

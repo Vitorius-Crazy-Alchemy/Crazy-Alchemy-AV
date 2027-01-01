@@ -54,9 +54,9 @@ COMMUNITY_SHA256_FEED_PART2_URL = "https://raw.githubusercontent.com/romainmarco
 GITHUB_MALICIOUS_HASH_TREE_API = "https://api.github.com/repos/romainmarcoux/malicious-hash/git/trees/main?recursive=1"
 GITHUB_MALICIOUS_HASH_RAW_BASE = "https://raw.githubusercontent.com/romainmarcoux/malicious-hash/main/"
 
-_USER_AGENT = "CrazyAlchemy-AV/4.2.4 (Windows 11 x64)"
+_USER_AGENT = "CrazyAlchemy-AV/4.3.1 (Windows 11 x64)"
 _HEX_CHARS = frozenset("0123456789abcdef")
-_GENERIC_FAMILIES = frozenset({"", "Trojan.Generic", "Malware", "Malware.Payload"})
+_GENERIC_FAMILIES = frozenset({"", "Trojan.Generic", "Malware", "Malware.Payload", "Generic", "Generic.Malware", "Malware.Generic"})
 _RETRYABLE_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 _SSL_CTX_LOCK = threading.Lock()
 _CACHED_SSL_CTX: Optional[ssl.SSLContext] = None
@@ -306,8 +306,15 @@ _TRIVIAL_BENIGN_HASHES = frozenset({
     "009520053b00386d1173f3988c55d192",                                  # "\r\n" MD5
     "36a9e7f1c95b82ffb99743e0c5c4ce95d83c9a430aac59f84ef3cbfab6145068",  # " " SHA-256
     "7215ee9c7d9dc229d2921a40e899ec5f",                                  # " " MD5
+    "da39a3ee5e6b4b0d3255bfef95601890afd80709",                          # empty SHA-1
+    "adc83b19e793491b1c6ea0fd8b46cd9f32e592fc",                          # "\n" SHA-1
+    "b858cb282617fb0956d960215c8e84d1ccf909c6",                          # " " SHA-1 (fallback via hashlib below)
     "0" * 64,
+    "0" * 40,
     "0" * 32,
+}) | frozenset({
+    hashlib.sha1(b"\r\n").hexdigest(),
+    hashlib.sha1(b" ").hexdigest(),
 })
 
 
@@ -404,10 +411,12 @@ class SignatureUpdater:
         api_key_provider: Optional[Callable[[], Optional[str]]] = None,
         fw_core=None,
         allow_internet_sync_cb: Optional[Callable[[], bool]] = None,
+        av_engine=None,
     ):
         self.db_path = Path(db_path)
         self.fw_logger = fw_logger
         self.fw_core = fw_core
+        self.av_engine = av_engine
         self.on_update_callback = on_update_callback
         self._api_key_provider = api_key_provider
         self._allow_internet_sync_cb = allow_internet_sync_cb
@@ -704,7 +713,7 @@ class SignatureUpdater:
             "last_sync": "Never",
             "full_sync": None,
             "mb_full_sync": None,
-            "version": "4.2.4",
+            "version": "4.3.1",
             "auto_update_enabled": self._running,
             "interval_hours": self.interval_hours,
             "allowed_intervals": list(ALLOWED_UPDATE_INTERVALS),
@@ -791,11 +800,19 @@ class SignatureUpdater:
                 except Exception:
                     pass
 
+    def _notify_av_engine_updated(self) -> None:
+        if self.av_engine is not None and hasattr(self.av_engine, "invalidate_hash_db_cache"):
+            try:
+                self.av_engine.invalidate_hash_db_cache()
+            except Exception:
+                pass
+
     def _ensure_tables_and_get_cols(self, cur) -> List[str]:
         cur.execute("""
             CREATE TABLE IF NOT EXISTS signatures (
                 hash_sha256 TEXT PRIMARY KEY,
                 hash_md5 TEXT,
+                hash_sha1 TEXT DEFAULT '',
                 malware_family TEXT NOT NULL,
                 threat_category TEXT NOT NULL,
                 severity TEXT NOT NULL DEFAULT 'critical',
@@ -803,9 +820,24 @@ class SignatureUpdater:
                 date_added TEXT NOT NULL
             )
         """)
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_sig_md5 ON signatures(hash_md5)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_sig_family ON signatures(malware_family)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_sig_category ON signatures(threat_category)")
+        cur.execute("PRAGMA table_info(signatures)")
+        sig_cols = [r[1] for r in cur.fetchall()]
+        if "hash_sha256" in sig_cols:
+            if "hash_sha1" not in sig_cols:
+                try:
+                    cur.execute("ALTER TABLE signatures ADD COLUMN hash_sha1 TEXT DEFAULT ''")
+                    sig_cols.append("hash_sha1")
+                except sqlite3.OperationalError:
+                    pass
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_sig_md5 ON signatures(hash_md5)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_sig_family ON signatures(malware_family)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_sig_category ON signatures(threat_category)")
+            try:
+                db_small = (not self.db_path.exists()) or self.db_path.stat().st_size <= 64 * 1024 * 1024
+            except OSError:
+                db_small = False
+            if db_small and "hash_sha1" in sig_cols:
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_sig_sha1 ON signatures(hash_sha1)")
         cur.execute("""
             CREATE TABLE IF NOT EXISTS sync_meta (
                 key TEXT PRIMARY KEY,
@@ -859,12 +891,13 @@ class SignatureUpdater:
         self,
         cur,
         cols: List[str],
-        entries: List[Tuple[str, str, str, str, str, str]],
+        entries: List[Tuple[str, ...]],
         date_str: str
     ) -> int:
         """
         High-performance deduplicating batch signature inserter.
-        Each entry is (sha256, md5, family, category, severity, source).
+        Each entry is either (sha256, md5, family, category, severity, source) or
+        (sha256, md5, sha1, family, category, severity, source).
         Uses O(1) connection.total_changes tracking and transaction-batched executemany
         for sub-second ingestion of tens of thousands of records without full-table COUNT scans.
         Returns count of new signatures actually inserted into SQLite.
@@ -872,22 +905,35 @@ class SignatureUpdater:
         if not entries:
             return 0
 
-        unique_map: Dict[str, Tuple[str, str, str, str, str, str, str]] = {}
-        rich_updates: List[Tuple[str, str, str, str, str, str]] = []
+        has_sha1_col = "hash_sha1" in cols
+        unique_map: Dict[str, Tuple[str, str, str, str, str, str, str, str]] = {}
+        rich_updates: List[Tuple[str, str, str, str, str, str, str]] = []
         for entry in entries:
-            sha, md5, fam, cat, sev, src = entry
+            if len(entry) >= 7:
+                sha, md5, sha1, fam, cat, sev, src = entry[:7]
+            else:
+                sha, md5, fam, cat, sev, src = entry[:6]
+                sha1 = ""
             sha_clean = (sha or "").strip().lower()
             md5_clean = (md5 or "").strip().lower()
+            sha1_clean = (sha1 or "").strip().lower()
 
-            if sha_clean in _TRIVIAL_BENIGN_HASHES:
+            if sha_clean in _TRIVIAL_BENIGN_HASHES or not self._is_hex_hash(sha_clean, 64):
                 sha_clean = ""
-            if md5_clean in _TRIVIAL_BENIGN_HASHES:
+            if md5_clean in _TRIVIAL_BENIGN_HASHES or not self._is_hex_hash(md5_clean, 32):
                 md5_clean = ""
-            if not self._is_hex_hash(sha_clean, 64) and not self._is_hex_hash(md5_clean, 32):
+            if sha1_clean in _TRIVIAL_BENIGN_HASHES or not self._is_hex_hash(sha1_clean, 40):
+                sha1_clean = ""
+            if not sha_clean and not md5_clean and not sha1_clean:
                 continue
 
-            dedup_key = sha_clean if len(sha_clean) == 64 else f"md5:{md5_clean}"
-            pk_val = sha_clean if len(sha_clean) == 64 else dedup_key
+            if sha_clean:
+                dedup_key = sha_clean
+            elif md5_clean:
+                dedup_key = f"md5:{md5_clean}"
+            else:
+                dedup_key = f"sha1:{sha1_clean}"
+            pk_val = dedup_key
             fam_clean = (fam or "").strip() or "Trojan.Generic"
             cat_clean = (cat or "").strip() or "Malware"
             sev_clean = (sev or "").strip() or "critical"
@@ -895,22 +941,22 @@ class SignatureUpdater:
 
             prev = unique_map.get(dedup_key)
             if prev is not None:
-                # Prefer richer family/MD5 metadata when duplicates appear in the same batch
-                if prev[2] in _GENERIC_FAMILIES and fam_clean not in _GENERIC_FAMILIES:
+                # Prefer richer family/MD5/SHA-1 metadata when duplicates appear in the same batch
+                if prev[3] in _GENERIC_FAMILIES and fam_clean not in _GENERIC_FAMILIES:
                     unique_map[dedup_key] = (
-                        pk_val, md5_clean or prev[1], fam_clean, cat_clean, sev_clean, src_clean, date_str
+                        pk_val, md5_clean or prev[1], sha1_clean or prev[2], fam_clean, cat_clean, sev_clean, src_clean, date_str
                     )
-                elif not prev[1] and md5_clean:
+                elif (not prev[1] and md5_clean) or (not prev[2] and sha1_clean):
                     unique_map[dedup_key] = (
-                        pk_val, md5_clean, prev[2], prev[3], prev[4], prev[5], date_str
+                        pk_val, md5_clean or prev[1], sha1_clean or prev[2], prev[3], prev[4], prev[5], prev[6], date_str
                     )
                 continue
 
             unique_map[dedup_key] = (
-                pk_val, md5_clean, fam_clean, cat_clean, sev_clean, src_clean, date_str
+                pk_val, md5_clean, sha1_clean, fam_clean, cat_clean, sev_clean, src_clean, date_str
             )
-            if fam_clean not in _GENERIC_FAMILIES or (len(sha_clean) == 64 and len(md5_clean) == 32):
-                rich_updates.append((md5_clean, fam_clean, cat_clean, sev_clean, src_clean, pk_val))
+            if fam_clean not in _GENERIC_FAMILIES or (len(sha_clean) == 64 and (len(md5_clean) == 32 or len(sha1_clean) == 40)):
+                rich_updates.append((md5_clean, sha1_clean, fam_clean, cat_clean, sev_clean, src_clean, pk_val))
 
         batch_list = list(unique_map.values())
         if not batch_list:
@@ -928,19 +974,26 @@ class SignatureUpdater:
         modern_schema = 'hash_sha256' in cols
         for i in range(0, len(batch_list), chunk_size):
             chunk = batch_list[i:i + chunk_size]
-            if modern_schema:
+            if modern_schema and has_sha1_col:
+                cur.executemany(
+                    "INSERT OR IGNORE INTO signatures "
+                    "(hash_sha256, hash_md5, hash_sha1, malware_family, threat_category, severity, source, date_added) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    chunk
+                )
+            elif modern_schema:
                 cur.executemany(
                     "INSERT OR IGNORE INTO signatures "
                     "(hash_sha256, hash_md5, malware_family, threat_category, severity, source, date_added) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    chunk
+                    [(pk, m, f, c, s, src, dt) for (pk, m, _sh1, f, c, s, src, dt) in chunk]
                 )
             else:
                 cur.executemany(
                     "INSERT OR IGNORE INTO signatures "
                     "(sha256, md5, signature, category, severity, source, added_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    chunk
+                    [(pk, m, f, c, s, src, dt) for (pk, m, _sh1, f, c, s, src, dt) in chunk]
                 )
 
         if use_total_changes:
@@ -954,19 +1007,35 @@ class SignatureUpdater:
         if modern_schema and rich_updates and added_new < len(batch_list):
             for i in range(0, len(rich_updates), chunk_size):
                 r_chunk = rich_updates[i:i + chunk_size]
-                cur.executemany(
-                    "UPDATE signatures SET "
-                    "hash_md5 = CASE WHEN (hash_md5 IS NULL OR hash_md5 = '') AND ? != '' THEN ? ELSE hash_md5 END, "
-                    "malware_family = CASE WHEN malware_family IN ('Trojan.Generic', 'Malware', 'Malware.Payload') AND ? NOT IN ('Trojan.Generic', 'Malware', 'Malware.Payload', '') THEN ? ELSE malware_family END, "
-                    "threat_category = CASE WHEN threat_category IN ('Malware', 'Payload Delivery') AND ? NOT IN ('Malware', '') THEN ? ELSE threat_category END, "
-                    "severity = CASE WHEN severity != 'critical' AND ? = 'critical' THEN 'critical' ELSE severity END, "
-                    "source = CASE WHEN source LIKE '%Mirror%' OR source LIKE 'Community.%' THEN ? ELSE source END "
-                    "WHERE hash_sha256 = ? AND ((hash_md5 IS NULL OR hash_md5 = '') OR malware_family IN ('Trojan.Generic', 'Malware', 'Malware.Payload'))",
-                    [
-                        (m, m, f, f, c, c, s, src, pk)
-                        for (m, f, c, s, src, pk) in r_chunk
-                    ]
-                )
+                if has_sha1_col:
+                    cur.executemany(
+                        "UPDATE signatures SET "
+                        "hash_md5 = CASE WHEN (hash_md5 IS NULL OR hash_md5 = '') AND ? != '' THEN ? ELSE hash_md5 END, "
+                        "hash_sha1 = CASE WHEN (hash_sha1 IS NULL OR hash_sha1 = '') AND ? != '' THEN ? ELSE hash_sha1 END, "
+                        "malware_family = CASE WHEN malware_family IN ('Trojan.Generic', 'Malware', 'Malware.Payload', 'Generic', 'Generic.Malware', 'Malware.Generic', '') AND ? NOT IN ('Trojan.Generic', 'Malware', 'Malware.Payload', 'Generic', 'Generic.Malware', 'Malware.Generic', '') THEN ? ELSE malware_family END, "
+                        "threat_category = CASE WHEN threat_category IN ('Malware', 'Payload Delivery') AND ? NOT IN ('Malware', '') THEN ? ELSE threat_category END, "
+                        "severity = CASE WHEN severity != 'critical' AND ? = 'critical' THEN 'critical' ELSE severity END, "
+                        "source = CASE WHEN source LIKE '%Mirror%' OR source LIKE 'Community.%' THEN ? ELSE source END "
+                        "WHERE hash_sha256 = ? AND ((hash_md5 IS NULL OR hash_md5 = '') OR (hash_sha1 IS NULL OR hash_sha1 = '') OR malware_family IN ('Trojan.Generic', 'Malware', 'Malware.Payload', 'Generic', 'Generic.Malware', 'Malware.Generic'))",
+                        [
+                            (m, m, sh1, sh1, f, f, c, c, s, src, pk)
+                            for (m, sh1, f, c, s, src, pk) in r_chunk
+                        ]
+                    )
+                else:
+                    cur.executemany(
+                        "UPDATE signatures SET "
+                        "hash_md5 = CASE WHEN (hash_md5 IS NULL OR hash_md5 = '') AND ? != '' THEN ? ELSE hash_md5 END, "
+                        "malware_family = CASE WHEN malware_family IN ('Trojan.Generic', 'Malware', 'Malware.Payload', 'Generic', 'Generic.Malware', 'Malware.Generic', '') AND ? NOT IN ('Trojan.Generic', 'Malware', 'Malware.Payload', 'Generic', 'Generic.Malware', 'Malware.Generic', '') THEN ? ELSE malware_family END, "
+                        "threat_category = CASE WHEN threat_category IN ('Malware', 'Payload Delivery') AND ? NOT IN ('Malware', '') THEN ? ELSE threat_category END, "
+                        "severity = CASE WHEN severity != 'critical' AND ? = 'critical' THEN 'critical' ELSE severity END, "
+                        "source = CASE WHEN source LIKE '%Mirror%' OR source LIKE 'Community.%' THEN ? ELSE source END "
+                        "WHERE hash_sha256 = ? AND ((hash_md5 IS NULL OR hash_md5 = '') OR malware_family IN ('Trojan.Generic', 'Malware', 'Malware.Payload', 'Generic', 'Generic.Malware', 'Malware.Generic'))",
+                        [
+                            (m, m, f, f, c, c, s, src, pk)
+                            for (m, _sh1, f, c, s, src, pk) in r_chunk
+                        ]
+                    )
 
         return added_new
 
@@ -1612,9 +1681,9 @@ class SignatureUpdater:
 
     def _parse_malwarebazaar_rows(
         self, rows: Iterator[List[str]], source_label: str = "MalwareBazaar.Export"
-    ) -> Iterator[Tuple[str, str, str, str, str, str]]:
-        """Extracts normalized signature tuples from MalwareBazaar CSV export rows."""
-        sha_idx, md5_idx, sig_idx, type_idx = 1, 2, 8, 6
+    ) -> Iterator[Tuple[str, str, str, str, str, str, str]]:
+        """Extracts normalized SHA-256/MD5/SHA-1 signature tuples from MalwareBazaar CSV export rows."""
+        sha_idx, md5_idx, sha1_idx, sig_idx, type_idx = 1, 2, 3, 8, 6
         seen_data_row = False
         for row in rows:
             if not row:
@@ -1629,6 +1698,8 @@ class SignatureUpdater:
                     sha_idx = cols.index("sha256_hash")
                     if "md5_hash" in cols:
                         md5_idx = cols.index("md5_hash")
+                    if "sha1_hash" in cols:
+                        sha1_idx = cols.index("sha1_hash")
                     if "signature" in cols:
                         sig_idx = cols.index("signature")
                     if "file_type_guess" in cols:
@@ -1640,7 +1711,8 @@ class SignatureUpdater:
 
             sha = self._clean_cell(row[sha_idx]).lower()
             md5 = self._clean_cell(row[md5_idx]).lower() if len(row) > md5_idx else ""
-            if not self._is_hex_hash(sha, 64) and not self._is_hex_hash(md5, 32):
+            sha1 = self._clean_cell(row[sha1_idx]).lower() if len(row) > sha1_idx else ""
+            if not self._is_hex_hash(sha, 64) and not self._is_hex_hash(md5, 32) and not self._is_hex_hash(sha1, 40):
                 continue
             seen_data_row = True
 
@@ -1649,7 +1721,15 @@ class SignatureUpdater:
                 sig = ""
             ftype = self._clean_cell(row[type_idx]) if len(row) > type_idx else ""
             family = sig or ftype or "Trojan.Generic"
-            yield (sha if self._is_hex_hash(sha, 64) else "", md5 if self._is_hex_hash(md5, 32) else "", family, "Malware", "critical", source_label)
+            yield (
+                sha if self._is_hex_hash(sha, 64) else "",
+                md5 if self._is_hex_hash(md5, 32) else "",
+                sha1 if self._is_hex_hash(sha1, 40) else "",
+                family,
+                "Malware",
+                "critical",
+                source_label,
+            )
 
     def _parse_threatfox_rows(
         self, rows: Iterator[List[str]], source_label: str = "Abuse.ch.ThreatFox"
@@ -1786,13 +1866,22 @@ class SignatureUpdater:
                         for item in res_json.get('data', []):
                             sha = (item.get('sha256_hash') or '').strip().lower()
                             md5 = (item.get('md5_hash') or '').strip().lower()
+                            sha1 = (item.get('sha1_hash') or '').strip().lower()
                             sig = (item.get('signature') or '').strip()
                             if sig in ("n/a", "None", "null"):
                                 sig = ""
                             family = sig or (item.get('file_type') or '').strip() or 'Trojan.Generic'
                             category = (item.get('delivery_method') or '').strip() or 'Malware'
-                            if self._is_hex_hash(sha, 64) or self._is_hex_hash(md5, 32):
-                                entries.append((sha if self._is_hex_hash(sha, 64) else "", md5 if self._is_hex_hash(md5, 32) else "", family, category, 'critical', 'MalwareBazaar.API'))
+                            if self._is_hex_hash(sha, 64) or self._is_hex_hash(md5, 32) or self._is_hex_hash(sha1, 40):
+                                entries.append((
+                                    sha if self._is_hex_hash(sha, 64) else "",
+                                    md5 if self._is_hex_hash(md5, 32) else "",
+                                    sha1 if self._is_hex_hash(sha1, 40) else "",
+                                    family,
+                                    category,
+                                    'critical',
+                                    'MalwareBazaar.API',
+                                ))
                     elif res_json.get("query_status") not in ("no_results", "illegal_selector"):
                         self._record_source_error("MalwareBazaar API", str(res_json.get("query_status")))
             logger.info(f"Retrieved {len(entries):,} hashes from MalwareBazaar API (selector={selector}).")
@@ -1971,6 +2060,15 @@ class SignatureUpdater:
                                 "blob_sha": blob_sha,
                                 "is_probe": False,
                             })
+                        elif low.startswith("sources/") and low.endswith(".sha1.txt"):
+                            name = Path(rel).name.replace(".sha1.txt", "")
+                            source_feeds.append({
+                                "url": f"{GITHUB_MALICIOUS_HASH_RAW_BASE}{rel}",
+                                "source": f"Mirror.{name}.SHA1",
+                                "hash_type": "sha1",
+                                "blob_sha": blob_sha,
+                                "is_probe": False,
+                            })
                         elif low.startswith("full-hash-sha256-") and low.endswith(".txt"):
                             suffix = low[len("full-hash-sha256-"):-4]
                             sha256_shards.append({
@@ -2133,10 +2231,12 @@ class SignatureUpdater:
         lines_iter: Iterator[str],
         src_name: str,
         hash_type: str = "sha256"
-    ) -> Iterator[Tuple[str, str, str, str, str, str]]:
+    ) -> Iterator[Tuple[str, ...]]:
         """Parses raw hash lines from a stream into normalized signature tuples."""
-        is_md5 = hash_type == "md5"
-        expected_len = 32 if is_md5 else 64
+        h_type = (hash_type or "sha256").lower()
+        is_md5 = h_type == "md5"
+        is_sha1 = h_type == "sha1"
+        expected_len = 32 if is_md5 else (40 if is_sha1 else 64)
         for line in lines_iter:
             h = line.strip().lower()
             if not h or h.startswith("#"):
@@ -2148,9 +2248,11 @@ class SignatureUpdater:
                 h = h.split(",")[0].strip()
             if self._is_hex_hash(h, expected_len):
                 if is_md5:
-                    yield ("", h, "Trojan.Generic", "Malware", "high", src_name)
+                    yield ("", h, "", "Trojan.Generic", "Malware", "high", src_name)
+                elif is_sha1:
+                    yield ("", "", h, "Trojan.Generic", "Malware", "high", src_name)
                 else:
-                    yield (h, "", "Trojan.Generic", "Malware", "high", src_name)
+                    yield (h, "", "", "Trojan.Generic", "Malware", "high", src_name)
 
     def _fetch_community_mirrors(
         self,
@@ -2441,6 +2543,7 @@ class SignatureUpdater:
                     cur.execute("INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('total_signatures_cached', ?, ?)", (str(total_count), now_iso))
                     conn.commit()
                     self._invalidate_stats_cache()
+                    self._notify_av_engine_updated()
                 finally:
                     conn.close()
 
@@ -2653,6 +2756,9 @@ class SignatureUpdater:
                         added_count += c_added
                         sources_used.append(f"Community Feeds ({c_feeds} feeds)")
 
+                    if "hash_sha1" in cols:
+                        cur.execute("CREATE INDEX IF NOT EXISTS idx_sig_sha1 ON signatures(hash_sha1)")
+
                     cur.execute("SELECT COUNT(*) FROM signatures")
                     row = cur.fetchone()
                     total_count = int(row[0]) if row else 0
@@ -2666,6 +2772,7 @@ class SignatureUpdater:
                         cur.execute("INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('full_sync', ?, ?)", (now_iso, now_iso))
                     conn.commit()
                     self._invalidate_stats_cache()
+                    self._notify_av_engine_updated()
                 finally:
                     conn.close()
 

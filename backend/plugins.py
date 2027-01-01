@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 logger = logging.getLogger("crazyalchemy.plugins")
 
 PLUGIN_API_VERSION = 1
-DEFAULT_APP_VERSION = "4.2.4"
+DEFAULT_APP_VERSION = "4.3.1"
 
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 SEMVER_RE = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
@@ -59,7 +59,7 @@ IGNORED_HASH_SUFFIXES = (".pyc", ".pyo")
 
 
 def _parse_semver(ver_str: str) -> Tuple[int, int, int]:
-    """Extracts (major, minor, patch) integers from version strings like '4.2.4 Symbiosis'."""
+    """Extracts (major, minor, patch) integers from version strings like '4.3.1 Symbiosis'."""
     m = SEMVER_RE.search(str(ver_str or "").strip())
     if not m:
         return (0, 0, 0)
@@ -684,7 +684,14 @@ class PluginManager:
                     )
                     if not manifest_member:
                         continue
-                    pkg_raw = json.loads(zf.read(manifest_member).decode("utf-8"))
+                    info = zf.getinfo(manifest_member)
+                    if info.file_size > 65536:
+                        continue
+                    with zf.open(info) as zmf:
+                        raw_bytes = zmf.read(65537)
+                    if len(raw_bytes) > 65536:
+                        continue
+                    pkg_raw = json.loads(raw_bytes.decode("utf-8"))
             except Exception as exc:
                 logger.debug(f"Skipping unreadable bundled plugin {pkg.name}: {exc}")
                 continue
@@ -893,6 +900,10 @@ class PluginManager:
         if should_enable:
             ok_load, load_msg = self._load_plugin(manifest.plugin_id)
             if not ok_load:
+                with self._lock:
+                    if manifest.plugin_id in self._state:
+                        self._state[manifest.plugin_id]["enabled"] = False
+                        self._save_state()
                 return True, f"Installed '{manifest.name}' v{manifest.version}, but load failed: {load_msg}", self.get_plugin(manifest.plugin_id)
 
         self._log_security_event(

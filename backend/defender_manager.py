@@ -773,11 +773,17 @@ class WindowsDefenderManager:
 
         logger.info(f"Setting Windows Defender coexistence mode to: '{mode}'")
         with self._lock:
+            prev_mode = self._current_mode
+            prev_state = dict(self._simulated_state)
             self._current_mode = mode
             self._simulated_state["mode"] = mode
             self._sync_simulated_state_for_mode(mode)
 
         success = self._apply_mode_os(mode)
+        if not success:
+            with self._lock:
+                self._current_mode = prev_mode
+                self._simulated_state = prev_state
 
         self.fw_logger.log_event(
             "defender_mode_changed", "info" if success else "warning",

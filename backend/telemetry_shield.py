@@ -713,7 +713,7 @@ class TelemetryShieldEngine:
                     "os_backup": self._os_backup,
                     "updated_at": local_now_iso(timespec="seconds"),
                 }
-            tmp = self.state_file.with_suffix(".tmp")
+            tmp = self.state_file.with_name(f".{self.state_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             os.replace(tmp, self.state_file)
         except Exception as exc:
@@ -858,8 +858,12 @@ class TelemetryShieldEngine:
                 removed = h in self._custom_domains
                 self._custom_domains.discard(h)
             elif kind == "ip":
-                removed = val in self._custom_ips
-                self._custom_ips.discard(val)
+                try:
+                    norm_val = str(ipaddress.ip_address(val.strip("[]")))
+                except ValueError:
+                    norm_val = val
+                removed = norm_val in self._custom_ips
+                self._custom_ips.discard(norm_val)
             elif kind == "process":
                 p = val.lower()
                 removed = p in self._custom_processes
@@ -907,8 +911,12 @@ class TelemetryShieldEngine:
 
     def get_observed_hostname(self, ip: str) -> str:
         raw_ip = str(ip or "").strip().strip("[]")
+        try:
+            norm_ip = str(ipaddress.ip_address(raw_ip))
+        except ValueError:
+            norm_ip = raw_ip
         with self._lock:
-            entry = self._ip_hosts.get(raw_ip)
+            entry = self._ip_hosts.get(norm_ip)
             if entry:
                 return entry[0]
         return ""
@@ -1427,7 +1435,7 @@ class TelemetryShieldEngine:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "CrazyAlchemy-TelemetryShield/4.2.4 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-TelemetryShield/4.3.1 (Windows 11 x64)",
                 "Accept": "text/plain, */*",
             },
         )
@@ -1908,18 +1916,23 @@ class TelemetryShieldEngine:
             errors: List[str] = []
 
             if enable:
+                wow64_64 = getattr(winreg, "KEY_WOW64_64KEY", 0x0100)
                 for label, hive, subkey, name, new_val in targets:
                     try:
                         # Record prior state before modifying
-                        if label not in self._os_backup:
+                        with self._lock:
+                            has_backup = label in self._os_backup
+                        if not has_backup:
                             try:
-                                with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as rk:
+                                with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ | wow64_64) as rk:
                                     prev_v, _ = winreg.QueryValueEx(rk, name)
-                                    self._os_backup[label] = {"existed": True, "value": int(prev_v)}
+                                    with self._lock:
+                                        self._os_backup[label] = {"existed": True, "value": int(prev_v)}
                             except OSError:
-                                self._os_backup[label] = {"existed": False, "value": None}
+                                with self._lock:
+                                    self._os_backup[label] = {"existed": False, "value": None}
 
-                        with winreg.CreateKeyEx(hive, subkey, 0, winreg.KEY_SET_VALUE) as wk:
+                        with winreg.CreateKeyEx(hive, subkey, 0, winreg.KEY_SET_VALUE | wow64_64) as wk:
                             winreg.SetValueEx(wk, name, 0, winreg.REG_DWORD, int(new_val))
                             applied_any = True
                     except PermissionError:

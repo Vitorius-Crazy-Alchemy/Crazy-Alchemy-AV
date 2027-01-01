@@ -21,6 +21,8 @@ import struct
 import subprocess
 import base64
 import json
+import zipfile
+import io
 import urllib.request
 import urllib.error
 from pathlib import Path
@@ -460,13 +462,14 @@ def _sig(rev: str) -> bytes:
 
 
 _VSS_SHADOW_PREFIX = _sig("swodahs eteled nimdassv")
+_VSS_EXE_SHADOW_PREFIX = _sig("swodahs eteled exe.nimdassv")
 _VSS_OLDEST_FLAG = _sig("tsedlo/")
 _VSS_ALL_FLAG = _sig("lla/")
 _VSS_QUIET_FLAG = _sig("teiuq/")
 
 HEURISTIC_PATTERNS = [
-    (_sig("swodahs eteled nimdassv"), "Ransomware.ShadowCopyDelete", "critical"),
-    (_sig("swodahs eteled exe.nimdassv"), "Ransomware.ShadowCopyDelete", "critical"),
+    (_VSS_SHADOW_PREFIX, "Ransomware.ShadowCopyDelete", "critical"),
+    (_VSS_EXE_SHADOW_PREFIX, "Ransomware.ShadowCopyDelete", "critical"),
     (_sig("eteled ypocwodahs cimw"), "Ransomware.ShadowCopyDelete", "critical"),
     (_sig("teiuq- golatac eteled nimdabw"), "Ransomware.BackupWipe", "critical"),
     (_sig("sdrowssapnogol::aslrukes"), "HackTool.Mimikatz", "critical"),
@@ -884,14 +887,80 @@ _TRIVIAL_BENIGN_HASHES: Set[str] = {
     "009520053b00386d1173f3988c55d192",                                  # "\r\n" MD5
     "36a9e7f1c95b82ffb99743e0c5c4ce95d83c9a430aac59f84ef3cbfab6145068",  # " " SHA-256
     "7215ee9c7d9dc229d2921a40e899ec5f",                                  # " " MD5
+    hashlib.sha1(b"").hexdigest(),
+    hashlib.sha1(b"\n").hexdigest(),
+    hashlib.sha1(b"\r\n").hexdigest(),
+    hashlib.sha1(b" ").hexdigest(),
     "0" * 64,
+    "0" * 40,
     "0" * 32,
 }
 
 _GENERIC_BULK_FAMILY_NAMES: Set[str] = {
-    "", "trojan.generic", "malware", "malware.payload",
+    "", "trojan.generic", "malware", "malware.payload", "generic", "generic.malware", "malware.generic",
     "exe", "dll", "msi", "cab", "zip", "pdf", "elf", "unknown", "n/a", "none",
 }
+
+_ARCHIVE_SCAN_EXTS: Set[str] = {
+    ".exe", ".dll", ".sys", ".scr", ".ocx", ".cpl", ".msi", ".msp", ".com", ".pif",
+    ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".hta", ".wsf",
+    ".lnk", ".iso", ".img", ".reg", ".docm", ".xlsm", ".pptm",
+}
+
+_DOWNLOAD_RISKY_EXTS: Set[str] = _ARCHIVE_SCAN_EXTS | {".zip", ".7z", ".rar", ".cab"}
+
+
+def get_windows_downloads_dir() -> Optional[Path]:
+    """Resolves the active user's Downloads directory via Windows Shell User Folders with home fallback."""
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as k:
+                val, _ = winreg.QueryValueEx(k, "{374DE290-123F-4565-9164-39C4925E467B}")
+                if val:
+                    expanded = Path(os.path.expandvars(str(val)))
+                    if expanded.exists():
+                        return expanded
+        except Exception:
+            pass
+    fallback = Path.home() / "Downloads"
+    return fallback if fallback.exists() else None
+
+
+def read_zone_identifier(file_path: str) -> Optional[Dict[str, Any]]:
+    """Reads NTFS Mark-of-the-Web (:Zone.Identifier) metadata for downloaded-file correlation."""
+    if sys.platform != "win32" or not file_path:
+        return None
+    try:
+        with open(f"{file_path}:Zone.Identifier", "r", encoding="utf-8", errors="ignore") as f:
+            raw = f.read(4096)
+        if not raw:
+            return None
+        info: Dict[str, Any] = {}
+        for line in raw.splitlines():
+            s = line.strip()
+            if "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k_low = k.strip().lower()
+            v_clean = v.strip()
+            if k_low == "zoneid":
+                try:
+                    info["zone_id"] = int(v_clean)
+                except ValueError:
+                    pass
+            elif k_low == "hosturl":
+                info["host_url"] = v_clean
+            elif k_low == "referrerurl":
+                info["referrer_url"] = v_clean
+        return info if info else None
+    except OSError:
+        return None
+    except Exception:
+        return None
 
 _STATIC_NON_EXEC_MEDIA_AND_CACHE_EXTS: Set[str] = {
     ".pak", ".asar", ".wasm", ".map", ".pdb", ".lib", ".obj", ".o", ".a",
@@ -1998,22 +2067,23 @@ class QuarantineManager:
                         self._move_file_ex(str(tomb), None, 0x4)  # Cleanup tomb on reboot
                     return True, "moved_to_tomb"
 
-        # 5. Neutralize in-place (overwrite & truncate to 0 bytes) if writable, and schedule reboot deletion
+        # 5. Neutralize in-place (overwrite & truncate to 0 bytes) if writable and not a symlink, and schedule reboot deletion
         if src.exists():
             truncated = False
-            try:
-                self._clear_windows_attributes(src)
-                with open(src, "r+b") as f_wipe:
-                    f_wipe.seek(0)
-                    f_wipe.truncate(0)
-                    f_wipe.flush()
-                    try:
-                        os.fsync(f_wipe.fileno())
-                    except OSError:
-                        pass
-                truncated = src.exists() and src.stat().st_size == 0
-            except Exception:
-                truncated = False
+            if not src.is_symlink():
+                try:
+                    self._clear_windows_attributes(src)
+                    with open(src, "r+b") as f_wipe:
+                        f_wipe.seek(0)
+                        f_wipe.truncate(0)
+                        f_wipe.flush()
+                        try:
+                            os.fsync(f_wipe.fileno())
+                        except OSError:
+                            pass
+                    truncated = src.exists() and src.stat().st_size == 0
+                except Exception:
+                    truncated = False
 
             reboot_scheduled = self._move_file_ex(str(src), None, 0x4) if sys.platform == "win32" else False
             if truncated:
@@ -2070,7 +2140,7 @@ class QuarantineManager:
             engine_src = getattr(threat, "detection_engine", "")
             threat_nm = str(getattr(threat, "threat_name", "") or "").strip().lower()
             is_curated_hash = (
-                engine_src == "hash_db"
+                engine_src in ("hash_db", "archive_hash_db")
                 and threat_nm not in _GENERIC_BULK_FAMILY_NAMES
             )
             if not force and not is_curated_hash:
@@ -2090,20 +2160,25 @@ class QuarantineManager:
                 sig_status = threat.signature_status
 
             # Check if this exact locked file is already scheduled as pending_reboot to avoid duplicate entries
-            if pre_sha:
-                with self._lock:
-                    conn_chk = self._connect_db()
-                    try:
+            with self._lock:
+                conn_chk = self._connect_db()
+                try:
+                    if pre_sha:
                         existing = conn_chk.execute(
                             "SELECT id FROM quarantined_items WHERE original_path = ? AND sha256 = ? AND removal_status = 'pending_reboot' LIMIT 1",
                             (str(src), pre_sha)
                         ).fetchone()
-                    finally:
-                        conn_chk.close()
-                    if existing:
-                        self.last_removal_mode = "pending_reboot"
-                        self.last_error = "Already quarantined and awaiting Windows reboot to delete OS-locked original file."
-                        return True
+                    else:
+                        existing = conn_chk.execute(
+                            "SELECT id FROM quarantined_items WHERE original_path = ? AND removal_status = 'pending_reboot' LIMIT 1",
+                            (str(src),)
+                        ).fetchone()
+                finally:
+                    conn_chk.close()
+                if existing:
+                    self.last_removal_mode = "pending_reboot"
+                    self.last_error = "Already quarantined and awaiting Windows reboot to delete OS-locked original file."
+                    return True
 
             # Stream source bytes into encrypted vault container with collision-free filename
             safe_name = re.sub(r'[<>:"/\\|?*]', '_', src.name)
@@ -2314,11 +2389,27 @@ class AntivirusEngine:
         self._large_file_sem = threading.Semaphore(2)
         self._scan_tls = threading.local()
         self._db_pool_lock = threading.Lock()
-        self._db_pool_conns: Dict[int, tuple] = {}
+        self._db_pool_conns: Dict[Any, tuple] = {}
+        self._db_cache_generation: int = 0
+        self.signature_generation: int = 0
+        self._unreadable_db_paths: Set[str] = set()
+        self._motw_domain_cache: Optional[Set[str]] = None
         self._active_dir_scans: int = 0
         self._recent_infected_lock = threading.Lock()
         self._recent_infected_paths: Set[str] = set()
         self._load_yara_rules()
+
+    def invalidate_hash_db_cache(self) -> None:
+        """Closes pooled signature DB handles and clears derived caches after DB or rule updates."""
+        with self._db_pool_lock:
+            self._db_cache_generation += 1
+            self.signature_generation += 1
+            self._unreadable_db_paths.clear()
+            self._close_pooled_hash_dbs_locked()
+        self._motw_domain_cache = None
+        pool = getattr(self._scan_tls, "pool", None)
+        if pool is not None:
+            self._close_scan_pool(pool)
 
     def record_infected_path(self, file_path: str) -> None:
         if file_path:
@@ -2356,15 +2447,18 @@ class AntivirusEngine:
                 return clean
         return None
 
-    def _save_hash_to_db(self, sha256: str, md5: str, family: str, category: str, severity: str, source: str) -> bool:
+    def _save_hash_to_db(self, sha256: str, md5: str, family: str, category: str, severity: str, source: str, sha1: str = "") -> bool:
         """Saves a confirmed threat definition to the local SQLite database for instant future lookups."""
         sha_clean = (sha256 or "").lower().strip()
         md5_clean = (md5 or "").lower().strip()
-        if sha_clean in _TRIVIAL_BENIGN_HASHES:
+        sha1_clean = (sha1 or "").lower().strip()
+        if sha_clean in _TRIVIAL_BENIGN_HASHES or not re.fullmatch(r"[0-9a-f]{64}", sha_clean):
             sha_clean = ""
-        if md5_clean in _TRIVIAL_BENIGN_HASHES:
+        if md5_clean in _TRIVIAL_BENIGN_HASHES or not re.fullmatch(r"[0-9a-f]{32}", md5_clean):
             md5_clean = ""
-        if not sha_clean and not md5_clean:
+        if sha1_clean in _TRIVIAL_BENIGN_HASHES or not re.fullmatch(r"[0-9a-f]{40}", sha1_clean):
+            sha1_clean = ""
+        if not sha_clean and not md5_clean and not sha1_clean:
             return False
         try:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2374,6 +2468,7 @@ class AntivirusEngine:
                     CREATE TABLE IF NOT EXISTS signatures (
                         hash_sha256 TEXT PRIMARY KEY,
                         hash_md5 TEXT,
+                        hash_sha1 TEXT DEFAULT '',
                         malware_family TEXT NOT NULL,
                         threat_category TEXT NOT NULL,
                         severity TEXT NOT NULL DEFAULT 'critical',
@@ -2383,21 +2478,48 @@ class AntivirusEngine:
                 """)
                 existing_cols = {r[1] for r in cur.execute("PRAGMA table_info(signatures)").fetchall()}
                 now_iso = local_now_iso(timespec="seconds")
-                pk_sha = sha_clean if len(sha_clean) == 64 else f"md5:{md5_clean}"
+                if sha_clean:
+                    pk_sha = sha_clean
+                elif md5_clean:
+                    pk_sha = f"md5:{md5_clean}"
+                else:
+                    pk_sha = f"sha1:{sha1_clean}"
                 if "hash_sha256" in existing_cols:
+                    if "hash_sha1" not in existing_cols:
+                        try:
+                            cur.execute("ALTER TABLE signatures ADD COLUMN hash_sha1 TEXT DEFAULT ''")
+                            existing_cols.add("hash_sha1")
+                        except sqlite3.OperationalError:
+                            pass
                     cur.execute("CREATE INDEX IF NOT EXISTS idx_sig_md5 ON signatures(hash_md5)")
                     cur.execute("CREATE INDEX IF NOT EXISTS idx_sig_family ON signatures(malware_family)")
-                    cur.execute(
-                        "INSERT OR IGNORE INTO signatures (hash_sha256, hash_md5, malware_family, threat_category, severity, source, date_added) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (pk_sha, md5_clean, family, category, severity, source, now_iso)
-                    )
+                    if "hash_sha1" in existing_cols:
+                        cur.execute(
+                            "INSERT OR IGNORE INTO signatures (hash_sha256, hash_md5, hash_sha1, malware_family, threat_category, severity, source, date_added) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (pk_sha, md5_clean, sha1_clean, family, category, severity, source, now_iso)
+                        )
+                        cur.execute(
+                            "UPDATE signatures SET "
+                            "hash_md5 = CASE WHEN (hash_md5 IS NULL OR hash_md5 = '') AND ? != '' THEN ? ELSE hash_md5 END, "
+                            "hash_sha1 = CASE WHEN (hash_sha1 IS NULL OR hash_sha1 = '') AND ? != '' THEN ? ELSE hash_sha1 END, "
+                            "malware_family = CASE WHEN lower(malware_family) IN ('trojan.generic', 'malware', 'malware.payload', 'generic', '') AND ? != '' THEN ? ELSE malware_family END, "
+                            "source = CASE WHEN lower(source) LIKE 'community.%' OR lower(source) LIKE '%mirror%' THEN ? ELSE source END "
+                            "WHERE hash_sha256 = ?",
+                            (md5_clean, md5_clean, sha1_clean, sha1_clean, family, family, source, pk_sha)
+                        )
+                    else:
+                        cur.execute(
+                            "INSERT OR IGNORE INTO signatures (hash_sha256, hash_md5, malware_family, threat_category, severity, source, date_added) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (pk_sha, md5_clean, family, category, severity, source, now_iso)
+                        )
                 else:
                     cur.execute(
                         "INSERT OR IGNORE INTO signatures (sha256, md5, signature, category, severity, source, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                         (pk_sha, md5_clean, family, category, severity, source, now_iso)
                     )
                 conn.commit()
-                return True
+            self.invalidate_hash_db_cache()
+            return True
         except Exception as e:
             logger.debug(f"Failed to cache online threat into local db: {e}")
             return False
@@ -2438,6 +2560,8 @@ class AntivirusEngine:
         """Public thread-safe reload wrapper used by AlchemyMesh™ YARA sync."""
         try:
             self._load_yara_rules()
+            with self._db_pool_lock:
+                self.signature_generation += 1
             with self._yara_lock:
                 return self._yara_rules is not None
         except Exception as exc:
@@ -2469,35 +2593,102 @@ class AntivirusEngine:
             except Exception:
                 pass
 
-    def _get_pooled_hash_db(self) -> Optional[tuple]:
+    def _get_candidate_hash_db_paths(self) -> List[Path]:
+        """
+        Returns [primary self.db_path] plus eligible populated sibling CrazyAlchemy signature DBs
+        when operating against a standard runtime/workspace data directory so unprivileged GUI sessions
+        also correlate against system/ProgramData downloaded feeds without affecting isolated test dirs.
+        """
+        paths: List[Path] = []
+        seen: Set[str] = set()
+        if self.db_path.exists():
+            try:
+                p_res = str(self.db_path.resolve()).lower()
+            except OSError:
+                p_res = str(self.db_path).lower()
+            paths.append(self.db_path)
+            seen.add(p_res)
+
+        try:
+            cur_data_res = str(self.data_dir.resolve()).lower().rstrip("\\")
+        except OSError:
+            cur_data_res = str(self.data_dir).lower().rstrip("\\")
+
+        std_roots: List[str] = []
+        try:
+            std_roots.append(str((Path(__file__).resolve().parent.parent / "data").resolve()).lower().rstrip("\\"))
+        except OSError:
+            pass
+        for env_var in ("PROGRAMDATA", "ALLUSERSPROFILE", "LOCALAPPDATA", "APPDATA"):
+            base = os.environ.get(env_var)
+            if base:
+                try:
+                    std_roots.append(str((Path(base) / "CrazyAlchemy" / "data").resolve()).lower().rstrip("\\"))
+                except OSError:
+                    pass
+
+        if cur_data_res not in set(std_roots):
+            return paths
+
+        with self._db_pool_lock:
+            unreadable = set(self._unreadable_db_paths)
+
+        for root_str in std_roots:
+            if root_str == cur_data_res:
+                continue
+            cand = Path(root_str) / "signatures" / "malware_hashes.db"
+            try:
+                c_res = str(cand.resolve()).lower()
+                if c_res in seen or c_res in unreadable or not cand.is_file():
+                    continue
+                if cand.stat().st_size > 512 * 1024:
+                    seen.add(c_res)
+                    paths.append(cand)
+            except OSError:
+                continue
+        return paths
+
+    def _get_pooled_hash_db(self, db_path_obj: Optional[Path] = None, read_only: bool = False) -> Optional[tuple]:
         """Returns a per-thread cached SQLite connection scoped strictly to the active scan pool."""
         pool = getattr(self._scan_tls, "pool", None)
-        if pool is None or not self.db_path.exists():
+        target_db = db_path_obj or self.db_path
+        if pool is None or not target_db.exists():
             return None
         tid = threading.get_ident()
-        db_str = str(self.db_path)
+        db_str = str(target_db)
+        key = (tid, db_str)
+        cur_gen = self._db_cache_generation
         with pool["lock"]:
-            entry = pool["conns"].get(tid)
+            entry = pool["conns"].get(key)
             if entry is not None:
-                if entry[1] == db_str:
+                if entry[1] == db_str and entry[3] == cur_gen:
                     return entry
                 try:
                     entry[0].close()
                 except Exception:
                     pass
-                pool["conns"].pop(tid, None)
+                pool["conns"].pop(key, None)
 
         try:
-            conn = sqlite3.connect(db_str, timeout=15.0)
+            if read_only:
+                conn = sqlite3.connect(f"{target_db.resolve().as_uri()}?mode=ro", uri=True, timeout=15.0)
+            else:
+                conn = sqlite3.connect(db_str, timeout=15.0)
             try:
                 conn.execute("PRAGMA busy_timeout=10000")
+                if read_only:
+                    conn.execute("PRAGMA query_only=1")
             except Exception:
                 pass
-            entry = (conn, db_str, [None])
+            schema_meta = {"mode": None, "has_sha1_idx": None}
+            entry = (conn, db_str, schema_meta, cur_gen)
             with pool["lock"]:
-                pool["conns"][tid] = entry
+                pool["conns"][key] = entry
             return entry
         except Exception:
+            if read_only:
+                with self._db_pool_lock:
+                    self._unreadable_db_paths.add(db_str.lower())
             return None
 
     def _close_pooled_hash_dbs_locked(self):
@@ -2522,8 +2713,29 @@ class AntivirusEngine:
             if self._active_dir_scans == 0:
                 self._close_pooled_hash_dbs_locked()
 
-    def _query_hash_cursor(self, cur, sha_q: str, md5_q: str, schema_holder: Optional[list] = None, include_source: bool = False) -> Optional[tuple]:
-        mode = schema_holder[0] if schema_holder else None
+    def _query_hash_cursor(
+        self,
+        cur,
+        sha_q: str,
+        md5_q: str,
+        schema_holder: Any = None,
+        include_source: bool = False,
+        sha1_q: str = "",
+    ) -> Optional[tuple]:
+        if isinstance(schema_holder, dict):
+            mode = schema_holder.get("mode")
+            has_sha1_idx = schema_holder.get("has_sha1_idx")
+        elif isinstance(schema_holder, list):
+            mode = schema_holder[0] if schema_holder else None
+            has_sha1_idx = None
+        else:
+            mode = None
+            has_sha1_idx = None
+
+        md5_priority_order = (
+            "ORDER BY CASE WHEN lower(source) LIKE 'community.%' OR lower(source) LIKE '%mirror%' THEN 1 ELSE 0 END LIMIT 1"
+        )
+
         if mode == "legacy":
             cols = "signature, category, severity, source" if include_source else "signature, category, severity"
             if sha_q:
@@ -2534,7 +2746,8 @@ class AntivirusEngine:
             if md5_q:
                 cur.execute(
                     f"SELECT {cols} FROM signatures WHERE md5 = ? "
-                    "AND (? = '' OR sha256 IS NULL OR sha256 = '' OR sha256 LIKE 'md5:%' OR length(sha256) != 64) LIMIT 1",
+                    "AND (? = '' OR sha256 IS NULL OR sha256 = '' OR sha256 LIKE 'md5:%' OR sha256 LIKE 'sha1:%' OR length(sha256) != 64) "
+                    f"{md5_priority_order}",
                     (md5_q, sha_q),
                 )
                 return cur.fetchone()
@@ -2544,21 +2757,54 @@ class AntivirusEngine:
             if sha_q:
                 cur.execute(f"SELECT {cols} FROM signatures WHERE hash_sha256 = ? LIMIT 1", (sha_q,))
                 row = cur.fetchone()
+                if isinstance(schema_holder, dict) and mode is None:
+                    schema_holder["mode"] = "modern"
+                elif isinstance(schema_holder, list) and mode is None:
+                    schema_holder[0] = "modern"
                 if row is not None:
-                    if schema_holder is not None and mode is None:
-                        schema_holder[0] = "modern"
+                    return row
+            if sha1_q:
+                if has_sha1_idx is None:
+                    try:
+                        has_sha1_idx = bool(
+                            cur.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_sig_sha1' LIMIT 1"
+                            ).fetchone()
+                        )
+                    except sqlite3.OperationalError:
+                        has_sha1_idx = False
+                    if isinstance(schema_holder, dict):
+                        schema_holder["has_sha1_idx"] = has_sha1_idx
+                if has_sha1_idx:
+                    cur.execute(
+                        f"SELECT {cols} FROM signatures WHERE hash_sha1 = ? "
+                        "AND (? = '' OR hash_sha256 IS NULL OR hash_sha256 = '' OR hash_sha256 LIKE 'sha1:%' OR length(hash_sha256) != 64) "
+                        f"{md5_priority_order}",
+                        (sha1_q, sha_q),
+                    )
+                    row = cur.fetchone()
+                    if row is not None:
+                        return row
+                cur.execute(f"SELECT {cols} FROM signatures WHERE hash_sha256 = ? LIMIT 1", (f"sha1:{sha1_q}",))
+                row = cur.fetchone()
+                if row is not None:
                     return row
             if md5_q:
                 cur.execute(
                     f"SELECT {cols} FROM signatures WHERE hash_md5 = ? "
-                    "AND (? = '' OR hash_sha256 IS NULL OR hash_sha256 = '' OR hash_sha256 LIKE 'md5:%' OR length(hash_sha256) != 64) LIMIT 1",
+                    "AND (? = '' OR hash_sha256 IS NULL OR hash_sha256 = '' OR hash_sha256 LIKE 'md5:%' OR hash_sha256 LIKE 'sha1:%' OR length(hash_sha256) != 64) "
+                    f"{md5_priority_order}",
                     (md5_q, sha_q),
                 )
                 row = cur.fetchone()
-                if schema_holder is not None and mode is None:
+                if isinstance(schema_holder, dict) and mode is None:
+                    schema_holder["mode"] = "modern"
+                elif isinstance(schema_holder, list) and mode is None:
                     schema_holder[0] = "modern"
                 return row
-            if schema_holder is not None and mode is None:
+            if isinstance(schema_holder, dict) and mode is None:
+                schema_holder["mode"] = "modern"
+            elif isinstance(schema_holder, list) and mode is None:
                 schema_holder[0] = "modern"
             return None
         except sqlite3.OperationalError:
@@ -2570,63 +2816,90 @@ class AntivirusEngine:
             if row is None and md5_q:
                 cur.execute(
                     f"SELECT {cols} FROM signatures WHERE md5 = ? "
-                    "AND (? = '' OR sha256 IS NULL OR sha256 = '' OR sha256 LIKE 'md5:%' OR length(sha256) != 64) LIMIT 1",
+                    "AND (? = '' OR sha256 IS NULL OR sha256 = '' OR sha256 LIKE 'md5:%' OR sha256 LIKE 'sha1:%' OR length(sha256) != 64) "
+                    f"{md5_priority_order}",
                     (md5_q, sha_q),
                 )
                 row = cur.fetchone()
-            if schema_holder is not None:
+            if isinstance(schema_holder, dict):
+                schema_holder["mode"] = "legacy"
+            elif isinstance(schema_holder, list):
                 schema_holder[0] = "legacy"
             return row
 
-    def _lookup_hash_record(self, sha256: str, md5: str, include_source: bool = False) -> Optional[tuple]:
-        """Internal indexed hash lookup with optional source column."""
-        if not self.db_path.exists():
-            return None
+    def _lookup_hash_record(self, sha256: str, md5: str, include_source: bool = False, sha1: str = "") -> Optional[tuple]:
+        """Internal indexed hash lookup with optional source column across primary and eligible sibling DBs."""
         sha_q = (sha256 or "").strip().lower()
         md5_q = (md5 or "").strip().lower()
+        sha1_q = (sha1 or "").strip().lower()
         if sha_q in _TRIVIAL_BENIGN_HASHES:
             sha_q = ""
         if md5_q in _TRIVIAL_BENIGN_HASHES:
             md5_q = ""
-        if not sha_q and not md5_q:
+        if sha1_q in _TRIVIAL_BENIGN_HASHES:
+            sha1_q = ""
+        if not sha_q and not md5_q and not sha1_q:
             return None
 
-        pooled = self._get_pooled_hash_db()
-        if pooled is not None:
-            p_conn, _, schema_holder = pooled
-            try:
-                cur = p_conn.cursor()
-                return self._query_hash_cursor(cur, sha_q, md5_q, schema_holder, include_source=include_source)
-            except Exception as e:
-                logger.debug(f"Pooled DB lookup error (retrying unpooled): {e}")
-                pool = getattr(self._scan_tls, "pool", None)
-                if pool is not None:
-                    with pool["lock"]:
-                        bad = pool["conns"].pop(threading.get_ident(), None)
-                    if bad is not None:
-                        try:
-                            bad[0].close()
-                        except Exception:
-                            pass
-
-        conn = None
-        try:
-            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
-            try:
-                conn.execute("PRAGMA busy_timeout=10000")
-            except Exception:
-                pass
-            cur = conn.cursor()
-            return self._query_hash_cursor(cur, sha_q, md5_q, None, include_source=include_source)
-        except Exception as e:
-            logger.debug(f"DB lookup error: {e}")
+        candidate_dbs = self._get_candidate_hash_db_paths()
+        if not candidate_dbs:
             return None
-        finally:
-            if conn is not None:
+
+        for idx, cand_db in enumerate(candidate_dbs):
+            is_secondary = (idx > 0 or str(cand_db) != str(self.db_path))
+            pooled = self._get_pooled_hash_db(cand_db, read_only=is_secondary)
+            if pooled is not None:
+                p_conn, _, schema_holder, _ = pooled
                 try:
-                    conn.close()
+                    cur = p_conn.cursor()
+                    row = self._query_hash_cursor(
+                        cur, sha_q, md5_q, schema_holder, include_source=include_source, sha1_q=sha1_q
+                    )
+                    if row is not None:
+                        return row
+                    continue
+                except Exception as e:
+                    logger.debug(f"Pooled DB lookup error (retrying unpooled): {e}")
+                    pool = getattr(self._scan_tls, "pool", None)
+                    if pool is not None:
+                        with pool["lock"]:
+                            bad = pool["conns"].pop((threading.get_ident(), str(cand_db)), None)
+                        if bad is not None:
+                            try:
+                                bad[0].close()
+                            except Exception:
+                                pass
+
+            conn = None
+            try:
+                if is_secondary:
+                    conn = sqlite3.connect(f"{cand_db.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
+                else:
+                    conn = sqlite3.connect(str(cand_db), timeout=15.0)
+                try:
+                    conn.execute("PRAGMA busy_timeout=10000")
+                    if is_secondary:
+                        conn.execute("PRAGMA query_only=1")
                 except Exception:
                     pass
+                cur = conn.cursor()
+                row = self._query_hash_cursor(
+                    cur, sha_q, md5_q, None, include_source=include_source, sha1_q=sha1_q
+                )
+                if row is not None:
+                    return row
+            except Exception as e:
+                if is_secondary:
+                    with self._db_pool_lock:
+                        self._unreadable_db_paths.add(str(cand_db).lower())
+                logger.debug(f"DB lookup error on {cand_db}: {e}")
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        return None
 
     def check_hash_database(self, sha256: str, md5: str) -> Optional[tuple]:
         """Check if non-empty SHA-256 or MD5 file hash exists in the local SQLite database."""
@@ -2743,10 +3016,12 @@ class AntivirusEngine:
                     return None
                 sha256 = hashlib.sha256(file_data).hexdigest().lower()
                 md5 = hashlib.md5(file_data).hexdigest().lower()
+                sha1 = hashlib.sha1(file_data).hexdigest().lower()
                 header = file_data[:1048576]
             else:
                 sha256_h = hashlib.sha256()
                 md5_h = hashlib.md5()
+                sha1_h = hashlib.sha1()
                 header_chunks = []
                 header_remaining = 1048576
                 with _open_read_shared(file_path) as f_in:
@@ -2755,25 +3030,30 @@ class AntivirusEngine:
                         return None
                     sha256_h.update(first_chunk)
                     md5_h.update(first_chunk)
+                    sha1_h.update(first_chunk)
                     header_chunks.append(first_chunk)
                     header_remaining -= len(first_chunk)
                     while chunk := f_in.read(65536):
                         sha256_h.update(chunk)
                         md5_h.update(chunk)
+                        sha1_h.update(chunk)
                         if header_remaining > 0:
                             part = chunk[:header_remaining]
                             header_chunks.append(part)
                             header_remaining -= len(part)
                 sha256 = sha256_h.hexdigest().lower()
                 md5 = md5_h.hexdigest().lower()
+                sha1 = sha1_h.hexdigest().lower()
                 header = b"".join(header_chunks)
 
             # Check if hash is in exclusions without re-running path traversal
             if self.quarantine.is_hash_excluded(sha256):
                 return None
 
-            # Engine 1: Hash database matching
-            match = self._lookup_hash_record(sha256, md5, include_source=True)
+            zone_info = read_zone_identifier(file_path) if ext_lower in _DOWNLOAD_RISKY_EXTS else None
+
+            # Engine 1: Hash database matching (SHA-256, indexed SHA-1, and MD5)
+            match = self._lookup_hash_record(sha256, md5, include_source=True, sha1=sha1)
             if match:
                 fam, cat, sev, src = match[0], match[1], match[2], (match[3] or "")
                 fam_lower = (fam or "").strip().lower()
@@ -2792,6 +3072,8 @@ class AntivirusEngine:
                 if (is_signed and is_unvetted_bulk and cat not in ("Rootkit", "Test.Signature")) or is_md5_static_asset_fp:
                     logger.debug(f"Suppressed generic/bulk hash hit on legitimate file: {file_path} ({fam}, {src}, {sig_info})")
                 else:
+                    if zone_info and int(zone_info.get("zone_id", 0) or 0) >= 3:
+                        sig_info = f"{sig_info} [Downloaded: ZoneId={zone_info['zone_id']}]"
                     return ThreatDetection(
                         file_path=file_path,
                         file_name=p.name,
@@ -2805,6 +3087,12 @@ class AntivirusEngine:
                         has_valid_signature=is_signed,
                         signature_status=sig_info
                     )
+
+            # Engine 1b: Downloaded ZIP archive inner-payload hash & YARA correlation (bounded, in-memory)
+            if ext_lower == ".zip" and file_size <= 64 * 1024 * 1024:
+                arc_hit = self._scan_zip_archive_members(file_path, p.name, yara_rules, zone_info)
+                if arc_hit is not None:
+                    return arc_hit
 
             # Engine 2: YARA heuristic rules (scoped strictly to PEs, scripts, or ransom notes;
             # exempts validly Authenticode/Catalog signed executables unless rule forces bypass)
@@ -2889,7 +3177,7 @@ class AntivirusEngine:
                     for pat, threat_label, sev in HEURISTIC_PATTERNS:
                         if pat in scan_buf or pat.lower() in low_scan_buf:
                             if (
-                                pat == _VSS_SHADOW_PREFIX
+                                pat in (_VSS_SHADOW_PREFIX, _VSS_EXE_SHADOW_PREFIX)
                                 and _VSS_OLDEST_FLAG in low_scan_buf
                                 and _VSS_ALL_FLAG not in low_scan_buf
                                 and _VSS_QUIET_FLAG not in low_scan_buf
@@ -2995,12 +3283,212 @@ class AntivirusEngine:
             except Exception:
                 pass
 
+            # Engine 4: Mark-of-the-Web (Zone.Identifier) malicious download-origin domain correlation
+            if zone_info and int(zone_info.get("zone_id", 0) or 0) >= 3:
+                motw_hit = self._check_motw_malicious_domain(file_path, p.name, zone_info, sha256, md5)
+                if motw_hit is not None:
+                    return motw_hit
+
             return None
         except MemoryError:
             logger.warning(f"Skipped file due to memory pressure during scan: {file_path}")
             return None
         except (PermissionError, FileNotFoundError, OSError):
             return None
+
+    def _scan_zip_archive_members(
+        self,
+        file_path: str,
+        archive_name: str,
+        yara_rules: Any,
+        zone_info: Optional[Dict[str, Any]] = None,
+    ) -> Optional[ThreatDetection]:
+        """Inspects executable/script members inside ZIP archives against downloaded hash DB and YARA in memory."""
+        max_members = 64
+        max_member_bytes = 20 * 1024 * 1024
+        max_total_bytes = 48 * 1024 * 1024
+        yara_cap = 10 * 1024 * 1024
+        total_read = 0
+        inspected = 0
+        sig_tag = (
+            f"Archive Member [Downloaded: ZoneId={zone_info['zone_id']}]"
+            if zone_info and int(zone_info.get("zone_id", 0) or 0) >= 3
+            else "Archive Member (Unsigned)"
+        )
+
+        try:
+            with _open_read_shared(file_path) as f_arc:
+                if not zipfile.is_zipfile(f_arc):
+                    return None
+                f_arc.seek(0)
+                with zipfile.ZipFile(f_arc, "r") as zf:
+                    for zinfo in zf.infolist():
+                        if zinfo.is_dir() or (zinfo.flag_bits & 0x1):
+                            continue
+                        m_ext = Path(zinfo.filename).suffix.lower()
+                        if m_ext not in _ARCHIVE_SCAN_EXTS:
+                            continue
+                        if zinfo.file_size <= 0 or zinfo.file_size > max_member_bytes:
+                            continue
+                        if total_read + zinfo.file_size > max_total_bytes:
+                            break
+                        inspected += 1
+                        if inspected > max_members:
+                            break
+
+                        s256 = hashlib.sha256()
+                        sm5 = hashlib.md5()
+                        sh1 = hashlib.sha1()
+                        buf_chunks: Optional[List[bytes]] = [] if (yara_rules and zinfo.file_size <= yara_cap) else None
+                        entry_read = 0
+                        aborted_member = False
+                        try:
+                            with zf.open(zinfo, "r") as mf:
+                                while True:
+                                    chunk = mf.read(65536)
+                                    if not chunk:
+                                        break
+                                    entry_read += len(chunk)
+                                    total_read += len(chunk)
+                                    if entry_read > max_member_bytes or total_read > max_total_bytes:
+                                        aborted_member = True
+                                        break
+                                    s256.update(chunk)
+                                    sm5.update(chunk)
+                                    sh1.update(chunk)
+                                    if buf_chunks is not None:
+                                        buf_chunks.append(chunk)
+                        except (RuntimeError, zipfile.BadZipFile, NotImplementedError, ValueError, OSError):
+                            continue
+
+                        if aborted_member or entry_read == 0:
+                            continue
+
+                        m_sha256 = s256.hexdigest().lower()
+                        m_md5 = sm5.hexdigest().lower()
+                        m_sha1 = sh1.hexdigest().lower()
+                        m_label = Path(zinfo.filename).name or zinfo.filename
+
+                        match = self._lookup_hash_record(m_sha256, m_md5, include_source=True, sha1=m_sha1)
+                        if match:
+                            fam, cat, sev, _ = match[0], match[1], match[2], (match[3] or "")
+                            return ThreatDetection(
+                                file_path=file_path,
+                                file_name=archive_name,
+                                threat_name=f"{fam} [ZIP:{m_label}]",
+                                threat_category=cat or "Archive.Malware",
+                                severity=sev or "critical",
+                                detection_engine="archive_hash_db",
+                                hash_sha256=m_sha256,
+                                hash_md5=m_md5,
+                                detected_at=time.time(),
+                                has_valid_signature=False,
+                                signature_status=sig_tag,
+                            )
+
+                        if buf_chunks:
+                            try:
+                                m_bytes = b"".join(buf_chunks)
+                                del buf_chunks
+                                y_matches = yara_rules.match(data=m_bytes, timeout=10)
+                                del m_bytes
+                                if y_matches:
+                                    top_rule = y_matches[0]
+                                    return ThreatDetection(
+                                        file_path=file_path,
+                                        file_name=archive_name,
+                                        threat_name=f"{top_rule.rule} [ZIP:{m_label}]",
+                                        threat_category=top_rule.meta.get("threat_type", "Archive.Suspicious"),
+                                        severity=top_rule.meta.get("severity", "high"),
+                                        detection_engine="archive_yara",
+                                        hash_sha256=m_sha256,
+                                        hash_md5=m_md5,
+                                        detected_at=time.time(),
+                                        has_valid_signature=False,
+                                        signature_status=sig_tag,
+                                    )
+                            except Exception:
+                                pass
+        except (zipfile.BadZipFile, OSError, ValueError, RuntimeError):
+            return None
+        return None
+
+    def _check_motw_malicious_domain(
+        self,
+        file_path: str,
+        file_name: str,
+        zone_info: Dict[str, Any],
+        sha256: str,
+        md5: str,
+    ) -> Optional[ThreatDetection]:
+        """Correlates unsigned internet-downloaded files against Abuse.ch malware_domains.db."""
+        hosts_to_check: List[str] = []
+        for k in ("host_url", "referrer_url"):
+            raw_url = str(zone_info.get(k) or "").strip()
+            if not raw_url:
+                continue
+            try:
+                host = (urllib.parse.urlparse(raw_url).hostname or "").strip().lower().rstrip(".")
+            except Exception:
+                host = ""
+            if host and "." in host:
+                hosts_to_check.append(host)
+                parts = host.split(".")
+                if len(parts) >= 3:
+                    hosts_to_check.append(".".join(parts[-2:]))
+        if not hosts_to_check:
+            return None
+        hosts_to_check = list(dict.fromkeys(hosts_to_check))
+
+        dom_dbs: List[Path] = []
+        local_dom = self.data_dir / "signatures" / "malware_domains.db"
+        if local_dom.is_file():
+            dom_dbs.append(local_dom)
+        for cand_hash_db in self._get_candidate_hash_db_paths()[1:]:
+            sib_dom = cand_hash_db.parent / "malware_domains.db"
+            if sib_dom.is_file():
+                dom_dbs.append(sib_dom)
+
+        if not dom_dbs:
+            return None
+
+        placeholders = ", ".join("?" for _ in hosts_to_check)
+        matched_row = None
+        for dom_db in dom_dbs:
+            try:
+                uri = f"{dom_db.resolve().as_uri()}?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                    conn.execute("PRAGMA query_only=1")
+                    matched_row = conn.execute(
+                        f"SELECT domain, malware_family, threat_type FROM malware_domains WHERE domain IN ({placeholders}) LIMIT 1",
+                        tuple(hosts_to_check),
+                    ).fetchone()
+                if matched_row:
+                    break
+            except Exception:
+                continue
+
+        if not matched_row:
+            return None
+
+        is_signed, _ = self.get_file_signature_info(file_path)
+        if is_signed:
+            return None
+
+        m_dom, m_fam, m_type = matched_row[0], (matched_row[1] or "MaliciousOrigin"), (matched_row[2] or "Malware.Download")
+        return ThreatDetection(
+            file_path=file_path,
+            file_name=file_name,
+            threat_name=f"Downloaded.{m_fam}",
+            threat_category=m_type,
+            severity="high",
+            detection_engine="motw_domain_db",
+            hash_sha256=sha256,
+            hash_md5=md5,
+            detected_at=time.time(),
+            has_valid_signature=False,
+            signature_status=f"Unsigned [Downloaded ZoneId={zone_info.get('zone_id')} from {m_dom}]",
+        )
 
     def scan_directory(
         self,
@@ -3073,9 +3561,17 @@ class AntivirusEngine:
             in_windows_tree = is_windows_tree or ("\\windows\\" in (root_norm + "\\")) or root_norm.endswith(":\\windows")
             if in_windows_tree:
                 dirs[:] = [d for d in dirs if d.lower() not in skip_sys_dirs]
-                # When scanning root C:\Windows, prevent re-scanning System32 & SysWOW64 if System32 was an explicit target
-                if root_norm == sys_root_norm and any("system32" in t for t in explicit_norms):
-                    dirs[:] = [d for d in dirs if d.lower() not in {"system32", "syswow64"}]
+                # When scanning root C:\Windows, prevent re-scanning System32/SysWOW64 only when explicitly targeted
+                if root_norm == sys_root_norm:
+                    sys32_norm = sys_root_norm + "\\system32"
+                    syswow_norm = sys_root_norm + "\\syswow64"
+                    skip_targets = set()
+                    if sys32_norm in explicit_norms:
+                        skip_targets.add("system32")
+                    if syswow_norm in explicit_norms:
+                        skip_targets.add("syswow64")
+                    if skip_targets:
+                        dirs[:] = [d for d in dirs if d.lower() not in skip_targets]
             else:
                 dirs[:] = [d for d in dirs if d.lower() not in {"$recycle.bin", "system volume information"}]
 
@@ -3295,7 +3791,12 @@ class AntivirusEngine:
                             chunk_low = chunk.lower()
                             for pat, threat_label, sev in HEURISTIC_PATTERNS:
                                 if pat in chunk_low:
-                                    if pat == b"vssadmin" and _VSS_OLDEST_FLAG.search(chunk_low):
+                                    if (
+                                        pat in (_VSS_SHADOW_PREFIX, _VSS_EXE_SHADOW_PREFIX)
+                                        and _VSS_OLDEST_FLAG in chunk_low
+                                        and _VSS_ALL_FLAG not in chunk_low
+                                        and _VSS_QUIET_FLAG not in chunk_low
+                                    ):
                                         continue
                                     return ThreatDetection(
                                         file_path=f"Memory://PID_{pid}/0x{int(mbi.BaseAddress or 0):X}",
@@ -3402,12 +3903,16 @@ class AntivirusEngine:
         hotspots: List[str] = []
         seen: Set[str] = set()
         user_home = Path.home()
-        candidates = [
+        candidates = []
+        win_dl = get_windows_downloads_dir()
+        if win_dl is not None:
+            candidates.append(win_dl)
+        candidates.extend([
             user_home / "Downloads",
             user_home / "Desktop",
             Path(os.environ.get("TEMP", "C:\\Windows\\Temp")),
             user_home / "AppData" / "Local" / "Temp",
-        ]
+        ])
         appdata = os.environ.get("APPDATA")
         if appdata:
             candidates.append(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup")
@@ -3436,48 +3941,96 @@ class AntivirusEngine:
         timeout: int = 10
     ) -> Optional[Dict[str, Any]]:
         """
-        Queries the signature database and corresponding threat repositories for a specific SHA-256 or MD5 hash.
-        1. Fast Path: Queries local SQLite signatures table (35 baseline + thousands of synced hashes).
+        Queries the signature database and corresponding threat repositories for a specific SHA-256, SHA-1, or MD5 hash.
+        1. Fast Path: Queries local SQLite signatures table (baseline + downloaded feeds + eligible sibling stores).
         2. Online Path: If not in local DB and online_check is True, queries official MalwareBazaar API (query=get_info),
            ThreatFox API (query=search_hash), and URLhaus Payload API.
            If identified online, the confirmed threat definition is automatically cached in the local DB.
         """
         clean = query_hash.strip().lower()
-        if not re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{64}", clean):
+        if not re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}", clean):
             return None
 
-        # 1. Fast Path: Local database query
-        if self.db_path.exists():
+        priority_order = (
+            "ORDER BY CASE WHEN lower(source) LIKE 'community.%' OR lower(source) LIKE '%mirror%' THEN 1 ELSE 0 END, "
+            "CASE WHEN lower(malware_family) IN ('trojan.generic', 'malware', 'malware.payload', 'generic', '') THEN 1 ELSE 0 END LIMIT 1"
+        )
+
+        # 1. Fast Path: Local database query across primary and eligible sibling stores
+        for idx, cand_db in enumerate(self._get_candidate_hash_db_paths()):
+            is_secondary = (idx > 0 or str(cand_db) != str(self.db_path))
             try:
-                with closing(sqlite3.connect(str(self.db_path), timeout=15.0)) as conn:
+                if is_secondary:
+                    conn_cm = closing(sqlite3.connect(f"{cand_db.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0))
+                else:
+                    conn_cm = closing(sqlite3.connect(str(cand_db), timeout=15.0))
+                with conn_cm as conn:
                     try:
                         conn.execute("PRAGMA busy_timeout=10000")
+                        if is_secondary:
+                            conn.execute("PRAGMA query_only=1")
                     except Exception:
                         pass
                     cur = conn.cursor()
+                    row = None
                     try:
-                        cur.execute(
-                            "SELECT malware_family, threat_category, severity, source, date_added FROM signatures WHERE hash_sha256 = ? OR hash_md5 = ? LIMIT 1",
-                            (clean, clean)
-                        )
+                        if len(clean) == 64:
+                            cur.execute(
+                                "SELECT malware_family, threat_category, severity, source, date_added FROM signatures WHERE hash_sha256 = ? LIMIT 1",
+                                (clean,)
+                            )
+                            row = cur.fetchone()
+                        elif len(clean) == 40:
+                            col_names = {r[1] for r in cur.execute("PRAGMA table_info(signatures)").fetchall()}
+                            if "hash_sha1" in col_names:
+                                cur.execute(
+                                    f"SELECT malware_family, threat_category, severity, source, date_added FROM signatures "
+                                    f"WHERE hash_sha1 = ? {priority_order}",
+                                    (clean,)
+                                )
+                                row = cur.fetchone()
+                            if row is None:
+                                cur.execute(
+                                    "SELECT malware_family, threat_category, severity, source, date_added FROM signatures WHERE hash_sha256 = ? LIMIT 1",
+                                    (f"sha1:{clean}",)
+                                )
+                                row = cur.fetchone()
+                        else:
+                            cur.execute(
+                                f"SELECT malware_family, threat_category, severity, source, date_added FROM signatures "
+                                f"WHERE hash_md5 = ? {priority_order}",
+                                (clean,)
+                            )
+                            row = cur.fetchone()
                     except sqlite3.OperationalError:
-                        cur.execute(
-                            "SELECT signature, category, severity, source, added_at FROM signatures WHERE sha256 = ? OR md5 = ? LIMIT 1",
-                            (clean, clean)
-                        )
-                    row = cur.fetchone()
-                if row:
-                    return {
-                        "hash": clean,
-                        "threat_name": row[0],
-                        "malware_family": row[0],
-                        "threat_category": row[1],
-                        "severity": row[2],
-                        "source": row[3],
-                        "date_added": row[4]
-                    }
+                        if len(clean) == 64:
+                            cur.execute(
+                                "SELECT signature, category, severity, source, added_at FROM signatures WHERE sha256 = ? LIMIT 1",
+                                (clean,)
+                            )
+                            row = cur.fetchone()
+                        elif len(clean) == 32:
+                            cur.execute(
+                                f"SELECT signature, category, severity, source, added_at FROM signatures "
+                                f"WHERE md5 = ? {priority_order}",
+                                (clean,)
+                            )
+                            row = cur.fetchone()
+                    if row:
+                        return {
+                            "hash": clean,
+                            "threat_name": row[0],
+                            "malware_family": row[0],
+                            "threat_category": row[1],
+                            "severity": row[2],
+                            "source": row[3],
+                            "date_added": row[4]
+                        }
             except Exception as e:
-                logger.debug(f"Local hash lookup error: {e}")
+                if is_secondary:
+                    with self._db_pool_lock:
+                        self._unreadable_db_paths.add(str(cand_db).lower())
+                logger.debug(f"Local hash lookup error on {cand_db}: {e}")
 
         if not online_check:
             return None
@@ -3492,7 +4045,7 @@ class AntivirusEngine:
         try:
             mb_data = urllib.parse.urlencode({"query": "get_info", "hash": clean}).encode('utf-8')
             mb_headers = {
-                "User-Agent": "CrazyAlchemy-AV/4.2.4 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/4.3.1 (Windows 11 x64)",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
             if key:
@@ -3507,8 +4060,9 @@ class AntivirusEngine:
                         cat = item.get('delivery_method') or 'Malware'
                         sha = (item.get('sha256_hash') or (clean if len(clean) == 64 else "")).strip().lower()
                         md5 = (item.get('md5_hash') or (clean if len(clean) == 32 else "")).strip().lower()
+                        sha1 = (item.get('sha1_hash') or (clean if len(clean) == 40 else "")).strip().lower()
                         date_add = item.get('first_seen', time.strftime("%Y-%m-%d"))
-                        self._save_hash_to_db(sha, md5, fam, cat, 'critical', 'MalwareBazaar.API')
+                        self._save_hash_to_db(sha, md5, fam, cat, 'critical', 'MalwareBazaar.API', sha1=sha1)
                         return {
                             "hash": clean,
                             "threat_name": fam,
@@ -3530,7 +4084,7 @@ class AntivirusEngine:
         try:
             tf_data = json.dumps({"query": "search_hash", "hash": clean}).encode('utf-8')
             tf_headers = {
-                "User-Agent": "CrazyAlchemy-AV/4.2.4 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/4.3.1 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if key:
@@ -3546,8 +4100,9 @@ class AntivirusEngine:
                         # In ThreatFox search_hash, item['ioc'] is the C2 indicator, NOT the queried file hash!
                         sha = clean if len(clean) == 64 else ""
                         md5 = clean if len(clean) == 32 else ""
+                        sha1 = clean if len(clean) == 40 else ""
                         date_add = item.get('first_seen') or item.get('first_seen_utc') or time.strftime("%Y-%m-%d")
-                        self._save_hash_to_db(sha, md5, fam, threat, 'critical', 'ThreatFox.API')
+                        self._save_hash_to_db(sha, md5, fam, threat, 'critical', 'ThreatFox.API', sha1=sha1)
                         return {
                             "hash": clean,
                             "threat_name": fam,
@@ -3565,43 +4120,44 @@ class AntivirusEngine:
         except Exception as tf_err:
             logger.debug(f"Online ThreatFox hash check notice: {tf_err}")
 
-        # 4. Online Path: Query Abuse.ch URLhaus Payload API
-        try:
-            uh_key = "sha256_hash" if len(clean) == 64 else "md5_hash"
-            uh_payload = urllib.parse.urlencode({uh_key: clean}).encode('utf-8')
-            uh_headers = {
-                "User-Agent": "CrazyAlchemy-AV/4.2.4 (Windows 11 x64)",
-                "Content-Type": "application/x-www-form-urlencoded"
-            }
-            if key:
-                uh_headers["Auth-Key"] = key
-            req = urllib.request.Request("https://urlhaus-api.abuse.ch/v1/payload/", data=uh_payload, headers=uh_headers)
-            with _urlopen_tls(req, timeout=timeout) as resp:
-                if resp.status == 200:
-                    res_json = json.loads(resp.read().decode('utf-8'))
-                    if res_json.get('query_status') == 'ok':
-                        fam = res_json.get('signature') or 'Malware.Payload'
-                        cat = res_json.get('file_type') or 'Payload Delivery'
-                        sha = (res_json.get('sha256_hash') or (clean if len(clean) == 64 else "")).strip().lower()
-                        md5 = (res_json.get('md5_hash') or (clean if len(clean) == 32 else "")).strip().lower()
-                        date_add = res_json.get('firstseen', time.strftime("%Y-%m-%d"))
-                        self._save_hash_to_db(sha, md5, fam, cat, 'critical', 'URLhaus.API')
-                        return {
-                            "hash": clean,
-                            "threat_name": fam,
-                            "malware_family": fam,
-                            "threat_category": cat,
-                            "severity": "critical",
-                            "source": "URLhaus.API (Online)",
-                            "date_added": date_add
-                        }
-        except urllib.error.HTTPError as uh_http:
-            if uh_http.code in (401, 403):
-                logger.warning(f"URLhaus API HTTP {uh_http.code}: valid Abuse.ch Auth-Key required.")
-            else:
-                logger.debug(f"Online URLhaus hash check HTTP {uh_http.code}")
-        except Exception as uh_err:
-            logger.debug(f"Online URLhaus hash check notice: {uh_err}")
+        # 4. Online Path: Query Abuse.ch URLhaus Payload API (supports SHA-256 and MD5)
+        if len(clean) in (32, 64):
+            try:
+                uh_key = "sha256_hash" if len(clean) == 64 else "md5_hash"
+                uh_payload = urllib.parse.urlencode({uh_key: clean}).encode('utf-8')
+                uh_headers = {
+                    "User-Agent": "CrazyAlchemy-AV/4.3.1 (Windows 11 x64)",
+                    "Content-Type": "application/x-www-form-urlencoded"
+                }
+                if key:
+                    uh_headers["Auth-Key"] = key
+                req = urllib.request.Request("https://urlhaus-api.abuse.ch/v1/payload/", data=uh_payload, headers=uh_headers)
+                with _urlopen_tls(req, timeout=timeout) as resp:
+                    if resp.status == 200:
+                        res_json = json.loads(resp.read().decode('utf-8'))
+                        if res_json.get('query_status') == 'ok':
+                            fam = res_json.get('signature') or 'Malware.Payload'
+                            cat = res_json.get('file_type') or 'Payload Delivery'
+                            sha = (res_json.get('sha256_hash') or (clean if len(clean) == 64 else "")).strip().lower()
+                            md5 = (res_json.get('md5_hash') or (clean if len(clean) == 32 else "")).strip().lower()
+                            date_add = res_json.get('firstseen', time.strftime("%Y-%m-%d"))
+                            self._save_hash_to_db(sha, md5, fam, cat, 'critical', 'URLhaus.API')
+                            return {
+                                "hash": clean,
+                                "threat_name": fam,
+                                "malware_family": fam,
+                                "threat_category": cat,
+                                "severity": "critical",
+                                "source": "URLhaus.API (Online)",
+                                "date_added": date_add
+                            }
+            except urllib.error.HTTPError as uh_http:
+                if uh_http.code in (401, 403):
+                    logger.warning(f"URLhaus API HTTP {uh_http.code}: valid Abuse.ch Auth-Key required.")
+                else:
+                    logger.debug(f"Online URLhaus hash check HTTP {uh_http.code}")
+            except Exception as uh_err:
+                logger.debug(f"Online URLhaus hash check notice: {uh_err}")
 
         return None
 

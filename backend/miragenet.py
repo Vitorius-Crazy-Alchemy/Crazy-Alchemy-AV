@@ -55,6 +55,7 @@ class ShellSessionLog:
     session_id: str
     remote_ip: str
     remote_port: int
+    local_port: int = 0
     captured_credentials: List[str] = field(default_factory=list)
     commands_executed: List[str] = field(default_factory=list)
     exfiltration_payloads: List[str] = field(default_factory=list)
@@ -66,6 +67,7 @@ class ShellSessionLog:
             "session_id": self.session_id,
             "remote_ip": self.remote_ip,
             "remote_port": self.remote_port,
+            "local_port": self.local_port,
             "captured_credentials": self.captured_credentials,
             "commands_executed": self.commands_executed,
             "exfiltration_payloads": self.exfiltration_payloads,

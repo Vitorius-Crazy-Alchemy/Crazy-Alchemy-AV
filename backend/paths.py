@@ -217,38 +217,111 @@ def ensure_seeded_data(runtime_dir: Optional[Path] = None) -> Path:
                 except Exception as e:
                     logger.debug(f"Seed copy notice for {rel}: {e}")
 
-        # Adopt a larger pre-synced signature DB from sibling runtime stores when target is still baseline seed
+        # Adopt a larger pre-synced signature DB from sibling runtime stores when target is seed-only or stale
         if not is_isolated_override and not is_portable_mode():
             dst_sig_db = target / "signatures" / "malware_hashes.db"
             try:
                 dst_size = dst_sig_db.stat().st_size if dst_sig_db.exists() else 0
             except OSError:
                 dst_size = 0
-            if dst_size <= 512 * 1024:
-                best_db: Optional[Path] = None
-                best_size = max(dst_size, 512 * 1024)
-                for env_base in (
-                    os.environ.get("PROGRAMDATA"),
-                    os.environ.get("LOCALAPPDATA"),
-                    os.environ.get("APPDATA"),
-                ):
-                    if not env_base:
-                        continue
-                    cand_db = Path(env_base) / "CrazyAlchemy" / "data" / "signatures" / "malware_hashes.db"
+            import sqlite3
+            # Do not adopt user-writable %LOCALAPPDATA%/%APPDATA% DBs into privileged %PROGRAMDATA%
+            target_is_progdata = False
+            prog_data_env = os.environ.get("PROGRAMDATA")
+            if prog_data_env:
+                try:
+                    target_is_progdata = str(target.resolve()).lower().startswith(
+                        str(Path(prog_data_env).resolve()).lower() + "\\"
+                    )
+                except OSError:
+                    pass
+            env_bases = (prog_data_env,) if target_is_progdata else (
+                prog_data_env,
+                os.environ.get("ALLUSERSPROFILE"),
+                os.environ.get("LOCALAPPDATA"),
+                os.environ.get("APPDATA"),
+            )
+            best_db: Optional[Path] = None
+            best_size = max(dst_size, 512 * 1024)
+            seen_bases: set[str] = set()
+            for env_base in env_bases:
+                if not env_base:
+                    continue
+                base_norm = env_base.strip().lower()
+                if base_norm in seen_bases:
+                    continue
+                seen_bases.add(base_norm)
+                cand_db = Path(env_base) / "CrazyAlchemy" / "data" / "signatures" / "malware_hashes.db"
+                try:
+                    if cand_db.exists() and cand_db.resolve() != dst_sig_db.resolve():
+                        c_size = cand_db.stat().st_size
+                        qualifies = (
+                            c_size > best_size
+                            and (
+                                dst_size <= 512 * 1024
+                                or (c_size >= dst_size * 4 and (c_size - dst_size) >= 2 * 1024 * 1024)
+                            )
+                        )
+                        if qualifies:
+                            # Verify integrity & schema before adopting
+                            uri = f"{cand_db.resolve().as_uri()}?mode=ro"
+                            c_conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+                            try:
+                                qc = c_conn.execute("PRAGMA quick_check").fetchone()
+                                if not qc or str(qc[0]).lower() != "ok":
+                                    continue
+                                tbls = {r[0] for r in c_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                                if "signatures" not in tbls:
+                                    continue
+                            finally:
+                                c_conn.close()
+                            best_size = c_size
+                            best_db = cand_db
+                except Exception:
+                    continue
+            if best_db is not None:
+                try:
+                    dst_sig_db.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_db = dst_sig_db.with_name(f".{dst_sig_db.name}.{os.getpid()}.tmp")
+                    src_conn = sqlite3.connect(f"{best_db.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
                     try:
-                        if cand_db.exists() and cand_db.resolve() != dst_sig_db.resolve():
-                            c_size = cand_db.stat().st_size
-                            if c_size > best_size:
-                                best_size = c_size
-                                best_db = cand_db
-                    except OSError:
-                        continue
-                if best_db is not None:
-                    try:
-                        shutil.copy2(best_db, dst_sig_db)
-                        logger.info(f"Adopted existing synced signature database ({best_size:,} B) from {best_db}")
-                    except Exception as e:
-                        logger.debug(f"Signature DB adoption notice: {e}")
+                        dst_conn = sqlite3.connect(str(tmp_db), timeout=10.0)
+                        try:
+                            src_conn.backup(dst_conn)
+                        finally:
+                            dst_conn.close()
+                    finally:
+                        src_conn.close()
+                    for sidecar in (Path(str(dst_sig_db) + "-wal"), Path(str(dst_sig_db) + "-shm")):
+                        try:
+                            sidecar.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    os.replace(tmp_db, dst_sig_db)
+                    src_dom = best_db.parent / "malware_domains.db"
+                    dst_dom = dst_sig_db.parent / "malware_domains.db"
+                    if src_dom.is_file() and (
+                        not dst_dom.exists() or dst_dom.stat().st_size < src_dom.stat().st_size
+                    ):
+                        tmp_dom = dst_dom.with_name(f".{dst_dom.name}.{os.getpid()}.tmp")
+                        s_dom = sqlite3.connect(f"{src_dom.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
+                        try:
+                            d_dom = sqlite3.connect(str(tmp_dom), timeout=10.0)
+                            try:
+                                s_dom.backup(d_dom)
+                            finally:
+                                d_dom.close()
+                        finally:
+                            s_dom.close()
+                        for sidecar in (Path(str(dst_dom) + "-wal"), Path(str(dst_dom) + "-shm")):
+                            try:
+                                sidecar.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        os.replace(tmp_dom, dst_dom)
+                    logger.info(f"Adopted existing synced signature database ({best_size:,} B) from {best_db}")
+                except Exception as e:
+                    logger.debug(f"Signature DB adoption notice: {e}")
 
         # Always keep bundled YARA rules synced into runtime rules dir when missing or updated
         src_rules = src_data / "signatures" / "rules"

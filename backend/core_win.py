@@ -590,12 +590,16 @@ def terminate_process_pid(
     if psutil is None:
         return False, "psutil is not available."
 
+    _enable_se_debug_privilege()
+
     try:
         target_name = (psutil.Process(pid_int).name() or "").strip().lower()
         if target_name in _CRITICAL_UNTERMINABLE_NAMES:
             return False, f"Refused to terminate critical OS/service process '{target_name}' (PID {pid_int})."
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
-        pass
+    except psutil.NoSuchProcess:
+        return False, f"Process PID {pid_int} is not running."
+    except psutil.AccessDenied:
+        return False, f"Refused to terminate protected process PID {pid_int} (identity unverifiable)."
 
     def _is_dead() -> bool:
         try:
@@ -612,8 +616,6 @@ def terminate_process_pid(
 
     if _is_dead():
         return False, f"Process PID {pid_int} is not running."
-
-    _enable_se_debug_privilege()
 
     last_err = ""
     try:
@@ -1199,7 +1201,9 @@ class WindowsFirewallCore:
                         cand = f"{parts[0]}/{parts[1]}"
                 norm = _normalize_ip_or_cidr(cand)
                 if not norm and ":" not in raw_mid:
-                    norm = _normalize_ip_or_cidr(raw_mid.replace("_", ":"))
+                    norm = _normalize_ip_or_cidr(cand.replace("_", ":"))
+                    if not norm:
+                        norm = _normalize_ip_or_cidr(raw_mid.replace("_", ":"))
                 if norm and norm not in seen:
                     seen.add(norm)
                     targets.append(norm)
@@ -2176,7 +2180,7 @@ class WindowsFirewallCore:
                     return False
                 if self._stale_rule_index is not None:
                     return self.is_ip_in_rule_index(clean_ip, self._stale_rule_index)
-                if self._fast_blocked_loaded or self._stale_fast_blocked_ips:
+                if self._fast_blocked_loaded and not getattr(self, "_stale_has_cidr_or_geo", False):
                     return False
         return self.is_ip_in_rule_index(clean_ip, self._get_rule_index())
 
@@ -2445,6 +2449,11 @@ class WindowsFirewallCore:
                 self.invalidate_cache()
                 remaining_rules = self._find_matching_ip_block_rules(clean_ip)
                 if not remaining_rules and not self.is_ip_blocked(clean_ip):
+                    with self._lock:
+                        self._fast_blocked_ips.discard(clean_ip)
+                        self._fast_unblocked_ips.add(clean_ip)
+                        self._stale_fast_blocked_ips.discard(clean_ip)
+                        self._stale_fast_unblocked_ips.add(clean_ip)
                     self._sync_ip_unblocked_state(clean_ip)
                     logger.info(f"Unblocked IP/Subnet via Service IPC: {clean_ip}")
                     return True
@@ -2478,6 +2487,11 @@ class WindowsFirewallCore:
                         self.invalidate_cache()
                         remaining_rules = self._find_matching_ip_block_rules(clean_ip)
                         if not remaining_rules and not self.is_ip_blocked(clean_ip):
+                            with self._lock:
+                                self._fast_blocked_ips.discard(clean_ip)
+                                self._fast_unblocked_ips.add(clean_ip)
+                                self._stale_fast_blocked_ips.discard(clean_ip)
+                                self._stale_fast_unblocked_ips.add(clean_ip)
                             self._sync_ip_unblocked_state(clean_ip)
                             logger.info(f"Unblocked IP/Subnet via UAC elevation: {clean_ip}")
                             return True
@@ -2658,15 +2672,24 @@ class WindowsFirewallCore:
             return True, len(clean_ips)
 
         # Fallback: serialized netsh chunked rules when COM is unavailable
-        chunks = self._chunk_cidrs_for_rules(sorted(clean_ips), max_per_chunk=80, max_chars=1650)
         def _netsh_bulk():
-            existing_chunk_names = [
-                str(r.get("name", ""))
-                for r in self.list_vitorius_rules()
+            existing_rules = [
+                r for r in self.list_vitorius_rules()
                 if str(r.get("name", "")).startswith(f"{prefix_clean}_")
             ]
-            for rn in existing_chunk_names:
-                _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rn}'])
+            merged_ns_ips = set(clean_ips)
+            if not replace_existing:
+                for r in existing_rules:
+                    rip_fmt = _format_com_remote_addresses(str(r.get("remote_ip", "")))
+                    for tok in rip_fmt.split(","):
+                        nt = _normalize_ip_or_cidr(tok.strip())
+                        if nt and not is_protected_ip(nt):
+                            merged_ns_ips.add(nt)
+            chunks = self._chunk_cidrs_for_rules(sorted(merged_ns_ips), max_per_chunk=80, max_chars=1650)
+            for r in existing_rules:
+                rn = str(r.get("name", ""))
+                if rn:
+                    _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rn}'])
             ok_all = True
             for idx, chunk in enumerate(chunks):
                 addr_spec = ",".join(chunk)
@@ -3304,6 +3327,7 @@ class WindowsFirewallCore:
         if vitorius_only:
             pass
         fast_ips: Set[str] = set()
+        has_cidr_or_geo = False
         for r in rules:
             if not r.get("enabled", True):
                 continue
@@ -3315,23 +3339,30 @@ class WindowsFirewallCore:
                 continue
             rname = str(r.get("name", "") or "")
             if rname.startswith(f"{RULE_PREFIX}Block_Geo_"):
+                has_cidr_or_geo = True
                 continue
             rip_raw = str(r.get("remote_ip", "any") or "any").strip()
             if rip_raw.lower() in ("any", "*", ""):
                 continue
             for tok in rip_raw.split(","):
                 t = tok.strip()
-                if not t or "/" in t or "-" in t:
+                if not t:
+                    continue
+                if "/" in t or "-" in t:
+                    has_cidr_or_geo = True
                     continue
                 try:
-                    fast_ips.add(_normalize_ip_or_cidr(t))
+                    norm_t = _normalize_ip_or_cidr(t)
+                    if norm_t:
+                        fast_ips.add(norm_t)
                 except Exception:
-                    fast_ips.add(t)
+                    pass
         self._fast_blocked_ips = fast_ips
         self._fast_unblocked_ips.clear()
         self._fast_blocked_loaded = True
         self._stale_fast_blocked_ips = set(fast_ips)
         self._stale_fast_unblocked_ips.clear()
+        self._stale_has_cidr_or_geo = has_cidr_or_geo
 
     def _store_rules_cache(self, vitorius_only: bool, epoch: int, rules: List[Dict[str, Any]]) -> None:
         ts = time.time()
@@ -3461,7 +3492,7 @@ class WindowsFirewallCore:
                                 current_rule["remote_ip"] = _format_com_remote_addresses(val)
 
                 if current_rule and "name" in current_rule:
-                    is_vit = current_rule["name"].startswith(RULE_PREFIX)
+                    is_vit = current_rule["name"].startswith((RULE_PREFIX, LEGACY_RULE_PREFIX))
                     if not v_flag or is_vit:
                         rules.append(current_rule)
 

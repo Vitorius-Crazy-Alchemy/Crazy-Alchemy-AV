@@ -785,6 +785,7 @@ class AegisMindAdvisor:
                 "/brief                           CISO Executive + Technical briefing\n"
                 "/hunt [all|unsigned|network|lolbins|listeners]   Live host threat hunt\n"
                 "/mitre                           Live MITRE ATT&CK tactic/technique matrix\n"
+                "/triage [cluster_id]             Tier-3 competing-hypothesis triage & falsification\n"
                 "/trace [cluster_id]              Deep forensic trace & reasoning waterfall\n"
                 "/whatif <cid> [without <sig>]    Counterfactual ablation from chat\n"
                 "/playbook [topic|cluster_id]     Tier-3 Incident Commander response playbook\n"
@@ -839,7 +840,11 @@ class AegisMindAdvisor:
             return self.agent.format_hunt_report(scope), {"suggestions": ["/mitre", "/playbook", "/brief", "/status"]}
 
         if cmd == "/mitre":
-            return self.agent.format_mitre_report(), {"suggestions": ["/hunt", "/playbook", "/brief"]}
+            return self.agent.format_mitre_report(), {"suggestions": ["/hunt", "/triage", "/playbook", "/brief"]}
+
+        if cmd == "/triage":
+            cid = args[0] if args else ""
+            return self.agent.format_triage_report(cid), {"suggestions": [f"/whatif {cid}".strip(), f"/playbook {cid}".strip(), f"/court {cid}".strip(), "/threats"]}
 
         if cmd == "/trace":
             cid = args[0] if args else ""
@@ -1109,7 +1114,7 @@ class AegisMindAdvisor:
                 out_u, meta_u = self.agent.execute_tool(u_tool, u_args)
                 low_u = str(out_u or "").strip().lower()
                 failed = (isinstance(meta_u, dict) and meta_u.get("ok") is False) or any(
-                    low_u.startswith(p) for p in ("notice:", "action canceled", "error", "refused", "invalid", "unhandled", "unavailable", "could not")
+                    low_u.startswith(p) for p in ("notice:", "action canceled", "error", "refused", "invalid", "unhandled", "unavailable", "could not", "tool ", "usage:", "provide ", "unknown", "failed", "cannot ")
                 )
                 return (not failed), str(out_u or "")
             ok, msg, _ = hub.execute_rollback(rid, _undo, actor="advisor_operator")
@@ -1122,33 +1127,26 @@ class AegisMindAdvisor:
 
     # ── Natural-Language Router ─────────────────────────────────────────────
 
-    def _handle_natural_language(self, text: str) -> Tuple[str, Dict[str, Any]]:
-        low = text.lower().strip()
+    def _handle_natural_language_local_only(self, text: str) -> Tuple[str, Dict[str, Any]]:
+        """Handles natural-language queries locally without calling the LLM or running mutations."""
+        return self._handle_natural_language(text, _allow_llm=False, _allow_mutations=False)
 
-        # Natural suggestion saving ALWAYS handled deterministically first
-        sug_match = re.match(
-            r"^(?:i\s+suggest|suggestion\s*:|feature\s+request\s*:|we\s+should\s+(?:add|make|build)|please\s+(?:add|make|build)|idea\s*:|todo\s*:)\s+(.+)",
-            text,
-            re.IGNORECASE,
-        )
-        if sug_match:
-            idea = sug_match.group(1).strip()
-            item = self.add_suggestion(idea, source="user")
-            return (
-                f"Got it! Saved **#{item['id']}** (`{item['category']}` / `{item['priority']}`) to your app backlog:\n"
-                f"> {item['title']}\n\n"
-                "Want more ideas based on your live setup? Run `/advise`.",
-                {"refresh_ui": True, "suggestions": ["/suggestions", "/advise"]},
-            )
-
-        # Instant, 100%-grounded live queries for Symbiosis / AI Swarm / Plugins / Gateway
-        # (never hallucinated and never waits for slow LLM generation!)
+    def _match_grounded_fastpath(self, text: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """Deterministic, zero-hallucination local answers for Symbiosis, Swarm, Plugins & Concepts."""
+        low = (text or "").lower().strip()
+        if not low:
+            return None
         if re.search(r"\b(?:explain|what\s+is|what\s+does|how\s+does)\b", low):
             for key, explanation in _CONCEPT_EXPLANATIONS.items():
                 if key in low:
                     return explanation, {"suggestions": ["/symbiosis", "/agents", "/status", "/help"]}
 
-        if any(k in low for k in ("running agent", "online agent", "ai swarm", "swarm agent", "connected agent", "recognize agent", "recognise agent", "see agent")) or re.search(r"\b(?:agents|swarm|symbiosis)\b", low):
+        # Do not hijack threat-hunting or playbook questions that happen to mention "rogue agents" / "ai agents"
+        is_hunt_or_pb = bool(re.search(r"\b(?:hunt|playbook|triage|remediate|contain|freeze)\b", low))
+        if not is_hunt_or_pb and (
+            any(k in low for k in ("running agent", "online agent", "ai swarm", "swarm agent", "connected agent", "recognize agent", "recognise agent", "see agent"))
+            or re.search(r"\b(?:agents|swarm|symbiosis)\b", low)
+        ):
             return self._fmt_symbiosis(), {"suggestions": ["/plugins", "/missions", "/receipts", "/court"]}
 
         if re.search(r"\b(?:plugins?|gateway|legacy_v1|49410)\b", low):
@@ -1171,14 +1169,56 @@ class AegisMindAdvisor:
                 "Switch anytime with `/autonomy <ADVISORY|CO_PILOT|DUAL_AUTONOMOUS|SWARM_LEAD|AEGIS_OVERRIDE>`.",
                 {"suggestions": ["/symbiosis", "/autonomy DUAL_AUTONOMOUS", "/autonomy AEGIS_OVERRIDE"]},
             )
+        return None
+
+    def is_grounded_fastpath(self, text: str) -> bool:
+        """Returns True if the query has a 100%-grounded deterministic local handler."""
+        low = (text or "").lower().strip()
+        if re.search(r"\b(?:explain|what\s+is|what\s+does|how\s+does)\b", low) and any(k in low for k in _CONCEPT_EXPLANATIONS):
+            return True
+        is_hunt_or_pb = bool(re.search(r"\b(?:hunt|playbook|triage|remediate|contain|freeze)\b", low))
+        if not is_hunt_or_pb and (
+            any(k in low for k in ("running agent", "online agent", "ai swarm", "swarm agent", "connected agent", "recognize agent", "recognise agent", "see agent"))
+            or re.search(r"\b(?:agents|swarm|symbiosis)\b", low)
+        ):
+            return True
+        if re.search(r"\b(?:plugins?|gateway|legacy_v1|49410|missions?|mission\s+queue|receipts?|rollbacks?|undo|verdicts?|security\s+court|autonomy|aegis_override|dual_autonomous|co_pilot|swarm_lead)\b", low):
+            return True
+        return False
+
+    def _handle_natural_language(self, text: str, *, _allow_llm: bool = True, _allow_mutations: bool = True) -> Tuple[str, Dict[str, Any]]:
+        low = text.lower().strip()
+
+        # Natural suggestion saving ALWAYS handled deterministically first
+        sug_match = re.match(
+            r"^(?:i\s+suggest|suggestion\s*:|feature\s+request\s*:|we\s+should\s+(?:add|make|build)|please\s+(?:add|make|build)|idea\s*:|todo\s*:)\s+(.+)",
+            text,
+            re.IGNORECASE,
+        )
+        if sug_match:
+            idea = sug_match.group(1).strip()
+            item = self.add_suggestion(idea, source="user")
+            return (
+                f"Got it! Saved **#{item['id']}** (`{item['category']}` / `{item['priority']}`) to your app backlog:\n"
+                f"> {item['title']}\n\n"
+                "Want more ideas based on your live setup? Run `/advise`.",
+                {"refresh_ui": True, "suggestions": ["/suggestions", "/advise"]},
+            )
+
+        # Instant, 100%-grounded live queries for Symbiosis / AI Swarm / Plugins / Gateway
+        # (never hallucinated and never waits for slow LLM generation!)
+        fp_out = self._match_grounded_fastpath(text)
+        if fp_out is not None:
+            return fp_out
 
         # Optional user-enabled Local LLM Brain (with safe tool calling & seamless offline fallback)
-        llm_out = self.agent.try_llm_reply(text)
-        if llm_out is not None:
-            return llm_out
+        if _allow_llm:
+            llm_out = self.agent.try_llm_reply(text)
+            if llm_out is not None:
+                return llm_out
 
         # Genius multi-turn coreference, threat hunting, MITRE, playbooks & CISO briefings
-        agent_out = self.agent.handle_followup_or_genius_nl(text)
+        agent_out = self.agent.handle_followup_or_genius_nl(text, allow_mutations=_allow_mutations)
         if agent_out is not None:
             return agent_out
 
@@ -1191,7 +1231,7 @@ class AegisMindAdvisor:
 
         # Block/unblock IP in plain English
         ip_m = _IP_RE.search(text)
-        if ip_m and re.search(r"\b(?:block|ban|unblock|unban)\b", low):
+        if _allow_mutations and ip_m and re.search(r"\b(?:block|ban|unblock|unban)\b", low):
             if re.search(r"\b(?:unblock|unban)\b", low):
                 return self._exec_unblock_ip(ip_m.group(0))
             return self._exec_block_ip(ip_m.group(0))
@@ -1201,14 +1241,14 @@ class AegisMindAdvisor:
             return self.agent.format_deep_ip(ip_m.group(0)), {"suggestions": [f"/block {ip_m.group(0)}", "/hunt network", "/playbook lateral"]}
 
         # Natural trap deployment / disarm
-        if any(k in low for k in ("deploy trap", "enable trap", "turn on trap", "arm trap", "start trap")):
+        if _allow_mutations and any(k in low for k in ("deploy trap", "enable trap", "turn on trap", "arm trap", "start trap")):
             prof = "fortress" if "fortress" in low else ("stealth" if "stealth" in low else "adaptive")
             return self._handle_slash_command(f"/traps deploy {prof}")
-        if any(k in low for k in ("disarm trap", "disable trap", "turn off trap", "stop trap")):
+        if _allow_mutations and any(k in low for k in ("disarm trap", "disable trap", "turn off trap", "stop trap")):
             return self._handle_slash_command("/traps disarm")
 
         # Natural acknowledge
-        if any(k in low for k in ("acknowledge", "clear warning", "dismiss warning")):
+        if _allow_mutations and any(k in low for k in ("acknowledge", "clear warning", "dismiss warning")):
             return self._handle_slash_command("/ack")
 
         # Help / identity / version

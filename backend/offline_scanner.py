@@ -14,6 +14,7 @@ import json
 import time
 import logging
 import subprocess
+from contextlib import closing
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -222,14 +223,33 @@ class OfflineScanManager:
         for repo in repos:
             repo_db = repo / "malware_hashes.db"
             if repo_db.exists() and repo_db.resolve() != target_db.resolve():
-                # If target DB doesn't exist or is smaller than the built-in repository, copy it
+                # If target DB doesn't exist or is smaller than the built-in repository, copy cleanly via SQLite backup
                 if not target_db.exists() or target_db.stat().st_size < repo_db.stat().st_size:
+                    tmp_db = target_db.with_name(f".{target_db.name}.{os.getpid()}.tmp")
                     try:
-                        shutil.copy2(str(repo_db), str(target_db))
+                        with closing(sqlite3.connect(f"{repo_db.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)) as s_conn:
+                            with closing(sqlite3.connect(str(tmp_db), timeout=10.0)) as d_conn:
+                                s_conn.backup(d_conn)
+                        for sidecar in (Path(str(target_db) + "-wal"), Path(str(target_db) + "-shm")):
+                            try:
+                                sidecar.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        os.replace(tmp_db, target_db)
                         copied_db = True
                         source_repo_used = str(repo)
-                    except Exception as e:
-                        logger.debug(f"Could not copy repo DB from {repo}: {e}")
+                    except Exception:
+                        try:
+                            shutil.copy2(str(repo_db), str(target_db))
+                            copied_db = True
+                            source_repo_used = str(repo)
+                        except Exception as e:
+                            logger.debug(f"Could not copy repo DB from {repo}: {e}")
+                    finally:
+                        try:
+                            tmp_db.unlink(missing_ok=True)
+                        except OSError:
+                            pass
 
             repo_rules = repo / "rules"
             if repo_rules.exists() and repo_rules.resolve() != target_rules_dir.resolve():
@@ -293,13 +313,23 @@ class OfflineScanManager:
             cur.execute("SELECT COUNT(*) FROM signatures")
             row = cur.fetchone()
             active_signatures = row[0] if row else 0
+            try:
+                cur.execute(
+                    "INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('total_signatures_cached', ?, ?)",
+                    (str(active_signatures), local_now_iso())
+                )
+                conn.commit()
+            except Exception:
+                pass
             conn.close()
         except Exception as e:
             logger.error(f"Error initializing offline signatures database: {e}")
 
-        # Update and recompile engine rules
+        # Update DB pointer, invalidate pooled hash handles, and recompile YARA rules
         self.av_engine.db_path = target_db
         self.av_engine.rules_dir = target_rules_dir
+        if hasattr(self.av_engine, "invalidate_hash_db_cache"):
+            self.av_engine.invalidate_hash_db_cache()
         self.av_engine._load_yara_rules()
 
         active_yara_count = 0
@@ -381,8 +411,8 @@ class OfflineScanManager:
         # 1. Register with Windows RunOnce (HKLM only — never user-writable HKCU when elevated)
         runonce_ok = bool(self._register_runonce(cmd))
 
-        # 2. Register elevated Task Scheduler fallback (interactive user logon)
-        task_ok = bool(self._create_boot_task(cmd))
+        # 2. Register elevated Task Scheduler fallback ONLY if RunOnce failed (prevents dual/triple launch race)
+        task_ok = False if runonce_ok else bool(self._create_boot_task(cmd))
 
         if not runonce_ok and not task_ok:
             try:
@@ -505,7 +535,6 @@ set "PYTHONPATH={project_dir}"
             # Only register under HKLM so non-admin local users cannot modify elevated boot commands
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce", 0, winreg.KEY_SET_VALUE) as k:
                 winreg.SetValueEx(k, "CrazyAlchemyOfflineScan", 0, winreg.REG_SZ, cmd)
-                winreg.SetValueEx(k, "VitoriusOfflineScan", 0, winreg.REG_SZ, cmd)
                 success = True
         except Exception as e:
             logger.debug(f"RunOnce HKLM registration notice: {e}")
@@ -785,23 +814,28 @@ set "PYTHONPATH={project_dir}"
             except Exception as e:
                 logger.warning(f"Error checking built-in malware repository: {e}")
 
-        if status_cb:
-            status_cb("Engaging network isolation (Panic Lockdown)...")
-
-        # 2. Network isolation (Panic Mode) so malware cannot communicate
-        self.fw_core.enable_panic_mode()
-
-        hotspots = self.get_offline_scan_hotspots()
-        logger.info(f"Offline scan targeting {len(hotspots)} system hotspot directories: {hotspots}")
-
         total_files_scanned = 0
         cleaned_threats: List[Dict[str, Any]] = []
         suppressed_false_positives: List[Dict[str, Any]] = []
+        cancelled = False
+        panic_engaged = False
+        hotspots: List[str] = []
 
         try:
+            hotspots = self.get_offline_scan_hotspots()
+            logger.info(f"Offline scan targeting {len(hotspots)} system hotspot directories: {hotspots}")
+
+            if status_cb:
+                status_cb("Engaging network isolation (Panic Lockdown)...")
+
+            # 2. Network isolation (Panic Mode) so malware cannot communicate
+            self.fw_core.enable_panic_mode()
+            panic_engaged = True
+
             for idx, target_dir in enumerate(hotspots):
                 if cancel_event and cancel_event.is_set():
                     logger.info("Offline scan cancelled by user event.")
+                    cancelled = True
                     break
 
                 if status_cb:
@@ -838,10 +872,14 @@ set "PYTHONPATH={project_dir}"
                 )
 
         finally:
-            # Always restore network traffic upon scan completion
-            if status_cb:
-                status_cb("Restoring network adapter connectivity...")
-            self.fw_core.disable_panic_mode()
+            # Always restore network traffic if Panic Mode was engaged
+            if panic_engaged:
+                if status_cb:
+                    status_cb("Restoring network adapter connectivity...")
+                self.fw_core.disable_panic_mode()
+
+        if cancel_event and cancel_event.is_set():
+            cancelled = True
 
         duration = round(time.time() - start_time, 2)
         results = {
@@ -857,8 +895,16 @@ set "PYTHONPATH={project_dir}"
             "builtin_db_synced": repo_info.get("synced", False),
             "active_signatures": repo_info.get("active_signatures", 0),
             "active_yara_rules": repo_info.get("active_yara_rules", 0),
+            "cancelled": cancelled,
             "acknowledged": False
         }
+
+        if cancelled:
+            self.fw_logger.log_event(
+                "offline_scan_cancelled", "warning",
+                f"Offline Antivirus Scan cancelled after {duration}s. Scanned: {total_files_scanned} files."
+            )
+            return results
 
         # Write results to file
         try:

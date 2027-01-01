@@ -18,7 +18,7 @@ logger = logging.getLogger("vitorius.win.gui_ipc")
 
 _NON_GUI_FLAGS = frozenset({
     "-h", "--help", "-v", "--version",
-    "--uninstall", "-u",
+    "--uninstall", "-u", "--update", "--fleet-init", "--traces-only", "--unpin-taskbar",
     "--offline-scan",
     "--panic", "--enable-panic", "--unpanic", "--disable-panic",
 })
@@ -281,7 +281,7 @@ class GuiIpcServer:
         pipe = win32pipe.CreateNamedPipe(
             self.pipe_name,
             win32pipe.PIPE_ACCESS_DUPLEX | win32file.FILE_FLAG_OVERLAPPED,
-            win32pipe.PIPE_TYPE_MESSAGE | win32pipe.PIPE_READMODE_MESSAGE | win32pipe.PIPE_WAIT,
+            win32pipe.PIPE_TYPE_MESSAGE | win32pipe.PIPE_READMODE_MESSAGE | win32pipe.PIPE_WAIT | 0x00000008,
             win32pipe.PIPE_UNLIMITED_INSTANCES,
             16384, 16384, 0, sa,
         )
@@ -364,9 +364,25 @@ class GuiIpcServer:
                     except Exception:
                         next_pipe = None
 
+                    if not self._worker_sem.acquire(blocking=False):
+                        try:
+                            win32pipe.DisconnectNamedPipe(client_pipe)
+                        except Exception:
+                            pass
+                        try:
+                            win32file.CloseHandle(client_pipe)
+                        except Exception:
+                            pass
+                        continue
+
+                    def _run_pipe(p_h=client_pipe):
+                        try:
+                            self._handle_pipe_client(p_h)
+                        finally:
+                            self._worker_sem.release()
+
                     threading.Thread(
-                        target=self._handle_pipe_client,
-                        args=(client_pipe,),
+                        target=_run_pipe,
                         daemon=True,
                         name="gui-ipc-pipe-worker",
                     ).start()
@@ -423,7 +439,14 @@ class GuiIpcServer:
                         except Exception:
                             pass
                         return
-                nbytes = win32file.GetOverlappedResult(pipe, ol, True)
+                try:
+                    nbytes = win32file.GetOverlappedResult(pipe, ol, True)
+                except pywintypes.error as e:
+                    if e.winerror == winerror.ERROR_MORE_DATA:
+                        more = True
+                        nbytes = len(buf)
+                    else:
+                        raise
                 buf_chunks.append(bytes(buf[:nbytes]))
                 total += nbytes
                 if not more:
@@ -499,7 +522,17 @@ class GuiIpcServer:
     def _handle_tcp_client(self, conn: socket.socket):
         try:
             conn.settimeout(1.5)
-            raw = conn.recv(16384)
+            chunks = []
+            total = 0
+            while total < 65536:
+                part = conn.recv(16384)
+                if not part:
+                    break
+                chunks.append(part)
+                total += len(part)
+                if b"\n" in part or len(part) < 16384:
+                    break
+            raw = b"".join(chunks)
             if raw:
                 conn.sendall(self._process_raw_payload(raw))
         except Exception as e:

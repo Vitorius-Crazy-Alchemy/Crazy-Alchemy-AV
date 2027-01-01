@@ -498,12 +498,15 @@ def apply_secure_dns(
         return False, "Please select a valid network adapter."
 
     if provider_id == "custom":
-        ipv4 = _validate_ip_list(custom_ipv4 or [], 4)
-        ipv6 = _validate_ip_list(custom_ipv6 or [], 6) if enable_ipv6 else []
-        if not ipv4 and not ipv6:
-            return False, "Enter at least one valid IPv4 or IPv6 DNS server address."
-        doh_url = _validate_doh_url(custom_doh_url) if enable_doh else ""
-        dot_host = _validate_dot_host(custom_dot_host) if enable_dot else ""
+        try:
+            ipv4 = _validate_ip_list(custom_ipv4 or [], 4)
+            ipv6 = _validate_ip_list(custom_ipv6 or [], 6) if enable_ipv6 else []
+            if not ipv4 and not ipv6:
+                return False, "Enter at least one valid IPv4 or IPv6 DNS server address."
+            doh_url = _validate_doh_url(custom_doh_url) if enable_doh else ""
+            dot_host = _validate_dot_host(custom_dot_host) if enable_dot else ""
+        except ValueError as exc:
+            return False, str(exc)
         label = "Custom DNS"
         supports_doh = bool(doh_url)
         supports_dot = bool(dot_host)

@@ -160,6 +160,7 @@ class FleetClientAgent:
         counts = get_signature_counts(self.data_dir)
         return {
             "role": "client",
+            "running": self.is_running,
             "enrolled": self.is_enrolled(),
             "connected": self._connected,
             "node_id": self._kv_get("node_id"),
@@ -267,16 +268,21 @@ class FleetClientAgent:
         if not srv_host or not enroll_token:
             return False, {"error": "Server host and enrollment token are required."}
 
-        # Auto-detect HTTPS vs loopback dev HTTP cleanly if not explicitly specified
+        # Auto-detect HTTPS vs loopback dev HTTP cleanly if not explicitly specified.
+        # Never silently downgrade non-loopback hosts to plaintext HTTP on probe failure.
         if use_tls is None:
-            try:
-                code, pub_raw = self._request_raw(
-                    "GET", "/api/v1/health-public", authenticated=False,
-                    host=srv_host, port=srv_port, use_tls=True, enroll_only=True, timeout=4.0,
-                )
-                use_tls = (code == 200)
-            except Exception:
-                use_tls = False
+            is_loopback_srv = srv_host.lower() in ("127.0.0.1", "::1", "localhost")
+            if is_loopback_srv:
+                try:
+                    code, pub_raw = self._request_raw(
+                        "GET", "/api/v1/health-public", authenticated=False,
+                        host=srv_host, port=srv_port, use_tls=True, enroll_only=True, timeout=4.0,
+                    )
+                    use_tls = (code == 200)
+                except Exception:
+                    use_tls = False
+            else:
+                use_tls = True
 
         # Generate local ECDSA-P256 keypair + CSR when cryptography is available
         cli_key_pem, csr_pem = generate_client_key_and_csr(node_name or self.policy.fleet_node_name)
@@ -285,7 +291,7 @@ class FleetClientAgent:
             "node_name": sanitize_node_name(node_name or self.policy.fleet_node_name, "CLIENT"),
             "hostname": socket.gethostname(),
             "os_version": f"{platform.system()} {platform.release()}",
-            "app_version": "4.2.4",
+            "app_version": "4.3.1",
             "hw_id": hashlib.sha256(f"{socket.gethostname()}|{platform.machine()}".encode("utf-8")).hexdigest()[:32],
             "csr_pem": csr_pem.decode("utf-8") if csr_pem else "",
             "client_nonce": secrets.token_hex(16),
@@ -450,7 +456,7 @@ class FleetClientAgent:
         hb_payload = {
             "hostname": socket.gethostname(),
             "os_version": f"{platform.system()} {platform.release()}",
-            "app_version": "4.2.4",
+            "app_version": "4.3.1",
             "hash_count": counts["hash_count"],
             "domain_count": counts["domain_count"],
             "yara_digest": counts["yara_digest"],
@@ -535,7 +541,7 @@ class FleetClientAgent:
             return False, stats
 
         if domain == "hashes":
-            stats["merged_rows"] = apply_hashes_bundle(self.data_dir, payload)
+            stats["merged_rows"] = apply_hashes_bundle(self.data_dir, payload, av_engine=self.av_engine)
         elif domain == "domains":
             ins, rej = apply_domains_bundle(self.data_dir, payload)
             stats["inserted"], stats["rejected"] = ins, rej
@@ -568,6 +574,8 @@ class FleetClientAgent:
                 self.fw_core.set_panic_mode(bool(snapshot["panic_mode"]))
             elif cmd_type == "BLOCK_IP" and payload.get("ip") and hasattr(self.fw_core, "unblock_ip"):
                 self.fw_core.unblock_ip(str(payload["ip"]))
+            elif cmd_type == "UNBLOCK_IP" and payload.get("ip") and hasattr(self.fw_core, "block_ip"):
+                self.fw_core.block_ip(str(payload["ip"]))
             elif cmd_type == "ADD_PORT_RULE" and payload.get("port") and hasattr(self.fw_core, "remove_port_rule"):
                 self.fw_core.remove_port_rule(
                     port=str(payload["port"]),
@@ -575,14 +583,35 @@ class FleetClientAgent:
                     direction=str(payload.get("direction") or "in"),
                     rule_name=payload.get("rule_name"),
                 )
+            elif cmd_type == "REMOVE_PORT_RULE" and payload.get("port") and hasattr(self.fw_core, "add_port_rule"):
+                self.fw_core.add_port_rule(
+                    port=str(payload["port"]),
+                    protocol=str(payload.get("protocol") or "TCP"),
+                    action=str(payload.get("fw_action") or "allow"),
+                    direction=str(payload.get("direction") or "in"),
+                    rule_name=payload.get("rule_name"),
+                )
             elif cmd_type == "BLOCK_APP" and payload.get("app_name") and hasattr(self.fw_core, "unblock_app"):
                 self.fw_core.unblock_app(str(payload["app_name"]), str(payload.get("exec_path") or ""))
-        if self.profiles is not None and isinstance(snapshot.get("settings"), dict):
-            if hasattr(self.profiles, "update_settings"):
-                self.profiles.update_settings(snapshot["settings"])
-            elif hasattr(self.profiles, "set_setting"):
-                for k, v in snapshot["settings"].items():
-                    self.profiles.set_setting(k, v)
+            elif cmd_type == "UNBLOCK_APP" and payload.get("app_name") and payload.get("exec_path") and hasattr(self.fw_core, "block_app"):
+                self.fw_core.block_app(str(payload["app_name"]), str(payload["exec_path"]))
+            elif cmd_type == "TOGGLE_RULE" and payload.get("rule_name") and hasattr(self.fw_core, "toggle_rule_enabled"):
+                self.fw_core.toggle_rule_enabled(str(payload["rule_name"]), not bool(payload.get("enabled", True)))
+            elif cmd_type == "SET_ICMP" and hasattr(self.fw_core, "block_icmp"):
+                self.fw_core.block_icmp(not bool(payload.get("block", True)))
+        if self.profiles is not None:
+            if isinstance(snapshot.get("settings"), dict):
+                if hasattr(self.profiles, "update_settings"):
+                    self.profiles.update_settings(snapshot["settings"])
+                elif hasattr(self.profiles, "set_setting"):
+                    for k, v in snapshot["settings"].items():
+                        self.profiles.set_setting(k, v)
+            prev_prof = str(snapshot.get("active_profile") or "").strip()
+            if prev_prof and cmd_type in ("SWITCH_PROFILE", "POLICY_APPLY"):
+                if hasattr(self.profiles, "apply_profile"):
+                    self.profiles.apply_profile(prev_prof)
+                elif hasattr(self.profiles, "set_active_profile"):
+                    self.profiles.set_active_profile(prev_prof)
         if self.fw_logger and hasattr(self.fw_logger, "log_event"):
             self.fw_logger.log_event(
                 "fleet_deadman_rollback", "warning",
@@ -689,8 +718,15 @@ class FleetClientAgent:
                     for k, v in acc.items():
                         self.profiles.set_setting(k, v)
                 prof_name = str(payload.get("profile_name") or "").strip()
-                if prof_name and hasattr(self.profiles, "switch_profile"):
-                    self.profiles.switch_profile(prof_name)
+                if prof_name:
+                    if hasattr(self.profiles, "get_profile") and self.profiles.get_profile(prof_name) is None:
+                        return "failed", {"error": f"profile_not_found:{prof_name}"}
+                    if hasattr(self.profiles, "apply_profile"):
+                        self.profiles.apply_profile(prof_name)
+                    elif hasattr(self.profiles, "set_active_profile"):
+                        self.profiles.set_active_profile(prof_name)
+                        if self.fw_core and hasattr(self.fw_core, "apply_profile_rules"):
+                            self.fw_core.apply_profile_rules(prof_name, self.profiles.get_profile(prof_name) or {})
             self._applied_policy = dict(payload)
             self._kv_set("applied_policy", json.dumps(self._applied_policy))
             rev = int(self._kv_get("config_rev") or 0) + 1
@@ -699,14 +735,18 @@ class FleetClientAgent:
             return "ok", {"policy_id": payload.get("policy_id"), "applied": sorted(acc.keys()), "rejected": rej}
 
         if ctype == "SWITCH_PROFILE":
-            pname = str(payload.get("profile_name") or "")
+            pname = str(payload.get("profile_name") or "").strip()
             if self.profiles is None or not pname:
                 return "failed", {"error": "invalid_profile"}
-            if hasattr(self.profiles, "switch_profile"):
-                self.profiles.switch_profile(pname)
-            if self.fw_core and hasattr(self.fw_core, "apply_profile_rules"):
-                pdata = self.profiles.get_profile(pname) or {}
-                self.fw_core.apply_profile_rules(pname, pdata)
+            if hasattr(self.profiles, "get_profile") and self.profiles.get_profile(pname) is None:
+                return "failed", {"error": f"profile_not_found:{pname}"}
+            if hasattr(self.profiles, "apply_profile"):
+                self.profiles.apply_profile(pname)
+            elif hasattr(self.profiles, "set_active_profile"):
+                self.profiles.set_active_profile(pname)
+                if self.fw_core and hasattr(self.fw_core, "apply_profile_rules"):
+                    pdata = self.profiles.get_profile(pname) or {}
+                    self.fw_core.apply_profile_rules(pname, pdata)
             return "ok", {"active_profile": pname}
 
         if ctype == "SET_PANIC" and self.fw_core:

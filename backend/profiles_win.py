@@ -263,6 +263,13 @@ class FirewallLogger:
             logger.error(f"Failed to clear log file: {e}")
             return False
 
+    @staticmethod
+    def _csv_safe(val: Any) -> str:
+        s = str(val if val is not None else "")
+        if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + s
+        return s
+
     def export_logs_csv(self, export_path: str) -> bool:
         """Exports security event history to a standard CSV file."""
         import csv
@@ -273,11 +280,11 @@ class FirewallLogger:
                 writer.writerow(["Timestamp", "Severity", "Event Type", "Message", "Details"])
                 for e in events:
                     writer.writerow([
-                        format_timestamp_local(e.get("timestamp", ""), assume_utc_for_naive=True),
-                        e.get("severity", ""),
-                        e.get("event_type", ""),
-                        e.get("message", ""),
-                        json.dumps(e.get("details", {}))
+                        self._csv_safe(format_timestamp_local(e.get("timestamp", ""), assume_utc_for_naive=True)),
+                        self._csv_safe(e.get("severity", "")),
+                        self._csv_safe(e.get("event_type", "")),
+                        self._csv_safe(e.get("message", "")),
+                        self._csv_safe(json.dumps(e.get("details", {})))
                     ])
             return True
         except Exception as e:
@@ -295,6 +302,7 @@ class WindowsProfileManager:
         else:
             cand = Path(__file__).resolve().parent.parent / "data" / "default_config_win.json"
             self.default_config_path = str(cand) if cand.exists() else None
+        self._lock = threading.RLock()
         self._config: Dict[str, Any] = {}
         self._active_profile: str = ""
         self.post_save_callbacks: List[Callable[[], None]] = []
@@ -354,11 +362,22 @@ class WindowsProfileManager:
 
     def save_config(self):
         try:
-            self._config["active_profile"] = self._active_profile
-            # Ensure parent directories exist
-            self.config_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.config_file, 'w', encoding='utf-8') as f:
-                json.dump(self._config, f, indent=2)
+            with self._lock:
+                self._config["active_profile"] = self._active_profile
+                payload = json.dumps(self._config, indent=2)
+                # Ensure parent directories exist
+                self.config_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = self.config_file.with_name(
+                    f".{self.config_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                )
+                with open(tmp_path, 'w', encoding='utf-8') as f:
+                    f.write(payload)
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
+                os.replace(tmp_path, self.config_file)
             for cb in list(getattr(self, "post_save_callbacks", ())):
                 try:
                     cb()
@@ -536,7 +555,14 @@ class WindowsProfileManager:
         if not valid:
             return False, f"Schema validation error: {err}"
 
-        profiles[name].update(profile_data)
+        allowed_keys = {
+            "description", "windows_profile", "tier", "icon",
+            "allowed_services", "blocked_ports", "allowed_ports",
+            "logging", "icmp_block", "block_inbound", "allow_outbound",
+            "rate_limit", "compliance",
+        }
+        filtered_update = {k: v for k, v in profile_data.items() if k in allowed_keys}
+        profiles[name].update(filtered_update)
         self.save_config()
         logger.info(f"Updated security profile: {name}")
         return True, "Profile updated successfully."
@@ -561,8 +587,8 @@ class WindowsProfileManager:
     @staticmethod
     def _build_fallback_factory_config() -> Dict[str, Any]:
         return {
-            "version": "4.2.4 Symbiosis",
-            "app_name": "Crazy Alchemy v4.2.4 Symbiosis",
+            "version": "4.3.1 Symbiosis",
+            "app_name": "Crazy Alchemy v4.3.1 Symbiosis",
             "active_profile": "Home",
             "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
             "settings": {
@@ -651,7 +677,8 @@ class WindowsProfileManager:
             default_prof = "Home" if "Home" in profiles_dict else next(iter(profiles_dict), "Home")
         self._active_profile = default_prof
         self._config["active_profile"] = self._active_profile
-        self._config["disabled_rules"] = []
+        self._config.setdefault("settings", {})["disabled_firewall_rules"] = []
+        self._config.pop("disabled_rules", None)
         self.save_config()
 
         if sync_autostart_registry:
@@ -673,7 +700,7 @@ class WindowsProfileManager:
             return False
         payload = {
             "format": "crazy_alchemy_profile",
-            "version": "4.2.4",
+            "version": "4.3.1",
             "exported_at": local_now_iso(),
             "profile_name": name,
             "profile_data": prof
@@ -789,6 +816,8 @@ class WindowsProfileManager:
         )
         # 1. Active profile settings
         settings = self._config.get("settings", {})
+        if settings.get("threat_feed_api_key_cleared"):
+            return ""
         for kf in key_fields:
             val = self.normalize_api_key(settings.get(kf))
             if val:
@@ -860,6 +889,7 @@ class WindowsProfileManager:
         self.update_settings({
             "malwarebazaar_api_key": clean_key,
             "abuse_ch_api_key": clean_key,
+            "threat_feed_api_key_cleared": not bool(clean_key),
         })
 
         try:

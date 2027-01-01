@@ -11,8 +11,16 @@ import threading
 import concurrent.futures
 import time
 from pathlib import Path
-from typing import Optional, List, Callable
-from backend.antivirus import AntivirusEngine, ThreatDetection, is_signature_or_rule_file, is_antivirus_program_file
+from typing import Optional, List, Callable, Set
+from backend.antivirus import (
+    AntivirusEngine,
+    ThreatDetection,
+    get_windows_downloads_dir,
+    is_signature_or_rule_file,
+    is_antivirus_program_file,
+)
+
+_DOWNLOAD_STAGING_EXTS: Set[str] = {".crdownload", ".part", ".opdownload", ".partial", ".download"}
 
 logger = logging.getLogger('vitorius.win.shield')
 
@@ -37,6 +45,7 @@ class ShieldEventHandler:
 
     def shutdown(self):
         with self._lock:
+            self._shutdown_called = True
             ex = self._executor
             self._executor = None
         if ex is not None:
@@ -45,6 +54,12 @@ class ShieldEventHandler:
     def process_path(self, file_path: str):
         if not file_path:
             return
+        # Defer transient browser download staging files until download completes and renames to target file
+        try:
+            if Path(file_path).suffix.lower() in _DOWNLOAD_STAGING_EXTS:
+                return
+        except Exception:
+            pass
         # Fast-path exclusion filters before hitting filesystem stat() or submitting worker tasks
         if is_antivirus_program_file(file_path) or is_signature_or_rule_file(file_path):
             return
@@ -75,6 +90,8 @@ class ShieldEventHandler:
                 }
             ex = self._executor
             if ex is None:
+                if getattr(self, "_shutdown_called", False):
+                    return
                 ex = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="rt-shield")
                 self._executor = ex
 
@@ -215,13 +232,18 @@ class RealtimeShield:
             return os.path.isdir(dir_path)
 
     def _get_watch_directories(self) -> List[str]:
-        dirs = []
+        dirs: List[str] = []
+        seen: Set[str] = set()
         user_home = Path.home()
-        candidates = [
+        candidates: List[Path] = []
+        win_dl = get_windows_downloads_dir()
+        if win_dl is not None:
+            candidates.append(win_dl)
+        candidates.extend([
             user_home / "Downloads",
             user_home / "Desktop",
             Path(os.environ.get("TEMP", "C:\\Windows\\Temp")),
-        ]
+        ])
         appdata = os.environ.get("APPDATA")
         if appdata:
             candidates.append(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup")
@@ -229,7 +251,11 @@ class RealtimeShield:
         for cand in candidates:
             try:
                 if cand.exists():
-                    dirs.append(str(cand))
+                    s = str(cand)
+                    norm = s.lower().rstrip("\\")
+                    if norm not in seen:
+                        seen.add(norm)
+                        dirs.append(s)
             except OSError:
                 continue
 
@@ -372,14 +398,15 @@ class RealtimeShield:
                 obs.join(timeout=2)
             except Exception:
                 pass
+        had_obs = bool(getattr(self, "_observers", []))
         self._observers = []
-        if self._observer:
+        if self._observer and not had_obs:
             try:
                 self._observer.stop()
                 self._observer.join(timeout=2)
             except Exception:
                 pass
-            self._observer = None
+        self._observer = None
         if self._poll_thread:
             self._poll_stop_event.set()
             self._poll_thread.join(timeout=3)

@@ -70,7 +70,7 @@ DANGEROUS_EXTENSIONS: Set[str] = {
 
 # Regex to detect double extension spoofing (e.g. invoice.pdf.exe)
 DOUBLE_EXT_REGEX = re.compile(
-    r"\.(pdf|docx?|xlsx?|pptx?|jpe?g|png|txt|csv|zip|rar)\.(exe|scr|vbs|js|hta|bat|cmd|pif|cpl|lnk|iso|wsf)$",
+    r"\.(pdf|docx?|xlsx?|pptx?|jpe?g|png|txt|csv|zip|rar)\.(exe|scr|vbs|vbe|js|jse|hta|bat|cmd|pif|cpl|lnk|iso|img|vhd|wsf|wsh|ps1|psm1|jar|msc|reg)$",
     re.IGNORECASE
 )
 
@@ -96,6 +96,7 @@ class EmailAttachmentHandler:
 
     def shutdown(self):
         with self._lock:
+            self._stopped = True
             ex = self._executor
             self._executor = None
         if ex is not None:
@@ -105,16 +106,28 @@ class EmailAttachmentHandler:
         if not file_path or not os.path.isfile(file_path):
             return
 
+        try:
+            st = os.stat(file_path)
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return
         now = time.time()
         with self._lock:
-            last = self._recently_scanned.get(file_path, 0)
-            if now - last < 2.0:
+            if getattr(self, "_stopped", False):
                 return
-            self._recently_scanned[file_path] = now
+            prev = self._recently_scanned.get(file_path)
+            if isinstance(prev, tuple):
+                last_ts, last_sig = prev
+                if (now - last_ts) < 2.0 and last_sig == sig:
+                    return
+            elif isinstance(prev, (int, float)) and (now - prev) < 2.0:
+                return
+            self._recently_scanned[file_path] = (now, sig)
             if len(self._recently_scanned) > 1024:
                 cutoff = now - 30.0
                 self._recently_scanned = {
-                    p: ts for p, ts in self._recently_scanned.items() if ts >= cutoff
+                    p: v for p, v in self._recently_scanned.items()
+                    if (v[0] if isinstance(v, tuple) else v) >= cutoff
                 }
             ex = self._executor
             if ex is None:
@@ -341,8 +354,10 @@ class EmailClientShield:
         if name_lower in INTERNAL_MAIL_CLIENT_FILES or ext in INTERNAL_MAIL_CLIENT_EXTS:
             return None
         if any(marker in norm_path for marker in INTERNAL_MAIL_PROFILE_DIR_MARKERS):
-            if ext in {"", ".js", ".mjs", ".css", ".json", ".ini", ".rdf", ".dat", ".tmp", ".log", ".pak", ".bin", ".pma"}:
-                return None
+            # Never skip attachment/temp folders inside Thunderbird or mail profiles
+            if not any(sub in norm_path for sub in INTERNAL_MAIL_ATTACHMENT_SUBDIRS):
+                if ext in {"", ".js", ".mjs", ".css", ".json", ".ini", ".rdf", ".dat", ".tmp", ".log", ".pak", ".bin", ".pma"}:
+                    return None
         if any(app_dir in norm_path for app_dir in INTERNAL_MAIL_APP_STATE_DIRS):
             # Inside Outlook/Olk/Mailbird/eM Client profile folders, only apply heuristic attachment rules to
             # actual attachment/temp subdirs; non-attachment internal client files (UI/WebView2/shortcuts) are skipped.
@@ -492,9 +507,13 @@ class EmailClientShield:
                 except OSError:
                     continue
             if len(seen_mtimes) > 8192:
-                # Trim oldest half instead of wiping baseline, so existing files aren't lost
-                for old_k in list(seen_mtimes.keys())[:4096]:
-                    seen_mtimes.pop(old_k, None)
+                # Prune removed files first so existing unchanged files aren't mass re-scanned
+                stale = [p for p in seen_mtimes if not os.path.exists(p)]
+                for p in stale:
+                    seen_mtimes.pop(p, None)
+                if len(seen_mtimes) > 8192:
+                    for old_k in list(seen_mtimes.keys())[:len(seen_mtimes) - 6144]:
+                        seen_mtimes.pop(old_k, None)
 
     def start(self):
         """Starts real-time monitoring of enabled email client directories."""

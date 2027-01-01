@@ -25,6 +25,8 @@ Zero-dependency, SQLite-backed online AI intelligence core powering AegisMind™
 
 from __future__ import annotations
 
+import ast
+import base64
 import hashlib
 import json
 import logging
@@ -206,6 +208,23 @@ _SEEDED_THREAT_PRIORS: Dict[str, float] = {
     "motif:high_script_entropy": 1.15,
     "motif:remote_url_in_cli": 0.25,
     "motif:untrusted_unsigned": 0.25,
+    # High-risk initial-access & LOLBin parent-child chains
+    "chain:winword.exe->powershell.exe": 2.35,
+    "chain:winword.exe->cmd.exe": 2.15,
+    "chain:winword.exe->mshta.exe": 2.45,
+    "chain:winword.exe->wscript.exe": 2.25,
+    "chain:excel.exe->powershell.exe": 2.35,
+    "chain:excel.exe->cmd.exe": 2.15,
+    "chain:excel.exe->mshta.exe": 2.45,
+    "chain:outlook.exe->powershell.exe": 2.30,
+    "chain:outlook.exe->mshta.exe": 2.45,
+    "chain:w3wp.exe->cmd.exe": 2.40,
+    "chain:w3wp.exe->powershell.exe": 2.50,
+    "chain:sqlservr.exe->cmd.exe": 2.20,
+    "chain:sqlservr.exe->powershell.exe": 2.35,
+    "chain:mshta.exe->powershell.exe": 2.30,
+    "chain:rundll32.exe->powershell.exe": 2.15,
+    "chain:wmic.exe->powershell.exe": 2.15,
 }
 
 _SEEDED_SAFE_PRIORS: Dict[str, float] = {
@@ -245,6 +264,109 @@ _GLOBAL_THREAT_FLOOR_MOTIFS: Set[str] = {
     "motif:ransom_entropy_spike",
     "motif:file_hash_malware",
 }
+
+_HIGH_RISK_DNA_TOOLS: Set[str] = {
+    "powershell.exe", "pwsh.exe", "cmd.exe", "mshta.exe", "wscript.exe", "cscript.exe",
+    "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe", "wmic.exe",
+    "vssadmin.exe", "nltest.exe", "net.exe", "net1.exe", "whoami.exe", "curl.exe",
+}
+
+_MOTIF_TO_MITRE: Dict[str, Tuple[str, str]] = {
+    "indirect_syscall": ("T1106", "Defense Evasion"),
+    "unbacked_memory_exec": ("T1055", "Defense Evasion"),
+    "script_remote_inject": ("T1055.002", "Defense Evasion"),
+    "script_memory_alloc": ("T1055", "Defense Evasion"),
+    "amsi_or_etw_bypass": ("T1562.001", "Defense Evasion"),
+    "defense_tamper": ("T1562.001", "Defense Evasion"),
+    "shadow_copy_tamper": ("T1490", "Impact"),
+    "ransom_entropy_spike": ("T1486", "Impact"),
+    "lsass_or_sam_access": ("T1003.001", "Credential Access"),
+    "dpapi_decrypt_api": ("T1555.004", "Credential Access"),
+    "credential_path_touch": ("T1555", "Credential Access"),
+    "encoded_cli_flag": ("T1027", "Defense Evasion"),
+    "base64_decode_exec": ("T1027", "Defense Evasion"),
+    "obfuscated_script": ("T1027", "Defense Evasion"),
+    "hex_encoded_payload": ("T1027", "Defense Evasion"),
+    "high_entropy_blob": ("T1027", "Defense Evasion"),
+    "dynamic_code_eval": ("T1059", "Execution"),
+    "office_spawns_shell": ("T1566.001", "Initial Access"),
+    "download_cradle": ("T1105", "Command and Control"),
+    "periodic_c2_beacon": ("T1071.001", "Command and Control"),
+    "wan_exfil_bridge": ("T1041", "Exfiltration"),
+    "lateral_port_probe": ("T1021", "Lateral Movement"),
+    "high_fanout_sweep": ("T1046", "Discovery"),
+    "hidden_window_flag": ("T1564.003", "Defense Evasion"),
+    "honeytoken_hit": ("T1083", "Discovery"),
+    "canary_replay": ("T1552", "Credential Access"),
+    "phantom_decoy_hit": ("T1046", "Discovery"),
+    "integrity_tamper": ("T1565", "Impact"),
+    "process_exploit": ("T1203", "Execution"),
+}
+
+_B64_ARG_RE = re.compile(
+    r"(?:-(?:e|en|enc|enco|encodedcommand)|frombase64string\s*\(\s*['\"]?|b64decode\s*\(\s*b?['\"]?)\s*([A-Za-z0-9+/=]{16,4096})",
+    re.IGNORECASE,
+)
+
+
+def _deobfuscate_command_line(cmd_str: str) -> Tuple[str, List[str], bool]:
+    """Bounded depth-2 command-line canonicalizer & Base64 payload decoder."""
+    raw = str(cmd_str or "")
+    if not raw:
+        return "", [], False
+    was_obf = False
+    caret_cnt = raw.count("^")
+    tick_cnt = raw.count("`")
+    cleaned = raw
+    if caret_cnt >= 3:
+        cleaned = cleaned.replace("^", "")
+        was_obf = True
+    if tick_cnt >= 3:
+        cleaned = re.sub(r"`([A-Za-z0-9_.\-])", r"\1", cleaned)
+        was_obf = True
+
+    decoded_chunks: List[str] = []
+    frontier = [cleaned]
+    for _depth in range(2):
+        next_frontier: List[str] = []
+        for txt in frontier:
+            for m in _B64_ARG_RE.finditer(txt):
+                b64_tok = m.group(1).strip()
+                pad = (-len(b64_tok)) % 4
+                if pad:
+                    b64_tok = b64_tok + ("=" * pad)
+                try:
+                    raw_bytes = base64.b64decode(b64_tok[:4096], validate=False)
+                except Exception:
+                    continue
+                if not raw_bytes:
+                    continue
+                dec_txt = ""
+                # PowerShell -EncodedCommand uses UTF-16LE (often has alternating NUL bytes)
+                if b"\x00" in raw_bytes[:64]:
+                    try:
+                        dec_txt = raw_bytes.decode("utf-16le", errors="ignore")
+                    except Exception:
+                        dec_txt = ""
+                if not dec_txt or sum(1 for c in dec_txt if c.isprintable()) < max(4, len(dec_txt) // 3):
+                    try:
+                        dec_txt = raw_bytes.decode("utf-8", errors="ignore")
+                    except Exception:
+                        dec_txt = ""
+                dec_txt = "".join(c for c in dec_txt if c.isprintable() or c in "\r\n\t").strip()
+                if len(dec_txt) >= 6 and dec_txt not in decoded_chunks:
+                    decoded_chunks.append(dec_txt[:2048])
+                    next_frontier.append(dec_txt[:2048])
+                    was_obf = True
+                if len(decoded_chunks) >= 4:
+                    break
+            if len(decoded_chunks) >= 4:
+                break
+        if not next_frontier or len(decoded_chunks) >= 4:
+            break
+        frontier = next_frontier
+
+    return cleaned, decoded_chunks, was_obf
 
 
 def _shannon_entropy(text: str) -> float:
@@ -303,6 +425,10 @@ class CognitiveAssessment:
     top_factors: List[str] = field(default_factory=list)
     extracted_motifs: List[str] = field(default_factory=list)
     feature_keys: List[str] = field(default_factory=list)
+    mitre_techniques: List[str] = field(default_factory=list)
+    mitre_tactics: List[str] = field(default_factory=list)
+    containment_confidence: float = 0.0
+    decoded_cli_hits: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -321,6 +447,10 @@ class CognitiveAssessment:
             "action_confidence": round(self.action_confidence, 2),
             "top_factors": list(self.top_factors),
             "extracted_motifs": list(self.extracted_motifs),
+            "mitre_techniques": list(self.mitre_techniques),
+            "mitre_tactics": list(self.mitre_tactics),
+            "containment_confidence": round(self.containment_confidence, 3),
+            "decoded_cli_hits": list(self.decoded_cli_hits),
         }
 
 
@@ -345,6 +475,8 @@ class AegisCognitiveBrain:
         # Episodic memory working cache (newest / highest utility episodes, up to 500)
         self._episodes: Dict[str, Dict[str, Any]] = {}
         self._hash_to_episode: Dict[str, str] = {}
+        self._dirty_episodes: Set[str] = set()
+        self._stats_dirty: bool = False
 
         # Causal phase transitions: (from_phase, to_phase) -> [total_count, threat_count]
         self._transitions: Dict[Tuple[str, str], List[float]] = {}
@@ -793,7 +925,9 @@ class AegisCognitiveBrain:
             dirty_d = list(self._dirty_dna)
             dirty_t = list(self._dirty_transitions)
             dirty_a = list(self._dirty_actions)
-            if not (dirty_c or dirty_d or dirty_t or dirty_a or force):
+            dirty_e = list(self._dirty_episodes)
+            stats_dirty = self._stats_dirty
+            if not (dirty_c or dirty_d or dirty_t or dirty_a or dirty_e or stats_dirty or force):
                 return
 
             concepts_snap = [(k, dict(self._concepts[k])) for k in dirty_c if k in self._concepts]
@@ -813,6 +947,15 @@ class AegisCognitiveBrain:
             ]
             trans_snap = [(k, list(self._transitions[k])) for k in dirty_t if k in self._transitions]
             act_snap = [(k, dict(self._action_outcomes[k])) for k in dirty_a if k in self._action_outcomes]
+            ep_snap = [
+                (
+                    k,
+                    int(self._episodes[k].get("recall_count", 0)),
+                    float(self._episodes[k].get("last_recalled_at", 0.0)),
+                )
+                for k in dirty_e
+                if k in self._episodes
+            ]
             meta_snap = {
                 "total_assessments": str(self._total_assessments),
                 "total_recalls": str(self._total_recalls),
@@ -826,6 +969,8 @@ class AegisCognitiveBrain:
             self._dirty_dna.clear()
             self._dirty_transitions.clear()
             self._dirty_actions.clear()
+            self._dirty_episodes.clear()
+            self._stats_dirty = False
             self._last_flush_ts = mono_now
 
         conn: Optional[sqlite3.Connection] = None
@@ -943,6 +1088,11 @@ class AegisCognitiveBrain:
                             for (ck, ak), v in act_snap
                         ],
                     )
+                if ep_snap:
+                    conn.executemany(
+                        "UPDATE threat_episodes SET recall_count = ?, last_recalled_at = ? WHERE episode_id = ?",
+                        [(rc, lra, eid) for eid, rc, lra in ep_snap],
+                    )
                 conn.executemany(
                     "INSERT OR REPLACE INTO brain_meta (meta_key, meta_val) VALUES (?, ?)",
                     list(meta_snap.items()),
@@ -954,6 +1104,9 @@ class AegisCognitiveBrain:
                 self._dirty_dna.update(dirty_d)
                 self._dirty_transitions.update(dirty_t)
                 self._dirty_actions.update(dirty_a)
+                self._dirty_episodes.update(dirty_e)
+                if stats_dirty:
+                    self._stats_dirty = True
             logger.debug(f"AegisCognitiveBrain flush notice: {exc}")
         finally:
             if conn is not None:
@@ -971,6 +1124,8 @@ class AegisCognitiveBrain:
             self._dirty_dna.clear()
             self._episodes.clear()
             self._hash_to_episode.clear()
+            self._dirty_episodes.clear()
+            self._stats_dirty = False
             self._transitions.clear()
             self._dirty_transitions.clear()
             self._action_outcomes.clear()
@@ -1088,6 +1243,36 @@ class AegisCognitiveBrain:
             motifs.append("remote_url_in_cli")
             risk += 0.25
 
+        # AST inspection for Python scripts: detects dynamic __import__/eval/exec/getattr obfuscation
+        if low.endswith((".py", ".pyw")):
+            try:
+                tree = ast.parse(text[:65536])
+                dyn_calls = 0
+                has_ctypes = False
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for al in node.names:
+                            if al.name.startswith("ctypes"):
+                                has_ctypes = True
+                    elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("ctypes"):
+                        has_ctypes = True
+                    elif isinstance(node, ast.Call):
+                        fn = node.func
+                        if isinstance(fn, ast.Name) and fn.id in ("eval", "exec", "compile", "__import__"):
+                            dyn_calls += 1
+                        elif isinstance(fn, ast.Attribute) and fn.attr in ("b64decode", "from_buffer", "memmove"):
+                            dyn_calls += 1
+                if dyn_calls >= 2:
+                    if "dynamic_code_eval" not in motifs:
+                        motifs.append("dynamic_code_eval")
+                    risk += 0.35
+                if has_ctypes and dyn_calls >= 1:
+                    if "script_ctypes_win32" not in motifs:
+                        motifs.append("script_ctypes_win32")
+                    risk += 0.30
+            except SyntaxError:
+                pass
+
         # Extract informative tokens for concept learning
         tok_counts = Counter(
             t for t in _WORD_TOKEN_RE.findall(text_low[:16384])
@@ -1150,7 +1335,9 @@ class AegisCognitiveBrain:
         r_low = (root_name or "").strip().lower()
         par_low = (parent_name or "").strip().lower()
         cmd_str = " ".join(str(a) for a in (cmdline or ()))
-        cmd_low = cmd_str.lower()
+        canon_cmd, decoded_cli_chunks, was_cli_obf = _deobfuscate_command_line(cmd_str)
+        effective_cmd = f"{canon_cmd} {' '.join(decoded_cli_chunks)}".strip() if decoded_cli_chunks else canon_cmd
+        cmd_low = effective_cmd.lower()
 
         def _add_motif(m: str) -> None:
             if m and m not in motifs:
@@ -1187,19 +1374,25 @@ class AegisCognitiveBrain:
             _add_motif("encoded_cli_flag")
         if any(f in cmd_low for f in (" -w hidden", "-windowstyle hidden", "/min", "create_no_window")):
             _add_motif("hidden_window_flag")
-        if _URL_RE.search(cmd_str):
+        if _URL_RE.search(effective_cmd):
             _add_motif("remote_url_in_cli")
-        if _HEX_ESCAPE_RE.search(cmd_str):
+        if _HEX_ESCAPE_RE.search(effective_cmd):
             _add_motif("hex_encoded_payload")
-        if len(cmd_str) > 60 and (cmd_str.count("^") + cmd_str.count("`")) >= 6:
+        if was_cli_obf or (len(cmd_str) > 60 and (cmd_str.count("^") + cmd_str.count("`")) >= 6):
             _add_motif("obfuscated_script")
+        if decoded_cli_chunks:
+            _add_motif("base64_decode_exec")
+            dec_low = " ".join(decoded_cli_chunks).lower()
+            for needle, motif, _rw in _SCRIPT_THREAT_RULES:
+                if needle in dec_low:
+                    _add_motif(motif)
         if any(t in cmd_low for t in (" -m pytest", " -m unittest", " -m ruff", " -m mypy")):
             _add_motif("dev_test_runner")
 
         if not is_browser:
-            for m in _LONG_TOKEN_RE.finditer(cmd_str):
+            for m in _LONG_TOKEN_RE.finditer(effective_cmd):
                 blob = m.group(0)
-                if _is_benign_url_or_flag_span(cmd_str, m.start(), m.end()):
+                if _is_benign_url_or_flag_span(effective_cmd, m.start(), m.end()):
                     continue
                 if _shannon_entropy(blob) >= 4.55:
                     _add_motif("high_entropy_blob")
@@ -1209,17 +1402,38 @@ class AegisCognitiveBrain:
             w for w in _WORD_TOKEN_RE.findall(cmd_low)
             if w not in _BOILERPLATE_STOPWORDS and 3 <= len(w) <= 44
         ]
-        # Deduplicate while preserving order for bigrams
-        ordered_toks: List[str] = []
+        # Deduplicate while preserving order, then rank informativeness so late payload tokens aren't dropped
+        dedup_toks: List[str] = []
+        seen_tok: Set[str] = set()
         for w in raw_words:
-            if w not in ordered_toks:
-                ordered_toks.append(w)
-            if len(ordered_toks) >= 20:
-                break
+            if w not in seen_tok:
+                seen_tok.add(w)
+                dedup_toks.append(w)
+
+        def _tok_priority(tok: str) -> Tuple[int, float]:
+            if any(x in tok for x in ("invoke", "download", "bypass", "virtualalloc", "lsass", "vss", "amsi", "etw", "mimikatz", "sekurlsa", "http", "base64", "frombase64", "iex", "shellcode", "ctypes", "procdump", "comsvcs")):
+                return (3, _shannon_entropy(tok))
+            if tok.startswith(("-", "/")) or "\\" not in tok:
+                return (2, _shannon_entropy(tok))
+            return (1, _shannon_entropy(tok))
+
+        if len(dedup_toks) <= 24:
+            ordered_toks = dedup_toks
+        else:
+            # Keep head context + highest-informativeness payload tokens in original order
+            head = dedup_toks[:8]
+            rest_ranked = sorted(dedup_toks[8:], key=_tok_priority, reverse=True)[:16]
+            keep_set = set(head) | set(rest_ranked)
+            ordered_toks = [t for t in dedup_toks if t in keep_set]
         tokens.extend(ordered_toks)
-        for t in ordered_toks[:14]:
+        tok_emit = sorted(ordered_toks, key=_tok_priority, reverse=True)[:16]
+        for t in tok_emit:
             _add_feat(f"tok:{t}")
-        for i in range(min(len(ordered_toks) - 1, 10)):
+        # Emit bigrams from both head and tail so late payload bigrams are represented
+        pair_indices = list(range(max(0, len(ordered_toks) - 1)))
+        if len(pair_indices) > 12:
+            pair_indices = pair_indices[:6] + pair_indices[-6:]
+        for i in pair_indices:
             _add_feat(f"ng2:{ordered_toks[i]}|{ordered_toks[i + 1]}")
 
         # 3. Script inspection motifs & top tokens
@@ -1432,10 +1646,26 @@ class AegisCognitiveBrain:
                 known_ports = prof["ports"]
                 unseen_risky_ports = [
                     int(pt) for pt in ports
-                    if str(pt) not in known_ports and int(pt) not in (53, 80, 123, 443, 8080, 8443)
+                    if int(pt) > 0 and str(pt) not in known_ports and int(pt) not in (53, 80, 123, 443, 8080, 8443)
                 ]
                 if known_ports and unseen_risky_ports and cnt >= 8:
                     z_scores.append((2.4, f"Unseen DNA port(s) {unseen_risky_ports[:3]}"))
+
+                # Activate hours_json & tools_json behavioral DNA checks
+                known_hours = prof.get("hours") or {}
+                total_h = sum(int(v) for v in known_hours.values()) if known_hours else 0
+                if cnt >= 15 and total_h >= 15:
+                    h_frac = float(known_hours.get(hour_str, 0)) / float(total_h)
+                    if h_frac < 0.02:
+                        z_scores.append((2.1, f"Off-hours execution ({hour_str}:00)"))
+
+                known_tools = prof.get("tools") or {}
+                if cnt >= 10 and known_tools:
+                    for tn in tools:
+                        tl = str(tn or "").strip().lower()
+                        if tl and tl not in known_tools and tl in _HIGH_RISK_DNA_TOOLS:
+                            z_scores.append((2.3, f"Unseen DNA tool: {tl}"))
+                            break
 
             max_z = max((z for z, _ in z_scores), default=0.0)
             reasons = [msg for _, msg in sorted(z_scores, key=lambda x: -x[0])[:3]]
@@ -1504,6 +1734,8 @@ class AegisCognitiveBrain:
                     ep["recall_count"] = int(ep["recall_count"]) + 1
                     ep["last_recalled_at"] = time.time()
                     self._total_recalls += 1
+                    self._dirty_episodes.add(ep["episode_id"])
+                    self._stats_dirty = True
                     return dict(ep), 0.99
 
             best_ep: Optional[Dict[str, Any]] = None
@@ -1577,6 +1809,8 @@ class AegisCognitiveBrain:
                 best_ep["recall_count"] = int(best_ep["recall_count"]) + 1
                 best_ep["last_recalled_at"] = time.time()
                 self._total_recalls += 1
+                self._dirty_episodes.add(best_ep["episode_id"])
+                self._stats_dirty = True
                 return dict(best_ep), round(best_sim, 3)
 
         return None, 0.0
@@ -1813,7 +2047,9 @@ class AegisCognitiveBrain:
         """
         script_res = self.inspect_script_content(script_target) if script_target else None
         cmd_str = " ".join(str(a) for a in (cmdline or ()))
-        cmd_ent = _shannon_entropy(cmd_str)
+        canon_cmd, decoded_cli_chunks, _was_obf = _deobfuscate_command_line(cmd_str)
+        effective_cmd = f"{canon_cmd} {' '.join(decoded_cli_chunks)}".strip() if decoded_cli_chunks else canon_cmd
+        cmd_ent = _shannon_entropy(effective_cmd or cmd_str)
         cmd_len = float(len(cmd_str))
 
         features, motifs, tokens = self.extract_features(
@@ -1883,17 +2119,19 @@ class AegisCognitiveBrain:
                 tw = float(rec.get("threat_w", 0.0))
                 sw = float(rec.get("safe_w", 0.0))
                 src = str(rec.get("source", "learned"))
-                # Smoothed Bayesian log-odds ratio
-                if src == "prior" and sw == 0.0 and tw > 0.0:
-                    lo = tw
+                if fk in _SEEDED_THREAT_PRIORS:
+                    prior_lo = float(_SEEDED_THREAT_PRIORS[fk])
+                    tw_extra = max(0.0, tw - prior_lo)
+                    if sw == 0.0:
+                        lo = prior_lo + math.log(1.0 + tw_extra * 0.45)
+                    else:
+                        alpha0 = max(1.0, math.exp(min(prior_lo, 2.2)) * 0.5)
+                        lo = math.log((alpha0 + tw_extra) / (1.0 + sw))
                 elif src == "prior" and tw == 0.0 and sw > 0.0:
                     lo = -sw
                 else:
                     raw_lo = math.log((tw + 1.0) / (sw + 1.0))
-                    if fk in _SEEDED_THREAT_PRIORS:
-                        # Blend smoothly so first confirming observation never weakens seeded prior
-                        lo = max(raw_lo, _SEEDED_THREAT_PRIORS[fk] * 0.90)
-                    elif tw > 0.0 and sw == 0.0:
+                    if tw > 0.0 and sw == 0.0:
                         lo = max(raw_lo, min(3.4, tw * 0.75))
                     elif sw > 0.0 and tw == 0.0:
                         lo = min(raw_lo, -min(2.5, sw * 0.75))
@@ -2048,6 +2286,28 @@ class AegisCognitiveBrain:
                     "capped": False,
                 })
 
+        # MITRE ATT&CK tactic breadth bonus (multi-tactic intrusion chains indicate genuine attack)
+        mitre_techs: List[str] = []
+        mitre_tactics: List[str] = []
+        for m in motifs:
+            pair_m = _MOTIF_TO_MITRE.get(m)
+            if pair_m:
+                tid, tac = pair_m
+                if tid not in mitre_techs:
+                    mitre_techs.append(tid)
+                if tac not in mitre_tactics:
+                    mitre_tactics.append(tac)
+        if len(mitre_tactics) >= 3:
+            tac_boost = min(1.2, 0.35 * (len(mitre_tactics) - 1))
+            total_logit += tac_boost
+            waterfall.append({
+                "label": f"MITRE Kill-Chain ({len(mitre_tactics)} Tactics)",
+                "family": "mitre",
+                "delta": round(tac_boost, 3),
+                "raw_delta": round(tac_boost, 3),
+                "capped": (0.35 * (len(mitre_tactics) - 1)) > 1.2,
+            })
+
         threat_prob = _sigmoid(total_logit)
 
         # Build human-readable top reasoning factors
@@ -2106,6 +2366,17 @@ class AegisCognitiveBrain:
         if record_metric:
             with self._lock:
                 self._total_assessments += 1
+                self._stats_dirty = True
+
+        # Containment confidence separates raw suspicion from sensor corroboration
+        corroboration_pts = (
+            (0.35 if has_hard_critical else 0.0)
+            + (0.30 if has_cross_engine else 0.0)
+            + (0.20 if recalled_threat_flag else 0.0)
+            + min(0.25, 0.08 * len(mitre_tactics))
+            + min(0.20, 0.07 * len(active_phases))
+        )
+        containment_conf = round(_clamp(0.45 * eff_prob + 0.55 * _clamp(corroboration_pts, 0.0, 1.0), 0.0, 0.99), 3)
 
         assessment = CognitiveAssessment(
             threat_probability=round(threat_prob, 4),
@@ -2123,6 +2394,10 @@ class AegisCognitiveBrain:
             top_factors=reasoning,
             extracted_motifs=motifs,
             feature_keys=features,
+            mitre_techniques=mitre_techs,
+            mitre_tactics=mitre_tactics,
+            containment_confidence=containment_conf,
+            decoded_cli_hits=decoded_cli_chunks[:4],
         )
         diag: Dict[str, Any] = {
             "base_prior_logit": round(base_prior_logit, 3),
@@ -2199,34 +2474,38 @@ class AegisCognitiveBrain:
             recalled_threat=recalled_threat,
         )
 
-        # Learned bias from contextual outcomes (adjusts borderline thresholds via reinforcement!)
-        policy_bias = 0.0
+        # Learned multi-action contextual bandit bias (adjusts each action's firing threshold!)
+        action_biases: Dict[str, float] = {}
         with self._lock:
-            sus_rec = self._action_outcomes.get((ctx_key, ACTION_SUSPEND_THREAT))
-            if sus_rec and int(sus_rec["total_count"]) >= 2:
-                policy_bias = _clamp(float(sus_rec["avg_reward"]) * 0.08, -0.14, 0.14)
+            for act_name in ALL_ACTIONS:
+                rec_a = self._action_outcomes.get((ctx_key, act_name))
+                if rec_a and int(rec_a["total_count"]) >= 2:
+                    action_biases[act_name] = _clamp(float(rec_a["avg_reward"]) * 0.08, -0.14, 0.14)
 
-        eff_prob = _clamp(threat_prob + policy_bias, 0.0, 0.999)
+        def _prob_for(act_name: str) -> float:
+            return _clamp(threat_prob + action_biases.get(act_name, 0.0), 0.0, 0.999)
+
+        eff_prob = _prob_for(ACTION_SUSPEND_THREAT)
 
         # Trusted web browsers never trigger automated IP/app firewall blocking or process suspension
         if is_browser:
             if has_deception:
-                return ACTION_DECEIVE_TARPIT, round(eff_prob, 2)
-            if has_hard_critical or eff_prob >= 0.78:
-                return ACTION_DEEP_INSPECT, round(eff_prob, 2)
-            return ACTION_OBSERVE, round(1.0 - eff_prob, 2)
+                return ACTION_DECEIVE_TARPIT, round(_prob_for(ACTION_DECEIVE_TARPIT), 2)
+            p_di = _prob_for(ACTION_DEEP_INSPECT)
+            if has_hard_critical or p_di >= 0.78:
+                return ACTION_DEEP_INSPECT, round(p_di, 2)
+            return ACTION_OBSERVE, round(1.0 - p_di, 2)
 
         # Training Mode or Auto-Contain disabled: never execute destructive actions; use smart inspection & deception
         if training_mode or not auto_contain:
             if has_deception:
-                return ACTION_DECEIVE_TARPIT, round(eff_prob, 2)
-            if eff_prob >= 0.50 or has_hard_critical:
-                return ACTION_DEEP_INSPECT, round(eff_prob, 2)
-            return ACTION_OBSERVE, round(1.0 - eff_prob, 2)
+                return ACTION_DECEIVE_TARPIT, round(_prob_for(ACTION_DECEIVE_TARPIT), 2)
+            p_di = _prob_for(ACTION_DEEP_INSPECT)
+            if p_di >= 0.50 or has_hard_critical:
+                return ACTION_DEEP_INSPECT, round(p_di, 2)
+            return ACTION_OBSERVE, round(1.0 - p_di, 2)
 
         # Active Defense Graduated Escalation Ladder
-        # Ordinary signed non-staging, non-interpreter applications require multi-phase or cross-engine
-        # corroboration before process-tree suspension to avoid freezing legitimate software on single heuristics.
         signed_app_protected = is_signed and not is_staging and not is_shared_interpreter
         severe_confirmed = (
             (active_phase_count >= 3 and convergence_score >= 0.90)
@@ -2242,34 +2521,39 @@ class AegisCognitiveBrain:
         )
 
         if severe_confirmed:
+            p_q = _prob_for(ACTION_QUARANTINE_ARTIFACT)
             if (
                 can_quarantine_file
                 and not is_shared_interpreter
                 and not is_signed
                 and is_staging
-                and eff_prob >= 0.93
+                and p_q >= 0.93
                 and (has_cross_engine or recalled_threat)
             ):
-                return ACTION_QUARANTINE_ARTIFACT, round(eff_prob, 2)
+                return ACTION_QUARANTINE_ARTIFACT, round(p_q, 2)
             return ACTION_SUSPEND_THREAT, round(eff_prob, 2)
 
+        p_net = _prob_for(ACTION_CONSTRAIN_NETWORK)
         if has_remote_ips and (
             (
-                eff_prob >= 0.78
+                p_net >= 0.78
                 and (active_phase_count >= 2 or has_hard_critical or has_cross_engine or recalled_threat or convergence_score >= 0.85)
             )
             or (active_phase_count >= 2 and escalation_risk >= 0.76 and convergence_score >= 0.80)
         ):
-            return ACTION_CONSTRAIN_NETWORK, round(eff_prob, 2)
+            return ACTION_CONSTRAIN_NETWORK, round(p_net, 2)
 
-        if has_ransom_or_cred and (eff_prob >= 0.58 or escalation_risk >= 0.68):
-            return ACTION_PRE_ARM_CHRONOVAULT, round(max(eff_prob, escalation_risk), 2)
+        p_cv = _prob_for(ACTION_PRE_ARM_CHRONOVAULT)
+        if has_ransom_or_cred and (p_cv >= 0.58 or escalation_risk >= 0.68):
+            return ACTION_PRE_ARM_CHRONOVAULT, round(max(p_cv, escalation_risk), 2)
 
-        if has_deception and eff_prob >= 0.52:
-            return ACTION_DECEIVE_TARPIT, round(eff_prob, 2)
+        p_dec = _prob_for(ACTION_DECEIVE_TARPIT)
+        if has_deception and p_dec >= 0.52:
+            return ACTION_DECEIVE_TARPIT, round(p_dec, 2)
 
-        if eff_prob >= 0.48 or escalation_risk >= 0.62 or has_hard_critical:
-            return ACTION_DEEP_INSPECT, round(max(eff_prob, escalation_risk), 2)
+        p_di = _prob_for(ACTION_DEEP_INSPECT)
+        if p_di >= 0.48 or escalation_risk >= 0.62 or has_hard_critical:
+            return ACTION_DEEP_INSPECT, round(max(p_di, escalation_risk), 2)
 
         return ACTION_OBSERVE, round(1.0 - eff_prob, 2)
 
@@ -2422,6 +2706,11 @@ class AegisCognitiveBrain:
         try:
             conn = self._connect()
             with conn:
+                if lbl == "safe" and file_sha256:
+                    conn.execute(
+                        "DELETE FROM threat_episodes WHERE file_sha256 = ? AND label = 'threat'",
+                        (file_sha256,),
+                    )
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO threat_episodes (
@@ -2464,6 +2753,48 @@ class AegisCognitiveBrain:
 
         self.flush(force=True)
         return ep_obj
+
+    def forget_safe_baseline(self, *, exe_path: str = "", process_name: str = "", file_sha256: str = "") -> int:
+        """Removes matching 'safe' baseline episodes & clean familiarity streak from RAM and SQLite."""
+        exe_norm = os.path.normcase(os.path.normpath(exe_path)) if exe_path else ""
+        pname_low = (process_name or "").strip().lower()
+        sha = (file_sha256 or "").strip()
+        if not (exe_norm or pname_low or sha):
+            return 0
+        removed_ids: List[str] = []
+        with self._lock:
+            for eid, ep in list(self._episodes.items()):
+                if ep.get("label") != "safe":
+                    continue
+                ep_exe = os.path.normcase(os.path.normpath(str(ep.get("root_exe") or ""))) if ep.get("root_exe") else ""
+                ep_name = str(ep.get("root_name") or "").strip().lower()
+                ep_sha = str(ep.get("file_sha256") or "").strip()
+                if (sha and ep_sha == sha) or (exe_norm and ep_exe == exe_norm) or (pname_low and ep_name == pname_low):
+                    self._episodes.pop(eid, None)
+                    self._dirty_episodes.discard(eid)
+                    removed_ids.append(eid)
+            for ek, prof in self._dna_profiles.items():
+                if (pname_low and str(prof.get("display_name") or "").strip().lower() == pname_low) or (exe_norm and exe_norm in ek.lower()):
+                    prof["clean_streak"] = 0
+                    self._dirty_dna.add(ek)
+        if removed_ids:
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = self._connect()
+                with conn:
+                    conn.executemany(
+                        "DELETE FROM threat_episodes WHERE episode_id = ? AND label = 'safe'",
+                        [(eid,) for eid in removed_ids],
+                    )
+            except Exception as exc:
+                logger.debug(f"forget_safe_baseline DB notice: {exc}")
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        return len(removed_ids)
 
     def record_action_outcome(
         self,
@@ -2755,7 +3086,7 @@ class AegisCognitiveBrain:
             for (ctx_key, action), rec in self._action_outcomes.items():
                 cnt = int(rec.get("total_count", 0))
                 avg_r = float(rec.get("avg_reward", 0.0))
-                bias = _clamp(avg_r * 0.08, -0.14, 0.14) if (action == ACTION_SUSPEND_THREAT and cnt >= 2) else 0.0
+                bias = _clamp(avg_r * 0.08, -0.14, 0.14) if cnt >= 2 else 0.0
                 rows.append({
                     "context_key": str(ctx_key),
                     "action": str(action),

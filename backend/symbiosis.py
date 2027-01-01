@@ -731,6 +731,8 @@ class SymbiosisHub:
         scope: str,
         verdict_id: str = "",
         is_rollback: bool = False,
+        target_id: str = "",
+        verdict_ttl_sec: float = 600.0,
     ) -> Tuple[bool, str]:
         """Enforces Dual-Sovereign control matrix & rate budget before any mutation."""
         if not is_mutating:
@@ -750,11 +752,22 @@ class SymbiosisHub:
                 return False, f"CO_PILOT requires a Security Court verdict_id before executing high-impact tool '{tool_name}'."
             verdict = self.get_verdict(verdict_id)
             min_conf = float(self._get_state_val("court_min_confidence", 0.65) or 0.65)
-            if not verdict or float(verdict.get("confidence", 0.0)) < min_conf:
+            v_conf = float(verdict.get("confidence", 0.0)) if verdict else 0.0
+            import math as _math
+            if not verdict or not _math.isfinite(v_conf) or v_conf < min_conf:
                 return False, f"Court verdict '{verdict_id}' missing or below confidence floor ({min_conf:.2f})."
             v_dec = str(verdict.get("decision") or "").upper()
             if not _verdict_allows_tool(v_dec, tool_name):
                 return False, f"Court verdict '{verdict_id}' decision '{v_dec}' does not authorize '{tool_name}'."
+            v_created = float(verdict.get("created_at") or 0.0)
+            if v_created <= 0.0 or not _math.isfinite(v_created) or (time.time() - v_created) > float(verdict_ttl_sec):
+                return False, f"Court verdict '{verdict_id}' has expired."
+            if str(verdict.get("receipt_id") or "").strip():
+                return False, f"Court verdict '{verdict_id}' has already been consumed."
+            v_target = str(verdict.get("target_id") or "").strip()
+            exp_target = str(target_id or "").strip()
+            if not exp_target or (v_target and v_target != exp_target):
+                return False, f"Court verdict '{verdict_id}' target '{v_target}' does not match '{exp_target}'."
 
         # Rate budget guard prevents runaway agent loops
         now = time.time()
@@ -1263,10 +1276,13 @@ class SymbiosisHub:
         executed_action: str = "",
         receipt_id: str = "",
     ) -> Dict[str, Any]:
+        import math as _math
         now = time.time()
         vid = f"vd_{int(now * 1000)}_{secrets.token_hex(3)}"
-        conf = max(0.0, min(1.0, float(confidence or 0.0)))
-        cons = max(0.0, min(1.0, float(consensus_score if consensus_score is not None else conf)))
+        raw_conf = float(confidence if confidence is not None else 0.0)
+        conf = max(0.0, min(1.0, raw_conf)) if _math.isfinite(raw_conf) else 0.0
+        raw_cons = float(consensus_score if consensus_score is not None else conf)
+        cons = max(0.0, min(1.0, raw_cons)) if _math.isfinite(raw_cons) else conf
         dec = str(decision or "WATCH_AND_TRAP").strip().upper()[:48]
         with self._lock:
             conn = self._get_conn_locked()
@@ -1481,11 +1497,15 @@ class SymbiosisHub:
         tags: Optional[List[str]] = None,
         ttl_sec: float = 0.0,
     ) -> Dict[str, Any]:
+        import math as _math
         now = time.time()
         clean_key = str(key or "").strip()[:120]
         if not clean_key:
             raise ValueError("blackboard key cannot be empty")
-        expires = (now + float(ttl_sec)) if ttl_sec and ttl_sec > 0 else 0.0
+        raw_ttl = float(ttl_sec or 0.0)
+        expires = (now + raw_ttl) if (_math.isfinite(raw_ttl) and raw_ttl > 0) else 0.0
+        raw_bb_conf = float(confidence if confidence is not None else 0.0)
+        clean_bb_conf = max(0.0, min(1.0, raw_bb_conf)) if _math.isfinite(raw_bb_conf) else 0.0
         with self._lock:
             conn = self._get_conn_locked()
             conn.execute(
@@ -1496,13 +1516,13 @@ class SymbiosisHub:
                 """,
                 (
                     clean_key, str(namespace or "epistemic")[:32],
-                    _safe_json(value), max(0.0, min(1.0, float(confidence))),
+                    _safe_json(value), clean_bb_conf,
                     str(author_agent_id or "aegismind")[:64],
                     _safe_json(list(tags or [])[:12], "[]"), expires, now,
                 ),
             )
             conn.commit()
-        return {"key": clean_key, "namespace": namespace, "value": value, "confidence": confidence, "author": author_agent_id}
+        return {"key": clean_key, "namespace": namespace, "value": value, "confidence": clean_bb_conf, "author": author_agent_id}
 
     def blackboard_get(self, key: str) -> Optional[Dict[str, Any]]:
         now = time.time()

@@ -72,7 +72,25 @@ def factory_reset_application(
             report,
         )
 
-    # 2. Reset security profiles, active profile ("Home"), disabled_rules, and all persisted settings
+    # 2. Reset adaptive profiles (Dev-Port Leases & Financial Bastion) BEFORE resetting profiles to "Home"
+    # so disabling Financial Bastion cannot overwrite the freshly reset "Home" profile.
+    adapt = adaptive_profiles or (getattr(profiles, "adaptive", None) if profiles is not None else None)
+    if adapt is not None:
+        def _reset_adaptive():
+            if hasattr(adapt, "get_active_leases") and hasattr(adapt, "revoke_dev_port_lease"):
+                for lease in list(adapt.get_active_leases() or []):
+                    lid = str(lease.get("lease_id", "") or "")
+                    if lid:
+                        adapt.revoke_dev_port_lease(lid)
+            if hasattr(adapt, "set_financial_bastion"):
+                stats = adapt.get_stats() if hasattr(adapt, "get_stats") else {}
+                if stats.get("financial_bastion_active"):
+                    adapt.set_financial_bastion(False, reason="Factory reset")
+            return True
+
+        _run_step("adaptive_profiles", _reset_adaptive, report)
+
+    # 3. Reset security profiles, active profile ("Home"), disabled_firewall_rules, and all persisted settings
     if profiles is not None:
         def _reset_profiles():
             if hasattr(profiles, "reset_all_to_factory_defaults"):
@@ -90,23 +108,6 @@ def factory_reset_application(
             return ok
 
         _run_step("profiles_and_settings", _reset_profiles, report)
-
-    # 3. Reset adaptive profiles (Dev-Port Leases & Financial Bastion) before clearing rules
-    adapt = adaptive_profiles or (getattr(profiles, "adaptive", None) if profiles is not None else None)
-    if adapt is not None:
-        def _reset_adaptive():
-            if hasattr(adapt, "get_active_leases") and hasattr(adapt, "revoke_dev_port_lease"):
-                for lease in list(adapt.get_active_leases() or []):
-                    lid = str(lease.get("lease_id", "") or "")
-                    if lid:
-                        adapt.revoke_dev_port_lease(lid)
-            if hasattr(adapt, "set_financial_bastion"):
-                stats = adapt.get_stats() if hasattr(adapt, "get_stats") else {}
-                if stats.get("financial_bastion_active"):
-                    adapt.set_financial_bastion(False, reason="Factory reset")
-            return True
-
-        _run_step("adaptive_profiles", _reset_adaptive, report)
 
     # 4. Reset live Windows Firewall customizations back to clean Home default posture
     if sync_firewall and fw_core is not None:

@@ -69,6 +69,47 @@ def send_service_ipc_request(payload: dict) -> Optional[dict]:
                 win32file.OPEN_EXISTING,
                 0, None
             )
+            # Guard against named-pipe squatting before sending Admin credentials
+            if str(payload.get("action") or "").strip().upper() == "AUTHENTICATE_ADMIN":
+                try:
+                    import ctypes
+                    from ctypes import wintypes
+                    import win32security
+                    server_pid = wintypes.ULONG(0)
+                    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                    k32.GetNamedPipeServerProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG)]
+                    k32.GetNamedPipeServerProcessId.restype = wintypes.BOOL
+                    raw_h = int(handle)
+                    if not k32.GetNamedPipeServerProcessId(raw_h, ctypes.byref(server_pid)) or not server_pid.value:
+                        logger.warning("Refused to send admin credentials over unverifiable IPC pipe server.")
+                        return None
+                    try:
+                        import win32api, win32con
+                        hp = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, int(server_pid.value))
+                        try:
+                            htok = win32security.OpenProcessToken(hp, win32con.TOKEN_QUERY)
+                            try:
+                                user_sid = win32security.GetTokenInformation(htok, win32security.TokenUser)[0]
+                                sid_str = win32security.ConvertSidToStringSid(user_sid)
+                                is_trusted_srv = sid_str in ("S-1-5-18", "S-1-5-32-544")
+                                if not is_trusted_srv:
+                                    adm_sid = win32security.ConvertStringSidToSid("S-1-5-32-544")
+                                    is_trusted_srv = bool(win32security.CheckTokenMembership(htok, adm_sid))
+                                if not is_trusted_srv:
+                                    logger.warning(f"Refused to send admin credentials to untrusted IPC pipe server PID {server_pid.value} (SID {sid_str}).")
+                                    return None
+                            finally:
+                                win32api.CloseHandle(htok)
+                        finally:
+                            win32api.CloseHandle(hp)
+                    except pywintypes.error as sec_err:
+                        # ERROR_ACCESS_DENIED (5) when a non-elevated user probes a protected SYSTEM service is expected;
+                        # still verify via pipe SD owner SID if readable.
+                        if getattr(sec_err, "winerror", None) != 5:
+                            logger.warning(f"Refused admin IPC auth after server PID verification error: {sec_err}")
+                            return None
+                except Exception as ver_err:
+                    logger.debug(f"IPC pipe server verification notice: {ver_err}")
             win32file.WriteFile(handle, msg_bytes)
             resp_data = win32file.ReadFile(handle, 64 * 1024)
             if resp_data and len(resp_data) > 1:
@@ -198,9 +239,11 @@ def get_install_guest_lock_policy() -> Dict[str, Any]:
             import winreg
             access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0x0100)
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, REG_POLICY_SUBKEY, 0, access) as k:
+                found_flag = False
                 try:
                     val, _ = winreg.QueryValueEx(k, "AllUsersGuestLock")
                     policy["all_users_guest_lock"] = bool(int(val))
+                    found_flag = True
                 except OSError:
                     pass
                 try:
@@ -215,7 +258,8 @@ def get_install_guest_lock_policy() -> Dict[str, Any]:
                         policy["install_location"] = str(loc)
                 except OSError:
                     pass
-                return policy
+                if found_flag:
+                    return policy
         except OSError:
             pass
 

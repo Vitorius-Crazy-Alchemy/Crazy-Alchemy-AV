@@ -545,7 +545,7 @@ class EnterpriseAuditEngine:
                 hostname = str(conn.get("hostname") or "")
                 is_blk_hint = bool(conn.get("is_blocked", False))
             else:
-                r_ip = getattr(conn, "remote_addr", "") or ""
+                r_ip = getattr(conn, "remote_addr", "") or getattr(conn, "remote_ip", "") or ""
                 r_port = int(getattr(conn, "remote_port", 0) or 0)
                 l_port = int(getattr(conn, "local_port", 0) or 0)
                 proto = str(getattr(conn, "protocol", "TCP") or "TCP").upper()
@@ -553,7 +553,7 @@ class EnterpriseAuditEngine:
                 exe = str(getattr(conn, "exe_path", "") or "").strip()
                 pid = int(getattr(conn, "pid", 0) or 0)
                 direction = str(getattr(conn, "direction", "OUTBOUND") or "OUTBOUND").upper()
-                state = str(getattr(conn, "status", "") or "")
+                state = str(getattr(conn, "status", "") or getattr(conn, "state", "") or "")
                 hostname = str(getattr(conn, "hostname", "") or "")
                 is_blk_hint = bool(getattr(conn, "is_blocked", False))
 
@@ -674,7 +674,7 @@ class EnterpriseAuditEngine:
                                 telemetry_vendor = CASE WHEN excluded.telemetry_vendor != '' THEN excluded.telemetry_vendor ELSE audit_ips.telemetry_vendor END,
                                 telemetry_category = CASE WHEN excluded.telemetry_category != '' THEN excluded.telemetry_category ELSE audit_ips.telemetry_category END,
                                 telemetry_action = CASE WHEN excluded.telemetry_action != '' THEN excluded.telemetry_action ELSE audit_ips.telemetry_action END,
-                                block_state = excluded.block_state,
+                                block_state = CASE WHEN excluded.block_state != 'PERMITTED' THEN excluded.block_state ELSE audit_ips.block_state END,
                                 risk_score = MAX(audit_ips.risk_score, excluded.risk_score)
                         """, ip_rows)
                     if link_rows:
@@ -763,7 +763,7 @@ class EnterpriseAuditEngine:
                             ) VALUES (?, ?, ?, 'TELEMETRY_EXPOSED', ?, 62, ?, ?, ?, ?, ?, 'OPEN', ?)
                             ON CONFLICT(incident_key) DO UPDATE SET
                                 last_seen = excluded.last_seen,
-                                status = 'OPEN',
+                                status = CASE WHEN audit_incidents.status IN ('ACKNOWLEDGED', 'CONTAINED', 'RESOLVED') THEN audit_incidents.status ELSE 'OPEN' END,
                                 summary = excluded.summary
                         """, (
                             inc_key, ts, ts, severity, pid, proc, ip, vendor,
@@ -1509,7 +1509,7 @@ class EnterpriseAuditEngine:
 
         dossier = {
             "generated_at": local_now_iso(timespec="seconds"),
-            "app": "Crazy Alchemy Audit Enterprise v4.2.4 Symbiosis",
+            "app": "Crazy Alchemy Audit Enterprise v4.3.1 Symbiosis",
             "summary": summary,
             "telemetry_posture": self.telemetry_shield.get_privacy_posture(include_os_audit=False),
             "baseline_drift": drift,
@@ -1529,12 +1529,17 @@ class EnterpriseAuditEngine:
                 "section", "ip", "scope", "process_name", "pid", "exe_path", "ports_or_category",
                 "file_path_or_hostname", "sensitivity_or_block_state", "telemetry_vendor", "hits", "last_seen",
             ])
+            def _csv_cell(val: Any) -> str:
+                s = str(val if val is not None else "")
+                if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+                    return "'" + s
+                return s
             for row in ips:
-                w.writerow([
+                w.writerow([_csv_cell(x) for x in [
                     "IP_HISTORY", row["ip"], row["scope"], row.get("proc_list", ""), "", "",
                     f"{row['last_protocol']}:{row['last_port']}", row.get("hostname", ""),
                     row.get("block_state", ""), row.get("telemetry_vendor", ""), row["hit_count"], row["last_seen"],
-                ])
+                ]])
             for row in files:
                 w.writerow([
                     "FILE_ACCESS", row.get("remote_ips_json", ""), "", row["process_name"], row["pid"],

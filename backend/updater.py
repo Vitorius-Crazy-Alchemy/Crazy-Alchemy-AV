@@ -520,7 +520,8 @@ def _sqlite_safe_copy(src_db: Path, dst_db: Path) -> None:
     dst_db.parent.mkdir(parents=True, exist_ok=True)
     if src_db.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
         try:
-            src_conn = sqlite3.connect(str(src_db), timeout=10.0)
+            src_uri = f"{src_db.resolve().as_uri()}?mode=ro"
+            src_conn = sqlite3.connect(src_uri, uri=True, timeout=10.0)
             try:
                 dst_conn = sqlite3.connect(str(dst_db), timeout=10.0)
                 try:
@@ -530,7 +531,7 @@ def _sqlite_safe_copy(src_db: Path, dst_db: Path) -> None:
                     dst_conn.close()
             finally:
                 src_conn.close()
-        except sqlite3.DatabaseError:
+        except (sqlite3.DatabaseError, ValueError):
             pass
     shutil.copy2(src_db, dst_db)
 
@@ -642,7 +643,8 @@ def merge_sqlite_database(src_db: Path, dst_db: Path) -> int:
 
     inserted_total = 0
     try:
-        src_conn = sqlite3.connect(str(src_db), timeout=10.0)
+        src_uri = f"{src_db.resolve().as_uri()}?mode=ro"
+        src_conn = sqlite3.connect(src_uri, uri=True, timeout=10.0)
         dst_conn = sqlite3.connect(str(dst_db), timeout=15.0)
         try:
             src_tables = src_conn.execute(
@@ -870,11 +872,12 @@ def migrate_and_preserve_data(plan: UpdatePlan) -> Tuple[List[str], Dict[str, in
             if src_f.is_file() and not dst_f.exists():
                 _sqlite_safe_copy(src_f, dst_f)
                 migrated.append(f"{fname} <- {src_f}")
-        for sub in ("quarantine", "HoneyTokens", "logs", "backups", "plugins"):
+        for sub in ("quarantine", "HoneyTokens", "logs", "backups", "plugins", "fleet", "browser_extension"):
             src_sub = src_root / sub
             dst_sub = runtime_data_dir / sub
             if src_sub.is_dir() and not _same_path(src_sub, dst_sub):
-                for root_w, _, files_w in os.walk(src_sub):
+                for root_w, dirs_w, files_w in os.walk(src_sub):
+                    dirs_w[:] = [d for d in dirs_w if not d.startswith("pre_update_")]
                     rp = Path(root_w)
                     rel = rp.relative_to(src_sub)
                     for wf in files_w:
@@ -1007,27 +1010,44 @@ def _restore_rollback_copy(plan: UpdatePlan, rollback_dir: Path) -> None:
             shutil.copy2(root_p / fname, dst_f)
 
 
-def _extract_required_local_modules(main_script: Path) -> List[str]:
-    """Extracts local backend/ui/service module paths imported by main_win.py."""
-    if not main_script.is_file():
+def _sha256_file(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _extract_required_local_modules(script_path: Path) -> List[str]:
+    """Extracts unconditional top-level backend/ui/service module paths imported by a script."""
+    import ast
+    if not script_path.is_file():
         return []
     try:
-        text = main_script.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        tree = ast.parse(script_path.read_text(encoding="utf-8", errors="replace"), filename=str(script_path))
+    except (OSError, SyntaxError):
         return []
     refs: Set[str] = set()
-    for mod in re.findall(r"^\s*(?:from|import)\s+((?:backend|ui|service)\.[A-Za-z0-9_.]+)", text, re.MULTILINE):
-        parts = mod.split(".")
-        if len(parts) >= 2:
-            refs.add("/".join(parts[:2]))
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if parts and parts[0] in ("backend", "ui", "service") and len(parts) >= 2:
+                    refs.add("/".join(parts))
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            parts = node.module.split(".")
+            if parts and parts[0] in ("backend", "ui", "service") and len(parts) >= 2:
+                refs.add("/".join(parts))
     return sorted(refs)
 
 
 def verify_deployed_code_modules(source_dir: Path, target_dir: Path) -> List[str]:
     """
-    Verifies all Python runtime modules (including backend/aegismind.py and all modules
-    imported by main_win.py) exist in target_dir after deployment, repairing once from
-    source_dir if needed. Returns a list of relative paths still missing.
+    Verifies all Python runtime modules (including backend/aegismind.py, backend/antivirus.py,
+    and all modules imported by runtime code) are present in source_dir and match byte-for-byte
+    in target_dir after deployment, repairing once from source_dir if needed.
+    Returns a list of relative paths still missing or mismatched.
     """
     has_source_code = (source_dir / "backend").is_dir() or (source_dir / "main_win.py").is_file()
     if not has_source_code:
@@ -1039,8 +1059,10 @@ def verify_deployed_code_modules(source_dir: Path, target_dir: Path) -> List[str
         return missing_frozen
 
     required_relpaths: Set[str] = set()
+    source_py_files: List[Path] = []
     if (source_dir / "main_win.py").is_file():
         required_relpaths.add("main_win.py")
+        source_py_files.append(source_dir / "main_win.py")
 
     for folder in ("backend", "ui", "service"):
         src_folder = source_dir / folder
@@ -1050,23 +1072,40 @@ def verify_deployed_code_modules(source_dir: Path, target_dir: Path) -> List[str
             if "__pycache__" in py_file.parts:
                 continue
             required_relpaths.add(py_file.relative_to(source_dir).as_posix())
+            source_py_files.append(py_file)
 
-    for mod_prefix in _extract_required_local_modules(source_dir / "main_win.py"):
-        mod_file = f"{mod_prefix}.py"
-        mod_pkg = f"{mod_prefix}/__init__.py"
-        if not ((target_dir / mod_file).is_file() or (target_dir / mod_pkg).is_file()):
-            if (source_dir / mod_pkg).is_file():
+    # Check unconditional local imports against source_dir so quarantined/deleted source files
+    # cannot silently leave stale older versions behind in target_dir.
+    missing_from_source: List[str] = []
+    seen_mods: Set[str] = set()
+    for py_file in source_py_files:
+        for mod_prefix in _extract_required_local_modules(py_file):
+            if mod_prefix in seen_mods:
+                continue
+            seen_mods.add(mod_prefix)
+            mod_file = f"{mod_prefix}.py"
+            mod_pkg = f"{mod_prefix}/__init__.py"
+            src_has_file = (source_dir / mod_file).is_file()
+            src_has_pkg = (source_dir / mod_pkg).is_file()
+            if src_has_file:
+                required_relpaths.add(mod_file)
+            elif src_has_pkg:
                 required_relpaths.add(mod_pkg)
             else:
-                required_relpaths.add(mod_file)
+                missing_from_source.append(f"{mod_file} (missing in source package)")
 
-    still_missing: List[str] = []
+    still_missing: List[str] = list(sorted(missing_from_source))
     for rel in sorted(required_relpaths):
         dst_file = target_dir / rel
-        if dst_file.is_file():
-            continue
         src_file = source_dir / rel
-        if src_file.is_file() and not _same_path(src_file, dst_file):
+        needs_copy = not dst_file.is_file()
+        if not needs_copy and src_file.is_file() and not _same_path(src_file, dst_file):
+            try:
+                if dst_file.stat().st_size != src_file.stat().st_size or _sha256_file(dst_file) != _sha256_file(src_file):
+                    needs_copy = True
+            except OSError:
+                needs_copy = True
+        if needs_copy and src_file.is_file() and not _same_path(src_file, dst_file):
             try:
                 dst_file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_file, dst_file)
@@ -1074,6 +1113,12 @@ def verify_deployed_code_modules(source_dir: Path, target_dir: Path) -> List[str
                 logger.warning(f"Repair copy failed for {rel}: {exc}")
         if not dst_file.is_file():
             still_missing.append(rel)
+        elif src_file.is_file() and not _same_path(src_file, dst_file):
+            try:
+                if dst_file.stat().st_size != src_file.stat().st_size or _sha256_file(dst_file) != _sha256_file(src_file):
+                    still_missing.append(f"{rel} (hash mismatch)")
+            except OSError:
+                still_missing.append(f"{rel} (unreadable)")
 
     return still_missing
 

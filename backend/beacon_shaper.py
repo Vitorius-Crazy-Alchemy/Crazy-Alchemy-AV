@@ -125,12 +125,33 @@ class BeaconEntropyShaper:
             }
 
     def get_active_beacons(self) -> List[Dict[str, Any]]:
+        now = time.time()
         with self._lock:
             res = []
             for k, v in self._targets.items():
                 if v.is_beacon_confirmed:
+                    if v.last_seen > 0 and (now - v.last_seen) > 21600:
+                        v.is_beacon_confirmed = False
+                        v.is_tarpitted = False
+                        continue
+                    proc_part, addr_part = k.split("|", 1) if "|" in k else ("", k)
+                    remote_port = 0
+                    addr_s = addr_part.strip()
+                    if addr_s.startswith("]") is False and addr_s.startswith("[") and "]:" in addr_s:
+                        try:
+                            remote_port = int(addr_s.rsplit("]:", 1)[1])
+                        except ValueError:
+                            remote_port = 0
+                    elif ":" in addr_s and addr_s.count(":") == 1:
+                        try:
+                            remote_port = int(addr_s.rsplit(":", 1)[1])
+                        except ValueError:
+                            remote_port = 0
                     res.append({
                         "endpoint": k,
+                        "process_name": proc_part or "Unknown",
+                        "remote_port": remote_port,
+                        "last_seen": v.last_seen,
                         "interval_sec": round(v.estimated_beacon_interval_sec, 2),
                         "spectral_peak": round(v.spectral_peak_power, 3),
                         "cv": round(v.coefficient_of_variation, 3),
@@ -207,6 +228,7 @@ class BeaconEntropyShaper:
             if target.connection_timestamps and (now - target.connection_timestamps[-1]) < 1.5:
                 return False, None
 
+            prev_last_seen = target.last_seen
             target.last_seen = now
             target.connection_timestamps.append(now)
 
@@ -241,7 +263,7 @@ class BeaconEntropyShaper:
             target.dominant_frequency_hz = dom_freq
 
             # Expire stale confirmed entries older than 6 hours so the 512-entry map cannot saturate permanently
-            if target.is_beacon_confirmed and (now - target.last_seen) > 21600:
+            if target.is_beacon_confirmed and prev_last_seen > 0 and (now - prev_last_seen) > 21600:
                 target.is_beacon_confirmed = False
                 target.is_tarpitted = False
             # Require low jitter variance AND strong periodicity (handles jittered beacons cleanly)

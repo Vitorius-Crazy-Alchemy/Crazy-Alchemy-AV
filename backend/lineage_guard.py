@@ -402,3 +402,4 @@ class LineageGuardEngine:
             self._events.append(evt)
             if len(self._events) > 500:
                 self._events = self._events[-500:]
+        return did_block

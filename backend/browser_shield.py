@@ -345,7 +345,7 @@ class AbuseCHDomainManager:
         try:
             req_data = json.dumps({"query": "get_iocs", "days": 7 if api_key else 3}).encode("utf-8")
             headers = {
-                "User-Agent": "CrazyAlchemy-AV/4.2.4 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-AV/4.3.1 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if api_key:
@@ -382,7 +382,7 @@ class AbuseCHDomainManager:
         if api_key:
             try:
                 headers = {
-                    "User-Agent": "CrazyAlchemy-AV/4.2.4 (Windows 11 x64)",
+                    "User-Agent": "CrazyAlchemy-AV/4.3.1 (Windows 11 x64)",
                     "Auth-Key": api_key
                 }
                 req = urllib.request.Request(URLHAUS_RECENT_API, headers=headers)
@@ -411,7 +411,7 @@ class AbuseCHDomainManager:
                 try:
                     req = urllib.request.Request(
                         mirror_url,
-                        headers={"User-Agent": "CrazyAlchemy-AV/4.2.4 (Windows 11 x64)"},
+                        headers={"User-Agent": "CrazyAlchemy-AV/4.3.1 (Windows 11 x64)"},
                     )
                     with _urlopen_tls(req, timeout=timeout) as resp:
                         if resp.status in (200, 206):
@@ -906,7 +906,7 @@ class ExtensionDeployer:
         manifest_data = {
             "manifest_version": 3,
             "name": "Crazy Alchemy Web Shield & Crazy AdBlock",
-            "version": "4.2.4",
+            "version": "4.3.1",
             "description": "Real-time malware, phishing, and crypto-drainer defense powered by Crazy Alchemy Desktop Antivirus, with Crazy-style ultra-fast Ad & Tracker blocking.",
             "permissions": [
                 "declarativeNetRequest",
@@ -1624,7 +1624,7 @@ document.addEventListener('DOMContentLoaded', () => {
         </label>
     </div>
     <div class="footer">
-        Crazy Alchemy v4.2.4 Symbiosis Desktop Suite
+        Crazy Alchemy v4.3.1 Symbiosis Desktop Suite
     </div>
     <script src="popup.js"></script>
 </body>
@@ -1884,8 +1884,8 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
             if self._is_authorized():
                 data = {
                     "status": "online",
-                    "version": "4.2.4 Symbiosis",
-                    "app": "Crazy Alchemy v4.2.4 Symbiosis",
+                    "version": "4.3.1 Symbiosis",
+                    "app": "Crazy Alchemy v4.3.1 Symbiosis",
                     "threats_blocked": server.threats_blocked if server else 0,
                     "ads_blocked": server.ads_blocked if server else 0,
                     "abuse_ch_domains": server.get_domain_count() if server else 0,
@@ -1893,7 +1893,7 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
                     "active_profile": server.get_active_profile() if server else "Home"
                 }
             else:
-                data = {"status": "online", "version": "4.2.4 Symbiosis", "authenticated": False}
+                data = {"status": "online", "version": "4.3.1 Symbiosis", "authenticated": False}
             self._send_json(200, data)
         elif not self._is_authorized():
             self._notify_probe(f"unauthorized_get:{path}")
@@ -1971,7 +1971,9 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
             raw_url = req_data.get("url", "")
             raw_dom = req_data.get("domain", "")
             url = raw_url if isinstance(raw_url, str) else ""
-            domain = raw_dom if isinstance(raw_dom, str) and raw_dom.strip() else extract_base_domain(url)
+            # Never allow caller-supplied domain to mask the URL's real host
+            url_dom = extract_base_domain(url)
+            domain = url_dom or (raw_dom if isinstance(raw_dom, str) else "")
             result = server.check_url_threat(url, domain) if server else {"blocked": False}
             self._send_json(200, result)
 
@@ -2053,31 +2055,38 @@ class BrowserCompanionServer:
 
     def start(self) -> bool:
         """Starts the companion server in a background daemon thread."""
-        if self.is_running:
-            return True
-        try:
-            self._httpd = ThreadedHTTPServer(("127.0.0.1", self.port), BrowserCompanionHandler)
-            self._httpd.app_server = self
-            self.is_running = True
-            self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
-            self._thread.start()
-            logger.info(f"Browser companion bridge listening on http://127.0.0.1:{self.port}")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to start browser companion server: {e}")
-            self.is_running = False
-            return False
+        with self._lock:
+            if self.is_running:
+                return True
+            try:
+                self._httpd = ThreadedHTTPServer(("127.0.0.1", self.port), BrowserCompanionHandler)
+                self._httpd.app_server = self
+                self.is_running = True
+                self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+                self._thread.start()
+                logger.info(f"Browser companion bridge listening on http://127.0.0.1:{self.port}")
+                return True
+            except Exception as e:
+                logger.error(f"Failed to start browser companion server: {e}")
+                self.is_running = False
+                return False
 
     def stop(self):
         """Stops the companion server gracefully."""
-        self.is_running = False
-        if self._httpd:
+        with self._lock:
+            self.is_running = False
+            httpd = self._httpd
+            thread = self._thread
+            self._httpd = None
+            self._thread = None
+        if httpd:
             try:
-                self._httpd.shutdown()
-                self._httpd.server_close()
+                httpd.shutdown()
+                httpd.server_close()
             except Exception:
                 pass
-            self._httpd = None
+        if thread and thread.is_alive():
+            thread.join(timeout=2.0)
         logger.info("Browser companion bridge stopped.")
 
     def get_active_profile(self) -> str:
@@ -2148,23 +2157,28 @@ class BrowserCompanionServer:
         return self.abuse_domain_mgr.get_count()
 
     def check_url_threat(self, url: str, domain: str) -> Dict[str, Any]:
-        """Audits domain and URL for malware, phishing, and ad/tracker classification."""
-        domain = extract_base_domain(domain or url)
+        """Audits both URL host and supplied domain for malware, phishing, and ad/tracker classification."""
+        cand_domains = []
+        for raw_d in (extract_base_domain(url), extract_base_domain(domain)):
+            if raw_d and raw_d not in cand_domains:
+                cand_domains.append(raw_d)
+        domain = cand_domains[0] if cand_domains else ""
         cfg = self.get_config()
 
         # 0. Check Abuse.ch Threat Intelligence Domain Interception
         if cfg.get("browser_protection", True) and cfg.get("browser_abuse_ch_domain_block", True):
-            is_bad, details = self.abuse_domain_mgr.is_domain_blocked(domain or url)
-            if is_bad:
-                fam = details.get("malware_family", "Malware") if details else "Malware"
-                threat = details.get("threat_type", "Botnet C2") if details else "Threat"
-                src = details.get("source", "Abuse.ch") if details else "Abuse.ch"
-                return {
-                    "blocked": True,
-                    "category": "malware",
-                    "reason": f"{src} Threat Intelligence: Blocked active {fam} ({threat}).",
-                    "action": "block"
-                }
+            for check_dom in (cand_domains or ([url] if url else [])):
+                is_bad, details = self.abuse_domain_mgr.is_domain_blocked(check_dom)
+                if is_bad:
+                    fam = details.get("malware_family", "Malware") if details else "Malware"
+                    threat = details.get("threat_type", "Botnet C2") if details else "Threat"
+                    src = details.get("source", "Abuse.ch") if details else "Abuse.ch"
+                    return {
+                        "blocked": True,
+                        "category": "malware",
+                        "reason": f"{src} Threat Intelligence: Blocked active {fam} ({threat}).",
+                        "action": "block"
+                    }
 
         # 1. Check Malware & Phishing
         if cfg.get("browser_protection", True) and cfg.get("browser_malware_protection", True):

@@ -185,7 +185,10 @@ def find_system_python_exe() -> str:
                                     idx += 1
                                 except OSError:
                                     break
-                            for ver_sub in sorted(versions, reverse=True):
+                            def _py_ver_key(v: str):
+                                import re as _re
+                                return tuple(int(x) for x in _re.findall(r"\d+", v)[:4])
+                            for ver_sub in sorted(versions, key=_py_ver_key, reverse=True):
                                 try:
                                     with winreg.OpenKey(ck, f"{ver_sub}\\InstallPath", 0, winreg.KEY_READ | access_flag) as ik:
                                         for val_name in ("ExecutablePath", ""):
@@ -548,11 +551,13 @@ def dispatch_elevated_bypass_task(
                     p = str(getattr(act, "Path", "") or "")
                     a = str(getattr(act, "Arguments", "") or "")
                     w = str(getattr(act, "WorkingDirectory", "") or "")
-                    if (
-                        norm_expected.lower() in p.lower()
-                        or norm_expected.lower() in a.lower()
-                        or norm_expected.lower() in w.lower()
-                    ):
+                    norm_exp_l = norm_expected.rstrip("\\/").lower()
+                    def _matches_dir(val_s: str) -> bool:
+                        vl = val_s.strip().strip('"').lower()
+                        if not vl:
+                            return False
+                        return vl == norm_exp_l or vl.startswith(norm_exp_l + "\\") or (norm_exp_l + "\\") in vl
+                    if _matches_dir(p) or _matches_dir(a) or _matches_dir(w):
                         matches_dir = True
                         break
                 if not matches_dir:

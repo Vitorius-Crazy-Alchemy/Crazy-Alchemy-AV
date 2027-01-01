@@ -142,6 +142,14 @@ def upsert_hash_records(data_dir: Path, records: List[Dict[str, Any]]) -> Tuple[
             )
             if cur.rowcount > 0:
                 inserted += 1
+        try:
+            total_cnt = int(conn.execute("SELECT COUNT(*) FROM signatures").fetchone()[0])
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('total_signatures_cached', ?, ?)",
+                (str(total_cnt), now_iso),
+            )
+        except Exception:
+            pass
         conn.execute(
             "INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('last_fleet_sync', ?, ?)",
             (now_iso, now_iso),
@@ -194,7 +202,7 @@ def export_hashes_bundle(data_dir: Path, extra_custom: Optional[List[Dict[str, A
         return gzip.compress(snap.read_bytes(), compresslevel=6)
 
 
-def apply_hashes_bundle(data_dir: Path, gz_bytes: bytes) -> int:
+def apply_hashes_bundle(data_dir: Path, gz_bytes: bytes, av_engine=None) -> int:
     """Safely merges a verified gzip SQLite hash snapshot into local malware_hashes.db."""
     raw = gzip.decompress(gz_bytes)
     dst = _hash_db_path(data_dir)
@@ -207,7 +215,35 @@ def apply_hashes_bundle(data_dir: Path, gz_bytes: bytes) -> int:
             res = conn.execute("PRAGMA quick_check").fetchone()
             if not res or str(res[0]).lower() != "ok":
                 raise ValueError("Incoming hashes SQLite failed integrity check")
-        return merge_sqlite_database(tmp_db, dst)
+        merged = merge_sqlite_database(tmp_db, dst)
+    now_iso = local_now_iso(timespec="seconds")
+    try:
+        with closing(sqlite3.connect(str(dst), timeout=15.0)) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS sync_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT,
+                    updated_at TEXT
+                )
+            """)
+            total_cnt = int(conn.execute("SELECT COUNT(*) FROM signatures").fetchone()[0])
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('total_signatures_cached', ?, ?)",
+                (str(total_cnt), now_iso),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('last_fleet_sync', ?, ?)",
+                (now_iso, now_iso),
+            )
+            conn.commit()
+    except Exception:
+        pass
+    if av_engine is not None and hasattr(av_engine, "invalidate_hash_db_cache"):
+        try:
+            av_engine.invalidate_hash_db_cache()
+        except Exception:
+            pass
+    return merged
 
 
 def export_domains_bundle(data_dir: Path) -> bytes:
@@ -332,15 +368,21 @@ def export_exclusions_bundle(data_dir: Path, extra_exclusions: Optional[List[Dic
 
 
 def apply_exclusions_bundle(data_dir: Path, gz_bytes: bytes, av_engine: Any = None) -> int:
-    obj = json.loads(gzip.decompress(gz_bytes).decode("utf-8"))
+    import zlib as _zlib
+    _dec = _zlib.decompressobj(16 + _zlib.MAX_WBITS)
+    _raw = _dec.decompress(gz_bytes, 32 * 1024 * 1024 + 1)
+    if len(_raw) > 32 * 1024 * 1024 or not _dec.eof:
+        raise ValueError("Exclusions bundle exceeds 32 MB uncompressed safety limit.")
+    obj = json.loads(_raw.decode("utf-8"))
     items = obj.get("exclusions") or []
     added = 0
     if av_engine is not None and hasattr(av_engine, "quarantine"):
         qm = av_engine.quarantine
         for ex in items:
             p = str(ex.get("original_path") or "").strip()
-            if p and hasattr(qm, "add_exclusion"):
-                qm.add_exclusion(p, str(ex.get("sha256") or ""), str(ex.get("threat_name") or "FleetExclusion"))
+            sha = str(ex.get("sha256") or "").strip()
+            if p and sha and hasattr(qm, "add_exclusion"):
+                qm.add_exclusion(p, sha, str(ex.get("threat_name") or "FleetExclusion"))
                 added += 1
         return added
     q_db = _quarantine_db_path(data_dir)

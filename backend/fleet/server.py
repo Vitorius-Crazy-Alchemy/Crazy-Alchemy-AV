@@ -72,6 +72,23 @@ class _ThreadedFleetServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def __init__(self, server_address, RequestHandlerClass, ssl_ctx=None):
+        self._fleet_ssl_ctx = ssl_ctx
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request_thread(self, request, client_address):
+        if self._fleet_ssl_ctx is not None:
+            try:
+                request.settimeout(10.0)
+                request = self._fleet_ssl_ctx.wrap_socket(request, server_side=True)
+            except Exception:
+                try:
+                    self.shutdown_request(request)
+                except Exception:
+                    pass
+                return
+        super().process_request_thread(request, client_address)
+
 
 class FleetServerHub:
     """Central LAN Fleet Command Hub for Crazy Alchemy."""
@@ -337,7 +354,16 @@ class FleetServerHub:
                     return
 
                 try:
-                    raw = gzip.decompress(body) if self.headers.get("Content-Encoding", "").lower() == "gzip" else body
+                    if self.headers.get("Content-Encoding", "").lower() == "gzip":
+                        import zlib as _zlib
+                        _dec = _zlib.decompressobj(16 + _zlib.MAX_WBITS)
+                        _out = _dec.decompress(body, 32 * 1024 * 1024 + 1)
+                        if len(_out) > 32 * 1024 * 1024 or not _dec.eof:
+                            self._send_json(413, {"error": "decompressed_body_too_large"})
+                            return
+                        raw = _out
+                    else:
+                        raw = body
                     payload = json.loads(raw.decode("utf-8")) if raw else {}
                 except Exception:
                     self._send_json(400, {"error": "invalid_json"})
@@ -357,8 +383,15 @@ class FleetServerHub:
                     return
                 if path.startswith("/api/v1/tx/") and path.endswith("/ack"):
                     tx_id = path[len("/api/v1/tx/") : -len("/ack")].strip("/")
+                    now_ack = time.time()
                     with hub._tx_acks_lock:
-                        hub._tx_acks[tx_id] = {"node_id": nid, "acked_at": time.time(), "payload": payload}
+                        stale_tx = [k for k, v in hub._tx_acks.items() if now_ack - float(v.get("acked_at") or 0.0) > 600.0]
+                        for k in stale_tx:
+                            hub._tx_acks.pop(k, None)
+                        if len(hub._tx_acks) >= 4096:
+                            oldest_tx = min(hub._tx_acks.items(), key=lambda kv: float(kv[1].get("acked_at") or 0.0))[0]
+                            hub._tx_acks.pop(oldest_tx, None)
+                        hub._tx_acks[tx_id] = {"node_id": nid, "acked_at": now_ack, "payload": payload}
                     self._send_json(200, {"status": "acked", "tx_id": tx_id})
                     return
                 if path == "/api/v1/logs/batch":
@@ -393,9 +426,7 @@ class FleetServerHub:
 
                 self._send_json(404, {"error": "not_found"})
 
-        httpd = _ThreadedFleetServer((bind_host, int(self.policy.fleet_port)), FleetHandler)
-        if ssl_ctx is not None:
-            httpd.socket = ssl_ctx.wrap_socket(httpd.socket, server_side=True)
+        httpd = _ThreadedFleetServer((bind_host, int(self.policy.fleet_port)), FleetHandler, ssl_ctx=ssl_ctx)
         self._httpd = httpd
         self.bound_port = int(httpd.server_address[1])
         self._stop_event.clear()
@@ -714,6 +745,11 @@ class FleetServerHub:
             conn.commit()
         # Also insert into the Server's own local AV DB
         upsert_hash_records(self.data_dir, [rec])
+        if self.av_engine is not None and hasattr(self.av_engine, "invalidate_hash_db_cache"):
+            try:
+                self.av_engine.invalidate_hash_db_cache()
+            except Exception:
+                pass
         self.publish_hashes_artifact()
         self._log("fleet_hash_published", "info", f"Published custom hash {rec['hash_sha256'][:16]}... ({rec['malware_family']}) to AlchemyMesh™")
         return True, f"Published {rec['malware_family']} ({rec['hash_sha256'][:16]}...) to fleet Merkle store."

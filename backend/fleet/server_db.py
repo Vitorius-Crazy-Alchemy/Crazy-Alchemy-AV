@@ -283,16 +283,21 @@ class FleetServerDB:
         t_hash = hash_token(token_plaintext)
         now_ep = time.time()
         with self._state_lock, closing(self._connect(self.state_db)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT * FROM enroll_tokens WHERE token_hash = ? AND expires_at >= ? AND used_count < max_uses",
                 (t_hash, now_ep),
             ).fetchone()
             if not row:
+                conn.rollback()
                 return None
-            conn.execute(
-                "UPDATE enroll_tokens SET used_count = used_count + 1 WHERE token_id = ?",
-                (row["token_id"],),
+            cur = conn.execute(
+                "UPDATE enroll_tokens SET used_count = used_count + 1 WHERE token_id = ? AND used_count < max_uses AND expires_at >= ?",
+                (row["token_id"], now_ep),
             )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return None
             conn.commit()
             return dict(row)
 
@@ -855,13 +860,16 @@ class FleetServerDB:
                     if seq != last_seq + 1:
                         tamper_detected = True
                         tamper_reason = f"Sequence gap: expected {last_seq + 1}, got {seq}"
+                        break
                     elif prev_hash != last_hash:
                         tamper_detected = True
                         tamper_reason = f"Chain break at seq {seq}: prev_hash mismatch"
+                        break
                     expected_rec_hash = compute_log_chain_hash(prev_hash, entry)
                     if rec_hash != expected_rec_hash:
                         tamper_detected = True
                         tamper_reason = f"Digest mismatch at seq {seq}"
+                        break
 
                     cur = lconn.execute(
                         """INSERT OR IGNORE INTO fleet_events

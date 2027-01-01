@@ -32,6 +32,7 @@ import logging
 import math
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -48,7 +49,11 @@ from backend.network_safeguards import (
     is_trusted_web_browser_process,
 )
 
-logger = logging.getLogger("crazyalchemy.aegismind.agent")
+try:
+    from backend.aegismind_brain import _deobfuscate_command_line
+except Exception:
+    def _deobfuscate_command_line(cmd_str: str) -> Tuple[str, List[str], bool]:
+        return str(cmd_str or ""), [], False
 
 try:
     import psutil
@@ -150,6 +155,8 @@ def map_mitre_techniques(texts: Iterable[str]) -> List[Dict[str, str]]:
 
 # ── Working Memory (Multi-Turn Context & Coreference) ────────────────────────
 
+logger = logging.getLogger("crazyalchemy.aegismind.agent")
+
 @dataclass
 class AgentWorkingMemory:
     last_cluster_id: str = ""
@@ -162,6 +169,9 @@ class AgentWorkingMemory:
     last_hunt_findings: List[Dict[str, Any]] = field(default_factory=list)
     last_hunt_ts: float = 0.0
     last_reasoning_trace: List[str] = field(default_factory=list)
+    active_hypotheses: List[str] = field(default_factory=list)
+    ruled_out: List[str] = field(default_factory=list)
+    evidence_refs: List[str] = field(default_factory=list)
     updated_at: float = 0.0
 
     def to_summary_dict(self) -> Dict[str, Any]:
@@ -175,6 +185,9 @@ class AgentWorkingMemory:
             "last_hunt_count": len(self.last_hunt_findings),
             "last_hunt_ts_str": time.strftime("%H:%M:%S", time.localtime(self.last_hunt_ts)) if self.last_hunt_ts > 0 else "",
             "last_reasoning_trace": list(self.last_reasoning_trace),
+            "active_hypotheses": list(self.active_hypotheses),
+            "ruled_out": list(self.ruled_out),
+            "evidence_refs": list(self.evidence_refs),
         }
 
 
@@ -184,12 +197,13 @@ class AegisMindAgent:
     """
     Principal-Security-Engineer cognitive mind with live threat hunting, MITRE ATT&CK
     mapping, Incident Commander playbooks, multi-turn working memory, safe tool registry,
-    and strictly opt-in OpenAI-compatible Local LLM brain bridge.
+    bounded multi-step ReAct investigation, and strictly opt-in OpenAI-compatible Local LLM brain bridge.
     """
 
     def __init__(self, advisor: Any):
         self.advisor = advisor
         self.memory = AgentWorkingMemory()
+        self._lock = threading.RLock()
         self._tool_specs: Dict[str, Dict[str, Any]] = self._build_tool_registry()
 
     # ── Safe Tool Registry ───────────────────────────────────────────────────
@@ -224,6 +238,7 @@ class AegisMindAgent:
             "run_reflection": {"mutating": False, "desc": "Run sleep-cycle cognitive memory consolidation."},
             "save_suggestion": {"mutating": False, "desc": "Save a Crazy Alchemy improvement idea to SQLite backlog."},
             "whatif_cluster": {"mutating": False, "desc": "Run counterfactual signal ablation / tipping-point analysis on a cluster_id."},
+            "triage_cluster": {"mutating": False, "desc": "Run competing-hypothesis SOC triage (evidence, DNA drift, tipping point, falsification criteria) on a cluster_id."},
             "get_causal_graph": {"mutating": False, "desc": "Inspect learned 5-phase Markov causal transition graph."},
             "get_policy_matrix": {"mutating": False, "desc": "Inspect contextual RL action policy weights and rewards."},
             "get_dna_profiles": {"mutating": False, "desc": "List Welford statistical behavioral DNA profiles."},
@@ -324,6 +339,9 @@ class AegisMindAgent:
             wo = str(params.get("without_signal") or "").strip()
             q = f"{cid} without {wo}".strip() if wo else cid
             return self.format_whatif(q), {"suggestions": [f"/trace {cid}".strip(), f"/playbook {cid}".strip()]}
+        if name == "triage_cluster":
+            cid = str(params.get("cluster_id") or self.memory.last_cluster_id or "").strip()
+            return self.format_triage_report(cid), {"suggestions": [f"/whatif {cid}".strip(), f"/playbook {cid}".strip(), f"/court {cid}".strip()]}
         if name == "get_causal_graph":
             return json.dumps(eng.get_causal_graph(), indent=2, ensure_ascii=False) if eng else "Engine unavailable.", {}
         if name == "get_policy_matrix":
@@ -364,6 +382,17 @@ class AegisMindAgent:
         for attacker tradecraft without modifying processes, files, or rules.
         """
         eff_scope = (scope or "all").strip().lower()
+        valid_scopes = {"all", "clusters", "threats", "unsigned", "lolbins", "creds", "network", "listeners"}
+        if eff_scope not in valid_scopes:
+            return {
+                "scope": eff_scope,
+                "invalid_scope": True,
+                "timestamp": time.time(),
+                "findings": [],
+                "mitre_ids": [],
+                "owned_ports_excluded": 0,
+                "trace": [f"Unknown hunt scope '{eff_scope}'."],
+            }
         findings: List[Dict[str, Any]] = []
         now = time.time()
         eng = self.advisor.engine
@@ -455,15 +484,18 @@ class AegisMindAgent:
                             "process_name": name,
                             "remote_ip": "",
                         })
-                    cmd_low = info["cmd"].lower()
+                    canon_c, dec_chunks, was_cli_obf = _deobfuscate_command_line(info["cmd"])
+                    cmd_low = f"{canon_c} {' '.join(dec_chunks)}".lower() if (dec_chunks or was_cli_obf) else info["cmd"].lower()
                     if cmd_low:
+                        hit_flag = False
                         for marker, desc, tid in _SUSPICIOUS_CMD_FLAGS:
                             if marker in cmd_low:
+                                hit_flag = True
                                 findings.append({
                                     "severity": "CRITICAL" if tid in ("T1490", "T1003", "T1562.001") else "HIGH",
                                     "category": "Suspicious Command Line",
                                     "title": f"{desc} in {name} (PID {info['pid']})",
-                                    "detail": info["cmd"][:180],
+                                    "detail": (dec_chunks[0][:180] if (dec_chunks and marker not in info["cmd"].lower()) else info["cmd"][:180]),
                                     "mitre": [tid],
                                     "cluster_id": "",
                                     "pid": info["pid"],
@@ -471,6 +503,18 @@ class AegisMindAgent:
                                     "remote_ip": "",
                                 })
                                 break
+                        if not hit_flag and dec_chunks:
+                            findings.append({
+                                "severity": "HIGH",
+                                "category": "Suspicious Command Line",
+                                "title": f"Obfuscated / Base64-decoded payload in {name} (PID {info['pid']})",
+                                "detail": dec_chunks[0][:180],
+                                "mitre": ["T1027"],
+                                "cluster_id": "",
+                                "pid": info["pid"],
+                                "process_name": name,
+                                "remote_ip": "",
+                            })
 
             if eff_scope in ("all", "network", "listeners"):
                 try:
@@ -526,35 +570,29 @@ class AegisMindAgent:
         findings.sort(key=lambda f: (sev_rank.get(f["severity"], 4), f["category"]))
         findings = findings[:20]
 
-        # Update Agent Working Memory with top actionable finding
-        self.memory.last_hunt_findings = findings
-        self.memory.last_hunt_ts = now
-        self.memory.last_topic = f"hunt:{eff_scope}"
-        self.memory.updated_at = now
-        mitre_all: List[str] = []
-        for f in findings:
-            for tid in f.get("mitre") or []:
-                if tid not in mitre_all:
-                    mitre_all.append(tid)
-        if mitre_all:
-            self.memory.last_mitre_ids = mitre_all[:8]
-        if findings:
-            top = findings[0]
-            if top.get("cluster_id"):
-                self.memory.last_cluster_id = top["cluster_id"]
-            if top.get("process_name"):
-                self.memory.last_process_name = top["process_name"]
-            if top.get("pid"):
-                self.memory.last_pid = int(top["pid"])
-            if top.get("remote_ip"):
-                self.memory.last_ip = top["remote_ip"]
-
-        trace = [
-            f"1. Enumerated live clusters, {'psutil processes/sockets' if HAS_PSUTIL else 'engine telemetry (psutil unavailable)'}, and {len(owned_ports)} owned decoy port(s).",
-            f"2. Filtered benign browsers, gaming/anti-cheat binaries, and loopback/private/protected gaming IPs.",
-            f"3. Correlated {len(findings)} finding(s) across {len(mitre_all)} MITRE ATT&CK technique(s).",
-        ]
-        self.memory.last_reasoning_trace = trace
+        with self._lock:
+            self.memory.last_hunt_findings = findings
+            self.memory.last_hunt_ts = now
+            self.memory.last_topic = f"hunt:{eff_scope}"
+            self.memory.updated_at = now
+            if mitre_all:
+                self.memory.last_mitre_ids = mitre_all[:8]
+            if findings:
+                top = findings[0]
+                if top.get("cluster_id"):
+                    self.memory.last_cluster_id = top["cluster_id"]
+                if top.get("process_name"):
+                    self.memory.last_process_name = top["process_name"]
+                if top.get("pid"):
+                    self.memory.last_pid = int(top["pid"])
+                if top.get("remote_ip"):
+                    self.memory.last_ip = top["remote_ip"]
+            trace = [
+                f"1. Enumerated live clusters, {'psutil processes/sockets' if HAS_PSUTIL else 'engine telemetry (psutil unavailable)'}, and {len(owned_ports)} owned decoy port(s).",
+                f"2. Filtered benign browsers, gaming/anti-cheat binaries, and loopback/private/protected gaming IPs.",
+                f"3. Correlated {len(findings)} finding(s) across {len(mitre_all)} MITRE ATT&CK technique(s).",
+            ]
+            self.memory.last_reasoning_trace = trace
 
         return {
             "scope": eff_scope,
@@ -567,6 +605,11 @@ class AegisMindAgent:
 
     def format_hunt_report(self, scope: str = "all") -> str:
         res = self.run_host_hunt(scope=scope)
+        if res.get("invalid_scope"):
+            return (
+                f"Unknown hunt scope `{res['scope']}`.\n"
+                "Valid scopes: `all`, `clusters`, `threats`, `unsigned`, `lolbins`, `creds`, `network`, `listeners`."
+            )
         findings = res["findings"]
         if not findings:
             return (
@@ -763,14 +806,16 @@ class AegisMindAgent:
             drop_term = m_wo.group(1).strip().lower()
 
         orig_sigs = list(foren.get("timeline") or [])
+        orig_motifs = list(foren.get("recent_motifs") or [])
         mut_sigs = [s for s in orig_sigs if not (drop_term and drop_term in str(s.get("signal_type", "")).lower())]
+        mut_motifs = [m for m in orig_motifs if not (drop_term and drop_term in str(m).lower())]
         env = dict(foren.get("env") or {})
         base_sim = eng.simulate_counterfactual(
             process_name=foren["cluster"].get("root_name", ""),
             root_name=foren["cluster"].get("root_name", ""),
             exe_path=foren["cluster"].get("root_exe", ""),
             signals=orig_sigs,
-            motifs_extra=foren.get("recent_motifs") or [],
+            motifs_extra=orig_motifs,
             compute_ablations=True,
             compute_replay=False,
             **{k: v for k, v in env.items() if k in ("is_signed", "is_staging", "is_shared_interpreter", "is_browser", "is_gaming", "is_protected", "has_cross_engine", "training_mode", "auto_contain", "can_quarantine_file", "remote_ip_count", "remote_ports", "spawn_rate")},
@@ -781,15 +826,16 @@ class AegisMindAgent:
                 root_name=foren["cluster"].get("root_name", ""),
                 exe_path=foren["cluster"].get("root_exe", ""),
                 signals=mut_sigs,
-                motifs_extra=foren.get("recent_motifs") or [],
+                motifs_extra=mut_motifs,
                 compute_ablations=False,
                 compute_replay=False,
                 **{k: v for k, v in env.items() if k in ("is_signed", "is_staging", "is_shared_interpreter", "is_browser", "is_gaming", "is_protected", "has_cross_engine", "training_mode", "auto_contain", "can_quarantine_file", "remote_ip_count", "remote_ports", "spawn_rate")},
             )
             br, mr = base_sim["result"], mut_sim["result"]
-            removed_cnt = len(orig_sigs) - len(mut_sigs)
+            removed_sig_cnt = len(orig_sigs) - len(mut_sigs)
+            removed_motif_cnt = len(orig_motifs) - len(mut_motifs)
             return (
-                f"**Counterfactual What-If on `{cid}`** (removed `{removed_cnt}` signal(s) matching `{drop_term}`):\n"
+                f"**Counterfactual What-If on `{cid}`** (removed `{removed_sig_cnt}` signal(s) and `{removed_motif_cnt}` motif(s) matching `{drop_term}`):\n"
                 f"- Baseline: **{br['threat_pct']}%** (`{br['recommended_action']}`)\n"
                 f"- Counterfactual: **{mr['threat_pct']}%** (`{mr['recommended_action']}`)  "
                 f"Δ **`{mr['threat_pct'] - br['threat_pct']:+d}%`**"
@@ -807,6 +853,116 @@ class AegisMindAgent:
         lines.append(f"\nTry: `/whatif {cid} without {abls[0]['item']}`" if abls else "")
         return "\n".join(lines)
 
+    # ── Hypothesis-Driven SOC Triage Playbook ────────────────────────────────
+
+    def format_triage_report(self, cluster_id: str = "") -> str:
+        """Runs competing-hypothesis triage across lineage, DNA drift, MITRE tactics, and counterfactual ablation."""
+        eng = self.advisor.engine
+        if not eng:
+            return "AegisMind engine is not initialized."
+        cid = (cluster_id or "").strip()
+        if not cid:
+            with self._lock:
+                cid = self.memory.last_cluster_id
+        if not cid:
+            cls = eng.get_active_clusters(limit=1, min_score=0.15)
+            if not cls:
+                return "No active threat clusters to triage right now. Run `/hunt` or `/status`."
+            cid = str(cls[0]["cluster_id"])
+        foren = eng.get_cluster_forensics(cid)
+        if not foren:
+            return f"Cluster `{cid}` is no longer active."
+
+        cl = foren["cluster"]
+        exp = foren["explanation"]
+        env = dict(foren.get("env") or {})
+        timeline = foren.get("timeline") or []
+        orig_sigs = list(timeline)
+        ab_res = eng.simulate_counterfactual(
+            process_name=cl.get("root_name", ""),
+            root_name=cl.get("root_name", ""),
+            exe_path=cl.get("root_exe", ""),
+            signals=orig_sigs,
+            motifs_extra=foren.get("recent_motifs") or [],
+            compute_ablations=True,
+            compute_replay=False,
+            **{k: v for k, v in env.items() if k in ("is_signed", "is_staging", "is_shared_interpreter", "is_browser", "is_gaming", "is_protected", "has_cross_engine", "training_mode", "auto_contain", "can_quarantine_file", "remote_ip_count", "remote_ports", "spawn_rate")},
+        )
+        tp = ab_res.get("tipping_point")
+        mitre = map_mitre_techniques(
+            [s["signal_type"] for s in timeline] + [s["details"] for s in timeline] + list(exp.get("top_factors") or [])
+        )
+        mitre_ids = [m["technique_id"] for m in mitre]
+        tactics = sorted({m["tactic"] for m in mitre})
+
+        threat_pct = int(exp.get("threat_pct", 0))
+        cont_conf = int(round(float(exp.get("containment_confidence", 0.0) or 0.0) * 100.0))
+        has_hc = bool(env.get("has_hard_critical"))
+        has_xe = bool(env.get("has_cross_engine"))
+        is_signed = bool(env.get("is_signed"))
+        is_staging = bool(env.get("is_staging"))
+        dna_z = float(exp.get("dna_anomaly_z", 0.0) or 0.0)
+
+        h1_pts = []
+        h2_pts = []
+        if has_hc:
+            h1_pts.append("High-confidence evasion/deception/credential signal observed")
+        if has_xe:
+            h1_pts.append("Cross-engine corroboration (AV / GhostGate / ChronoVault / TrapNet)")
+        if is_staging and not is_signed:
+            h1_pts.append("Unsigned binary executing from staging path")
+        if dna_z >= 2.5:
+            h1_pts.append(f"Behavioral DNA drift `{dna_z:.1f}σ` vs baseline")
+        if len(tactics) >= 2:
+            h1_pts.append(f"Spans {len(tactics)} MITRE ATT&CK tactics ({', '.join(tactics[:4])})")
+        if is_signed and not is_staging:
+            h2_pts.append("Root executable carries a trusted signature outside staging directories")
+        if not has_hc and not has_xe and tp and abs(int(tp.get("delta_pct", 0))) >= 25:
+            h2_pts.append(f"Single-factor brittle: removing `{tp['item']}` drops score `{tp['delta_pct']:+d}%`")
+        if exp.get("recalled_label") == "safe":
+            h2_pts.append(f"Matches prior SAFE baseline episode ({int(float(exp.get('recalled_similarity', 0)) * 100)}%)")
+
+        if (has_hc and (has_xe or threat_pct >= 80)) or (threat_pct >= 85 and cont_conf >= 65):
+            verdict = "LIKELY MALICIOUS"
+        elif is_signed and not has_hc and not has_xe and threat_pct < 72:
+            verdict = "LIKELY BENIGN / FP CANDIDATE"
+        else:
+            verdict = "SUSPICIOUS — NEEDS VERIFICATION"
+
+        falsify = (
+            f"Verify signer/parent of PID `{cl.get('root_pid')}` (`{cl.get('root_exe') or cl.get('root_name')}`)"
+            if verdict != "LIKELY MALICIOUS"
+            else "Would flip toward benign only if parent is an explicit operator dev/admin task AND hard-critical signals prove synthetic"
+        )
+        with self._lock:
+            self.memory.last_cluster_id = cid
+            self.memory.last_process_name = str(cl.get("root_name") or "")
+            self.memory.last_pid = int(cl.get("root_pid") or 0)
+            if foren.get("remote_ips"):
+                self.memory.last_ip = str(foren["remote_ips"][0])
+            self.memory.last_mitre_ids = mitre_ids[:6]
+            self.memory.active_hypotheses = [
+                f"H1 (Malicious): {'; '.join(h1_pts) or 'weak single-sensor activity'}",
+                f"H2 (Benign/Admin): {'; '.join(h2_pts) or 'no strong benign counter-evidence'}",
+            ]
+            self.memory.evidence_refs = [f"cluster:{cid}", f"pid:{cl.get('root_pid')}"] + [f"ip:{ip}" for ip in (foren.get("remote_ips") or [])[:4]]
+            self.memory.updated_at = time.time()
+
+        lines = [
+            f"**Tier-3 Triage Verdict: `{verdict}`** (`{cl.get('root_name')}` PID `{cl.get('root_pid')}`, Cluster `{cid}`)",
+            f"- **AI Risk:** **{threat_pct}%** | **Containment Confidence:** **{cont_conf}%** | Recommended: **`{exp.get('recommended_action')}`**",
+            f"- **H1 (Intrusion / LOLBin):** {'; '.join(h1_pts) or 'Only weak early telemetry so far.'}",
+            f"- **H2 (Benign / Dev / Admin):** {'; '.join(h2_pts) or 'No benign counter-indicators.'}",
+        ]
+        if mitre_ids:
+            lines.append(f"- **MITRE ATT&CK:** {', '.join(f'`{m}`' for m in mitre_ids[:6])}")
+        if tp:
+            lines.append(f"- **Sensitivity Tipping Point:** Dropping `{tp['item']}` moves risk `{tp['delta_pct']:+d}%` → `{tp['new_action']}`")
+        lines.append(f"- **Falsification Criteria:** {falsify}")
+        nxt_cmd = f"/contain {cid}" if verdict == "LIKELY MALICIOUS" else (f"/release {cid}" if verdict == "LIKELY BENIGN / FP CANDIDATE" else f"/court {cid}")
+        lines.append(f"\nSuggested next step: `{nxt_cmd}` | `/playbook {cid}` | `/whatif {cid}`")
+        return "\n".join(lines)
+
     # ── Incident Commander Playbook Generator ────────────────────────────────
 
     def format_playbook(self, topic: str = "") -> str:
@@ -816,45 +972,68 @@ class AegisMindAgent:
             target_cid = _CLUSTER_RE.search(topic).group(0)
         target_ip = self.memory.last_ip if self.memory.last_ip else ""
 
-        if any(k in raw for k in ("ransom", "t1490", "shadow", "encrypt")):
-            title = "Ransomware / Shadow-Copy Strike Response Playbook (TA0040 / T1490)"
+        # Enrich playbook with live telemetry when targeting an active cluster
+        eng = self.advisor.engine
+        live_proc = ""
+        live_pids: List[int] = []
+        live_mitre: List[str] = []
+        live_tip = ""
+        if eng and target_cid:
+            foren = eng.get_cluster_forensics(target_cid)
+            if foren:
+                cl = foren["cluster"]
+                live_proc = f"`{cl.get('root_name')}` ({cl.get('root_exe') or 'unknown path'})"
+                live_pids = [int(p["pid"]) for p in (foren.get("process_tree") or []) if p.get("pid")]
+                if not target_ip and foren.get("remote_ips"):
+                    target_ip = str(foren["remote_ips"][0])
+                timeline = foren.get("timeline") or []
+                live_mitre = [m["technique_id"] for m in map_mitre_techniques([s["signal_type"] for s in timeline] + [s["details"] for s in timeline])]
+                raw = raw + " " + " ".join(s["signal_type"].lower() for s in timeline)
+                if foren.get("explanation", {}).get("top_factors"):
+                    live_tip = ", ".join((foren["explanation"]["top_factors"])[:3])
+
+        proc_ctx = f" for {live_proc} (PIDs `{live_pids[:6]}`)" if live_proc else ""
+        mitre_ctx = f" [{', '.join(live_mitre[:4])}]" if live_mitre else ""
+
+        if any(k in raw for k in ("ransom", "t1490", "shadow", "encrypt", "chronovault")):
+            title = f"Ransomware / Shadow-Copy Strike Response Playbook{mitre_ctx}"
             steps = [
-                ("1. Contain Immediately", f"Freeze the process tree (`{f'/contain {target_cid}' if target_cid else '/threats'}`) or disconnect network (`/mode guard`, Panic Lockdown if active encryption spreads)."),
+                ("1. Contain Immediately", f"Freeze the process tree{proc_ctx} (`{f'/contain {target_cid}' if target_cid else '/threats'}`) or disconnect network (`/mode guard`, Panic Lockdown if active encryption spreads)."),
                 ("2. Preserve Evidence", "Export AegisMind™ SHA-256 Forensic Dossier (**📤 Dossier**) before rebooting or deleting artifacts."),
                 ("3. Check Recovery", "Verify ChronoVault rollbacks in **🦠 Antivirus & Threats** and inspect Volume Shadow Copies (`vssadmin list shadows`)."),
                 ("4. Eradicate & Scope", "Run full host hunt (`/hunt`) and check startup/scheduled persistence."),
                 ("5. Harden", "Deploy Fortress traps (`/traps deploy fortress`) and verify all 5 HoneyToken canaries are active."),
             ]
         elif any(k in raw for k in ("stealer", "cred", "lsass", "vault", "dpapi", "canary", "honeytoken", "t1003", "t1555")):
-            title = "Credential Harvester / Infostealer Response Playbook (TA0006)"
+            title = f"Credential Harvester / Infostealer Response Playbook{mitre_ctx}"
             steps = [
-                ("1. Contain", f"Freeze offending PID subtree (`{f'/contain {target_cid}' if target_cid else '/threats'}`) and block any staging WAN destination (`{f'/block {target_ip}' if target_ip else '/hunt network'}`)."),
+                ("1. Contain", f"Freeze offending PID subtree{proc_ctx} (`{f'/contain {target_cid}' if target_cid else '/threats'}`) and block any staging WAN destination (`{f'/block {target_ip}' if target_ip else '/hunt network'}`)."),
                 ("2. Assume Exposure", "If a browser password vault, SSH key, or cloud token handle was opened, **rotate credentials from a clean device** and revoke active sessions/tokens."),
                 ("3. Scope Exfiltration", "Check **🛡️ Audit Enterprise** for outbound IPs linked to that process and inspect **DarkWeb Exposure**."),
                 ("4. Inspect Canary", "Rotate tripped HoneyToken lures via `/traps rotate`."),
                 ("5. Harden", "Keep **Auto-Contain ON**, **Active Guard ON**, and review **Exploit Shield ASR** rules."),
             ]
         elif any(k in raw for k in ("syscall", "memory", "injection", "ghostgate", "t1106", "t1055")):
-            title = "Indirect-Syscall / Unbacked Memory Evasion Playbook (TA0005 / T1106)"
+            title = f"Indirect-Syscall / Unbacked Memory Evasion Playbook{mitre_ctx}"
             steps = [
-                ("1. Contain", f"Freeze cluster immediately (`{f'/contain {target_cid}' if target_cid else '/threats'}`) so thread stacks remain preserved for inspection."),
-                ("2. Trace Origin", f"Inspect parent chain and binary signature (`{f'/trace {target_cid}' if target_cid else '/hunt unsigned'}`)."),
+                ("1. Contain", f"Freeze cluster immediately{proc_ctx} (`{f'/contain {target_cid}' if target_cid else '/threats'}`) so thread stacks remain preserved for inspection."),
+                ("2. Trace Origin", f"Inspect parent chain and binary signature (`{f'/trace {target_cid}' if target_cid else '/hunt unsigned'}`).{f' Drivers: {live_tip}.' if live_tip else ''}"),
                 ("3. Sever C2", f"Inspect and block non-LAN C2 endpoints (`{f'/block {target_ip}' if target_ip else '/hunt network'}`)."),
                 ("4. Verify Persistence", "Audit scheduled tasks, Run keys, services, and DLL search paths."),
                 ("5. Record & Learn", "Confirm true threats inside **Causal Observatory** so AegisMind™ strengthens Bayesian recall."),
             ]
         elif any(k in raw for k in ("agent", "mcp", "phantom", "loop")) or re.search(r"\bai\b", raw):
-            title = "Autonomous AI-Agent / MCP Intrusion Playbook (T1046 / T1059)"
+            title = f"Autonomous AI-Agent / MCP Intrusion Playbook{mitre_ctx}"
             steps = [
-                ("1. Attribute Peer", "Check `/warnings` and **Causal Observatory** for the exact local PID hitting the Phantom MCP decoy."),
-                ("2. Poison & Contain", "Let MirageNet/CanaryPoison stall the agent; freeze hostile loops with `/contain <cluster_id>`."),
+                ("1. Attribute Peer", f"Check `/warnings` and **Causal Observatory**{proc_ctx} for the exact local PID hitting the Phantom MCP decoy."),
+                ("2. Poison & Contain", f"Let MirageNet/CanaryPoison stall the agent; freeze hostile loops with `{f'/contain {target_cid}' if target_cid else '/contain <cluster_id>'}`."),
                 ("3. Audit Tokens", "Verify no real API keys or `.env` files sit accessible to untrusted scripts."),
                 ("4. Tighten Controls", "Keep **Phantom Localhost Decoy ON** and **Brain-Managed Traps ON** (`/traps deploy adaptive`)."),
             ]
         else:
-            title = f"Tier-3 SOC Incident Response Playbook{f' — Cluster {target_cid}' if target_cid else ''}"
+            title = f"Tier-3 SOC Incident Response Playbook{f' — Cluster {target_cid}' if target_cid else ''}{mitre_ctx}"
             steps = [
-                ("1. Triage & Scope", f"Run `/hunt`, `/mitre`{f', and `/trace {target_cid}`' if target_cid else ''} to confirm scope and parent process."),
+                ("1. Triage & Scope", f"Run `/triage {target_cid}` `/hunt`, `/mitre`{f', and `/trace {target_cid}`' if target_cid else ''} to confirm scope{proc_ctx}."),
                 ("2. Contain", f"Freeze hostile cluster (`{f'/contain {target_cid}' if target_cid else '/threats'}`) and block confirmed public attacker IPs (`{f'/block {target_ip}' if target_ip else '/block <ip>'}`)."),
                 ("3. Preserve Evidence", "Click **📤 Dossier** to save a SHA-256 hashed forensic JSON snapshot."),
                 ("4. Verify & Recover", "Inspect **Antivirus Quarantine**, **ChronoVault**, and **Audit Enterprise** file hits."),
@@ -957,12 +1136,29 @@ class AegisMindAgent:
         return pm
 
     def _validate_llm_endpoint(self, url: str) -> Tuple[bool, str]:
+        import ipaddress
         try:
             parsed = urllib.parse.urlparse(url)
         except Exception:
             return False, "Invalid endpoint URL."
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return False, "Endpoint must be a valid http:// or https:// URL."
+        if parsed.username or parsed.password:
+            return False, "Embedded credentials are not permitted in LLM endpoint URL."
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return False, "Missing hostname in LLM endpoint URL."
+        is_loopback = host in ("localhost", "127.0.0.1", "::1")
+        if not is_loopback:
+            try:
+                ip_obj = ipaddress.ip_address(host)
+                if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+                    return False, "Link-local/metadata/unspecified IPs are not permitted for LLM endpoint."
+                is_loopback = ip_obj.is_loopback
+            except ValueError:
+                pass
+            if not is_loopback and parsed.scheme != "https":
+                return False, "Remote (non-loopback) LLM endpoints must use https://."
         return True, ""
 
     def _build_llm_context_summary(self) -> str:
@@ -1047,31 +1243,40 @@ class AegisMindAgent:
             ctx["plugins"] = pl_list
         return json.dumps(ctx, ensure_ascii=False)
 
-    def _call_local_llm(self, user_text: str, endpoint: str, model: str, *, system_override: str = "", json_mode: bool = False, timeout_s: Optional[float] = None) -> Tuple[Optional[str], str]:
+    def _call_local_llm(self, user_text: str, endpoint: str, model: str, *, system_override: str = "", json_mode: bool = False, timeout_s: Optional[float] = None, skip_history: bool = False, extra_messages: Optional[List[Dict[str, str]]] = None) -> Tuple[Optional[str], str]:
         ok, err = self._validate_llm_endpoint(endpoint)
         if not ok:
             return None, err
         if not model:
             return None, "No local LLM model name configured."
         eff_timeout = float(timeout_s or self._get_llm_config().get("timeout_s", 120.0) or 120.0)
-        hub = self._get_symbiosis_hub()
-        sym_brief = f"\n{hub.get_epistemic_brief(max_chars=900)}" if hub is not None else ""
-
-        sys_prompt = system_override or (
-            "You are AegisMind™, an elite Principal Security Engineer and Tier-3 SOC Incident Commander "
-            "embedded locally inside Crazy Alchemy on Windows 11. Answer concisely, accurately, and strictly "
-            "grounded in the LIVE_CONTEXT JSON below—never invent IPs, PIDs, or detections. "
-            "If the user explicitly asks to execute a live action (hunt, deploy/disarm traps, block public IP, "
-            "contain/release cluster, switch mode, acknowledge warnings, map mitre, build playbook, whatif, save suggestion), "
-            'reply ONLY with a single JSON object: {"tool":"<tool_name>","args":{...},"note":"short reason"}. '
-            f"LIVE_CONTEXT={self._build_llm_context_summary()}{sym_brief}"
-        )
+        if system_override:
+            sys_prompt = system_override
+        else:
+            hub = self._get_symbiosis_hub()
+            sym_brief = f"\n{hub.get_epistemic_brief(max_chars=900)}" if hub is not None else ""
+            sys_prompt = (
+                "You are AegisMind™, an elite Principal Security Engineer and Tier-3 SOC Incident Commander "
+                "embedded locally inside Crazy Alchemy on Windows 11. Answer concisely, accurately, and strictly "
+                "grounded in the LIVE_CONTEXT JSON below—never invent IPs, PIDs, or detections. "
+                "Always cite concrete cluster_id, pid, ip, or technique_id values from context/tools. "
+                "If you need read-only telemetry or the user asks for an action, "
+                'reply ONLY with a single JSON object: {"tool":"<tool_name>","args":{...},"note":"short reason"}. '
+                f"LIVE_CONTEXT={self._build_llm_context_summary()}{sym_brief}"
+            )
         msgs = [{"role": "system", "content": sys_prompt}]
-        if not system_override:
-            for h in self.advisor.get_history(limit=8):
+        clean_user = str(user_text or "")[:2500]
+        if not system_override and not skip_history:
+            hist = self.advisor.get_history(limit=8)
+            # Prevent duplicate trailing user turn when caller already persisted user_text to history
+            if hist and hist[-1].get("role") != "advisor" and str(hist[-1].get("text") or "").strip() == str(user_text or "").strip():
+                hist = hist[:-1]
+            for h in hist:
                 r = "assistant" if h["role"] == "advisor" else "user"
                 msgs.append({"role": r, "content": str(h["text"])[:800]})
-        msgs.append({"role": "user", "content": user_text[:2500]})
+        msgs.append({"role": "user", "content": clean_user})
+        if extra_messages:
+            msgs.extend(extra_messages)
 
         is_native_ollama = "/api/chat" in endpoint.lower()
         body: Dict[str, Any] = {
@@ -1192,56 +1397,204 @@ class AegisMindAgent:
         )
         return True, md, {"verdict": verdict, "prosecutor": prosecutor, "defender": defender, "judge": judge}
 
+    @staticmethod
+    def _extract_tool_call_json(text: str) -> Optional[Dict[str, Any]]:
+        """Robustly extracts a single structured {"tool": ...} JSON object even if wrapped in prose or fences."""
+        stripped = (text or "").strip()
+        if not stripped:
+            return None
+        if "```" in stripped:
+            m_fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", stripped, re.DOTALL | re.IGNORECASE)
+            if m_fence:
+                stripped = m_fence.group(1).strip()
+        decoder = json.JSONDecoder()
+        for idx, ch in enumerate(stripped):
+            if ch != "{":
+                continue
+            try:
+                obj, _end = decoder.raw_decode(stripped[idx:])
+                if isinstance(obj, dict) and isinstance(obj.get("tool"), str) and obj.get("tool"):
+                    return obj
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _verify_llm_grounding(answer: str, evidence_blob: str) -> str:
+        """Checks IPs and PIDs cited by an LLM answer against live telemetry/tool evidence."""
+        if not answer or not evidence_blob:
+            return answer
+        known_ips = set(_IP_RE.findall(evidence_blob))
+        known_pids = set(re.findall(r"\b\d{2,6}\b", evidence_blob))
+        unverified_ips = []
+        for ip_s in dict.fromkeys(_IP_RE.findall(answer)):
+            try:
+                ip_obj = ipaddress.ip_address(ip_s)
+                if ip_obj.is_loopback or ip_obj.is_unspecified:
+                    continue
+            except ValueError:
+                continue
+            if ip_s not in known_ips:
+                unverified_ips.append(ip_s)
+        unverified_pids = []
+        for pid_s in dict.fromkeys(re.findall(r"\bPID\s*[:#]?\s*`?(\d{2,6})`?", answer, re.IGNORECASE)):
+            if pid_s not in known_pids:
+                unverified_pids.append(pid_s)
+        notes = []
+        if unverified_ips:
+            notes.append(f"IPs not seen in live context: {', '.join(unverified_ips[:4])}")
+        if unverified_pids:
+            notes.append(f"PIDs not seen in live context: {', '.join(unverified_pids[:4])}")
+        if not notes:
+            return answer
+        return answer.rstrip() + f"\n\n_⚠️ Grounding check: {'; '.join(notes)}._"
+
     def test_llm_connection(self, endpoint: str, model: str) -> Tuple[bool, str]:
         """Explicit user-triggered ping to verify a configured local LLM server."""
-        content, err = self._call_local_llm("Reply with OK and your model readiness in one sentence.", endpoint, model)
+        content, err = self._call_local_llm(
+            "Reply with OK.",
+            endpoint,
+            model,
+            system_override="You are a minimal connectivity probe. Reply with OK in one short line.",
+            timeout_s=12.0,
+            skip_history=True,
+        )
         if err:
             return False, err
         return True, (content or "OK")[:220]
 
-    def try_llm_reply(self, user_text: str) -> Optional[Tuple[str, Dict[str, Any]]]:
-        """If user explicitly enabled a Local LLM, queries it and safely executes any single tool call."""
+    def run_in_app_react(self, user_text: str, max_hops: int = 3, allow_mutations: bool = False) -> Tuple[Optional[Dict[str, Any]], str]:
+        """
+        Bounded multi-step ReAct investigation loop (uses model_fast for read-only tool selection,
+        primary model for final grounded synthesis). Mutating tool calls are never executed from
+        background threads; when allow_mutations=False they are returned in `pending_tool` for the
+        GUI main thread to authorize & execute safely.
+        """
         cfg = self._get_llm_config()
         if not cfg["enabled"] or not cfg["model"]:
-            return None
-        content, err = self._call_local_llm(user_text, cfg["endpoint"], cfg["model"])
-        if err or not content:
-            return None
+            return None, "Local LLM not enabled."
+        triage_model = cfg.get("model_fast") or cfg["model"]
+        synth_model = cfg["model"]
+        live_ctx = self._build_llm_context_summary()
+        scratch_msgs: List[Dict[str, str]] = []
+        trace_steps: List[str] = []
+        evidence_acc = [live_ctx]
 
-        # Check for single structured JSON tool call
-        stripped = content.strip()
-        if stripped.startswith("```"):
-            stripped = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", stripped, flags=re.DOTALL).strip()
-        if stripped.startswith("{") and stripped.endswith("}"):
-            try:
-                obj = json.loads(stripped)
-                if isinstance(obj, dict) and "tool" in obj:
-                    t_name = str(obj.get("tool") or "")
-                    t_args = obj.get("args") if isinstance(obj.get("args"), dict) else {}
-                    t_note = str(obj.get("note") or "")
-                    out_text, meta = self.execute_tool(t_name, t_args)
-                    prefix = f"⚡ **LLM Agent → `{t_name}`**{f' _({t_note})_' if t_note else ''}\n\n"
-                    meta = dict(meta or {})
-                    meta["llm_model"] = cfg["model"]
-                    return prefix + out_text, meta
-            except Exception:
-                pass
+        for _hop in range(max_hops):
+            active_model = triage_model if (_hop < max_hops - 1 or not trace_steps) else synth_model
+            content, err = self._call_local_llm(
+                user_text,
+                cfg["endpoint"],
+                active_model,
+                extra_messages=scratch_msgs if scratch_msgs else None,
+            )
+            if err or not content:
+                if trace_steps:
+                    break
+                return None, err or "Empty LLM response"
 
-        return (
-            content,
-            {"llm_model": cfg["model"], "suggestions": ["/hunt", "/mitre", "/brief", "/advise"]},
+            tool_obj = self._extract_tool_call_json(content)
+            if not tool_obj:
+                final_txt = self._verify_llm_grounding(content, "\n".join(evidence_acc))
+                if trace_steps:
+                    final_txt = f"_🔎 ReAct Trace: {' → '.join(trace_steps)}_\n\n" + final_txt
+                return {
+                    "kind": "reply",
+                    "text": final_txt,
+                    "meta": {"llm_model": active_model, "react_steps": trace_steps, "suggestions": ["/hunt", "/triage", "/mitre", "/brief"]},
+                }, ""
+
+            t_name = str(tool_obj.get("tool") or "").strip().lower()
+            t_args = tool_obj.get("args") if isinstance(tool_obj.get("args"), dict) else {}
+            t_note = str(tool_obj.get("note") or "")
+            spec = self._tool_specs.get(t_name)
+            if not spec:
+                scratch_msgs.append({"role": "assistant", "content": content[:600]})
+                scratch_msgs.append({"role": "user", "content": f"Tool `{t_name}` is unknown. Answer directly or pick a valid tool from available_tools."})
+                continue
+
+            if spec.get("mutating"):
+                if not allow_mutations:
+                    return {
+                        "kind": "llm_pending_tool",
+                        "tool": t_name,
+                        "args": t_args,
+                        "note": t_note,
+                        "model": active_model,
+                        "react_steps": trace_steps,
+                    }, ""
+                out_text, meta = self.execute_tool(t_name, t_args)
+                prefix = f"⚡ **LLM Agent → `{t_name}`**{f' _({t_note})_' if t_note else ''}\n\n"
+                meta = dict(meta or {})
+                meta["llm_model"] = active_model
+                return {"kind": "reply", "text": prefix + out_text, "meta": meta}, ""
+
+            # Safe read-only tool: execute in loop and feed observation back for synthesis
+            obs_text, obs_meta = self.execute_tool(t_name, t_args)
+            trace_steps.append(t_name)
+            evidence_acc.append(obs_text)
+            scratch_msgs.append({"role": "assistant", "content": json.dumps(tool_obj)})
+            scratch_msgs.append({
+                "role": "user",
+                "content": (
+                    f"TOOL_OBSERVATION ({t_name}):\n{obs_text[:3200]}\n\n"
+                    "If you need another read-only tool to verify something, call it with JSON; "
+                    "otherwise synthesize a concise, evidence-cited final security answer."
+                ),
+            })
+
+        # Final synthesis call with primary model after max_hops read-only calls
+        final_c, final_err = self._call_local_llm(
+            user_text + "\n[Provide final synthesized security verdict citing tool observations above — do not call more tools.]",
+            cfg["endpoint"],
+            synth_model,
+            extra_messages=scratch_msgs if scratch_msgs else None,
         )
+        if final_c and not self._extract_tool_call_json(final_c):
+            final_txt = self._verify_llm_grounding(final_c, "\n".join(evidence_acc))
+            if trace_steps:
+                final_txt = f"_🔎 ReAct Trace: {' → '.join(trace_steps)}_\n\n" + final_txt
+            return {
+                "kind": "reply",
+                "text": final_txt,
+                "meta": {"llm_model": synth_model, "react_steps": trace_steps, "suggestions": ["/hunt", "/triage", "/mitre", "/brief"]},
+            }, ""
+        # Fallback to raw last tool output if final synthesis timed out
+        if scratch_msgs:
+            last_obs = scratch_msgs[-1]["content"].split("TOOL_OBSERVATION ", 1)[-1]
+            return {
+                "kind": "reply",
+                "text": f"⚡ **ReAct Investigation (`{' → '.join(trace_steps)}`)**\n\n{last_obs[:3200]}",
+                "meta": {"llm_model": synth_model, "react_steps": trace_steps, "suggestions": ["/triage", "/playbook", "/mitre"]},
+            }, ""
+        return None, final_err or "LLM synthesis failed"
+
+    def try_llm_reply(self, user_text: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """If user explicitly enabled a Local LLM, runs bounded ReAct loop and safely executes tool calls."""
+        res, _err = self.run_in_app_react(user_text, max_hops=3, allow_mutations=True)
+        if not res:
+            return None
+        return str(res.get("text") or ""), dict(res.get("meta") or {})
 
     # ── Coreference-Aware Natural-Language Follow-Up Handler ─────────────────
 
-    def handle_followup_or_genius_nl(self, text: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+    def handle_followup_or_genius_nl(self, text: str, allow_mutations: bool = True) -> Optional[Tuple[str, Dict[str, Any]]]:
         """
         Handles multi-step professional security intents and context-aware follow-ups
         ("it", "that ip", "why?", "playbook", "mitre", "hunt", "brief", "simulate").
         Returns None to let AegisMindAdvisor's standard router handle basic queries.
         """
         low = text.lower().strip()
-        mem = self.memory
+        with self._lock:
+            last_cid = self.memory.last_cluster_id
+            last_ip = self.memory.last_ip
+            last_hunt = list(self.memory.last_hunt_findings)
+
+        # Tier-3 competing-hypothesis triage
+        if re.search(r"\btriage\b", low) or any(k in low for k in ("is it benign", "false positive?", "investigate cluster", "verdict on cluster")):
+            m_cid = _CLUSTER_RE.search(text)
+            cid = m_cid.group(0) if m_cid else last_cid
+            return self.format_triage_report(cid), {"suggestions": [f"/whatif {cid}".strip(), f"/playbook {cid}".strip(), f"/court {cid}".strip()]}
 
         # Live threat hunting (word-boundary safe!)
         if re.search(r"\bhunt\b", low) or any(k in low for k in ("scan live", "investigate my system", "check running process", "find suspicious", "active compromise")):
@@ -1254,7 +1607,7 @@ class AegisMindAgent:
                 scope = "listeners"
             elif "lolbin" in low or "command" in low or "lineage" in low:
                 scope = "lolbins"
-            return self.format_hunt_report(scope), {"suggestions": ["/mitre", "/playbook", "/brief"]}
+            return self.format_hunt_report(scope), {"suggestions": ["/mitre", "/triage", "/playbook", "/brief"]}
 
         # Executive CISO briefing
         if any(k in low for k in ("briefing", "ciso", "executive", "full report", "deep report", "security summary")):
@@ -1270,12 +1623,12 @@ class AegisMindAgent:
 
         # Coreference: "why is that risky?", "tell me more about it", "trace it", "what if we remove..."
         if any(k in low for k in ("tell me more", "why is that", "why is it", "explain that", "explain it", "trace it", "inspect it", "more detail", "more info")):
-            if mem.last_cluster_id:
-                return self.format_cluster_forensics(mem.last_cluster_id), {"suggestions": [f"/whatif {mem.last_cluster_id}", f"/playbook {mem.last_cluster_id}"]}
-            if mem.last_ip:
-                return self.format_deep_ip(mem.last_ip), {"suggestions": [f"/block {mem.last_ip}", "/playbook lateral"]}
-            if mem.last_hunt_findings:
-                top = mem.last_hunt_findings[0]
+            if last_cid:
+                return self.format_cluster_forensics(last_cid), {"suggestions": [f"/triage {last_cid}", f"/whatif {last_cid}", f"/playbook {last_cid}"]}
+            if last_ip:
+                return self.format_deep_ip(last_ip), {"suggestions": [f"/block {last_ip}", "/playbook lateral"]}
+            if last_hunt:
+                top = last_hunt[0]
                 mitre_s = ", ".join(f"`{m}`" for m in (top.get("mitre") or [])) or "none"
                 return (
                     f"**Deep Note on Top Finding: {top['title']}**\n"
@@ -1286,16 +1639,26 @@ class AegisMindAgent:
                     {"suggestions": ["/playbook", "/mitre", "/hunt"]},
                 )
 
-        # Coreference: "block it" / "block that ip"
-        if mem.last_ip and re.search(r"\b(?:block|ban)\s+(?:it|that|that\s+ip|this\s+ip)\b", low):
-            return self.advisor._exec_block_ip(mem.last_ip)
+        # Coreference: "block it" / "block that ip" (defer Qt admin dialog cleanly when called from worker thread)
+        if last_ip and re.search(r"\b(?:block|ban)\s+(?:it|that|that\s+ip|this\s+ip)\b", low):
+            if not allow_mutations:
+                return (
+                    f"Ready to block IP `{last_ip}` — confirming with administrator prompt...",
+                    {"pending_slash_cmd": f"/block {last_ip}"},
+                )
+            return self.advisor._exec_block_ip(last_ip)
 
         # Coreference: "contain it" / "freeze it"
-        if mem.last_cluster_id and re.search(r"\b(?:contain|freeze|stop)\s+(?:it|that|that\s+cluster|this)\b", low):
-            return self.advisor._handle_slash_command(f"/contain {mem.last_cluster_id}")
+        if last_cid and re.search(r"\b(?:contain|freeze|stop)\s+(?:it|that|that\s+cluster|this)\b", low):
+            if not allow_mutations:
+                return (
+                    f"Ready to freeze & contain cluster `{last_cid}` — confirming with administrator prompt...",
+                    {"pending_slash_cmd": f"/contain {last_cid}"},
+                )
+            return self.advisor._handle_slash_command(f"/contain {last_cid}")
 
         # Coreference: "what if" / "without" / "tipping point"
-        if any(k in low for k in ("what if", "tipping point", "sensitivity", "ablation")) and mem.last_cluster_id:
-            return self.format_whatif(f"{mem.last_cluster_id} {text}"), {"suggestions": ["/playbook", "/threats"]}
+        if any(k in low for k in ("what if", "tipping point", "sensitivity", "ablation")) and last_cid:
+            return self.format_whatif(f"{last_cid} {text}"), {"suggestions": ["/playbook", "/threats"]}
 
         return None
