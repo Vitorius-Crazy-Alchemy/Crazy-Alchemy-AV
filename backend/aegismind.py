@@ -5715,6 +5715,186 @@ class AegisMindEngine:
     def clear_cognitive_memory(self, keep_priors: bool = True) -> None:
         self.brain.clear_all_memory(keep_priors=keep_priors)
 
+    def export_knowledge(self, *, include_baselines: bool = True) -> Dict[str, Any]:
+        """Exports all collected AegisMind knowledge (brain memory + learned baselines) with SHA-256 integrity."""
+        brain_data = self.brain.export_knowledge()
+        baselines_list: List[Dict[str, Any]] = []
+        if include_baselines:
+            with self._lock:
+                self._load_baselines_locked(force=True)
+                baselines_list = [dict(v) for v in self._baselines.values()]
+        payload: Dict[str, Any] = {
+            "schema": "crazyalchemy.aegismind.knowledge.v1",
+            "exported_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+            "brain": brain_data,
+            "baselines": baselines_list,
+            "counts": {
+                "threat_concepts": len(brain_data.get("threat_concepts") or []),
+                "entity_dna": len(brain_data.get("entity_dna") or []),
+                "threat_episodes": len(brain_data.get("threat_episodes") or []),
+                "causal_transitions": len(brain_data.get("causal_transitions") or []),
+                "action_outcomes": len(brain_data.get("action_outcomes") or []),
+                "baselines": len(baselines_list),
+            },
+        }
+        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        payload["integrity_sha256"] = hashlib.sha256(canonical).hexdigest()
+        return payload
+
+    def import_knowledge(
+        self,
+        data: Dict[str, Any],
+        *,
+        merge: bool = True,
+        verify_integrity: bool = True,
+    ) -> Tuple[bool, str, Dict[str, int]]:
+        """
+        Imports an exported AegisMind knowledge bundle into SQLite & live memory.
+        Supports merge (default, idempotent) or replace mode, with SHA-256 integrity verification.
+        """
+        if not isinstance(data, dict):
+            return False, "Invalid knowledge file: expected a JSON object.", {}
+
+        schema = str(data.get("schema") or "")
+        if schema != "crazyalchemy.aegismind.knowledge.v1":
+            return False, f"Unrecognized knowledge bundle format: {schema or 'missing schema'}.", {}
+
+        if verify_integrity:
+            expected_sha = str(data.get("integrity_sha256") or "").strip().lower()
+            if expected_sha:
+                check_copy = {k: v for k, v in data.items() if k != "integrity_sha256"}
+                canonical = json.dumps(check_copy, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                actual_sha = hashlib.sha256(canonical).hexdigest().lower()
+                if actual_sha != expected_sha:
+                    return (
+                        False,
+                        "Knowledge bundle integrity check failed (SHA-256 mismatch). File may be corrupted or modified.",
+                        {},
+                    )
+
+        brain_bundle = data.get("brain")
+        if not isinstance(brain_bundle, dict):
+            return False, "Knowledge bundle is missing the 'brain' section.", {}
+
+        try:
+            counts = self.brain.import_knowledge(brain_bundle, merge=merge)
+        except Exception as exc:
+            return False, f"Failed to import brain memory: {exc}", {}
+
+        # Import learned baselines into SQLite
+        in_baselines = data.get("baselines")
+        imported_baselines = 0
+        if isinstance(in_baselines, list):
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = self._connect_baseline_db()
+                with conn:
+                    if not merge:
+                        conn.execute("DELETE FROM learned_baselines")
+                    now_ts = time.time()
+                    for b in in_baselines:
+                        if not isinstance(b, dict):
+                            continue
+                        bkey = str(b.get("baseline_key") or "").strip()
+                        if not bkey:
+                            continue
+                        raw_sigs = b.get("learned_signals") or []
+                        sigs = [str(s) for s in raw_sigs if s] if isinstance(raw_sigs, list) else []
+                        trust = str(b.get("trust_state") or "auto_learned").strip()
+                        if trust not in ("auto_learned", "user_trusted", "signed_trusted"):
+                            trust = "auto_learned"
+                        try:
+                            sc = max(1, int(b.get("sample_count") or 1))
+                        except (TypeError, ValueError):
+                            sc = 1
+                        try:
+                            conf = max(0.0, min(1.0, float(b.get("confidence") or 0.35)))
+                            if not math.isfinite(conf):
+                                conf = 0.35
+                        except (TypeError, ValueError):
+                            conf = 0.35
+                        try:
+                            fs = float(b.get("first_seen") or now_ts)
+                            if not math.isfinite(fs) or fs < 0.0:
+                                fs = now_ts
+                        except (TypeError, ValueError):
+                            fs = now_ts
+                        try:
+                            ls = float(b.get("last_seen") or now_ts)
+                            if not math.isfinite(ls) or ls < 0.0:
+                                ls = now_ts
+                        except (TypeError, ValueError):
+                            ls = now_ts
+                        disp = str(b.get("display_name") or "")
+                        exe_p = str(b.get("exe_path") or "")
+                        lineage = str(b.get("lineage_label") or "")
+                        notes = str(b.get("notes") or "")
+
+                        if merge:
+                            cur = conn.execute(
+                                "SELECT trust_state, learned_signals, sample_count, confidence, first_seen, last_seen, notes "
+                                "FROM learned_baselines WHERE baseline_key = ?",
+                                (bkey,),
+                            ).fetchone()
+                            if cur is not None:
+                                try:
+                                    old_sigs = json.loads(cur["learned_signals"] or "[]")
+                                    if not isinstance(old_sigs, list):
+                                        old_sigs = []
+                                except Exception:
+                                    old_sigs = []
+                                sigs = sorted(set(str(s) for s in old_sigs if s) | set(sigs))
+                                trust_rank = {"auto_learned": 0, "signed_trusted": 1, "user_trusted": 2}
+                                old_trust = str(cur["trust_state"] or "auto_learned")
+                                if trust_rank.get(old_trust, 0) > trust_rank.get(trust, 0):
+                                    trust = old_trust
+                                sc = max(int(cur["sample_count"] or 1), sc)
+                                conf = max(float(cur["confidence"] or 0.0), conf)
+                                fs = min(float(cur["first_seen"] or fs), fs) if float(cur["first_seen"] or 0.0) > 0 else fs
+                                ls = max(float(cur["last_seen"] or ls), ls)
+                                if not notes:
+                                    notes = str(cur["notes"] or "")
+
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO learned_baselines (
+                                baseline_key, display_name, exe_path, lineage_label, trust_state,
+                                learned_signals, sample_count, confidence, first_seen, last_seen, notes
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (bkey, disp, exe_p, lineage, trust, json.dumps(sigs), sc, conf, fs, ls, notes),
+                        )
+                        imported_baselines += 1
+            except Exception as exc:
+                return False, f"Brain imported, but failed to import baselines: {exc}", counts
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+            with self._lock:
+                self._load_baselines_locked(force=True)
+
+        counts["baselines"] = imported_baselines
+        mode_lbl = "Merged" if merge else "Replaced with"
+        msg = (
+            f"{mode_lbl} AegisMind™ knowledge: "
+            f"{counts.get('threat_concepts', 0)} concepts, "
+            f"{counts.get('threat_episodes', 0)} episodes, "
+            f"{counts.get('entity_dna', 0)} DNA profiles, "
+            f"{counts.get('causal_transitions', 0)} transitions, "
+            f"{counts.get('action_outcomes', 0)} policy outcomes, "
+            f"{counts.get('baselines', 0)} safe baselines."
+        )
+        if self.fw_logger and hasattr(self.fw_logger, "log_event"):
+            try:
+                self.fw_logger.log_event("aegismind_knowledge_imported", "info", msg, counts)
+            except Exception:
+                pass
+        return True, msg, counts
+
     def get_recent_events(self, limit: int = 60) -> List[Dict[str, Any]]:
         with self._lock:
             evts = list(self._events)

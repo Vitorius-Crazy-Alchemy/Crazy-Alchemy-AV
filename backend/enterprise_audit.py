@@ -160,18 +160,40 @@ def classify_file_sensitivity(
     base, ext = _fast_basename_ext(norm)
 
     # Check user-defined Confidential Watchlist FIRST (overrides noise suppression!)
-    for wp in watch_paths or ():
+    for wp_entry in watch_paths or ():
+        if isinstance(wp_entry, (tuple, list)) and len(wp_entry) >= 2:
+            wp, wp_sev = wp_entry[0], str(wp_entry[1] or "HIGH").upper()
+        else:
+            wp, wp_sev = wp_entry, "HIGH"
+        if wp_sev not in ("CRITICAL", "HIGH", "MEDIUM"):
+            wp_sev = "HIGH"
         wp_norm = str(wp or "").strip().replace("/", "\\").lower().rstrip("\\")
         if wp_norm and (norm == wp_norm or norm.startswith(wp_norm + "\\")):
-            return "HIGH", "User Confidential Watchlist"
+            return wp_sev, "User Confidential Watchlist"
 
     # Suppress noisy system DLLs & caches (except critical hive / browser credential targets)
     for seg in _NOISY_PATH_SEGMENTS:
         if seg in norm:
             return "IGNORE", ""
 
-    # Exception: wallet.dat / Login Data / Cookies etc. even with .dat/.db
+    # Detect multi-profile Chromium credential stores (Profile 1, Profile 2, Guest Profile, etc.)
     proc_base = ""
+    if "\\user data\\" in norm:
+        for cred_suffix, cred_cat in (
+            ("\\login data", "Browser Saved Passwords DB"),
+            ("\\network\\cookies", "Browser Session Cookies DB"),
+            ("\\cookies", "Browser Session Cookies DB"),
+            ("\\local state", "Browser DPAPI Master Key State"),
+            ("\\web data", "Browser Autofill & Card DB"),
+        ):
+            if norm.endswith(cred_suffix):
+                if not proc_base and process_name:
+                    proc_base, _ = _fast_basename_ext(process_name)
+                if proc_base in _LEGIT_BROWSER_EXES:
+                    return "LOW", f"{cred_cat} (Browser Native)"
+                return "CRITICAL", f"{cred_cat} (Cross-App Access!)"
+
+    # Exception: wallet.dat / Login Data / Cookies etc. even with .dat/.db
     for pat, cat in _CRITICAL_PATH_PATTERNS:
         if pat in norm or (pat.startswith(".") and norm.endswith(pat)):
             # Legitimate browser reading its own User Data is still logged only as MEDIUM telemetry/context;
@@ -255,7 +277,7 @@ class EnterpriseAuditEngine:
         self._pid_sample_ts: Dict[int, float] = {}
         self._active_pid_ips: Dict[int, Set[str]] = {}
         self._active_pid_meta: Dict[int, Tuple[str, str]] = {}  # pid -> (program, exe_path)
-        self._watch_paths_cache: List[str] = []
+        self._watch_paths_cache: List[Tuple[str, str]] = []
         self._wal_configured: bool = False
         self._db_write_gen: int = 0
         self._summary_cache: Optional[Tuple[int, bool, str, int, Dict[str, Any]]] = None
@@ -462,18 +484,29 @@ class EnterpriseAuditEngine:
 
     def _reload_watchlist_cache(self) -> None:
         with self._lock:
-            paths: List[str] = []
+            paths: List[Tuple[str, str]] = []
+            seen: Set[str] = set()
             try:
                 with closing(self._connect()) as conn:
-                    rows = conn.execute("SELECT path FROM audit_watchlist ORDER BY added_at DESC").fetchall()
-                    paths = [str(r[0]) for r in rows if r[0]]
+                    rows = conn.execute(
+                        "SELECT path, sensitivity FROM audit_watchlist ORDER BY added_at DESC"
+                    ).fetchall()
+                    for r in rows:
+                        p = str(r[0] or "").strip()
+                        if p and p.lower() not in seen:
+                            sev = str(r[1] or "HIGH").upper()
+                            if sev not in ("CRITICAL", "HIGH", "MEDIUM"):
+                                sev = "HIGH"
+                            paths.append((p, sev))
+                            seen.add(p.lower())
             except Exception:
                 pass
             if self.profiles and hasattr(self.profiles, "get_setting"):
                 for wp in (self.profiles.get_setting("audit_sensitive_watch_paths", []) or []):
                     s = str(wp or "").strip()
-                    if s and s not in paths:
-                        paths.append(s)
+                    if s and s.lower() not in seen:
+                        paths.append((s, "HIGH"))
+                        seen.add(s.lower())
             self._watch_paths_cache = paths
 
     def add_watch_path(self, path: str, label: str = "", sensitivity: str = "HIGH") -> bool:
@@ -804,11 +837,13 @@ class EnterpriseAuditEngine:
         if sev == "IGNORE":
             return None
 
-        # Dedup rapid re-logging of identical open file handles within 30s (always write CRITICAL immediately on first sight)
+        # Dedup rapid re-logging of identical open file handles within 30s
+        # (never suppress CRITICAL hits, forced classifications, or security trigger sources)
         dedup_k = (int(pid or 0), str(process_name or "").lower(), str(file_path))
+        high_priority_source = access_source in ("honeytoken", "chronovault", "aegismind") or bool(force_sensitivity)
         with self._lock:
             last_fw = self._file_write_cache.get(dedup_k, 0.0)
-            is_repeat = (ts - last_fw) < 30.0 and sev != "CRITICAL"
+            is_repeat = (ts - last_fw) < 30.0 and sev != "CRITICAL" and not high_priority_source
             if is_repeat:
                 return None
             self._file_write_cache[dedup_k] = ts
@@ -1448,6 +1483,7 @@ class EnterpriseAuditEngine:
             return False, "Incident not found."
 
         actions_done: List[str] = []
+        actions_failed: List[str] = []
         rip = str(row["remote_ip"] or "").strip()
         pid = int(row["pid"] or 0)
         pname = str(row["process_name"] or "")
@@ -1457,17 +1493,26 @@ class EnterpriseAuditEngine:
             if self.fw_core.block_ip(rip, reason=f"Audit Enterprise Seal: {row['incident_type']}"):
                 self.mark_ip_blocked(rip, True, reason=f"Audit Enterprise Seal: {row['incident_type']}")
                 actions_done.append(f"Blocked IP {rip}")
+            else:
+                actions_failed.append(f"Failed to block IP {rip}")
         if block_app and exe and self.fw_core and hasattr(self.fw_core, "block_app"):
             if self.fw_core.block_app(pname or Path(exe).name, exe):
                 actions_done.append(f"Blocked App {pname}")
+            else:
+                actions_failed.append(f"Failed to block App {pname}")
         if kill_pid and pid > 4 and pid != os.getpid():
             try:
                 from backend.core_win import terminate_process_pid
                 ok_k, msg_k = terminate_process_pid(pid, allow_ipc=True, allow_uac=False)
                 if ok_k:
                     actions_done.append(msg_k)
-            except Exception:
-                pass
+                else:
+                    actions_failed.append(f"Failed to terminate PID {pid}: {msg_k}")
+            except Exception as exc:
+                actions_failed.append(f"Failed to terminate PID {pid}: {exc}")
+
+        if actions_failed and not actions_done:
+            return False, "; ".join(actions_failed)
 
         with self._lock:
             self._db_write_gen += 1
@@ -1476,13 +1521,18 @@ class EnterpriseAuditEngine:
                 with conn:
                     conn.execute("UPDATE audit_incidents SET status = 'CONTAINED' WHERE incident_key = ?", (incident_key,))
 
+        summary_parts = list(actions_done)
+        if actions_failed:
+            summary_parts.extend(actions_failed)
+        summary_msg = ", ".join(summary_parts) if summary_parts else "Incident marked Contained."
+
         if self.fw_logger and hasattr(self.fw_logger, "log_event"):
             self.fw_logger.log_event(
                 "audit_enterprise_seal",
                 "warning",
-                f"Audit Enterprise contained {row['incident_type']}: {', '.join(actions_done) or 'Marked Contained'}",
+                f"Audit Enterprise contained {row['incident_type']}: {summary_msg}",
             )
-        return True, ", ".join(actions_done) if actions_done else "Incident marked Contained."
+        return True, summary_msg
 
     def acknowledge_incident(self, incident_key: str) -> bool:
         with self._lock:
@@ -1509,7 +1559,7 @@ class EnterpriseAuditEngine:
 
         dossier = {
             "generated_at": local_now_iso(timespec="seconds"),
-            "app": "Crazy Alchemy Audit Enterprise v4.3.1 Symbiosis",
+            "app": "Crazy Alchemy Audit Enterprise v4.3.3 Symbiosis",
             "summary": summary,
             "telemetry_posture": self.telemetry_shield.get_privacy_posture(include_os_audit=False),
             "baseline_drift": drift,
@@ -1541,18 +1591,18 @@ class EnterpriseAuditEngine:
                     row.get("block_state", ""), row.get("telemetry_vendor", ""), row["hit_count"], row["last_seen"],
                 ]])
             for row in files:
-                w.writerow([
+                w.writerow([_csv_cell(x) for x in [
                     "FILE_ACCESS", row.get("remote_ips_json", ""), "", row["process_name"], row["pid"],
                     row.get("exe_path", ""), row["file_category"], row["file_path"],
                     row["sensitivity_level"], "", row["hit_count"], row["last_seen"],
-                ])
+                ]])
             for row in incidents:
-                w.writerow([
+                w.writerow([_csv_cell(x) for x in [
                     "INCIDENT", row.get("remote_ip", ""), "", row.get("process_name", ""), row.get("pid", 0),
                     row.get("exe_path", ""), row["incident_type"], row.get("file_path", ""),
                     f"{row['severity']}/{row['status']}", row.get("telemetry_vendor", ""), row["risk_score"], row["last_seen"],
-                ])
-            p.write_text(buf.getvalue(), encoding="utf-8")
+                ]])
+            p.write_text(buf.getvalue(), encoding="utf-8", newline="")
         else:
             p.write_text(json.dumps(dossier, indent=2, default=str), encoding="utf-8")
 

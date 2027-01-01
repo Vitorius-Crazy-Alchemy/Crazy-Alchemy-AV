@@ -1162,6 +1162,379 @@ class AegisCognitiveBrain:
         if keep_priors:
             self._seed_priors_if_needed()
 
+    def export_knowledge(self) -> Dict[str, Any]:
+        """Flushes pending writes and exports all persistent brain memory tables."""
+        self.flush(force=True)
+        conn: Optional[sqlite3.Connection] = None
+        data: Dict[str, Any] = {
+            "threat_concepts": [],
+            "entity_dna": [],
+            "threat_episodes": [],
+            "causal_transitions": [],
+            "action_outcomes": [],
+            "brain_meta": {},
+        }
+        try:
+            conn = self._connect()
+            data["threat_concepts"] = [dict(r) for r in conn.execute("SELECT * FROM threat_concepts").fetchall()]
+            data["entity_dna"] = [dict(r) for r in conn.execute("SELECT * FROM entity_dna").fetchall()]
+            data["threat_episodes"] = [dict(r) for r in conn.execute("SELECT * FROM threat_episodes").fetchall()]
+            data["causal_transitions"] = [dict(r) for r in conn.execute("SELECT * FROM causal_transitions").fetchall()]
+            data["action_outcomes"] = [dict(r) for r in conn.execute("SELECT * FROM action_outcomes").fetchall()]
+            data["brain_meta"] = {
+                str(r["meta_key"]): str(r["meta_val"])
+                for r in conn.execute("SELECT meta_key, meta_val FROM brain_meta").fetchall()
+            }
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return data
+
+    def import_knowledge(self, bundle: Dict[str, Any], *, merge: bool = True) -> Dict[str, int]:
+        """
+        Imports persistent brain memory tables from an exported knowledge dict.
+        In merge mode (default), merges idempotently without double-counting duplicates.
+        In replace mode, replaces learned memory with the bundle contents (keeping built-in priors).
+        """
+        if not isinstance(bundle, dict):
+            raise ValueError("Brain knowledge payload must be a JSON object.")
+
+        def _fnum(val: Any, default: float = 0.0, *, min_val: Optional[float] = None) -> float:
+            try:
+                f = float(val)
+                if not math.isfinite(f):
+                    return default
+            except (TypeError, ValueError):
+                return default
+            if min_val is not None and f < min_val:
+                return min_val
+            return f
+
+        def _inum(val: Any, default: int = 0, *, min_val: int = 0) -> int:
+            try:
+                i = int(val)
+            except (TypeError, ValueError):
+                return default
+            return max(min_val, i)
+
+        def _jdict_str(val: Any) -> str:
+            if isinstance(val, dict):
+                return json.dumps(val, ensure_ascii=False)
+            if isinstance(val, str):
+                try:
+                    parsed = json.loads(val)
+                    if isinstance(parsed, dict):
+                        return json.dumps(parsed, ensure_ascii=False)
+                except Exception:
+                    pass
+            return "{}"
+
+        def _jlist_str(val: Any) -> str:
+            if isinstance(val, list):
+                return json.dumps(val, ensure_ascii=False)
+            if isinstance(val, str):
+                try:
+                    parsed = json.loads(val)
+                    if isinstance(parsed, list):
+                        return json.dumps(parsed, ensure_ascii=False)
+                except Exception:
+                    pass
+            return "[]"
+
+        self.flush(force=True)
+        counts = {
+            "threat_concepts": 0,
+            "entity_dna": 0,
+            "threat_episodes": 0,
+            "causal_transitions": 0,
+            "action_outcomes": 0,
+        }
+
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._connect()
+            with conn:
+                if not merge:
+                    for tbl in (
+                        "threat_concepts",
+                        "entity_dna",
+                        "threat_episodes",
+                        "causal_transitions",
+                        "action_outcomes",
+                        "brain_meta",
+                    ):
+                        conn.execute(f"DELETE FROM {tbl}")
+
+                # 1. Threat / safe concepts (idempotent merge keeps max weights/hits/last_seen)
+                for row in bundle.get("threat_concepts") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    fkey = str(row.get("feature_key") or "").strip()
+                    if not fkey:
+                        continue
+                    tw = _fnum(row.get("threat_w"), 0.0, min_val=0.0)
+                    sw = _fnum(row.get("safe_w"), 0.0, min_val=0.0)
+                    hits = _inum(row.get("hit_count"), 0, min_val=0)
+                    ls = _fnum(row.get("last_seen"), 0.0, min_val=0.0)
+                    src = str(row.get("source") or "learned")[:40]
+                    if merge:
+                        conn.execute(
+                            """
+                            INSERT INTO threat_concepts (feature_key, threat_w, safe_w, hit_count, last_seen, source)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(feature_key) DO UPDATE SET
+                                threat_w = MAX(threat_concepts.threat_w, excluded.threat_w),
+                                safe_w = MAX(threat_concepts.safe_w, excluded.safe_w),
+                                hit_count = MAX(threat_concepts.hit_count, excluded.hit_count),
+                                last_seen = MAX(threat_concepts.last_seen, excluded.last_seen),
+                                source = CASE
+                                    WHEN excluded.source IN ('learned', 'consolidated', 'feedback')
+                                         AND threat_concepts.source = 'prior' THEN excluded.source
+                                    ELSE threat_concepts.source
+                                END
+                            """,
+                            (fkey, tw, sw, hits, ls, src),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO threat_concepts (feature_key, threat_w, safe_w, hit_count, last_seen, source)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (fkey, tw, sw, hits, ls, src),
+                        )
+                    counts["threat_concepts"] += 1
+
+                # 2. Entity DNA profiles (in merge mode, keep snapshot with higher sample_count or newer last_seen)
+                for row in bundle.get("entity_dna") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    ekey = str(row.get("entity_key") or "").strip()
+                    if not ekey:
+                        continue
+                    vals = (
+                        ekey,
+                        str(row.get("display_name") or ""),
+                        _inum(row.get("sample_count"), 0),
+                        _inum(row.get("clean_streak"), 0),
+                        _inum(row.get("threat_hits"), 0),
+                        _fnum(row.get("spawn_mean"), 0.0),
+                        _fnum(row.get("spawn_m2"), 0.0, min_val=0.0),
+                        _fnum(row.get("ent_mean"), 0.0),
+                        _fnum(row.get("ent_m2"), 0.0, min_val=0.0),
+                        _fnum(row.get("len_mean"), 0.0),
+                        _fnum(row.get("len_m2"), 0.0, min_val=0.0),
+                        _fnum(row.get("net_mean"), 0.0),
+                        _fnum(row.get("net_m2"), 0.0, min_val=0.0),
+                        _jdict_str(row.get("tools_json", row.get("tools"))),
+                        _jdict_str(row.get("ports_json", row.get("ports"))),
+                        _jdict_str(row.get("phases_json", row.get("phases"))),
+                        _jdict_str(row.get("hours_json", row.get("hours"))),
+                        _fnum(row.get("last_seen"), 0.0, min_val=0.0),
+                    )
+                    if merge:
+                        cur_r = conn.execute(
+                            "SELECT sample_count, last_seen FROM entity_dna WHERE entity_key = ?",
+                            (ekey,),
+                        ).fetchone()
+                        if cur_r is not None:
+                            cur_sc = int(cur_r["sample_count"] or 0)
+                            cur_ls = float(cur_r["last_seen"] or 0.0)
+                            if (vals[2] < cur_sc) or (vals[2] == cur_sc and vals[17] <= cur_ls):
+                                continue
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO entity_dna (
+                            entity_key, display_name, sample_count, clean_streak, threat_hits,
+                            spawn_mean, spawn_m2, ent_mean, ent_m2, len_mean, len_m2, net_mean, net_m2,
+                            tools_json, ports_json, phases_json, hours_json, last_seen
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        vals,
+                    )
+                    counts["entity_dna"] += 1
+
+                # 3. Episodic memory
+                for row in bundle.get("threat_episodes") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    eid = str(row.get("episode_id") or "").strip()
+                    label = str(row.get("label") or "").strip().lower()
+                    if not eid or label not in ("threat", "safe"):
+                        continue
+                    vals = (
+                        eid,
+                        label,
+                        max(0.0, min(1.0, _fnum(row.get("confidence"), 0.5))),
+                        str(row.get("root_name") or ""),
+                        str(row.get("root_exe") or ""),
+                        str(row.get("file_sha256") or ""),
+                        str(row.get("process_chain") or ""),
+                        _jlist_str(row.get("phases_json", row.get("phases"))),
+                        _jlist_str(row.get("signals_json", row.get("signals"))),
+                        _jlist_str(row.get("motifs_json", row.get("motifs"))),
+                        _jlist_str(row.get("tokens_json", row.get("tokens"))),
+                        _jlist_str(row.get("ports_json", row.get("ports"))),
+                        _jlist_str(row.get("remote_ips_json", row.get("remote_ips"))),
+                        str(row.get("action_taken") or ""),
+                        str(row.get("outcome") or ""),
+                        str(row.get("summary") or ""),
+                        _inum(row.get("recall_count"), 0),
+                        _fnum(row.get("created_at"), 0.0, min_val=0.0),
+                        _fnum(row.get("last_recalled_at"), 0.0, min_val=0.0),
+                    )
+                    if merge:
+                        conn.execute(
+                            """
+                            INSERT INTO threat_episodes (
+                                episode_id, label, confidence, root_name, root_exe, file_sha256,
+                                process_chain, phases_json, signals_json, motifs_json, tokens_json,
+                                ports_json, remote_ips_json, action_taken, outcome, summary,
+                                recall_count, created_at, last_recalled_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(episode_id) DO UPDATE SET
+                                confidence = MAX(threat_episodes.confidence, excluded.confidence),
+                                recall_count = MAX(threat_episodes.recall_count, excluded.recall_count),
+                                last_recalled_at = MAX(threat_episodes.last_recalled_at, excluded.last_recalled_at)
+                            """,
+                            vals,
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO threat_episodes (
+                                episode_id, label, confidence, root_name, root_exe, file_sha256,
+                                process_chain, phases_json, signals_json, motifs_json, tokens_json,
+                                ports_json, remote_ips_json, action_taken, outcome, summary,
+                                recall_count, created_at, last_recalled_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            vals,
+                        )
+                    counts["threat_episodes"] += 1
+
+                # 4. Causal Markov transitions
+                for row in bundle.get("causal_transitions") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    fp = str(row.get("from_phase") or "").strip()
+                    tp = str(row.get("to_phase") or "").strip()
+                    if not fp or not tp:
+                        continue
+                    tot = _fnum(row.get("total_count"), 0.0, min_val=0.0)
+                    thr = _fnum(row.get("threat_count"), 0.0, min_val=0.0)
+                    if merge:
+                        conn.execute(
+                            """
+                            INSERT INTO causal_transitions (from_phase, to_phase, total_count, threat_count)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(from_phase, to_phase) DO UPDATE SET
+                                total_count = MAX(causal_transitions.total_count, excluded.total_count),
+                                threat_count = MAX(causal_transitions.threat_count, excluded.threat_count)
+                            """,
+                            (fp, tp, tot, thr),
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO causal_transitions (from_phase, to_phase, total_count, threat_count) VALUES (?, ?, ?, ?)",
+                            (fp, tp, tot, thr),
+                        )
+                    counts["causal_transitions"] += 1
+
+                # 5. RL action outcomes
+                for row in bundle.get("action_outcomes") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    ck = str(row.get("context_key") or "").strip()
+                    an = str(row.get("action_name") or "").strip()
+                    if not ck or not an:
+                        continue
+                    succ = _fnum(row.get("successes"), 0.0, min_val=0.0)
+                    ovr = _fnum(row.get("overrides"), 0.0, min_val=0.0)
+                    rew = _fnum(row.get("avg_reward"), 0.0)
+                    cnt = _inum(row.get("total_count"), 0)
+                    lu = _fnum(row.get("last_updated"), 0.0, min_val=0.0)
+                    if merge:
+                        cur_a = conn.execute(
+                            "SELECT total_count, last_updated FROM action_outcomes WHERE context_key = ? AND action_name = ?",
+                            (ck, an),
+                        ).fetchone()
+                        if cur_a is not None:
+                            cur_cnt = int(cur_a["total_count"] or 0)
+                            cur_lu = float(cur_a["last_updated"] or 0.0)
+                            if (cnt < cur_cnt) or (cnt == cur_cnt and lu <= cur_lu):
+                                continue
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO action_outcomes (
+                            context_key, action_name, successes, overrides, avg_reward, total_count, last_updated
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (ck, an, succ, ovr, rew, cnt, lu),
+                    )
+                    counts["action_outcomes"] += 1
+
+                # 6. Brain metadata counters
+                meta_in = bundle.get("brain_meta")
+                if isinstance(meta_in, dict):
+                    numeric_meta = {
+                        "total_assessments",
+                        "total_recalls",
+                        "total_threat_learns",
+                        "total_safe_learns",
+                        "total_feedback_rewards",
+                        "schema_migration_version",
+                    }
+                    for mk, mv in meta_in.items():
+                        mk_s = str(mk).strip()
+                        if not mk_s:
+                            continue
+                        if mk_s in numeric_meta:
+                            val_i = _inum(mv, 0)
+                            if merge:
+                                cur_m = conn.execute(
+                                    "SELECT meta_val FROM brain_meta WHERE meta_key = ?",
+                                    (mk_s,),
+                                ).fetchone()
+                                cur_i = _inum(cur_m["meta_val"], 0) if cur_m is not None else 0
+                                val_i = max(cur_i, val_i)
+                            conn.execute(
+                                "INSERT OR REPLACE INTO brain_meta (meta_key, meta_val) VALUES (?, ?)",
+                                (mk_s, str(val_i)),
+                            )
+                        elif not merge:
+                            conn.execute(
+                                "INSERT OR REPLACE INTO brain_meta (meta_key, meta_val) VALUES (?, ?)",
+                                (mk_s, str(mv)),
+                            )
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        with self._lock:
+            self._concepts.clear()
+            self._dirty_concepts.clear()
+            self._dna_profiles.clear()
+            self._dirty_dna.clear()
+            self._episodes.clear()
+            self._hash_to_episode.clear()
+            self._dirty_episodes.clear()
+            self._transitions.clear()
+            self._dirty_transitions.clear()
+            self._action_outcomes.clear()
+            self._dirty_actions.clear()
+            self._script_cache.clear()
+            self._stats_dirty = False
+        self._load_all_memory()
+        self._seed_priors_if_needed()
+        return counts
+
     # ── Script Content Inspection ────────────────────────────────────
 
     def inspect_script_content(self, script_path: str) -> Optional[ScriptInspectionResult]:

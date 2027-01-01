@@ -1435,7 +1435,7 @@ class TelemetryShieldEngine:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "CrazyAlchemy-TelemetryShield/4.3.1 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy-TelemetryShield/4.3.3 (Windows 11 x64)",
                 "Accept": "text/plain, */*",
             },
         )
@@ -1802,9 +1802,12 @@ class TelemetryShieldEngine:
         try:
             import winreg
 
+            wow64_64 = getattr(winreg, "KEY_WOW64_64KEY", 0x0100)
+
             def _read_reg(hive, subkey: str, val_name: str) -> Any:
                 try:
-                    with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as k:
+                    access = winreg.KEY_READ | (wow64_64 if hive == winreg.HKEY_LOCAL_MACHINE else 0)
+                    with winreg.OpenKey(hive, subkey, 0, access) as k:
                         v, _ = winreg.QueryValueEx(k, val_name)
                         return v
                 except OSError:
@@ -1941,9 +1944,9 @@ class TelemetryShieldEngine:
                         errors.append(f"{label} ({exc})")
                 self._save_state()
                 self._os_posture_cache = None
-                if self.profiles and hasattr(self.profiles, "set_setting"):
-                    self.profiles.set_setting("telemetry_harden_windows_os", True)
                 if applied_any:
+                    if self.profiles and hasattr(self.profiles, "set_setting"):
+                        self.profiles.set_setting("telemetry_harden_windows_os", True)
                     if self.fw_logger and hasattr(self.fw_logger, "log_event"):
                         self.fw_logger.log_event(
                             "telemetry_os_hardened",
@@ -1957,7 +1960,8 @@ class TelemetryShieldEngine:
                 reverted_labels: List[str] = []
                 for label, hive, subkey, name, _ in targets:
                     try:
-                        prev = self._os_backup.get(label)
+                        with self._lock:
+                            prev = self._os_backup.get(label)
                         with winreg.OpenKey(hive, subkey, 0, winreg.KEY_SET_VALUE | getattr(winreg, "KEY_WOW64_64KEY", 0x0100)) as wk:
                             if isinstance(prev, dict) and prev.get("existed"):
                                 winreg.SetValueEx(wk, name, 0, winreg.REG_DWORD, int(prev["value"]))

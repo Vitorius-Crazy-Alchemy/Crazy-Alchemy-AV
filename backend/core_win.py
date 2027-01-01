@@ -829,8 +829,8 @@ KNOWN_SECURITY_SERVICES: Dict[str, List[Dict[str, str]]] = {
         {"port": "443", "protocol": "TCP", "dir": "out", "desc": "Discord_Gateway_Out"},
     ],
     "Loopback": [
-        {"port": "any", "protocol": "ANY", "dir": "in", "desc": "Loopback_Local_In"},
-        {"port": "any", "protocol": "ANY", "dir": "out", "desc": "Loopback_Local_Out"},
+        {"port": "any", "protocol": "ANY", "dir": "in", "desc": "Loopback_Local_In", "remote_ip": "127.0.0.1,::1"},
+        {"port": "any", "protocol": "ANY", "dir": "out", "desc": "Loopback_Local_Out", "remote_ip": "127.0.0.1,::1"},
     ],
     "NTP": [
         {"port": "123", "protocol": "UDP", "dir": "out", "desc": "NTP_Time_Out"},
@@ -855,13 +855,17 @@ def _parse_port_spec(p: Any, default_dir: str = "in") -> Optional[Tuple[str, str
     elif isinstance(p, (str, int)):
         p_str = str(p).strip()
         if "/" in p_str:
-            parts = p_str.split("/", 1)
-            port_num = parts[0].strip()
-            proto = parts[1].strip().upper()
+            parts = [seg.strip() for seg in p_str.split("/")]
+            port_num = parts[0]
+            proto = parts[1].upper() if len(parts) >= 2 and parts[1] else "TCP"
+            if len(parts) >= 3 and parts[2].lower() in ("in", "out"):
+                dir_val = parts[2].lower()
+            else:
+                dir_val = default_dir
         else:
             port_num = p_str
             proto = "TCP"
-        dir_val = default_dir
+            dir_val = default_dir
     else:
         return None
 
@@ -1832,18 +1836,22 @@ class WindowsFirewallCore:
             return False
         p_str, proto_u, act_l, dir_l, rule_name = validated
         try:
-            _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_name}'])
-            cmd = [
-                'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                f'name={rule_name}',
-                f'dir={dir_l}',
-                f'action={act_l}',
-                f'protocol={proto_u}',
-                'profile=any'
-            ]
-            if p_str.lower() != "any":
-                cmd.insert(-1, f'localport={p_str}')
-            res = _run_cmd(cmd)
+            def _apply_port_rule():
+                _run_cmd(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_name}'])
+                cmd = [
+                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+                    f'name={rule_name}',
+                    f'dir={dir_l}',
+                    f'action={act_l}',
+                    f'protocol={proto_u}',
+                    'profile=any'
+                ]
+                if p_str.lower() != "any" and proto_u in ("TCP", "UDP"):
+                    port_key = "localport" if dir_l == "in" else "remoteport"
+                    cmd.insert(-1, f'{port_key}={p_str}')
+                return _run_cmd(cmd)
+
+            res = self._run_fw_serialized(_apply_port_rule)
             self.invalidate_cache()
             if res.returncode == 0:
                 return True
@@ -3686,6 +3694,22 @@ class WindowsFirewallCore:
         s = str(port_val or "").strip().lower()
         return "any" if s in ("", "*", "any") else s
 
+    @staticmethod
+    def _norm_remote_ip_spec(remote_val: Any) -> str:
+        raw = str(remote_val or "").strip()
+        if not raw or raw.lower() in ("*", "any"):
+            return "any"
+        tokens: Set[str] = set()
+        for part in raw.split(","):
+            tok = part.strip()
+            if not tok:
+                continue
+            if tok.lower() in ("*", "any"):
+                return "any"
+            norm = _fast_normalize_com_token(tok) or _normalize_ip_or_cidr(tok) or tok.lower()
+            tokens.add(norm)
+        return ",".join(sorted(tokens)) if tokens else "any"
+
     def _inspect_com_profile_state(self, desired_in_block: bool, desired_out_allow: bool) -> Optional[Tuple[Dict[str, Dict[str, Any]], bool]]:
         """
         Inspects existing VitoriusFW_Prof_* rules and default inbound/outbound policy via serialized COM.
@@ -3707,12 +3731,14 @@ class WindowsFirewallCore:
                     action = "block" if int(r.Action) == 0 else "allow"
                     proto = proto_map.get(int(r.Protocol), str(r.Protocol)).upper()
                     port_raw = r.LocalPorts if direction == "in" else r.RemotePorts
+                    remote_raw = getattr(r, "RemoteAddresses", "*")
                     prev_count = int((existing.get(name) or {}).get("count", 0) or 0)
                     existing[name] = {
                         "direction": direction,
                         "action": action,
                         "protocol": proto,
                         "port": self._norm_port_spec(port_raw),
+                        "remote_ip": self._norm_remote_ip_spec(remote_raw),
                         "profile_mask": int(r.Profiles) & 7,
                         "enabled": bool(r.Enabled),
                         "count": prev_count + 1,
@@ -3758,6 +3784,8 @@ class WindowsFirewallCore:
                     proto = str(spec.get("protocol", "TCP")).strip().upper()
                     direction = spec.get("dir", "in").lower()
                     desc = spec.get("desc", svc)
+                    remote_ip = spec.get("remote_ip")
+                    norm_remote = WindowsFirewallCore._norm_remote_ip_spec(remote_ip)
                     rule_name = f"{RULE_PREFIX}Prof_Svc_{svc}_{desc}_{proto}"
                     enable_val = "no" if rule_name in disabled_set else "yes"
                     cmd = [
@@ -3766,18 +3794,20 @@ class WindowsFirewallCore:
                     ]
                     if proto != "ANY":
                         cmd.append(f'protocol={proto}')
-                    if port_spec.lower() != "any":
+                    if port_spec.lower() != "any" and proto in ("TCP", "UDP"):
                         port_arg = f"localport={port_spec}" if direction == "in" else f"remoteport={port_spec}"
                         cmd.append(port_arg)
+                    if remote_ip:
+                        cmd.append(f'remoteip={remote_ip}')
                     cmd.extend([f'profile={win_profile}', f'enable={enable_val}'])
                     desired[rule_name] = {
-                        "sig": (direction, "allow", proto, WindowsFirewallCore._norm_port_spec(port_spec), target_mask),
+                        "sig": (direction, "allow", proto, WindowsFirewallCore._norm_port_spec(port_spec), target_mask, norm_remote),
                         "direction": direction,
                         "action": "allow",
                         "protocol": proto,
                         "port": port_spec,
                         "profile_mask": target_mask,
-                        "remote_ip": None,
+                        "remote_ip": remote_ip,
                         "enabled": (enable_val == "yes"),
                         "cmd": cmd,
                     }
@@ -3790,25 +3820,31 @@ class WindowsFirewallCore:
                     continue
                 port_num, proto, direction = parsed
                 clean_port_id = port_num.replace('-', '_')
-                rule_name = f"{RULE_PREFIX}Prof_{prefix_tag}_{clean_port_id}_{proto}_{direction}"
-                enable_val = "no" if rule_name in disabled_set else "yes"
-                port_arg = f"localport={port_num}" if direction == "in" else f"remoteport={port_num}"
-                cmd = [
-                    'netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                    f'name={rule_name}', f'dir={direction}', f'action={action}',
-                    f'protocol={proto}', port_arg, f'profile={win_profile}', f'enable={enable_val}'
-                ]
-                desired[rule_name] = {
-                    "sig": (direction, action, proto, WindowsFirewallCore._norm_port_spec(port_num), target_mask),
-                    "direction": direction,
-                    "action": action,
-                    "protocol": proto,
-                    "port": port_num,
-                    "profile_mask": target_mask,
-                    "remote_ip": None,
-                    "enabled": (enable_val == "yes"),
-                    "cmd": cmd,
-                }
+                # Windows Firewall forbids pairing a port filter with protocol=ANY; expand to TCP + UDP
+                expand_protos = ("TCP", "UDP") if (proto == "ANY" and port_num.lower() != "any") else (proto,)
+                for ep in expand_protos:
+                    rule_name = f"{RULE_PREFIX}Prof_{prefix_tag}_{clean_port_id}_{ep}_{direction}"
+                    enable_val = "no" if rule_name in disabled_set else "yes"
+                    port_arg = f"localport={port_num}" if direction == "in" else f"remoteport={port_num}"
+                    cmd = [
+                        'netsh', 'advfirewall', 'firewall', 'add', 'rule',
+                        f'name={rule_name}', f'dir={direction}', f'action={action}',
+                        f'protocol={ep}',
+                    ]
+                    if port_num.lower() != "any":
+                        cmd.append(port_arg)
+                    cmd.extend([f'profile={win_profile}', f'enable={enable_val}'])
+                    desired[rule_name] = {
+                        "sig": (direction, action, ep, WindowsFirewallCore._norm_port_spec(port_num), target_mask, "any"),
+                        "direction": direction,
+                        "action": action,
+                        "protocol": ep,
+                        "port": port_num,
+                        "profile_mask": target_mask,
+                        "remote_ip": None,
+                        "enabled": (enable_val == "yes"),
+                        "cmd": cmd,
+                    }
 
         if not allow_outbound:
             essentials = [
@@ -3819,6 +3855,7 @@ class WindowsFirewallCore:
                 (f"{RULE_PREFIX}Prof_Essential_Loopback", "ANY", "any", "127.0.0.1,::1"),
             ]
             for r_name, proto, port_val, remote_ip in essentials:
+                norm_remote = WindowsFirewallCore._norm_remote_ip_spec(remote_ip)
                 cmd = [
                     'netsh', 'advfirewall', 'firewall', 'add', 'rule',
                     f'name={r_name}', 'dir=out', 'action=allow'
@@ -3830,7 +3867,7 @@ class WindowsFirewallCore:
                 if remote_ip:
                     cmd.append(f'remoteip={remote_ip}')
                 desired[r_name] = {
-                    "sig": ("out", "allow", proto, port_val, 7),
+                    "sig": ("out", "allow", proto, port_val, 7, norm_remote),
                     "direction": "out",
                     "action": "allow",
                     "protocol": proto,
@@ -3867,7 +3904,7 @@ class WindowsFirewallCore:
                 spec = desired_rules.get(r_name)
                 existing_sig = (
                     meta["direction"], meta["action"], meta["protocol"],
-                    meta["port"], meta["profile_mask"]
+                    meta["port"], meta["profile_mask"], meta.get("remote_ip", "any")
                 )
                 if spec is None:
                     to_delete.append(r_name)
@@ -4035,7 +4072,7 @@ class WindowsFirewallCore:
                             spec = desired_rules.get(r_name)
                             existing_sig = (
                                 meta["direction"], meta["action"], meta["protocol"],
-                                meta["port"], meta["profile_mask"]
+                                meta["port"], meta["profile_mask"], meta.get("remote_ip", "any")
                             )
                             if spec is None or meta.get("duplicate") or existing_sig != spec["sig"]:
                                 self.delete_rule_by_name(r_name)

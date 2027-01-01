@@ -178,7 +178,12 @@ class AegisChameleonEngine:
                     self._prev_profile_before_bastion = cur_profile
                     target_profile = "Maximum Security"
                 else:
-                    target_profile = self._prev_profile_before_bastion or "Home"
+                    # Only restore the saved baseline if still on Maximum Security (respect manual switches)
+                    target_profile = (
+                        (self._prev_profile_before_bastion or "Home")
+                        if cur_profile == "Maximum Security"
+                        else cur_profile
+                    )
 
             # Apply profile outside self._lock to avoid lock ordering inversion with profile_mgr._lock
             if want_active:
@@ -220,9 +225,18 @@ class AegisChameleonEngine:
         The rule is registered in Windows Firewall and automatically expunged when the timer expires.
         """
         try:
+            port = int(port)
             duration_sec = int(duration_sec)
         except (TypeError, ValueError):
-            duration_sec = 0
+            logger.warning(f"Rejected Dev-Port Lease with invalid port/duration: port={port!r} duration={duration_sec!r}")
+            return ""
+        proto_upper = str(protocol or "TCP").strip().upper()
+        if not (1 <= port <= 65535):
+            logger.warning(f"Rejected Dev-Port Lease with out-of-range port: {port}")
+            return ""
+        if proto_upper not in ("TCP", "UDP"):
+            logger.warning(f"Rejected Dev-Port Lease with unsupported protocol: {protocol!r}")
+            return ""
         if duration_sec <= 0:
             logger.warning(f"Rejected Dev-Port Lease with non-positive duration: {duration_sec}")
             return ""
@@ -231,12 +245,12 @@ class AegisChameleonEngine:
             ts_tag = int(time.time())
             lease_id = f"devlease_{ts_tag}_{self._lease_counter}"
             # Include timestamp + counter in rule_name so restarts/overlapping leases cannot collide
-            rule_name = f"VitoriusFW_DevLease_{port}_{protocol.upper()}_{ts_tag}_{self._lease_counter}"
+            rule_name = f"VitoriusFW_DevLease_{port}_{proto_upper}_{ts_tag}_{self._lease_counter}"
 
             lease = DevPortLease(
                 lease_id=lease_id,
                 port=port,
-                protocol=protocol.upper(),
+                protocol=proto_upper,
                 process_name=process_name,
                 granted_at=time.time(),
                 duration_sec=duration_sec,

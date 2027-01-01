@@ -145,11 +145,11 @@ BUILTIN_FACTORY_PROFILES = {
         "allowed_services": ["DNS", "HTTPS", "HTTP", "SSH", "CorporateWork", "CoreNetworking", "NTP"],
         "blocked_ports": [],
         "allowed_ports": [
-            {"port": "443", "protocol": "tcp"},
-            {"port": "80", "protocol": "tcp"},
-            {"port": "22", "protocol": "tcp"},
-            {"port": "8443", "protocol": "tcp"},
-            {"port": "8080", "protocol": "tcp"}
+            {"port": "443", "protocol": "tcp", "direction": "out"},
+            {"port": "80", "protocol": "tcp", "direction": "out"},
+            {"port": "22", "protocol": "tcp", "direction": "out"},
+            {"port": "8443", "protocol": "tcp", "direction": "out"},
+            {"port": "8080", "protocol": "tcp", "direction": "out"}
         ],
         "logging": "full",
         "icmp_block": True,
@@ -179,10 +179,10 @@ BUILTIN_FACTORY_PROFILES = {
         "allowed_services": ["DNS", "HTTPS", "HTTP", "CoreNetworking", "Loopback"],
         "blocked_ports": [],
         "allowed_ports": [
-            {"port": "443", "protocol": "tcp"},
-            {"port": "80", "protocol": "tcp"},
-            {"port": "53", "protocol": "udp"},
-            {"port": "53", "protocol": "tcp"}
+            {"port": "443", "protocol": "tcp", "direction": "out"},
+            {"port": "80", "protocol": "tcp", "direction": "out"},
+            {"port": "53", "protocol": "udp", "direction": "out"},
+            {"port": "53", "protocol": "tcp", "direction": "out"}
         ],
         "logging": "full",
         "icmp_block": True,
@@ -322,6 +322,7 @@ class WindowsProfileManager:
                 if not self._active_profile or self._active_profile not in self._config["profiles"]:
                     self._active_profile = "Home" if "Home" in self._config["profiles"] else next(iter(self._config["profiles"]))
                 # Migrate legacy Gaming profile so VPN/Domain/Public/Private adapters, mDNS, and UPnP all work cleanly
+                migrated_any = False
                 gaming_prof = self._config.get("profiles", {}).get("Gaming")
                 if isinstance(gaming_prof, dict):
                     changed_gaming = False
@@ -336,7 +337,39 @@ class WindowsProfileManager:
                             changed_gaming = True
                     if changed_gaming:
                         gaming_prof["allowed_services"] = svcs
-                        self.save_config()
+                        migrated_any = True
+                # Migrate legacy built-in Corporate / Maximum Security allowed_ports missing explicit outbound direction
+                legacy_outbound_ports = {
+                    "Corporate": {("443", "tcp"), ("80", "tcp"), ("22", "tcp"), ("8443", "tcp"), ("8080", "tcp")},
+                    "Maximum Security": {("443", "tcp"), ("80", "tcp"), ("53", "udp"), ("53", "tcp")},
+                }
+                for p_key, expected_pairs in legacy_outbound_ports.items():
+                    prof_obj = self._config.get("profiles", {}).get(p_key)
+                    if not isinstance(prof_obj, dict):
+                        continue
+                    ap_list = prof_obj.get("allowed_ports")
+                    if not isinstance(ap_list, list):
+                        continue
+                    new_ap = []
+                    changed_ap = False
+                    for entry in ap_list:
+                        if (
+                            isinstance(entry, dict)
+                            and "direction" not in entry
+                            and "dir" not in entry
+                            and (str(entry.get("port", "")).strip(), str(entry.get("protocol", "")).strip().lower()) in expected_pairs
+                        ):
+                            fixed_entry = dict(entry)
+                            fixed_entry["direction"] = "out"
+                            new_ap.append(fixed_entry)
+                            changed_ap = True
+                        else:
+                            new_ap.append(entry)
+                    if changed_ap:
+                        prof_obj["allowed_ports"] = new_ap
+                        migrated_any = True
+                if migrated_any:
+                    self.save_config()
                 from backend.network_safeguards import set_global_active_profile
                 set_global_active_profile(self._active_profile)
                 return
@@ -402,12 +435,13 @@ class WindowsProfileManager:
 
     def set_active_profile(self, name: str) -> bool:
         """Sets the active security profile if it exists."""
-        if name in self.get_profiles():
-            self._active_profile = name
-            from backend.network_safeguards import set_global_active_profile
-            set_global_active_profile(name)
-            self.save_config()
-            return True
+        with self._lock:
+            if name in self.get_profiles():
+                self._active_profile = name
+                from backend.network_safeguards import set_global_active_profile
+                set_global_active_profile(name)
+                self.save_config()
+                return True
         return False
 
     def apply_profile(self, name: str, exploit_shield=None) -> bool:
@@ -437,16 +471,27 @@ class WindowsProfileManager:
     def _is_valid_port_spec(entry: Any) -> bool:
         """Validates a port/range string or dict against strict TCP/UDP port numbers (1-65535)."""
         valid_protos = {"tcp", "udp", "any"}
+        valid_dirs = {"in", "out"}
         if isinstance(entry, dict):
             port_val = str(entry.get("port", "")).strip()
             proto_val = str(entry.get("protocol", "tcp")).strip().lower()
             if proto_val not in valid_protos:
                 return False
+            if "direction" in entry and str(entry.get("direction", "")).strip().lower() not in valid_dirs:
+                return False
+            if "dir" in entry and str(entry.get("dir", "")).strip().lower() not in valid_dirs:
+                return False
         elif isinstance(entry, str):
             raw = entry.strip()
             if "/" in raw:
-                port_val, proto_val = [part.strip() for part in raw.split("/", 1)]
-                if proto_val.lower() not in valid_protos:
+                parts = [part.strip() for part in raw.split("/")]
+                if len(parts) > 3:
+                    return False
+                port_val = parts[0]
+                proto_val = parts[1].lower() if len(parts) >= 2 and parts[1] else "tcp"
+                if proto_val not in valid_protos:
+                    return False
+                if len(parts) == 3 and parts[2].lower() not in valid_dirs:
                     return False
             else:
                 port_val = raw
@@ -474,10 +519,11 @@ class WindowsProfileManager:
             return False, "Profile data must be a JSON dictionary."
 
         # Optional string fields
-        if "description" in data and not isinstance(data["description"], str):
-            return False, "'description' must be a string."
-        if "tier" in data and not isinstance(data["tier"], str):
-            return False, "'tier' must be a string."
+        for s_field in ("description", "tier", "icon", "logging", "compliance"):
+            if s_field in data and not isinstance(data[s_field], str):
+                return False, f"'{s_field}' must be a string."
+        if "rate_limit" in data and not isinstance(data["rate_limit"], bool):
+            return False, "'rate_limit' must be a boolean (true/false)."
         if "windows_profile" in data:
             if not isinstance(data["windows_profile"], str):
                 return False, "'windows_profile' must be a string."
@@ -515,10 +561,6 @@ class WindowsProfileManager:
         if not name:
             return False, "Profile name cannot be empty."
 
-        profiles = self._config.setdefault("profiles", {})
-        if name in profiles:
-            return False, f"Profile '{name}' already exists."
-
         valid, err = self.validate_profile_schema(profile_data)
         if not valid:
             return False, f"Schema validation error: {err}"
@@ -539,18 +581,20 @@ class WindowsProfileManager:
         }
         if "compliance" in profile_data:
             normalized["compliance"] = str(profile_data["compliance"])
+        if "rate_limit" in profile_data:
+            normalized["rate_limit"] = bool(profile_data["rate_limit"])
 
-        profiles[name] = normalized
-        self.save_config()
+        with self._lock:
+            profiles = self._config.setdefault("profiles", {})
+            if name in profiles:
+                return False, f"Profile '{name}' already exists."
+            profiles[name] = normalized
+            self.save_config()
         logger.info(f"Created custom security profile: {name}")
         return True, "Profile created successfully."
 
     def update_profile(self, name: str, profile_data: Dict[str, Any]) -> Tuple[bool, str]:
         """Updates an existing security profile."""
-        profiles = self._config.setdefault("profiles", {})
-        if name not in profiles:
-            return False, f"Profile '{name}' not found."
-
         valid, err = self.validate_profile_schema(profile_data)
         if not valid:
             return False, f"Schema validation error: {err}"
@@ -562,33 +606,41 @@ class WindowsProfileManager:
             "rate_limit", "compliance",
         }
         filtered_update = {k: v for k, v in profile_data.items() if k in allowed_keys}
-        profiles[name].update(filtered_update)
-        self.save_config()
+        if "tier" in filtered_update:
+            filtered_update["tier"] = str(filtered_update["tier"]).lower()
+
+        with self._lock:
+            profiles = self._config.setdefault("profiles", {})
+            if name not in profiles:
+                return False, f"Profile '{name}' not found."
+            profiles[name].update(filtered_update)
+            self.save_config()
         logger.info(f"Updated security profile: {name}")
         return True, "Profile updated successfully."
 
     def delete_profile(self, name: str, force: bool = False) -> Tuple[bool, str]:
         """Deletes a profile. Active profile and default factory profiles are protected."""
-        profiles = self._config.setdefault("profiles", {})
-        if name not in profiles:
-            return False, f"Profile '{name}' not found."
+        with self._lock:
+            profiles = self._config.setdefault("profiles", {})
+            if name not in profiles:
+                return False, f"Profile '{name}' not found."
 
-        if name == self._active_profile:
-            return False, f"Cannot delete the currently active profile '{name}'. Switch to another profile first."
+            if name == self._active_profile:
+                return False, f"Cannot delete the currently active profile '{name}'. Switch to another profile first."
 
-        if not force and name in BUILTIN_FACTORY_PROFILES:
-            return False, f"Cannot delete factory built-in profile '{name}'."
+            if not force and name in BUILTIN_FACTORY_PROFILES:
+                return False, f"Cannot delete factory built-in profile '{name}'."
 
-        del profiles[name]
-        self.save_config()
+            del profiles[name]
+            self.save_config()
         logger.info(f"Deleted security profile: {name}")
         return True, f"Profile '{name}' deleted successfully."
 
     @staticmethod
     def _build_fallback_factory_config() -> Dict[str, Any]:
         return {
-            "version": "4.3.1 Symbiosis",
-            "app_name": "Crazy Alchemy v4.3.1 Symbiosis",
+            "version": "4.3.3 Symbiosis",
+            "app_name": "Crazy Alchemy v4.3.3 Symbiosis",
             "active_profile": "Home",
             "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
             "settings": {
@@ -660,10 +712,11 @@ class WindowsProfileManager:
         cfg = self.get_factory_default_config()
         defaults = cfg.get("profiles") or json.loads(json.dumps(BUILTIN_FACTORY_PROFILES))
 
-        self._config["profiles"] = defaults
-        if self._active_profile not in defaults:
-            self._active_profile = "Home"
-        self.save_config()
+        with self._lock:
+            self._config["profiles"] = defaults
+            if self._active_profile not in defaults:
+                self._active_profile = "Home"
+            self.save_config()
         logger.info("Restored security profiles to factory default configuration.")
         return True
 
@@ -700,7 +753,7 @@ class WindowsProfileManager:
             return False
         payload = {
             "format": "crazy_alchemy_profile",
-            "version": "4.3.1",
+            "version": "4.3.3",
             "exported_at": local_now_iso(),
             "profile_name": name,
             "profile_data": prof

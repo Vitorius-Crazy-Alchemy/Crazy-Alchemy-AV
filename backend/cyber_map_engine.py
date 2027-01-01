@@ -504,6 +504,8 @@ class CyberMapTelemetryEngine:
         self._browser_detect_cache: Tuple[float, Dict[str, Any]] = (0.0, {})
         self._ea_cache: Tuple[float, List[Dict[str, Any]], int] = (0.0, [], 0)
         self._last_snapshot: Optional[CyberCitySnapshot] = None
+        self._deep_proc_cache: Dict[int, Tuple[float, Dict[str, Any]]] = {}
+        self._sha256_cache: Dict[str, Tuple[float, int, str]] = {}
         self.packet_tap_provider: Optional[Any] = None
         self.ip_history = subsystems.get("ip_history") or get_ip_history_store()
         self._pinned_recent_ips: Dict[str, float] = {}
@@ -1627,7 +1629,7 @@ class CyberMapTelemetryEngine:
             elif unsigned_wan:
                 risk = max(risk, 0.42)
                 flags.append("UNSIGNED WAN")
-            proc_exposed_ports = sorted(p for p in bucket["listen_ports"] if p in exposed_listen_ports)
+            proc_exposed_ports = sorted({p for (p, _pr) in bucket["listen_ports"] if p in exposed_listen_ports})
             if proc_exposed_ports:
                 flags.append(f"EXPOSED:{len(proc_exposed_ports)}")
 
@@ -1892,9 +1894,11 @@ class CyberMapTelemetryEngine:
                     "canary_poison": None,
                     "mirage_sessions": [],
                     "programs": set(),
+                    "pids": set(),
                     "exe_paths": set(),
                     "protocols": set(),
                     "risky_ports": set(),
+                    "service_ports": {},
                     "connected_to_infected_proc": False,
                     "first_seen": 0.0,
                     "last_seen": 0.0,
@@ -2005,6 +2009,8 @@ class CyberMapTelemetryEngine:
             r_info["last_seen"] = max(r_info["last_seen"], now)
             if prog:
                 r_info["programs"].add(prog)
+            if pid > 0:
+                r_info["pids"].add(pid)
             r_info["protocols"].add(proto)
             proc_node_cur = nodes.get(p_key)
             if proc_node_cur and proc_node_cur.metadata.get("exe_path"):
@@ -2036,6 +2042,26 @@ class CyberMapTelemetryEngine:
                 direction = "OUTBOUND"
                 src_id = p_key
                 dst_id = f"ext:{rip}"
+
+            sp_svc = resolve_service_name(
+                protocol=proto, local_port=lport, remote_port=rport, direction=direction, program=prog
+            )
+            sp_key = (direction, proto, lport, rport, pid)
+            sp_rec = r_info["service_ports"].get(sp_key)
+            if sp_rec is None:
+                r_info["service_ports"][sp_key] = {
+                    "direction": direction,
+                    "protocol": proto,
+                    "local_port": lport,
+                    "remote_port": rport,
+                    "service": sp_svc,
+                    "pid": pid,
+                    "program": prog,
+                    "state": state,
+                    "count": 1,
+                }
+            else:
+                sp_rec["count"] += 1
 
             agg_k = (src_id, dst_id, direction, proto, lport, rport)
             rec = edge_agg.setdefault(agg_k, {
@@ -2105,7 +2131,28 @@ class CyberMapTelemetryEngine:
             r_info["last_seen"] = max(r_info["last_seen"], iev_last_seen or now)
             if iev_prog:
                 r_info["programs"].add(iev_prog)
+            if iev_pid > 0:
+                r_info["pids"].add(iev_pid)
             r_info["protocols"].add(proto)
+            sp_svc_i = resolve_service_name(
+                protocol=proto, local_port=lport, remote_port=sport, direction="INBOUND", program=iev_prog
+            )
+            sp_key_i = ("INBOUND", proto, lport, sport, iev_pid)
+            sp_rec_i = r_info["service_ports"].get(sp_key_i)
+            if sp_rec_i is None:
+                r_info["service_ports"][sp_key_i] = {
+                    "direction": "INBOUND",
+                    "protocol": proto,
+                    "local_port": lport,
+                    "remote_port": sport,
+                    "service": sp_svc_i,
+                    "pid": iev_pid,
+                    "program": iev_prog or "System",
+                    "state": iev_state,
+                    "count": hits,
+                }
+            else:
+                sp_rec_i["count"] += hits
             if dst_id in infected_proc_keys:
                 r_info["connected_to_infected_proc"] = True
             if lport:
@@ -2806,7 +2853,14 @@ class CyberMapTelemetryEngine:
                     "last_seen": last_seen_ts,
                     "block_reason": str(hist_info.get("block_reason", "") or ""),
                     "services": hist_services,
-                    "programs": hist_programs,
+                    "programs": hist_programs or sorted(p for p in r_info.get("programs", ()) if p),
+                    "pids": sorted(r_info.get("pids", ())),
+                    "live_programs": sorted(p for p in r_info.get("programs", ()) if p),
+                    "exe_paths": sorted(r_info.get("exe_paths", ())),
+                    "service_ports": sorted(
+                        r_info.get("service_ports", {}).values(),
+                        key=lambda x: (-int(x.get("count", 0)), x.get("direction", ""), int(x.get("remote_port", 0) or x.get("local_port", 0))),
+                    )[:32],
                     "telemetry": tel_verdict.to_dict() if tel_verdict and tel_verdict.is_telemetry else None,
                 },
             )
@@ -3244,3 +3298,618 @@ class CyberMapTelemetryEngine:
                             next_frontier.add(other)
             frontier = next_frontier
         return node_set, edge_set
+
+    # ── Deep Local Forensics Dossier (100% offline, zero external queries) ──
+
+    def _get_exe_sha256_cached(self, exe_path: str, max_bytes: int = 128 * 1024 * 1024) -> str:
+        """Computes and caches SHA-256 of an executable safely (skips files > max_bytes)."""
+        if not exe_path or not os.path.isfile(exe_path):
+            return ""
+        try:
+            st = os.stat(exe_path)
+            if st.st_size > max_bytes:
+                return f"(skipped >{max_bytes // (1024 * 1024)}MB)"
+            norm = os.path.normcase(os.path.normpath(exe_path))
+            with self._lock:
+                hit = self._sha256_cache.get(norm)
+            if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+                return hit[2]
+            h = hashlib.sha256()
+            with open(exe_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(262144)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            digest = h.hexdigest()
+            with self._lock:
+                if len(self._sha256_cache) > 512:
+                    self._sha256_cache.clear()
+                self._sha256_cache[norm] = (st.st_mtime, st.st_size, digest)
+            return digest
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _classify_local_file(fpath: str, watch_paths: List[str], proc_name: str = "") -> Tuple[str, str]:
+        try:
+            from backend.enterprise_audit import classify_file_sensitivity
+            sev, cat = classify_file_sensitivity(fpath, watch_paths, process_name=proc_name)
+            if sev == "IGNORE":
+                return "LOW", "System / Library File"
+            return sev, cat
+        except Exception:
+            low = fpath.lower()
+            if any(k in low for k in (".kdbx", "login data", "cookies", "wallets", ".ssh", "id_rsa", ".pfx", ".pem", "credentials", "web data")):
+                return "CRITICAL", "Credentials / Keys / Wallet"
+            if any(k in low for k in ("\\appdata\\", "\\temp\\", "\\downloads\\", "\\desktop\\", "\\documents\\")):
+                return "MEDIUM", "User / App Data"
+            if low.endswith((".db", ".sqlite", ".sqlite3", ".json", ".ini", ".cfg", ".conf", ".xml", ".yaml", ".yml", ".env")):
+                return "HIGH", "Config / Database"
+            if low.endswith(".log"):
+                return "LOW", "Log File"
+            return "LOW", "Open File"
+
+    def inspect_process_deep(
+        self,
+        pid: int,
+        force: bool = False,
+        include_hash: bool = True,
+        max_files: int = 80,
+        max_dlls: int = 40,
+    ) -> Dict[str, Any]:
+        """
+        Collects a comprehensive local forensic profile for a running PID:
+        identity, ancestry chain, user, uptime, cmdline, cwd, exe hash/trust,
+        CPU/RAM/IO/threads/handles, open files (sensitivity-classified),
+        notable loaded DLLs/modules, live sockets, and EnterpriseAudit file history.
+        """
+        pid_i = int(pid or 0)
+        if not HAS_PSUTIL or pid_i <= 4:
+            return {
+                "pid": pid_i,
+                "alive": pid_i in (0, 4),
+                "name": "System" if pid_i in (0, 4) else "Unknown",
+                "error": "Kernel / protected system PID — detailed handle enumeration restricted." if pid_i in (0, 4) else "psutil unavailable",
+                "open_files": [],
+                "dlls": [],
+                "sockets": [],
+                "ancestry": [],
+                "historical_files": [],
+            }
+        now = time.time()
+        if not force:
+            with self._lock:
+                cached = self._deep_proc_cache.get(pid_i)
+            if cached and (now - cached[0]) < 2.5:
+                return dict(cached[1])
+
+        ea = self._get("enterprise_audit")
+        watch_paths: List[str] = []
+        if ea is not None:
+            try:
+                watch_paths = [str(w.get("path") or "") for w in (ea.get_watch_paths() or []) if w.get("path")]
+            except Exception:
+                watch_paths = []
+
+        info: Dict[str, Any] = {
+            "pid": pid_i,
+            "alive": False,
+            "name": "",
+            "exe_path": "",
+            "cmdline": "",
+            "cwd": "",
+            "username": "",
+            "status": "",
+            "create_time": 0.0,
+            "uptime_sec": 0.0,
+            "ppid": 0,
+            "parent_name": "",
+            "ancestry": [],
+            "cpu_percent": 0.0,
+            "ram_rss_mb": 0.0,
+            "ram_vms_mb": 0.0,
+            "ram_percent": 0.0,
+            "num_threads": 0,
+            "num_handles": 0,
+            "io_read_mb": 0.0,
+            "io_write_mb": 0.0,
+            "in_staging_dir": False,
+            "is_signed": False,
+            "sha256": "",
+            "open_files": [],
+            "open_files_total": 0,
+            "open_files_restricted": False,
+            "sensitive_files_count": 0,
+            "dlls": [],
+            "dlls_total": 0,
+            "notable_dlls_count": 0,
+            "sockets": [],
+            "historical_files": [],
+            "error": "",
+        }
+
+        try:
+            proc = psutil.Process(pid_i)
+            info["alive"] = True
+            info["name"] = proc.name() or f"PID {pid_i}"
+            try:
+                info["status"] = str(proc.status() or "")
+            except Exception:
+                pass
+            try:
+                info["exe_path"] = proc.exe() or ""
+            except Exception:
+                pass
+            try:
+                cl = proc.cmdline() or []
+                info["cmdline"] = " ".join(cl)[:800]
+            except Exception:
+                pass
+            try:
+                info["cwd"] = proc.cwd() or ""
+            except Exception:
+                pass
+            try:
+                info["username"] = proc.username() or ""
+            except Exception:
+                pass
+            try:
+                ct = float(proc.create_time() or 0.0)
+                info["create_time"] = ct
+                info["uptime_sec"] = max(0.0, now - ct) if ct > 0 else 0.0
+            except Exception:
+                pass
+            try:
+                info["ppid"] = int(proc.ppid() or 0)
+            except Exception:
+                pass
+
+            # Build full ancestry chain (guarding against cycles & PID reuse)
+            ancestry: List[Dict[str, Any]] = []
+            seen_pids: Set[int] = {pid_i}
+            cur_p = proc
+            for _ in range(8):
+                try:
+                    cpid = int(cur_p.ppid() or 0)
+                except Exception:
+                    break
+                if cpid <= 0 or cpid in seen_pids:
+                    break
+                seen_pids.add(cpid)
+                try:
+                    p_obj = psutil.Process(cpid)
+                    p_name = p_obj.name() or f"PID {cpid}"
+                    ancestry.append({"pid": cpid, "name": p_name})
+                    cur_p = p_obj
+                except Exception:
+                    ancestry.append({"pid": cpid, "name": "System" if cpid == 4 else f"PID {cpid}"})
+                    break
+            ancestry.reverse()
+            info["ancestry"] = ancestry
+            if ancestry:
+                info["parent_name"] = ancestry[-1]["name"]
+
+            # Resource & I/O telemetry
+            try:
+                info["cpu_percent"] = round(float(proc.cpu_percent(interval=0.0) or 0.0), 1)
+            except Exception:
+                pass
+            try:
+                mi = proc.memory_info()
+                info["ram_rss_mb"] = round(mi.rss / (1024.0 * 1024.0), 1)
+                info["ram_vms_mb"] = round(mi.vms / (1024.0 * 1024.0), 1)
+            except Exception:
+                pass
+            try:
+                info["ram_percent"] = round(float(proc.memory_percent() or 0.0), 2)
+            except Exception:
+                pass
+            try:
+                info["num_threads"] = int(proc.num_threads() or 0)
+            except Exception:
+                pass
+            try:
+                if hasattr(proc, "num_handles"):
+                    info["num_handles"] = int(proc.num_handles() or 0)
+                elif hasattr(proc, "num_fds"):
+                    info["num_handles"] = int(proc.num_fds() or 0)
+            except Exception:
+                pass
+            try:
+                io = proc.io_counters()
+                info["io_read_mb"] = round(io.read_bytes / (1024.0 * 1024.0), 2)
+                info["io_write_mb"] = round(io.write_bytes / (1024.0 * 1024.0), 2)
+            except Exception:
+                pass
+
+            # Binary trust & cached SHA-256
+            if info["exe_path"]:
+                in_stg, is_sig = self._get_exe_trust_flags(info["exe_path"])
+                info["in_staging_dir"] = in_stg
+                info["is_signed"] = is_sig
+                if include_hash:
+                    info["sha256"] = self._get_exe_sha256_cached(info["exe_path"])
+
+            # Open files (classified by sensitivity)
+            sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+            open_files_raw: List[Dict[str, Any]] = []
+            try:
+                for f_obj in proc.open_files():
+                    fpath = str(getattr(f_obj, "path", "") or "")
+                    if not fpath:
+                        continue
+                    sev, cat = self._classify_local_file(fpath, watch_paths, info["name"])
+                    open_files_raw.append({
+                        "file_path": fpath,
+                        "sensitivity": sev,
+                        "category": cat,
+                        "mode": str(getattr(f_obj, "mode", "") or ""),
+                    })
+            except psutil.AccessDenied:
+                info["open_files_restricted"] = True
+            except Exception:
+                pass
+            open_files_raw.sort(key=lambda r: (sev_order.get(r["sensitivity"], 9), r["file_path"].lower()))
+            info["open_files_total"] = len(open_files_raw)
+            info["sensitive_files_count"] = sum(1 for r in open_files_raw if r["sensitivity"] in ("CRITICAL", "HIGH"))
+            info["open_files"] = open_files_raw[:max_files]
+
+            # Loaded DLLs / mapped libraries (prioritize non-Windows / staging modules)
+            dlls_out: List[Dict[str, Any]] = []
+            try:
+                seen_dlls: Set[str] = set()
+                win_dir = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows"))
+                for m in proc.memory_maps(grouped=True):
+                    mp = str(getattr(m, "path", "") or "")
+                    if not mp or mp in seen_dlls:
+                        continue
+                    seen_dlls.add(mp)
+                    mp_norm = os.path.normcase(mp)
+                    is_sys = mp_norm.startswith(win_dir)
+                    is_staging = any(tok in mp_norm for tok in ("\\temp\\", "\\tmp\\", "\\downloads\\", "\\public\\", "\\appdata\\local\\temp\\"))
+                    rss_kb = round(float(getattr(m, "rss", 0) or 0) / 1024.0, 1)
+                    dlls_out.append({
+                        "path": mp,
+                        "name": os.path.basename(mp),
+                        "is_system": is_sys,
+                        "is_staging": is_staging,
+                        "rss_kb": rss_kb,
+                    })
+            except (psutil.AccessDenied, psutil.NoSuchProcess):
+                pass
+            except Exception:
+                pass
+            dlls_out.sort(key=lambda d: (0 if d["is_staging"] else (1 if not d["is_system"] else 2), -d["rss_kb"], d["name"].lower()))
+            info["dlls_total"] = len(dlls_out)
+            info["notable_dlls_count"] = sum(1 for d in dlls_out if not d["is_system"])
+            info["dlls"] = dlls_out[:max_dlls]
+
+            # Live sockets owned by this PID
+            sock_list: List[Dict[str, Any]] = []
+            try:
+                conns = proc.net_connections(kind="inet") if hasattr(proc, "net_connections") else proc.connections(kind="inet")
+                for cx in conns:
+                    proto = "UDP" if cx.type == 2 else "TCP"
+                    lip = _normalize_ip(cx.laddr.ip) if cx.laddr else ""
+                    lport = int(cx.laddr.port) if cx.laddr else 0
+                    rip = _normalize_ip(cx.raddr.ip) if cx.raddr else ""
+                    rport = int(cx.raddr.port) if cx.raddr else 0
+                    st_name = str(getattr(cx, "status", "") or "").upper()
+                    if proto == "UDP" and not st_name:
+                        st_name = "LISTEN" if (not rip and lport > 0) else "ACTIVE"
+                    direction = "LISTEN" if st_name == "LISTEN" or (not rip) else (
+                        "INTERNAL" if _is_loopback_or_unspecified(rip) else (
+                            "INBOUND" if (lport > 0 and lport < 49152 and rport >= 49152) else "OUTBOUND"
+                        )
+                    )
+                    svc = resolve_service_name(
+                        protocol=proto, local_port=lport, remote_port=rport, direction=direction, program=info["name"]
+                    )
+                    sock_list.append({
+                        "protocol": proto,
+                        "direction": direction,
+                        "local_ip": lip,
+                        "local_port": lport,
+                        "remote_ip": rip,
+                        "remote_port": rport,
+                        "state": st_name,
+                        "service": svc,
+                    })
+            except Exception:
+                pass
+            sock_list.sort(key=lambda s: (0 if s["direction"] in ("OUTBOUND", "INBOUND") else 1, s["remote_ip"], s["remote_port"], s["local_port"]))
+            info["sockets"] = sock_list[:100]
+
+        except psutil.NoSuchProcess:
+            info["alive"] = False
+            info["error"] = f"Process PID {pid_i} has already exited."
+        except psutil.AccessDenied:
+            info["alive"] = True
+            info["error"] = f"Access denied reading full internals of PID {pid_i} (try running elevated)."
+        except Exception as exc:
+            info["error"] = str(exc)
+
+        # Pull historical file accesses recorded by EnterpriseAuditEngine
+        if ea is not None and info.get("name"):
+            try:
+                hist_f = ea.query_file_accesses(limit=40) or []
+                pname_low = info["name"].lower()
+                matched_hf = [
+                    r for r in hist_f
+                    if str(r.get("process_name") or "").lower() == pname_low or int(r.get("pid") or 0) == pid_i
+                ]
+                info["historical_files"] = matched_hf[:25]
+            except Exception:
+                pass
+
+        with self._lock:
+            if len(self._deep_proc_cache) > 256:
+                cutoff = now - 30.0
+                self._deep_proc_cache = {k: v for k, v in self._deep_proc_cache.items() if v[0] >= cutoff}
+            self._deep_proc_cache[pid_i] = (now, dict(info))
+        return info
+
+    def inspect_node_deep(
+        self,
+        node: CyberNode,
+        snapshot: Optional[CyberCitySnapshot] = None,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Builds a unified local Deep Forensics Dossier for ANY Gibson 3D node."""
+        snap = snapshot or self._last_snapshot
+        md = node.metadata or {}
+        dossier: Dict[str, Any] = {
+            "node_id": node.node_id,
+            "kind": node.kind,
+            "label": node.label,
+            "zone": node.zone,
+            "timestamp": time.time(),
+            "processes": [],
+            "services": [],
+            "audit_summary": {},
+            "audit_files": [],
+            "audit_telemetry": [],
+            "notes": [],
+        }
+
+        target_pids: Set[int] = set()
+        if node.kind == "process":
+            pid = int(md.get("pid", 0) or 0)
+            if pid > 0:
+                target_pids.add(pid)
+            for lport, proto in (md.get("listen_ports") or []):
+                dossier["services"].append({
+                    "direction": "LISTEN",
+                    "protocol": str(proto),
+                    "local_port": int(lport),
+                    "remote_port": 0,
+                    "service": resolve_service_name(protocol=str(proto), local_port=int(lport), direction="INBOUND", program=str(md.get("program", ""))),
+                    "pid": pid,
+                    "program": str(md.get("program", "") or node.label),
+                    "remote_ip": "*",
+                    "state": "LISTEN",
+                    "count": 1,
+                })
+            if snap:
+                for e in snap.edges:
+                    if e.source_id == node.node_id or e.target_id == node.node_id:
+                        rip = str(e.metadata.get("remote_ip", "") or "")
+                        svc = str(e.metadata.get("service", "") or "") or resolve_service_name(
+                            protocol=e.protocol, local_port=e.local_port, remote_port=e.remote_port, direction=e.direction
+                        )
+                        dossier["services"].append({
+                            "direction": e.direction,
+                            "protocol": e.protocol,
+                            "local_port": e.local_port,
+                            "remote_port": e.remote_port,
+                            "service": svc,
+                            "pid": pid,
+                            "program": str(md.get("program", "") or node.label),
+                            "remote_ip": rip or (e.target_id if e.source_id == node.node_id else e.source_id),
+                            "state": e.state,
+                            "count": e.conn_count,
+                        })
+
+        elif node.kind == "remote_host":
+            rip = _normalize_ip(str(md.get("ip", "") or node.label))
+            dossier["ip"] = rip
+            for sp in (md.get("service_ports") or []):
+                dossier["services"].append(dict(sp))
+                sp_pid = int(sp.get("pid", 0) or 0)
+                if sp_pid > 0:
+                    target_pids.add(sp_pid)
+            for p_i in (md.get("pids") or []):
+                if int(p_i or 0) > 0:
+                    target_pids.add(int(p_i))
+
+            if snap:
+                for e in snap.edges:
+                    if e.source_id == node.node_id or e.target_id == node.node_id:
+                        for ep in (e.metadata.get("pids") or []):
+                            if int(ep or 0) > 0:
+                                target_pids.add(int(ep))
+                        peer_id = e.target_id if e.source_id == node.node_id else e.source_id
+                        if peer_id.startswith("proc:pid:"):
+                            try:
+                                target_pids.add(int(peer_id.split(":")[-1]))
+                            except ValueError:
+                                pass
+                        if not dossier["services"]:
+                            svc = str(e.metadata.get("service", "") or "") or resolve_service_name(
+                                protocol=e.protocol, local_port=e.local_port, remote_port=e.remote_port, direction=e.direction
+                            )
+                            dossier["services"].append({
+                                "direction": e.direction,
+                                "protocol": e.protocol,
+                                "local_port": e.local_port,
+                                "remote_port": e.remote_port,
+                                "service": svc,
+                                "pid": (e.metadata.get("pids") or [0])[0],
+                                "program": ", ".join(e.metadata.get("programs") or []) or peer_id,
+                                "remote_ip": rip,
+                                "state": e.state,
+                                "count": e.conn_count,
+                            })
+
+            # Enrich from EnterpriseAuditEngine historical IP dossier (zero network calls)
+            ea = self._get("enterprise_audit")
+            if ea is not None and rip:
+                try:
+                    ea_dos = ea.get_ip_dossier(rip) or {}
+                    dossier["audit_summary"] = ea_dos.get("summary") or {}
+                    dossier["audit_files"] = list(ea_dos.get("file_accesses") or [])[:40]
+                    dossier["audit_telemetry"] = list(ea_dos.get("telemetry_events") or [])[:25]
+                    for lp in (ea_dos.get("processes") or []):
+                        l_pid = int(lp.get("pid") or 0)
+                        if l_pid > 4 and len(target_pids) < 12 and _is_pid_alive(l_pid):
+                            # Record historical process association even if live socket rotated
+                            target_pids.add(l_pid)
+                except Exception:
+                    pass
+
+            # Also pull historical services from IPConnectionHistoryStore if no live service_ports exist
+            if not dossier["services"]:
+                for hrec in (md.get("connection_history") or [])[:25]:
+                    dossier["services"].append({
+                        "direction": str(hrec.get("direction", "OUTBOUND")),
+                        "protocol": str(hrec.get("protocol", "TCP")),
+                        "local_port": int(hrec.get("local_port", 0) or 0),
+                        "remote_port": int(hrec.get("remote_port", 0) or 0),
+                        "service": str(hrec.get("service", "") or ""),
+                        "pid": int(hrec.get("pid", 0) or 0),
+                        "program": str(hrec.get("program", "System")),
+                        "remote_ip": rip,
+                        "state": str(hrec.get("state", "HISTORY")),
+                        "count": int(hrec.get("hit_count", 1) or 1),
+                    })
+
+        elif node.kind == "service_pod":
+            # Service pod: show own Crazy Alchemy PID + every process connected to this pod
+            self_pid = os.getpid()
+            target_pids.add(self_pid)
+            if snap:
+                for e in snap.edges:
+                    if e.source_id == node.node_id or e.target_id == node.node_id:
+                        peer_id = e.target_id if e.source_id == node.node_id else e.source_id
+                        if peer_id.startswith("proc:pid:"):
+                            try:
+                                target_pids.add(int(peer_id.split(":")[-1]))
+                            except ValueError:
+                                pass
+                        dossier["services"].append({
+                            "direction": e.direction,
+                            "protocol": e.protocol,
+                            "local_port": e.local_port,
+                            "remote_port": e.remote_port,
+                            "service": e.label,
+                            "pid": self_pid,
+                            "program": peer_id,
+                            "remote_ip": str(e.metadata.get("remote_ip", "") or ""),
+                            "state": e.state,
+                            "count": e.conn_count,
+                        })
+            dossier["notes"].append(f"Shield service pod: {node.label} (Host PID {self_pid})")
+
+        elif node.kind == "citadel":
+            # Citadel: full local listening service inventory across the machine
+            if snap:
+                for n in snap.nodes:
+                    if n.kind == "process" and n.metadata.get("listen_ports"):
+                        npid = int(n.metadata.get("pid", 0) or 0)
+                        nprog = str(n.metadata.get("program", "") or n.label)
+                        for lport, proto in n.metadata["listen_ports"]:
+                            dossier["services"].append({
+                                "direction": "LISTEN",
+                                "protocol": str(proto),
+                                "local_port": int(lport),
+                                "remote_port": 0,
+                                "service": resolve_service_name(protocol=str(proto), local_port=int(lport), direction="INBOUND", program=nprog),
+                                "pid": npid,
+                                "program": nprog,
+                                "remote_ip": "LOCALHOST",
+                                "state": "LISTEN",
+                                "count": 1,
+                            })
+                        if npid > 4 and len(target_pids) < 6:
+                            target_pids.add(npid)
+            target_pids.add(os.getpid())
+            dossier["services"].sort(key=lambda s: int(s.get("local_port", 0) or 0))
+
+        elif node.kind == "decoy_tower":
+            target_pids.add(os.getpid())
+            dossier["services"].append({
+                "direction": "LISTEN",
+                "protocol": str(md.get("protocol", "TCP")),
+                "local_port": int(md.get("port", 0) or 0),
+                "remote_port": 0,
+                "service": f"TrapNet Decoy ({md.get('label', 'Bait')})",
+                "pid": os.getpid(),
+                "program": "CrazyAlchemy TrapNet",
+                "remote_ip": "0.0.0.0",
+                "state": "ARMED" if md.get("is_active") else "OFFLINE",
+                "count": int(md.get("hits_count", 0) or 0),
+            })
+
+        for pid_val in sorted(target_pids)[:10]:
+            dossier["processes"].append(
+                self.inspect_process_deep(pid_val, force=force, include_hash=True, max_files=60, max_dlls=30)
+            )
+        return dossier
+
+    def inspect_edge_deep(
+        self,
+        edge: CyberEdge,
+        snapshot: Optional[CyberCitySnapshot] = None,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Builds a unified local Deep Forensics Dossier for a selected 3D conduit/edge."""
+        snap = snapshot or self._last_snapshot
+        rip = _normalize_ip(str(edge.metadata.get("remote_ip", "") or ""))
+        svc = str(edge.metadata.get("service", "") or "") or resolve_service_name(
+            protocol=edge.protocol, local_port=edge.local_port, remote_port=edge.remote_port, direction=edge.direction
+        )
+        pids: Set[int] = {int(p) for p in (edge.metadata.get("pids") or []) if int(p or 0) > 0}
+        for nid in (edge.source_id, edge.target_id):
+            if nid.startswith("proc:pid:"):
+                try:
+                    pids.add(int(nid.split(":")[-1]))
+                except ValueError:
+                    pass
+        dossier: Dict[str, Any] = {
+            "edge_id": edge.edge_id,
+            "kind": "edge",
+            "label": edge.label,
+            "ip": rip,
+            "timestamp": time.time(),
+            "processes": [
+                self.inspect_process_deep(p, force=force, include_hash=True, max_files=60, max_dlls=30)
+                for p in sorted(pids)[:8]
+            ],
+            "services": [{
+                "direction": edge.direction,
+                "protocol": edge.protocol,
+                "local_port": edge.local_port,
+                "remote_port": edge.remote_port,
+                "service": svc,
+                "pid": (sorted(pids)[0] if pids else 0),
+                "program": ", ".join(edge.metadata.get("programs") or []) or "—",
+                "remote_ip": rip or edge.target_id,
+                "state": edge.state,
+                "count": edge.conn_count,
+            }],
+            "audit_summary": {},
+            "audit_files": [],
+            "audit_telemetry": [],
+            "notes": [],
+        }
+        ea = self._get("enterprise_audit")
+        if ea is not None and rip:
+            try:
+                ea_dos = ea.get_ip_dossier(rip) or {}
+                dossier["audit_summary"] = ea_dos.get("summary") or {}
+                dossier["audit_files"] = list(ea_dos.get("file_accesses") or [])[:40]
+                dossier["audit_telemetry"] = list(ea_dos.get("telemetry_events") or [])[:25]
+            except Exception:
+                pass
+        return dossier

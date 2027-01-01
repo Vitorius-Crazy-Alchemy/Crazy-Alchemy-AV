@@ -15,6 +15,7 @@ Provides safe, auditable, non-destructive-by-default PC maintenance subsystems:
 
 from __future__ import annotations
 
+import codecs
 import concurrent.futures
 import ctypes
 import glob
@@ -59,13 +60,85 @@ def _ps_quote(val: str) -> str:
     return "'" + str(val).replace("'", "''") + "'"
 
 
+def _resolve_system_exe(exe_name: str) -> str:
+    """Resolves a Windows system executable, preferring Sysnative for 32-bit processes on 64-bit Windows."""
+    if sys.platform != "win32" or os.path.isabs(exe_name):
+        return exe_name
+    win_root = os.environ.get("SystemRoot", r"C:\Windows")
+    for sub in ("Sysnative", "System32", os.path.join("System32", "WindowsPowerShell", "v1.0")):
+        cand = os.path.join(win_root, sub, exe_name)
+        if os.path.isfile(cand):
+            return cand
+    return exe_name
+
+
+def _get_windows_oem_encoding() -> str:
+    """Returns the active Windows OEM console code page (e.g. cp437, cp850, cp852)."""
+    if sys.platform == "win32":
+        try:
+            cp = int(ctypes.windll.kernel32.GetOEMCP())
+            if cp > 0:
+                return f"cp{cp}"
+        except Exception:
+            pass
+    return "utf-8"
+
+
+def _looks_like_utf16le(data: bytes, hint_utf16: bool = False) -> bool:
+    """Detects un-BOMmed UTF-16LE output (such as sfc.exe) without causing byte-shift mojibake."""
+    if not data:
+        return False
+    if data.startswith(b"\xff\xfe"):
+        return True
+    sample = data[:256]
+    if len(sample) < 2 or b"\x00" not in sample:
+        return False
+    even_nulls = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
+    odd_nulls = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0)
+    if hint_utf16:
+        return odd_nulls > even_nulls
+    pairs = max(1, len(sample) // 2)
+    return odd_nulls >= max(1, pairs // 3) and odd_nulls > even_nulls * 2
+
+
+def _decode_line_bytes(data: bytes) -> str:
+    """Decodes non-UTF-16 byte output as UTF-8 first, falling back to the Windows OEM code page."""
+    if not data:
+        return ""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    oem = _get_windows_oem_encoding()
+    try:
+        return data.decode(oem, errors="replace")
+    except LookupError:
+        return data.decode("utf-8", errors="replace")
+
+
+def _decode_process_output(data: bytes) -> str:
+    """Decodes Windows CLI byte output cleanly (UTF-16LE/BE, UTF-8, or OEM code page)."""
+    if not data:
+        return ""
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data[3:].decode("utf-8", errors="replace")
+    if data.startswith(b"\xff\xfe"):
+        return data[2:].decode("utf-16-le", errors="replace")
+    if data.startswith(b"\xfe\xff"):
+        return data[2:].decode("utf-16-be", errors="replace")
+    if _looks_like_utf16le(data):
+        return data.decode("utf-16-le", errors="replace")
+    return _decode_line_bytes(data)
+
+
 def _run_hidden(args: List[str], timeout: int = 30) -> subprocess.CompletedProcess:
     """Executes a command completely hidden without spawning a console window or script files."""
+    resolved = list(args)
+    if resolved:
+        resolved[0] = _resolve_system_exe(resolved[0])
     kwargs: Dict[str, Any] = {
         "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
+        "text": False,
         "timeout": timeout,
     }
     if sys.platform == "win32":
@@ -75,16 +148,25 @@ def _run_hidden(args: List[str], timeout: int = 30) -> subprocess.CompletedProce
         si.wShowWindow = 0
         kwargs["startupinfo"] = si
     try:
-        return subprocess.run(args, **kwargs)
+        proc = subprocess.run(resolved, **kwargs)
+        return subprocess.CompletedProcess(
+            args=proc.args,
+            returncode=proc.returncode,
+            stdout=_decode_process_output(proc.stdout or b""),
+            stderr=_decode_process_output(proc.stderr or b""),
+        )
     except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(args=args, returncode=-1, stdout="", stderr="Command timed out.")
+        return subprocess.CompletedProcess(args=resolved, returncode=-1, stdout="", stderr="Command timed out.")
     except Exception as exc:
-        return subprocess.CompletedProcess(args=args, returncode=-1, stdout="", stderr=str(exc))
+        return subprocess.CompletedProcess(args=resolved, returncode=-1, stdout="", stderr=str(exc))
+
+
+_PS_UTF8_PREFIX = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
 
 
 def _run_ps(command: str, timeout: int = 25) -> subprocess.CompletedProcess:
     return _run_hidden(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", command],
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", _PS_UTF8_PREFIX + command],
         timeout=timeout,
     )
 
@@ -467,11 +549,11 @@ def get_dns_encryption_status() -> Dict[str, Any]:
             status["doh_servers"] = data
         except Exception:
             pass
-    dot_res = _run_hidden(["netsh", "dns", "show", "global"], timeout=10)
+    dot_res = _run_hidden(["netsh", "dnsclient", "show", "global"], timeout=10)
     if dot_res.returncode == 0:
         out = dot_res.stdout
         status["raw_encryption"] = out.strip()
-        m = re.search(r"DoT\s*:\s*(\w+)", out, re.IGNORECASE)
+        m = re.search(r"DoT[^:\r\n]*:\s*(\S+)", out, re.IGNORECASE)
         if m:
             status["dot_global"] = m.group(1).lower()
     return status
@@ -547,20 +629,20 @@ def apply_secure_dns(
     elif enable_doh and not supports_doh:
         notes.append("DoH not offered by this provider (standard UDP/TCP 53 used).")
 
-    # 2. Configure DoT (DNS-over-TLS, TCP/853) via netsh when requested and supported
+    # 2. Configure DoT (DNS-over-TLS, TCP/853) via netsh dnsclient when requested and supported
     if enable_dot and dot_host:
-        g_res = _run_hidden(["netsh", "dns", "add", "global", "dot=yes"], timeout=10)
+        g_res = _run_hidden(["netsh", "dnsclient", "add", "global", "dot=yes"], timeout=10)
         dot_all_ok = (g_res.returncode == 0)
         if not dot_all_ok:
             # Try setting global parameter if syntax expects set global
-            g_res2 = _run_hidden(["netsh", "dns", "set", "global", "dot=yes"], timeout=10)
+            g_res2 = _run_hidden(["netsh", "dnsclient", "set", "global", "dot=yes"], timeout=10)
             dot_all_ok = (g_res2.returncode == 0)
         udp_fb = "yes" if allow_udp_fallback else "no"
         dot_errs: List[str] = []
         for ip in all_ips:
             er = _run_hidden(
                 [
-                    "netsh", "dns", "add", "encryption",
+                    "netsh", "dnsclient", "add", "encryption",
                     f"server={ip}",
                     f"dothost={dot_host}",
                     "autoupgrade=yes",
@@ -572,7 +654,7 @@ def apply_secure_dns(
                 # Try updating existing encryption entry if already present
                 er2 = _run_hidden(
                     [
-                        "netsh", "dns", "set", "encryption",
+                        "netsh", "dnsclient", "set", "encryption",
                         f"server={ip}",
                         f"dothost={dot_host}",
                         "autoupgrade=yes",
@@ -1217,7 +1299,7 @@ def get_power_plans() -> List[Dict[str, Any]]:
     r = _run_hidden(["powercfg.exe", "/list"], timeout=10)
     plans: List[Dict[str, Any]] = []
     if r.returncode == 0:
-        pat = re.compile(r"Power Scheme GUID:\s*([0-9a-fA-F\-]+)\s+\(([^)]+)\)\s*(\*)?")
+        pat = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s+\(([^)]+)\)\s*(\*)?")
         for line in r.stdout.splitlines():
             m = pat.search(line)
             if m:
@@ -1467,7 +1549,7 @@ def _backup_registry_keys(items: Sequence[Dict[str, Any]]) -> Optional[Path]:
                 tmp_path.unlink(missing_ok=True)
         if len(chunks) <= 1:
             return None
-        combined_path.write_text("\r\n".join(chunks), encoding="utf-16")
+        combined_path.write_text("\r\n".join(chunks), encoding="utf-16", newline="")
         return combined_path
     except Exception as exc:
         logger.warning(f"Registry backup notice: {exc}")
@@ -1623,55 +1705,122 @@ def clear_windows_logs(
 # 6. DISM, SFC, CHKDSK & STREAMING MAINTENANCE COMMAND RUNNER
 # ══════════════════════════════════════════════════════════════════════
 
+_SYS_DRIVE = (os.environ.get("SystemDrive") or "C:").rstrip("\\/") or "C:"
+_SYS_DRIVE_LETTER = _SYS_DRIVE[0].upper() if _SYS_DRIVE[0].isalpha() else "C"
+
 MAINTENANCE_COMMANDS: Dict[str, Dict[str, Any]] = {
     "dism_check": {
         "title": "DISM CheckHealth",
         "description": "Fast check of whether the Windows component store is flagged as corrupted.",
-        "args": ["DISM.exe", "/Online", "/Cleanup-Image", "/CheckHealth"],
+        "args": ["DISM.exe", "/English", "/Online", "/Cleanup-Image", "/CheckHealth"],
+        "requires_admin": True,
     },
     "dism_scan": {
         "title": "DISM ScanHealth",
         "description": "Deep scan of the Windows component store to detect corruption (takes several minutes).",
-        "args": ["DISM.exe", "/Online", "/Cleanup-Image", "/ScanHealth"],
+        "args": ["DISM.exe", "/English", "/Online", "/Cleanup-Image", "/ScanHealth"],
+        "requires_admin": True,
     },
     "dism_restore": {
         "title": "DISM RestoreHealth",
         "description": "Downloads/repairs corrupted Windows component store files via Windows Update.",
-        "args": ["DISM.exe", "/Online", "/Cleanup-Image", "/RestoreHealth"],
+        "args": ["DISM.exe", "/English", "/Online", "/Cleanup-Image", "/RestoreHealth"],
+        "requires_admin": True,
     },
     "dism_cleanup": {
         "title": "DISM Component Cleanup",
         "description": "Removes superseded Windows Update component backups to reclaim disk space.",
-        "args": ["DISM.exe", "/Online", "/Cleanup-Image", "/StartComponentCleanup"],
+        "args": ["DISM.exe", "/English", "/Online", "/Cleanup-Image", "/StartComponentCleanup"],
+        "requires_admin": True,
     },
     "sfc_scan": {
         "title": "SFC /scannow",
         "description": "Scans all protected Windows system files and repairs damaged copies.",
         "args": ["sfc.exe", "/scannow"],
+        "requires_admin": True,
     },
     "chkdsk_scan": {
-        "title": "CHKDSK C: /scan (Online)",
-        "description": "Non-disruptive online NTFS filesystem scan on drive C: without requiring a reboot.",
-        "args": ["chkdsk.exe", "C:", "/scan"],
+        "title": f"CHKDSK {_SYS_DRIVE} /scan (Online)",
+        "description": f"Non-disruptive online NTFS filesystem scan on drive {_SYS_DRIVE} without requiring a reboot.",
+        "args": ["chkdsk.exe", _SYS_DRIVE, "/scan"],
+        "requires_admin": True,
     },
     "disk_health": {
         "title": "Disk Drive SMART & Health Check",
         "description": "Reports physical drive health, media type (SSD/NVMe/HDD), and operational status.",
         "args": [
-            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-            "Get-PhysicalDisk | Format-Table FriendlyName,MediaType,HealthStatus,OperationalStatus,@{N='SizeGB';E={[math]::Round($_.Size/1GB,1)}} -AutoSize; "
-            "Get-Volume | Where-Object { $_.DriveLetter } | Format-Table DriveLetter,FileSystemLabel,FileSystem,HealthStatus,@{N='FreeGB';E={[math]::Round($_.SizeRemaining/1GB,1)}},@{N='SizeGB';E={[math]::Round($_.Size/1GB,1)}} -AutoSize",
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
+            _PS_UTF8_PREFIX
+            + "Get-PhysicalDisk | Format-Table FriendlyName,MediaType,HealthStatus,OperationalStatus,@{N='SizeGB';E={[math]::Round($_.Size/1GB,1)}} -AutoSize; "
+            + "Get-Volume | Where-Object { $_.DriveLetter } | Format-Table DriveLetter,FileSystemLabel,FileSystem,HealthStatus,@{N='FreeGB';E={[math]::Round($_.SizeRemaining/1GB,1)}},@{N='SizeGB';E={[math]::Round($_.Size/1GB,1)}} -AutoSize",
         ],
+        "requires_admin": False,
     },
     "ssd_trim": {
-        "title": "Optimize & TRIM System Drive (C:)",
-        "description": "Runs ReTrim on SSD/NVMe C: (or defragmentation check on HDD) to keep I/O fast.",
+        "title": f"Optimize & TRIM System Drive ({_SYS_DRIVE})",
+        "description": f"Runs ReTrim on SSD/NVMe {_SYS_DRIVE} (or disk analysis on HDD) to keep I/O fast.",
         "args": [
-            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-            "Optimize-Volume -DriveLetter C -ReTrim -Verbose",
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
+            _PS_UTF8_PREFIX
+            + f"$p = Get-Partition -DriveLetter {_SYS_DRIVE_LETTER} -ErrorAction SilentlyContinue; "
+            + "$d = if ($p) { Get-Disk -Number $p.DiskNumber -ErrorAction SilentlyContinue } else { $null }; "
+            + "$pd = if ($d) { Get-PhysicalDisk | Where-Object { $_.DeviceId -eq [string]$d.Number } | Select-Object -First 1 } else { $null }; "
+            + f"if ($pd -and $pd.MediaType -eq 'HDD') {{ Write-Output \"Detected HDD ($($pd.FriendlyName)); running disk analysis instead of SSD TRIM.\"; Optimize-Volume -DriveLetter {_SYS_DRIVE_LETTER} -Analyze -Verbose }} "
+            + f"else {{ Optimize-Volume -DriveLetter {_SYS_DRIVE_LETTER} -ReTrim -Verbose }}",
         ],
+        "requires_admin": True,
     },
 }
+
+
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    """Terminates a subprocess and its child processes (e.g. DismHost.exe) immediately."""
+    if proc.poll() is not None:
+        return
+    try:
+        import psutil
+        parent = psutil.Process(proc.pid)
+        children = parent.children(recursive=True)
+        for child in children:
+            try:
+                child.terminate()
+            except Exception:
+                pass
+        parent.terminate()
+        _, alive = psutil.wait_procs(children + [parent], timeout=1.0)
+        for p in alive:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if proc.poll() is not None:
+            return
+    except Exception:
+        pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    if proc.poll() is None and sys.platform == "win32":
+        try:
+            subprocess.run(
+                [_resolve_system_exe("taskkill.exe"), "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+                timeout=2,
+            )
+        except Exception:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 
 def run_streaming_command(
@@ -1679,14 +1828,21 @@ def run_streaming_command(
     line_cb: Callable[[str], None],
     cancel_event: Optional[threading.Event] = None,
 ) -> int:
-    """Runs a maintenance CLI command while streaming stdout/stderr line-by-line."""
+    """Runs a maintenance CLI command while streaming stdout/stderr with proper UTF-16LE/OEM decoding."""
     if sys.platform != "win32":
         line_cb("This maintenance tool is supported on Windows only.")
         return -1
+
+    resolved = list(args)
+    if resolved:
+        resolved[0] = _resolve_system_exe(resolved[0])
+    exe_base = os.path.basename(resolved[0]).lower() if resolved else ""
+    hint_utf16 = exe_base in ("sfc.exe", "sfc")
+
     kwargs: Dict[str, Any] = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,
-        "bufsize": 1,
+        "bufsize": 0,
         "universal_newlines": False,
     }
     if sys.platform == "win32":
@@ -1697,41 +1853,157 @@ def run_streaming_command(
         kwargs["startupinfo"] = si
 
     try:
-        proc = subprocess.Popen(args, **kwargs)
+        proc = subprocess.Popen(resolved, **kwargs)
     except Exception as exc:
-        line_cb(f"[ERROR] Failed to launch {args[0]}: {exc}")
+        line_cb(f"[ERROR] Failed to launch {resolved[0]}: {exc}")
         return -1
+
+    cancelled = threading.Event()
+    stop_watch = threading.Event()
+    watchdog: Optional[threading.Thread] = None
+    if cancel_event is not None:
+        def _watch_cancel() -> None:
+            while not stop_watch.is_set():
+                if cancel_event.is_set():
+                    cancelled.set()
+                    _terminate_process_tree(proc)
+                    return
+                stop_watch.wait(0.2)
+
+        watchdog = threading.Thread(target=_watch_cancel, daemon=True, name="devopt-cancel-watch")
+        watchdog.start()
+
+    last_emitted: Optional[str] = None
+
+    def _emit_line(text: str) -> None:
+        nonlocal last_emitted
+        clean = text.strip()
+        if not clean or clean == last_emitted:
+            return
+        last_emitted = clean
+        line_cb(clean)
 
     try:
         assert proc.stdout is not None
-        while True:
-            if cancel_event and cancel_event.is_set():
-                proc.terminate()
-                line_cb("[CANCELLED] Command stopped by user.")
-                return -2
-            raw_line = proc.stdout.readline()
-            if not raw_line:
-                if proc.poll() is not None:
-                    break
-                time.sleep(0.05)
-                continue
-            # sfc.exe outputs UTF-16LE with null bytes interspersed; handle cleanly
-            if b"\x00" in raw_line:
-                text = raw_line.decode("utf-16-le", errors="ignore")
+        mode: Optional[str] = None  # None | "utf16" | "bytes"
+        utf16_decoder: Optional[codecs.IncrementalDecoder] = None
+        init_buf = bytearray()
+        byte_buf = bytearray()
+        text_buf = ""
+
+        def _lock_mode(sample: bytes) -> None:
+            nonlocal mode, utf16_decoder, byte_buf
+            if sample.startswith(b"\xff\xfe"):
+                mode = "utf16"
+                utf16_decoder = codecs.getincrementaldecoder("utf-16-le")(errors="replace")
+                sample = sample[2:]
+            elif sample.startswith(b"\xfe\xff"):
+                mode = "utf16"
+                utf16_decoder = codecs.getincrementaldecoder("utf-16-be")(errors="replace")
+                sample = sample[2:]
+            elif sample.startswith(b"\xef\xbb\xbf"):
+                mode = "bytes"
+                sample = sample[3:]
+            elif _looks_like_utf16le(sample, hint_utf16=hint_utf16):
+                mode = "utf16"
+                utf16_decoder = codecs.getincrementaldecoder("utf-16-le")(errors="replace")
             else:
-                text = raw_line.decode("utf-8", errors="replace")
-            for sub in text.replace("\r", "\n").splitlines():
-                clean = sub.strip()
-                if clean:
-                    line_cb(clean)
-        return int(proc.wait())
+                mode = "bytes"
+            _feed(sample, final=False)
+
+        def _drain_text_lines(final: bool = False) -> None:
+            nonlocal text_buf
+            normalized = text_buf.replace("\r\n", "\n").replace("\r", "\n")
+            if final:
+                for sub in normalized.split("\n"):
+                    _emit_line(sub)
+                text_buf = ""
+                return
+            parts = normalized.split("\n")
+            for sub in parts[:-1]:
+                _emit_line(sub)
+            text_buf = parts[-1]
+
+        def _drain_byte_lines(final: bool = False) -> None:
+            nonlocal byte_buf
+            if not byte_buf:
+                return
+            idx = 0
+            n = len(byte_buf)
+            while idx < n:
+                r_pos = byte_buf.find(b"\r", idx)
+                n_pos = byte_buf.find(b"\n", idx)
+                if r_pos == -1 and n_pos == -1:
+                    break
+                if r_pos != -1 and (n_pos == -1 or r_pos < n_pos):
+                    split_at = r_pos
+                    advance = 2 if (r_pos + 1 < n and byte_buf[r_pos + 1] == 0x0A) else 1
+                else:
+                    split_at = n_pos
+                    advance = 1
+                _emit_line(_decode_line_bytes(bytes(byte_buf[idx:split_at])))
+                idx = split_at + advance
+            if idx:
+                del byte_buf[:idx]
+            if final and byte_buf:
+                _emit_line(_decode_line_bytes(bytes(byte_buf)))
+                byte_buf.clear()
+
+        def _feed(chunk: bytes, final: bool = False) -> None:
+            nonlocal text_buf
+            if mode == "utf16" and utf16_decoder is not None:
+                if chunk or final:
+                    text_buf += utf16_decoder.decode(chunk, final=final)
+                _drain_text_lines(final=final)
+            elif mode == "bytes":
+                if chunk:
+                    byte_buf.extend(chunk)
+                _drain_byte_lines(final=final)
+
+        while True:
+            if cancelled.is_set() or (cancel_event and cancel_event.is_set()):
+                cancelled.set()
+                _terminate_process_tree(proc)
+                _emit_line("[CANCELLED] Command stopped by user.")
+                return -2
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                break
+            if mode is None:
+                init_buf.extend(chunk)
+                if len(init_buf) >= 4 or b"\n" in init_buf or b"\r" in init_buf:
+                    if len(init_buf) >= 2:
+                        _lock_mode(bytes(init_buf))
+                        init_buf.clear()
+            else:
+                _feed(chunk, final=False)
+
+        if mode is None and init_buf:
+            _lock_mode(bytes(init_buf))
+            init_buf.clear()
+        if mode is not None:
+            _feed(b"", final=True)
+
+        rc = int(proc.wait())
+        if cancelled.is_set() or (cancel_event and cancel_event.is_set()):
+            _emit_line("[CANCELLED] Command stopped by user.")
+            return -2
+        return rc
     except Exception as exc:
+        if cancelled.is_set():
+            _emit_line("[CANCELLED] Command stopped by user.")
+            return -2
         line_cb(f"[ERROR] {exc}")
         return -1
     finally:
+        stop_watch.set()
+        if watchdog is not None:
+            watchdog.join(timeout=1.0)
         if proc.poll() is None:
+            _terminate_process_tree(proc)
+        if proc.stdout is not None:
             try:
-                proc.kill()
+                proc.stdout.close()
             except Exception:
                 pass
 
@@ -1912,7 +2184,7 @@ def create_restore_point(description: str = "Crazy Alchemy Device Maintenance") 
     if sys.platform != "win32":
         return False, "Windows only"
     clean_desc = re.sub(r"[^A-Za-z0-9 _\-.()]", "", description).strip()[:80] or "Crazy Alchemy Restore Point"
-    cmd = f"Enable-ComputerRestore -Drive 'C:\\' -ErrorAction SilentlyContinue; Checkpoint-Computer -Description {_ps_quote(clean_desc)} -RestorePointType MODIFY_SETTINGS -ErrorAction Stop"
+    cmd = f"Enable-ComputerRestore -Drive '{_SYS_DRIVE}\\' -ErrorAction SilentlyContinue; Checkpoint-Computer -Description {_ps_quote(clean_desc)} -RestorePointType MODIFY_SETTINGS -ErrorAction Stop"
     r = _run_ps(cmd, timeout=90)
     if r.returncode == 0:
         return True, f"System Restore Point created: '{clean_desc}'"
