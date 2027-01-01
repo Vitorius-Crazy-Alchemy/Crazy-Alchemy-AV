@@ -3,11 +3,11 @@
 ; Generates standalone setup.exe with Desktop Icon and System Tray Startup
 
 #define MyAppName "Crazy Alchemy"
-#define MyAppVersion "4.2.4"
+#define MyAppVersion "4.3.1"
 #define MyAppCodename "Symbiosis"
 #define MyAppPublisher "Crazy Alchemy"
 #define MyAppExeName "CrazyAlchemy.exe"
-#define MyAppUserModelID "CrazyAlchemy.SecuritySuite.4.2.4"
+#define MyAppUserModelID "CrazyAlchemy.SecuritySuite.4.3.1"
 
 [Setup]
 AppId={{E72F9A3B-4D1C-4B33-90AE-8B7C2A1E5092}
@@ -42,10 +42,12 @@ Name: "installservice"; Description: "Register Crazy Alchemy Background Service 
 [Files]
 ; Dist payload or source files (strictly exclude user/mutable runtime data directories so upgrades never lose data)
 ; Use compile-time preprocessor checks instead of runtime {src} checks (which resolve on end-user PCs)
-#if DirExists("..\dist\CrazyAlchemy")
+#if DirExists("dist\CrazyAlchemy")
+Source: "dist\CrazyAlchemy\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\plugins\*,data\fleet\*,data\signatures\*.db*,data\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json"
+#elif DirExists("..\dist\CrazyAlchemy")
 Source: "..\dist\CrazyAlchemy\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\plugins\*,data\fleet\*,data\signatures\*.db*,data\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json"
 #else
-Source: "..\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".git*,.gemini*,dist*,build*,build_setup_exe.bat,download_prerequisites.bat,*.spec,*.pyc,__pycache__,*\_metadata\*,*_metadata,config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\plugins\*,data\fleet\*,data\signatures\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json,data\*.db*"
+Source: "..\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".git*,.gemini*,dist*,build*,setup.exe,build_setup_exe.bat,download_prerequisites.bat,*.spec,*.pyc,__pycache__,*\_metadata\*,*_metadata,config.json,portable.txt,.portable,data\config\*,data\quarantine\*,data\logs\*,data\backups\*,data\HoneyTokens\*,data\plugins\*,data\fleet\*,data\signatures\*.db*,data\telemetry_shield_state.json,data\blocked_ip_history.json,data\offline_scan_pending.json,data\offline_scan_results.json,data\asr_baseline.json,data\install_policy.json,data\*.db*"
 #endif
 ; Baseline signature DBs copied only when absent so existing user-updated ThreatFox/URLhaus DBs are preserved
 #if FileExists("..\data\signatures\malware_hashes.db")
@@ -96,7 +98,7 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--offline-scan --init-only"; Fla
 Filename: "{app}\{#MyAppExeName}"; Parameters: "{code:GetFleetInitArgs}"; Flags: runhidden
 
 ; Register elevated Task Scheduler entries with HighestAvailable privileges (Zero UAC Prompts)
-Filename: "schtasks"; Parameters: "/create /tn ""CrazyAlchemy"" /tr ""{app}\{#MyAppExeName}"" /sc ONCE /st 00:00 /it /rl HIGHEST /f"; Flags: runhidden
+Filename: "schtasks"; Parameters: "/create /tn ""CrazyAlchemy"" /tr ""\""{app}\{#MyAppExeName}\"""" /sc ONCE /st 00:00 /it /rl HIGHEST /f"; Flags: runhidden
 Filename: "schtasks"; Parameters: "/create /tn ""CrazyAlchemyAutostart"" /tr ""\""{app}\{#MyAppExeName}\"" --minimized"" /sc ONLOGON /delay 0000:03 /it /rl HIGHEST /f"; Tasks: autostart; Flags: runhidden
 
 ; Optional Background Service Installation
@@ -113,7 +115,7 @@ Filename: "taskkill"; Parameters: "/F /IM VitoriusFirewallWin.exe /T"; Flags: ru
 Filename: "taskkill"; Parameters: "/F /IM vitorius_service.exe /T"; Flags: runhidden
 ; Run complete trace & Taskbar unpin cleanup while executable still exists (so IShellItem resolves cleanly)
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall --traces-only ""{app}"""; Flags: runhidden
-Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""$shell = New-Object -ComObject Shell.Application; $dirs = @(); Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object { $dirs += Join-Path $_.FullName 'AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'; $dirs += Join-Path $_.FullName 'AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\StartMenu'; $dirs += Join-Path $_.FullName 'AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\ImplicitAppShortcuts'; $dirs += Join-Path $_.FullName 'AppData\Roaming\Microsoft\Internet Explorer\Quick Launch' }; foreach ($d in $dirs) { if (Test-Path $d) { Get-ChildItem $d -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object { try { $b = [IO.File]::ReadAllText($_.FullName); if ($_.Name -match 'Crazy\s*Alchemy|Vitorius' -or $b -match 'CrazyAlchemy|Crazy\s*Alchemy|VitoriusFirewall') { $ns = $shell.Namespace($_.DirectoryName); $it = $ns.ParseName($_.Name); if ($it) { foreach ($v in $it.Verbs()) { if (($v.Name -replace '&','') -match 'Unpin from taskbar|Unpin from Start|Remove from taskbar') { $v.DoIt() } } }; Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue } } catch {} } } }"""; Flags: runhidden
+Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""$shell = New-Object -ComObject Shell.Application; $dirs = @(); Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object { $dirs += Join-Path $_.FullName 'AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'; $dirs += Join-Path $_.FullName 'AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\StartMenu'; $dirs += Join-Path $_.FullName 'AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\ImplicitAppShortcuts'; $dirs += Join-Path $_.FullName 'AppData\Roaming\Microsoft\Internet Explorer\Quick Launch' }; foreach ($d in $dirs) { if (Test-Path $d) { Get-ChildItem $d -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object { try { $b = ([IO.File]::ReadAllText($_.FullName) -replace '\x00',''); if ($_.Name -match 'Crazy\s*Alchemy|Vitorius' -or $b -match 'CrazyAlchemy|Crazy\s*Alchemy|VitoriusFirewall') { $ns = $shell.Namespace($_.DirectoryName); $it = $ns.ParseName($_.Name); if ($it) { foreach ($v in $it.Verbs()) { if (($v.Name -replace '&','') -match 'Unpin from taskbar|Unpin from Start|Remove from taskbar') { $v.DoIt() } } }; Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue } } catch {} } } }"""; Flags: runhidden
 ; Remove elevated Task Scheduler bypass entries
 Filename: "schtasks"; Parameters: "/delete /tn ""CrazyAlchemy"" /f"; Flags: runhidden
 Filename: "schtasks"; Parameters: "/delete /tn ""CrazyAlchemyAutostart"" /f"; Flags: runhidden

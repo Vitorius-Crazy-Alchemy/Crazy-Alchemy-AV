@@ -62,11 +62,11 @@ except (ImportError, AttributeError):
     wintypes = None
 
 APP_NAME = "Crazy Alchemy"
-APP_VERSION = "4.2.4"
+APP_VERSION = "4.3.1"
 APP_CODENAME = "Symbiosis"
 PUBLISHER = "Crazy Alchemy"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.4.2.4"
+APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.4.3.1"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 
 REQUIRED_PREREQUISITES = {
@@ -343,7 +343,7 @@ def ensure_npcap_installed(prereq_dir: Optional[Path] = None, silent: bool = Fal
             target_dl.parent.mkdir(parents=True, exist_ok=True)
             print(f"  [→] Downloading Npcap installer from {NPCAP_DOWNLOAD_URL} ...")
             import urllib.request
-            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy-Setup/4.2.4"})
+            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy-Setup/4.3.1"})
             with urllib.request.urlopen(req, timeout=45) as resp, open(target_dl, "wb") as fh:
                 shutil.copyfileobj(resp, fh)
             if target_dl.is_file() and target_dl.stat().st_size > 100_000:
@@ -1824,7 +1824,7 @@ def run_installation(
     )
 
     items_to_copy = [
-        "backend", "ui", "data", "service", "prerequisites",
+        "backend", "ui", "data", "service", "plugins", "prerequisites",
         "main_win.py", "requirements.txt", "crazy_alchemy.jpg",
         "CrazyAlchemy.exe", "uninstall.bat", "setup.bat", "update.bat",
         "CrazyAlchemy.bat"
@@ -1871,9 +1871,14 @@ def run_installation(
         shutil.copy2(src_setup_win, dest_setup_win)
 
     # If pre-built dist binary exists, copy it (preferring unified CrazyAlchemy dist folder)
+    # Preserve existing runtime data/ and config files on upgrades
     for cand_dir in (source_dir / "dist" / "CrazyAlchemy", source_dir / "dist" / "VitoriusFirewallWin"):
         if cand_dir.exists() and cand_dir.is_dir():
-            shutil.copytree(cand_dir, target_dir, dirs_exist_ok=True)
+            def _dist_ignore(cur_dir, names):
+                if existing_install and Path(cur_dir).resolve() == cand_dir.resolve():
+                    return [n for n in names if n in ("data", "config.json", "portable.txt", ".portable")]
+                return []
+            shutil.copytree(cand_dir, target_dir, dirs_exist_ok=True, ignore=_dist_ignore)
             break
     # Ensure legacy executable name also maps to CrazyAlchemy.exe if only VitoriusFirewallWin.exe existed
     if not (target_dir / EXE_NAME).exists() and (target_dir / "VitoriusFirewallWin.exe").exists():

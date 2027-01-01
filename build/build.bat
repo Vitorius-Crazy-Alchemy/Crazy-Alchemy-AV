@@ -1,4 +1,5 @@
 @echo off
+cd /d "%~dp0"
 setlocal enabledelayedexpansion
 REM ========================================================
 REM Crazy Alchemy - 1-Click Automated Build & Packaging Script

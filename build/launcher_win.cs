@@ -1,4 +1,4 @@
-// Crazy Alchemy v4.2.4 Symbiosis - Native Windows Launcher
+// Crazy Alchemy v4.3.1 Symbiosis - Native Windows Launcher
 // Enables direct taskbar drag-and-drop, right-click "Pin to taskbar",
 // embedded crazyalchemy.ico application icon, and zero-console Python launch.
 
@@ -13,18 +13,18 @@ using System.Text;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Crazy Alchemy")]
-[assembly: AssemblyDescription("Crazy Alchemy v4.2.4 Symbiosis - Enterprise Firewall & Antivirus")]
+[assembly: AssemblyDescription("Crazy Alchemy v4.3.1 Symbiosis - Enterprise Firewall & Antivirus")]
 [assembly: AssemblyProduct("Crazy Alchemy")]
 [assembly: AssemblyCompany("Vitorius")]
 [assembly: AssemblyCopyright("MIT License - Vitorius")]
-[assembly: AssemblyVersion("4.2.4.0")]
-[assembly: AssemblyFileVersion("4.2.4.0")]
+[assembly: AssemblyVersion("4.3.1.0")]
+[assembly: AssemblyFileVersion("4.3.1.0")]
 
 namespace CrazyAlchemyLauncher
 {
     internal static class Program
     {
-        private const string AppUserModelId = "CrazyAlchemy.SecuritySuite.4.2.4";
+        private const string AppUserModelId = "CrazyAlchemy.SecuritySuite.4.3.1";
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
@@ -110,7 +110,7 @@ namespace CrazyAlchemyLauncher
                 }
 
                 string normDir = appDir.TrimEnd('\\', '/');
-                if (taskXml.IndexOf(normDir, StringComparison.OrdinalIgnoreCase) < 0)
+                if (!MatchesDirBoundary(taskXml, normDir))
                 {
                     return false;
                 }
@@ -191,9 +191,9 @@ namespace CrazyAlchemyLauncher
                         string p = Convert.ToString(act.GetType().InvokeMember("Path", BindingFlags.GetProperty, null, act, null)) ?? "";
                         string a = Convert.ToString(act.GetType().InvokeMember("Arguments", BindingFlags.GetProperty, null, act, null)) ?? "";
                         string w = Convert.ToString(act.GetType().InvokeMember("WorkingDirectory", BindingFlags.GetProperty, null, act, null)) ?? "";
-                        if (p.IndexOf(normDir, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            a.IndexOf(normDir, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            w.IndexOf(normDir, StringComparison.OrdinalIgnoreCase) >= 0)
+                        if (MatchesDirBoundary(p, normDir) ||
+                            MatchesDirBoundary(a, normDir) ||
+                            MatchesDirBoundary(w, normDir))
                         {
                             matchesDir = true;
                         }
@@ -248,6 +248,38 @@ namespace CrazyAlchemyLauncher
             }
         }
 
+        private static bool MatchesDirBoundary(string text, string normDir)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(normDir)) return false;
+            int idx = text.IndexOf(normDir, StringComparison.OrdinalIgnoreCase);
+            while (idx >= 0)
+            {
+                int after = idx + normDir.Length;
+                bool okAfter = (after >= text.Length) ||
+                               text[after] == '\\' || text[after] == '/' ||
+                               text[after] == '"' || text[after] == '\'' ||
+                               text[after] == '<' || char.IsWhiteSpace(text[after]);
+                if (okAfter) return true;
+                idx = text.IndexOf(normDir, idx + 1, StringComparison.OrdinalIgnoreCase);
+            }
+            return false;
+        }
+
+        private static int ComparePythonVersions(string a, string b)
+        {
+            string[] pa = (a ?? "").Split(new[] { '.', '-', '_' }, StringSplitOptions.RemoveEmptyEntries);
+            string[] pb = (b ?? "").Split(new[] { '.', '-', '_' }, StringSplitOptions.RemoveEmptyEntries);
+            int maxLen = Math.Max(pa.Length, pb.Length);
+            for (int i = 0; i < maxLen; i++)
+            {
+                int va = 0, vb = 0;
+                if (i < pa.Length) int.TryParse(pa[i], out va);
+                if (i < pb.Length) int.TryParse(pb[i], out vb);
+                if (va != vb) return va.CompareTo(vb);
+            }
+            return StringComparer.OrdinalIgnoreCase.Compare(a, b);
+        }
+
         private static bool IsWindowsAppsAlias(string path)
         {
             return path.IndexOf("\\WindowsApps\\", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -271,13 +303,20 @@ namespace CrazyAlchemyLauncher
                         {
                             if (core == null) continue;
                             string[] versions = core.GetSubKeyNames();
-                            Array.Sort(versions, StringComparer.OrdinalIgnoreCase);
-                            Array.Reverse(versions);
+                            Array.Sort(versions, (a, b) => ComparePythonVersions(b, a));
                             foreach (string ver in versions)
                             {
                                 using (RegistryKey inst = core.OpenSubKey(ver + @"\InstallPath"))
                                 {
                                     if (inst == null) continue;
+                                    string execPath = Convert.ToString(inst.GetValue("ExecutablePath")) ?? "";
+                                    if (!string.IsNullOrEmpty(execPath) && File.Exists(execPath) && !IsWindowsAppsAlias(execPath))
+                                    {
+                                        string execDir = Path.GetDirectoryName(execPath) ?? "";
+                                        string candPrimary = string.IsNullOrEmpty(execDir) ? execPath : Path.Combine(execDir, exePrimary);
+                                        if (File.Exists(candPrimary) && !IsWindowsAppsAlias(candPrimary)) return candPrimary;
+                                        return execPath;
+                                    }
                                     string dir = Convert.ToString(inst.GetValue("")) ?? "";
                                     if (!string.IsNullOrEmpty(dir))
                                     {
@@ -455,6 +494,8 @@ namespace CrazyAlchemyLauncher
                 }
                 forwarded.Add(raw);
                 if (low == "--uninstall" || low == "-u" ||
+                    low == "--update" || low == "--fleet-init" ||
+                    low == "--traces-only" || low == "--unpin-taskbar" ||
                     low == "--service" || low.StartsWith("--service") ||
                     low == "--offline-scan" ||
                     low == "--panic" || low == "--enable-panic" ||

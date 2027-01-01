@@ -1,6 +1,6 @@
 // Crazy Alchemy Web Shield & Crazy AdBlock Service Worker
 const COMPANION_URL = "http://127.0.0.1:49211";
-const COMPANION_TOKEN = "__COMPANION_TOKEN__";
+const COMPANION_TOKEN = "d3b366e261e8655381c507e57ff9bae8d92b34322173d9529836cf902c5ade0d";
 let settings = {
     malware_protection: true,
     adblock_enabled: true,
@@ -147,6 +147,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
                     }
                 }
             } catch (err) {
+                // Standalone local check fallback (exact or subdomain match only)
                 const knownBad = [
                     "malware-traffic-analysis.net", "testmalware.com", "evil-payload.ru",
                     "stealer-c2.top", "discord-webhook-stealer.xyz", "phishing-bank-login.xyz",
@@ -171,10 +172,12 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
                 stats.threats_blocked++;
                 chrome.storage.local.set({ stats });
 
+                // Redirect tab to built-in blocked warning page
                 const blockedUrl = chrome.runtime.getURL("blocked.html") +
                     `?url=${encodeURIComponent(origUrl)}&reason=${encodeURIComponent(reason)}&category=${encodeURIComponent(category)}`;
                 chrome.tabs.update(tabId, { url: blockedUrl });
 
+                // Report threat to desktop companion
                 try {
                     fetch(`${COMPANION_URL}/api/report_threat`, {
                         method: "POST",
@@ -217,7 +220,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                     sendResponse({ success: false, error: "Administrator authorization required under Guest Lock", settings: prevSettings });
                     return;
                 }
-            } catch (e) {}
+            } catch (e) {
+                // Offline local mode allowed only when companion is unreachable
+            }
             Object.assign(settings, nextPatch);
             chrome.storage.local.set({ settings });
             syncRulesets();

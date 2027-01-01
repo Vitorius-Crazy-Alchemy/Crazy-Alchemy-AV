@@ -17,6 +17,7 @@ a = Analysis(
         ('../data/signatures/rules/*.yar', 'data/signatures/rules'),
         ('../data/default_config_win.json', 'data'),
         ('../data/browser_extension/*', 'data/browser_extension'),
+        ('../plugins', 'plugins'),
     ],
     hiddenimports=[
         'PyQt6',
