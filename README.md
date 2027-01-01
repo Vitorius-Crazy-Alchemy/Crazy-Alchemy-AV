@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy v4.3.1 Symbiosis
+# ⚡ Crazy Alchemy v4.3.3 Symbiosis
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,21 +11,51 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v4.3.1 Symbiosis** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, LAN fleet management (**AlchemyMesh™**), PC maintenance & DNS hardening (**Device Options**), and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy v4.3.3 Symbiosis** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, LAN fleet management (**AlchemyMesh™**), PC maintenance & DNS hardening (**Device Options**), and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station or older dual-core workstation requiring responsive low-overhead protection, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without stalling the desktop UI.
 
 ---
 
-## 🚀 What's New in Version 4.3.1 Symbiosis
+## 🚀 What's New in Version 4.3.3 Symbiosis
+
+- 🛠️ **Device Options & DISM/SFC Reliability Fixes ([`backend/device_options.py`](backend/device_options.py), [`ui/pages/device_options.py`](ui/pages/device_options.py)):**
+  - **Fixed UTF-16LE Chinese/CJK Mojibake in `sfc.exe` Output:** Replaced raw byte `readline()` splitting with unbuffered chunked streaming (`bufsize=0`) and `codecs.getincrementaldecoder("utf-16-le" / "utf-16-be")` so un-BOMmed UTF-16LE output is never byte-shifted across lines.
+  - **Forced English Output for DISM & OEM Code Page Fallback:** Added `/English` to all four `DISM.exe` servicing commands (`CheckHealth`, `ScanHealth`, `RestoreHealth`, `StartComponentCleanup`), switched `_run_hidden` / streaming fallback to the Windows OEM code page (`GetOEMCP()`), and added UTF-8 console encoding for PowerShell helpers.
+  - **Immediate Stop/Cancel, Admin Pre-Checks & Output Polish:** Added a watchdog thread to terminate full process trees on cancel, pre-checked `is_admin()` with clear exit-code explanations (`0`, `3010`, `740`, HRESULT hex), switched `txt_repair_out` / `txt_logs_out` / `txt_net_out` to literal plain-text insertion (no HTML swallowing of `<...>`), resolved `Sysnative` for 32-bit hosts, used `SystemDrive` instead of hardcoded `C:`, switched `ssd_trim` to safe HDD analysis vs SSD `-ReTrim`, updated `netsh dnsclient` commands, and used a language-independent `powercfg /list` GUID regex.
+- 🛡️ **Security Profiles Hardening & Fixes ([`backend/core_win.py`](backend/core_win.py), [`backend/profiles_win.py`](backend/profiles_win.py), [`data/default_config_win.json`](data/default_config_win.json), [`backend/adaptive_profiles.py`](backend/adaptive_profiles.py), [`ui/app_win.py`](ui/app_win.py), [`ui/pages/profiles.py`](ui/pages/profiles.py)):**
+  - **Scoped `Loopback` Service to `127.0.0.1,::1`:** Fixed a critical bug where `Maximum Security` (and Financial Bastion Mode) created wide-open ANY/ANY Allow rules with no remote IP filter. Added canonicalized `remote_ip` diffing to COM and `netsh` fallback so existing rules are automatically replaced.
+  - **Fixed Outbound Direction for Built-in `allowed_ports`:** Updated `Corporate` and `Maximum Security` built-in `allowed_ports` to explicit `direction: "out"` with idempotent migration for existing `config.json` files, preserved `port/protocol/direction` in the Edit dialog, and expanded `port/any` entries into separate `TCP` and `UDP` rules.
+  - **Adaptive Engine, Validation & UI Fixes:** Fixed `add_port_rule` to use `remoteport=` for outbound rules, validated `Dev-Port Lease` port/protocol, preserved manual profile switches when disengaging Financial Bastion, added `skip_auth` to eliminate double password prompts on active profile Edit/Import/Reset, re-applied imported active profiles immediately, and surfaced failures for Financial Bastion and lease revocation.
+- 🔍 **Audit Enterprise & Telemetry Shield Fixes ([`backend/enterprise_audit.py`](backend/enterprise_audit.py), [`backend/telemetry_shield.py`](backend/telemetry_shield.py), [`ui/pages/audit_enterprise.py`](ui/pages/audit_enterprise.py)):**
+  - **Containment Seal & CSV Safety:** Prevented `contain_incident()` from marking failed actions as `CONTAINED`, escaped all CSV dossier sections (`IP_HISTORY`, `FILE_ACCESS`, `INCIDENT`) against formula injection, and fixed doubled CRLF newlines.
+  - **Watchlist, Multi-Profile Browser & Dedup Fixes:** Preserved `CRITICAL` custom watchlist sensitivity, added multi-profile Chromium credential detection (`Profile 1`, `Profile 2`, etc.), ensured `honeytoken`/`chronovault`/`aegismind` alerts bypass 30s handle dedup, avoided setting `telemetry_harden_windows_os=True` on failed registry writes, and added `KEY_WOW64_64KEY` to `HKLM` telemetry audit reads.
+- 🧠 **AegisMind™ Collected Knowledge Export & Import ([`backend/aegismind_brain.py`](backend/aegismind_brain.py), [`backend/aegismind.py`](backend/aegismind.py), [`ui/pages/aegismind.py`](ui/pages/aegismind.py), [`ui/pages/settings.py`](ui/pages/settings.py)):**
+  - Added **📤 Export Knowledge** and **📥 Import Knowledge** buttons in both **AegisMind → Brain & Memory** and **Settings → AegisMind Options**.
+  - Exports/imports a SHA-256 verified JSON bundle (`crazyalchemy.aegismind.knowledge.v1`) containing all Bayesian concepts, Welford DNA profiles, episodic memory, causal Markov transitions, RL action outcomes, brain counters, and persistent safe baselines, with idempotent **Merge (Recommended)** and **Replace** modes.
+- 🏷️ **Release Alignment (`v4.3.3 Symbiosis`):** Bumped app metadata, launcher source/manifest, browser extension (`manifest.json`, `popup.html`), Inno Setup installer, uninstall cleanup markers (retaining `4.3.2` and earlier), and docs to `4.3.3`.
+
+<details>
+<summary>📋 Earlier Highlights from v4.3.2, v4.3.1, v4.3.0, v4.2.4, v4.2.3, v4.2.2, v4.2.1 & v4.2.0 Symbiosis</summary>
+
+### Version 4.3.2 Symbiosis
+
+
+- 🏙️ **ALCHEMAP™ Gibson 3D Map Clickability, Highlight & Deep Forensics Overhaul ([`backend/cyber_map_engine.py`](backend/cyber_map_engine.py), [`ui/pages/cyber_map.py`](ui/pages/cyber_map.py)):**
+  - **Fixed Unclickable Buildings & Services:** Resolved a hit-buffer bug where `_draw_skyscraper` and `_draw_pyramid_tower` appended geometry to `_dynamic_hit_nodes` instead of `_hit_nodes`, causing `paintEvent` to cache an empty list and wipe building/service/process/remote-host hit boxes every frame. Static buildings now persist reliably across cached frames, `_pick_node_at` sorts front-to-back by `z_cam`, click tolerance is bumped to `6px`, and floating HUD label pills are directly clickable.
+  - **Fixed Exposed-Port Flagging:** Fixed `proc_exposed_ports` comparing `(port, proto)` tuples against an `int` set so exposed admin/database listeners (e.g., SMB `445`, RDP `3389`) now flag accurately on process skyscrapers and inside the `EXPOSED` traffic lens.
+  - **Upgraded 3D Selection & Peer Highlight:** Fixed `_draw_target_reticle` to render luminous colored brackets with an outer glow and crisp white inner ticks (instead of plain white lines), brightened selected skyscraper glass fill and rim borders, added an animated pulsing ground `selected_ring` (and pulsing ring for orbital nodes), dashed green `peer_ring` markers on directly connected peers, and guaranteed emerald-bordered label pills for selected/hovered targets.
+  - **New Live Offline Deep Forensics Dossier (`📋 Dossier` | `📂 PIDs & Files` | `🔌 Services`):** Added async background inspection (`inspect_process_deep`, `inspect_node_deep`, `inspect_edge_deep`) with zero external network queries. Selecting any IP, building, service pod, process, decoy, citadel, or conduit reveals connected PIDs, user account, parent ancestry chain, uptime, CPU/RAM/threads/handles/disk I/O, command line, working directory, binary trust/staging status, cached SHA-256, sensitivity-classified **Open Files** (double-click to reveal in Explorer, right-click to copy/kill/GhostGate audit), **Loaded DLLs / Modules**, live PID sockets, historical **EnterpriseAudit** file accesses, and a sortable **Services & Ports** jump table — plus `🔄 Live` rescan and `📋 Copy` full dossier export.
+  - **Enriched Remote Host & Edge Metadata:** Snapshots now attach live `pids`, `live_programs`, `exe_paths`, and `service_ports` directly to remote host nodes, edge inspector shows friendly node labels alongside internal IDs, and hover tooltips preview active services, apps, and connected PIDs.
+- 🏷️ **Release Alignment (`v4.3.2 Symbiosis`):** Bumped release metadata, native launcher (`CrazyAlchemy.exe`, `build/launcher_win.cs`, `build/launcher.manifest`), browser extension (`manifest.json`, `popup.html`), Inno Setup installer, uninstall cleanup markers (retaining `4.3.1` and earlier), `requirements.txt`, signature DB metadata, and docs to `4.3.2`.
+
+
+### Version 4.3.1 Symbiosis
 
 - 🩹 **Hotfix — Update Self-Quarantine & Startup Crash Prevention ([`backend/antivirus.py`](backend/antivirus.py), [`backend/updater.py`](backend/updater.py)):**
   - Replaced the two remaining literal `b"vssadmin.exe delete shadows"` checks in `backend/antivirus.py` with the import-time reversed marker `_VSS_EXE_SHADOW_PREFIX` so prior versions' Real-Time Shield cannot quarantine `backend/antivirus.py` from an unpacked update package on Desktop/Downloads.
   - Hardened `verify_deployed_code_modules()` in `backend/updater.py` to validate unconditional local module imports against `source_dir` (preventing missing/quarantined source files from silently leaving older incompatible modules behind) and verify SHA-256 byte-for-byte parity between `source_dir` and `target_dir` after deployment.
   - Bumped release metadata, native launcher (`CrazyAlchemy.exe`, `build/launcher_win.cs`, `build/launcher.manifest`), browser extension (`manifest.json`, `popup.html`), Inno Setup installer, uninstall cleanup markers (retaining `4.3.0` and earlier), and docs to `4.3.1`.
-
-<details>
-<summary>📋 Earlier Highlights from v4.3.0, v4.2.4, v4.2.3, v4.2.2, v4.2.1 & v4.2.0 Symbiosis</summary>
 
 ### Version 4.3.0 Symbiosis
 
@@ -732,7 +762,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_4_3_0/
+CrazyAlchemy_4_3_3/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -754,7 +784,7 @@ CrazyAlchemy_4_3_0/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_4_3_0`).
+1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_4_3_3`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 4. To upgrade an older installation in-place without losing settings, profiles, quarantine vaults, or signature databases, double-click `update.bat` or run `python main_win.py --update`.
@@ -762,7 +792,7 @@ CrazyAlchemy_4_3_0/
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd D:\Vitorius\CrazyAlchemy_4_3_0
+cd D:\Vitorius\CrazyAlchemy_4_3_3
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -770,7 +800,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v4.3.1 Symbiosis
+# 4. Launch Crazy Alchemy v4.3.3 Symbiosis
 python main_win.py
 ```
 
@@ -800,5 +830,5 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v4.3.1 Symbiosis
+- **Edition:** Crazy Alchemy v4.3.3 Symbiosis
 - **License:** Released under the [MIT License](LICENSE).

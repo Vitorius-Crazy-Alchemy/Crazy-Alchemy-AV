@@ -883,18 +883,26 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v4.3.1 Symbiosis</h2>"
+            "<h2>Crazy Alchemy v4.3.3 Symbiosis</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
             "<p>Featuring AegisMind™ AI Guard, Versioned Plugins, ALCHEMAP™ Gibson 3D Map, 167 Forensics, Audit Enterprise, Telemetry Shield, TrapNet Deception, ChainGuard Ancestry, AppPrint DNA, and Device Options Suite.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 4.3.1 Symbiosis<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 4.3.3 Symbiosis<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
         )
 
-    def switch_profile(self, name: str):
-        if not self.authorize_admin_change(f"switch security profile to '{name}'"):
+    def switch_profile(self, name: str, *, skip_auth: bool = False):
+        if not skip_auth and not self.authorize_admin_change(f"switch security profile to '{name}'"):
             return
 
         if not self.profiles.set_active_profile(name):
             return
+
+        # Keep Financial Bastion UI state consistent if user manually switches away from Maximum Security
+        if name != "Maximum Security" and hasattr(self.profiles, "adaptive"):
+            adapt = self.profiles.adaptive
+            if getattr(adapt, "_financial_bastion_active", False):
+                with adapt._lock:
+                    adapt._financial_bastion_active = False
+                    adapt._bastion_triggered_by = ""
 
         prof_data = dict(self.profiles.get_profiles().get(name, {}) or {})
         disabled_rules = list(self.profiles.get_setting("disabled_firewall_rules", []) or [])

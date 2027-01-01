@@ -1036,7 +1036,10 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
             except Exception:
                 pass
             if HAS_PYQT6 and self.sample_completed:
-                self.sample_completed.emit(cnt)
+                try:
+                    self.sample_completed.emit(cnt)
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_worker, daemon=True, name="audit-handle-sweep").start()
 
@@ -1299,40 +1302,42 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
             state["populating"] = True
             state["visible_ips"] = [str(row["indicator"]) for row in filtered]
             tbl.setUpdatesEnabled(False)
-            tbl.setRowCount(len(filtered))
-            for r_idx, row in enumerate(filtered):
-                ip_val = str(row["indicator"])
-                is_blk = bool(row.get("blocked"))
+            try:
+                tbl.setRowCount(len(filtered))
+                for r_idx, row in enumerate(filtered):
+                    ip_val = str(row["indicator"])
+                    is_blk = bool(row.get("blocked"))
 
-                chk_item = QTableWidgetItem("")
-                chk_item.setFlags(
-                    Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-                )
-                chk_item.setCheckState(
-                    Qt.CheckState.Checked if ip_val in state["selected_ips"] else Qt.CheckState.Unchecked
-                )
-                chk_item.setData(Qt.ItemDataRole.UserRole, ip_val)
-                tbl.setItem(r_idx, 0, chk_item)
+                    chk_item = QTableWidgetItem("")
+                    chk_item.setFlags(
+                        Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                    )
+                    chk_item.setCheckState(
+                        Qt.CheckState.Checked if ip_val in state["selected_ips"] else Qt.CheckState.Unchecked
+                    )
+                    chk_item.setData(Qt.ItemDataRole.UserRole, ip_val)
+                    tbl.setItem(r_idx, 0, chk_item)
 
-                vals = [
-                    ip_val,
-                    "Blocked" if is_blk else "Unblocked",
-                    row.get("vendor", ""),
-                    row.get("source", ""),
-                    row.get("description", ""),
-                ]
-                for offset, txt_v in enumerate(vals, start=1):
-                    cell = QTableWidgetItem(str(txt_v))
-                    if offset == 2:
-                        cell.setForeground(QColor("#3fb950" if is_blk else "#fbbf24"))
-                    elif offset == 4:
-                        if row.get("source") == "Online Synced":
-                            cell.setForeground(QColor("#38bdf8"))
-                        elif row.get("source") == "Custom":
-                            cell.setForeground(QColor("#fbbf24"))
-                    tbl.setItem(r_idx, offset, cell)
-            tbl.setUpdatesEnabled(True)
-            state["populating"] = False
+                    vals = [
+                        ip_val,
+                        "Blocked" if is_blk else "Unblocked",
+                        row.get("vendor", ""),
+                        row.get("source", ""),
+                        row.get("description", ""),
+                    ]
+                    for offset, txt_v in enumerate(vals, start=1):
+                        cell = QTableWidgetItem(str(txt_v))
+                        if offset == 2:
+                            cell.setForeground(QColor("#3fb950" if is_blk else "#fbbf24"))
+                        elif offset == 4:
+                            if row.get("source") == "Online Synced":
+                                cell.setForeground(QColor("#38bdf8"))
+                            elif row.get("source") == "Custom":
+                                cell.setForeground(QColor("#fbbf24"))
+                        tbl.setItem(r_idx, offset, cell)
+            finally:
+                tbl.setUpdatesEnabled(True)
+                state["populating"] = False
             _update_selection_ui()
 
         def _on_item_changed(item: QTableWidgetItem):
@@ -1778,7 +1783,9 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         ok, msg = self.audit_engine.contain_incident(
             inc["incident_key"], block_ip=True, block_app=True, kill_pid=kill_pid
         )
-        self.lbl_status_bar.setText(f"🛑 Containment: {msg}")
+        self.lbl_status_bar.setText(f"{'🛑 Containment' if ok else '⚠ Containment failed'}: {msg}")
+        if not ok:
+            QMessageBox.warning(self, "Containment Seal Failed", msg)
         self.refresh(force=True)
 
     def _on_ack_selected_incident(self):
@@ -1835,10 +1842,18 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
         if not path:
             return
         fmt = "csv" if path.lower().endswith(".csv") or "CSV" in selected_filter else "json"
-        ok, digest = self.audit_engine.export_dossier(path, fmt=fmt)
+        try:
+            ok, digest = self.audit_engine.export_dossier(path, fmt=fmt)
+        except Exception as exc:
+            self.lbl_status_bar.setText(f"❌ Failed to export dossier: {exc}")
+            QMessageBox.warning(self, "Export Failed", f"Could not export Audit Dossier:\n{exc}")
+            return
         if ok:
             self.lbl_status_bar.setText(f"📤 Exported {fmt.upper()} dossier to {path} (SHA-256: {digest[:16]}...).")
             QMessageBox.information(
                 self, "Audit Dossier Exported",
                 f"Compliance Audit Dossier saved to:\n{path}\n\nSHA-256 Integrity Digest:\n{digest}"
             )
+        else:
+            self.lbl_status_bar.setText(f"❌ Failed to export dossier: {digest}")
+            QMessageBox.warning(self, "Export Failed", f"Could not export Audit Dossier:\n{digest}")

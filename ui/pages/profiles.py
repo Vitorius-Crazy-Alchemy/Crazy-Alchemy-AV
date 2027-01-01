@@ -1,6 +1,7 @@
 """ProfilesPage module for Crazy Alchemy GUI."""
 
 from ui.pages.common import *
+from backend.profiles_win import BUILTIN_FACTORY_PROFILES
 
 # ── 6. Security Profiles Page ────────────────────────────────────────
 
@@ -139,6 +140,7 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
         lhdr.setMinimumSectionSize(80)
         self.table_leases.verticalHeader().setDefaultSectionSize(34)
         self.table_leases.setMaximumHeight(130)
+        self.table_leases.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         dev_box.addWidget(self.table_leases)
         ac_lay.addLayout(dev_box)
 
@@ -176,7 +178,7 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
             if widget:
                 widget.deleteLater()
 
-        builtin_names = {"Home", "Public", "Corporate", "Gaming", "Maximum Security"}
+        builtin_names = set(BUILTIN_FACTORY_PROFILES.keys())
 
         for name, data in all_profiles.items():
             card = QFrame()
@@ -271,7 +273,8 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
                 port_list = []
                 for p in ports:
                     if isinstance(p, dict):
-                        port_list.append(f"{p.get('port')}/{p.get('protocol', 'tcp').upper()}")
+                        d_tag = str(p.get("direction", p.get("dir", "in"))).upper()
+                        port_list.append(f"{p.get('port')}/{str(p.get('protocol', 'tcp')).upper()} ({d_tag})")
                     else:
                         port_list.append(str(p))
                 ports_str = ", ".join(port_list)
@@ -287,7 +290,8 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
                 bport_list = []
                 for bp in blocked_ports:
                     if isinstance(bp, dict):
-                        bport_list.append(f"{bp.get('port')}/{bp.get('protocol', 'tcp').upper()}")
+                        d_tag = str(bp.get("direction", bp.get("dir", "in"))).upper()
+                        bport_list.append(f"{bp.get('port')}/{str(bp.get('protocol', 'tcp')).upper()} ({d_tag})")
                     else:
                         bport_list.append(str(bp))
                 lbl_bports = QLabel(f"<b>Blacklisted Ports:</b> {', '.join(bport_list)}")
@@ -533,24 +537,28 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
         form.addLayout(services_grid)
 
         # Allowed Ports
-        form.addWidget(QLabel("Allowed Ports / Ranges:"))
+        form.addWidget(QLabel("Allowed Ports / Ranges (e.g. 443/tcp/out, 8080/tcp/in):"))
         curr_ports = prof.get("allowed_ports", [])
         port_strs = []
         for p in curr_ports:
             if isinstance(p, dict):
-                port_strs.append(f"{p.get('port')}/{p.get('protocol', 'tcp')}")
+                d_val = str(p.get("direction", p.get("dir", "in"))).lower()
+                proto_val = str(p.get("protocol", "tcp")).lower()
+                port_strs.append(f"{p.get('port')}/{proto_val}" + (f"/{d_val}" if d_val == "out" else ""))
             else:
                 port_strs.append(str(p))
         txt_allowed_ports = QLineEdit(", ".join(port_strs))
         form.addWidget(txt_allowed_ports)
 
         # Blocked Ports
-        form.addWidget(QLabel("Blocked Ports / Ranges:"))
+        form.addWidget(QLabel("Blocked Ports / Ranges (e.g. 21/tcp, 445/tcp/in):"))
         curr_bports = prof.get("blocked_ports", [])
         bport_strs = []
         for bp in curr_bports:
             if isinstance(bp, dict):
-                bport_strs.append(f"{bp.get('port')}/{bp.get('protocol', 'tcp')}")
+                d_val = str(bp.get("direction", bp.get("dir", "in"))).lower()
+                proto_val = str(bp.get("protocol", "tcp")).lower()
+                bport_strs.append(f"{bp.get('port')}/{proto_val}" + (f"/{d_val}" if d_val == "out" else ""))
             else:
                 bport_strs.append(str(bp))
         txt_blocked_ports = QLineEdit(", ".join(bport_strs))
@@ -595,7 +603,7 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
             success, msg = self.profiles.update_profile(name, updated_data)
             if success:
                 if name == self.profiles.get_active_profile():
-                    self.main_win.switch_profile(name)
+                    self.main_win.switch_profile(name, skip_auth=True)
                 self.main_win.fw_logger.log_event("profile_updated", "info", f"Updated profile: {name}")
                 QMessageBox.information(dlg, "Saved", f"Profile '{name}' updated successfully.")
                 dlg.accept()
@@ -636,7 +644,7 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
         if confirm == QMessageBox.StandardButton.Yes:
             if self.profiles.reset_profiles_to_default():
                 active = self.profiles.get_active_profile()
-                self.main_win.switch_profile(active)
+                self.main_win.switch_profile(active, skip_auth=True)
                 self.main_win.fw_logger.log_event("profiles_reset", "warning", "Reset security profiles to factory defaults.")
                 QMessageBox.information(self, "Reset Complete", "Security profiles restored to factory default configuration.")
                 self.refresh()
@@ -644,10 +652,12 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
                 QMessageBox.warning(self, "Reset Failed", "Could not restore factory default profiles.")
 
     def _export_profile(self, name: str):
+        import re as _re
+        safe_stem = _re.sub(r"[^a-zA-Z0-9_\-]+", "_", name.lower()).strip("_") or "security"
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             f"Export Profile '{name}'",
-            f"{name.lower().replace(' ', '_')}_profile.json",
+            f"{safe_stem}_profile.json",
             "JSON Profiles (*.json);;All Files (*.*)"
         )
         if file_path:
@@ -669,6 +679,8 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
         if file_path:
             success, msg, p_name = self.profiles.import_profile(file_path, overwrite=True)
             if success:
+                if p_name == self.profiles.get_active_profile():
+                    self.main_win.switch_profile(p_name, skip_auth=True)
                 self.main_win.fw_logger.log_event("profile_imported", "info", f"Imported security profile '{p_name}'")
                 QMessageBox.information(self, "Import Successful", msg)
                 self.refresh()
@@ -704,8 +716,19 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
 
         threading.Thread(target=_worker, daemon=True, name="vitorius-bastion-profiles").start()
 
-    def _on_bastion_toggled(self, _ok: bool):
+    def _on_bastion_toggled(self, ok: bool):
         self._bastion_busy = False
+        if not ok:
+            QMessageBox.warning(
+                self,
+                "Financial Bastion",
+                "Could not toggle Financial Bastion Mode.\n\nVerify Administrator elevation and try again."
+            )
+        elif hasattr(self.main_win, "_update_status_ui"):
+            try:
+                self.main_win._update_status_ui()
+            except Exception:
+                pass
         self.refresh()
 
     def _dialog_grant_dev_lease(self):
@@ -767,6 +790,13 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
         lay.addLayout(btn_box)
 
         if dialog.exec() == QDialog.DialogCode.Accepted:
+            if self.profiles.adaptive.fw_core is None:
+                QMessageBox.warning(
+                    self,
+                    "Dev-Port Lease Unavailable",
+                    "Firewall core is not initialized. Cannot create a temporary firewall rule."
+                )
+                return
             port = input_port.value()
             proto = combo_proto.currentText()
             dur = combo_dur.currentData()
@@ -795,8 +825,15 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
         if not self.main_win.authorize_admin_change("revoke a dev-port lease"):
             return
         if hasattr(self.profiles, "adaptive"):
-            self.profiles.adaptive.revoke_dev_port_lease(lease_id)
+            ok = self.profiles.adaptive.revoke_dev_port_lease(lease_id)
             self._refresh_aegis_chameleon()
+            if not ok:
+                QMessageBox.warning(
+                    self,
+                    "Revoke Failed",
+                    "Could not remove the Windows Firewall rule for this lease.\n\n"
+                    "Verify Administrator elevation and try again."
+                )
 
     def _refresh_aegis_chameleon(self):
         if not HAS_PYQT6 or not hasattr(self.profiles, "adaptive"):

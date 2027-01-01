@@ -13,12 +13,12 @@ from pathlib import Path
 from typing import Any, Dict
 import logging
 
-__version__ = '4.3.1'
+__version__ = '4.3.3'
 __codename__ = 'Symbiosis'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v4.3.1 Symbiosis'
+__full_title__ = 'Crazy Alchemy v4.3.3 Symbiosis'
 
 if not getattr(sys, "frozen", False):
     _entry_root = str(Path(__file__).resolve().parent)

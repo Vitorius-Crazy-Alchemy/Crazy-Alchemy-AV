@@ -308,6 +308,24 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             self.chk_aegismind_decoy
         ))
 
+        am_know_ctrl = QWidget()
+        am_know_lay = QHBoxLayout(am_know_ctrl)
+        am_know_lay.setContentsMargins(0, 0, 0, 0)
+        am_know_lay.setSpacing(8)
+        btn_am_export = QPushButton("📤 Export Knowledge")
+        btn_am_export.setToolTip("Export all collected AegisMind™ concepts, DNA profiles, episodes, transitions, policy & safe baselines")
+        btn_am_export.clicked.connect(self._export_aegismind_knowledge)
+        btn_am_import = QPushButton("📥 Import Knowledge")
+        btn_am_import.setToolTip("Import a previously exported AegisMind™ knowledge bundle (merge or replace)")
+        btn_am_import.clicked.connect(self._import_aegismind_knowledge)
+        am_know_lay.addWidget(btn_am_export)
+        am_know_lay.addWidget(btn_am_import)
+        c1_lay.addWidget(create_antivirus_option_row(
+            "💾", "AegisMind™ Knowledge Backup & Restore",
+            "Export collected AI memory, behavioral DNA, episodes, Markov graph, policy outcomes & baselines to JSON for later import",
+            am_know_ctrl
+        ))
+
         self.chk_darkweb = QCheckBox()
         self.chk_darkweb.setProperty("class", "antivirus-switch")
         self.chk_darkweb.toggled.connect(self._on_darkweb_toggled)
@@ -1075,6 +1093,98 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         self._dispatch_config_changed({"start_with_system": bool(checked), "autostart": bool(checked)})
         status_msg = "enabled" if checked else "disabled"
         self.main_win.fw_logger.log_event("autostart_changed", "info", f"Start with Windows set to: {status_msg}")
+
+    def _export_aegismind_knowledge(self):
+        am = getattr(self.main_win, "aegismind_engine", None)
+        if not am or not hasattr(am, "export_knowledge"):
+            QMessageBox.warning(self, "Unavailable", "AegisMind™ engine is not active.")
+            return
+        default_name = f"aegismind_knowledge_{time.strftime('%Y%m%d_%H%M%S')}.json"
+        save_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export AegisMind™ Collected Knowledge",
+            default_name,
+            "AegisMind Knowledge JSON (*.json);;All Files (*)",
+        )
+        if not save_path:
+            return
+        try:
+            bundle = am.export_knowledge(include_baselines=True)
+            with open(save_path, "w", encoding="utf-8") as fh:
+                json.dump(bundle, fh, indent=2, ensure_ascii=False)
+            c = bundle.get("counts") or {}
+            QMessageBox.information(
+                self,
+                "Knowledge Exported",
+                f"Saved AegisMind™ knowledge bundle to:\n{save_path}\n\n"
+                f"Concepts: {c.get('threat_concepts', 0)}  •  Episodes: {c.get('threat_episodes', 0)}\n"
+                f"DNA Profiles: {c.get('entity_dna', 0)}  •  Transitions: {c.get('causal_transitions', 0)}\n"
+                f"Policy Outcomes: {c.get('action_outcomes', 0)}  •  Safe Baselines: {c.get('baselines', 0)}\n\n"
+                f"SHA-256 Digest:\n{bundle.get('integrity_sha256', '')}",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", f"Could not export AegisMind™ knowledge:\n{exc}")
+
+    def _import_aegismind_knowledge(self):
+        am = getattr(self.main_win, "aegismind_engine", None)
+        if not am or not hasattr(am, "import_knowledge"):
+            QMessageBox.warning(self, "Unavailable", "AegisMind™ engine is not active.")
+            return
+        if not self.main_win.authorize_admin_change("import AegisMind™ knowledge"):
+            return
+        open_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import AegisMind™ Collected Knowledge",
+            "",
+            "AegisMind Knowledge JSON (*.json);;All Files (*)",
+        )
+        if not open_path:
+            return
+        try:
+            with open(open_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception as exc:
+            QMessageBox.warning(self, "Import Failed", f"Could not read knowledge file:\n{exc}")
+            return
+        if not isinstance(data, dict) or data.get("schema") != "crazyalchemy.aegismind.knowledge.v1":
+            QMessageBox.warning(
+                self,
+                "Invalid Format",
+                "Selected file is not a valid AegisMind™ knowledge bundle (expected schema 'crazyalchemy.aegismind.knowledge.v1').",
+            )
+            return
+        c = data.get("counts") or {}
+        choice_box = QMessageBox(self)
+        choice_box.setIcon(QMessageBox.Icon.Question)
+        choice_box.setWindowTitle("Import AegisMind™ Knowledge")
+        choice_box.setText(
+            f"Bundle exported: {data.get('exported_at', 'Unknown')}\n"
+            f"Concepts: {c.get('threat_concepts', 0)}  •  Episodes: {c.get('threat_episodes', 0)}  •  "
+            f"DNA: {c.get('entity_dna', 0)}  •  Baselines: {c.get('baselines', 0)}\n\n"
+            "How would you like to import this knowledge?"
+        )
+        btn_merge = choice_box.addButton("Merge with Existing (Recommended)", QMessageBox.ButtonRole.AcceptRole)
+        btn_replace = choice_box.addButton("Replace Existing", QMessageBox.ButtonRole.DestructiveRole)
+        choice_box.addButton(QMessageBox.StandardButton.Cancel)
+        choice_box.exec()
+        clicked = choice_box.clickedButton()
+        if clicked == btn_merge:
+            merge_mode = True
+        elif clicked == btn_replace:
+            merge_mode = False
+        else:
+            return
+        ok, msg, _ = am.import_knowledge(data, merge=merge_mode, verify_integrity=True)
+        if ok:
+            am_page = get_loaded_page(self.main_win, "aegismind")
+            if am_page is not None:
+                if hasattr(am_page, "_invalidate_render"):
+                    am_page._invalidate_render()
+                if hasattr(am_page, "refresh"):
+                    am_page.refresh()
+            QMessageBox.information(self, "Knowledge Imported", msg)
+        else:
+            QMessageBox.warning(self, "Import Failed", msg)
 
     def _on_darkweb_toggled(self, checked: bool):
         if not self._on_setting_changed("darkweb_monitoring_enabled", checked):

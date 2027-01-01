@@ -1,6 +1,6 @@
 @echo off
 rem ===============================================================================
-rem Crazy Alchemy v4.3.1 Symbiosis - 1-Click Silent Elevated Launcher (Zero UAC Prompt)
+rem Crazy Alchemy v4.3.3 Symbiosis - 1-Click Silent Elevated Launcher (Zero UAC Prompt)
 rem ===============================================================================
 
 set "SCRIPT_DIR=%~dp0"

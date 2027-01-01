@@ -15,6 +15,9 @@ Windows 11 Device Options & PC Maintenance Suite:
 from ui.pages.common import *
 from backend import device_options as dev_ops
 
+if HAS_PYQT6:
+    from PyQt6.QtGui import QTextCursor
+
 
 class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
     _health_ready = pyqtSignal(object) if HAS_PYQT6 else None
@@ -188,6 +191,7 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         th.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.table_temp.verticalHeader().setDefaultSectionSize(34)
         self.table_temp.setMinimumHeight(290)
+        self.table_temp.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         lay.addWidget(self.table_temp, stretch=1)
 
         foot = QHBoxLayout()
@@ -324,6 +328,7 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         rh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.table_reg.verticalHeader().setDefaultSectionSize(32)
         self.table_reg.setMinimumHeight(290)
+        self.table_reg.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         lay.addWidget(self.table_reg, stretch=1)
 
         foot = QHBoxLayout()
@@ -537,16 +542,16 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         cl.addWidget(warn)
 
         row = QHBoxLayout()
-        btn_core = QPushButton("🧹 Clear Core Logs (Application / Security / System / Setup)")
-        btn_core.clicked.connect(lambda: self._clear_win_logs("core"))
+        self.btn_core_logs = QPushButton("🧹 Clear Core Logs (Application / Security / System / Setup)")
+        self.btn_core_logs.clicked.connect(lambda: self._clear_win_logs("core"))
         self.btn_clear_all_logs = QPushButton("🗑️ Clear ALL Windows Event Logs")
         self.btn_clear_all_logs.setProperty("class", "destructive-action")
         self.btn_clear_all_logs.clicked.connect(lambda: self._clear_win_logs("all"))
-        btn_ref_logs = QPushButton("Refresh Summary")
-        btn_ref_logs.clicked.connect(self._load_logs_summary)
-        row.addWidget(btn_core)
+        self.btn_ref_logs = QPushButton("Refresh Summary")
+        self.btn_ref_logs.clicked.connect(self._load_logs_summary)
+        row.addWidget(self.btn_core_logs)
         row.addWidget(self.btn_clear_all_logs)
-        row.addWidget(btn_ref_logs)
+        row.addWidget(self.btn_ref_logs)
         row.addStretch()
         cl.addLayout(row)
 
@@ -721,6 +726,7 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         suh.resizeSection(4, 96)
         self.table_startup.verticalHeader().setDefaultSectionSize(34)
         self.table_startup.setMinimumHeight(210)
+        self.table_startup.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         sl.addWidget(self.table_startup)
         lay.addWidget(su_card, stretch=1)
         return w
@@ -1242,10 +1248,12 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         if ans != QMessageBox.StandardButton.Yes:
             return
         self._cancel_logs.clear()
+        self.btn_core_logs.setEnabled(False)
         self.btn_clear_all_logs.setEnabled(False)
+        self.btn_ref_logs.setEnabled(False)
         self.progress_logs.setValue(0)
         self.txt_logs_out.clear()
-        self.txt_logs_out.append(f"Clearing {scope} Windows Event Logs...")
+        self._append_plain_text(self.txt_logs_out, f"Clearing {scope} Windows Event Logs...")
 
         def worker():
             res = dev_ops.clear_windows_logs(
@@ -1263,15 +1271,31 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         self.lbl_logs_summary.setText(f"Clearing ({idx}/{total}): {channel}")
 
     def _apply_logs_done(self, res: dict):
+        self.btn_core_logs.setEnabled(True)
         self.btn_clear_all_logs.setEnabled(True)
+        self.btn_ref_logs.setEnabled(True)
         self.progress_logs.setValue(100)
         summary = f"Cleared {res.get('cleared', 0)} of {res.get('total', 0)} log channel(s) ({res.get('failed', 0)} protected/skipped)."
-        self.txt_logs_out.append(summary)
+        self._append_plain_text(self.txt_logs_out, summary)
         for note in res.get("notes", []):
-            self.txt_logs_out.append(f"  • {note}")
+            self._append_plain_text(self.txt_logs_out, f"  • {note}")
         self._log_event("device_clear_win_logs", "warning", summary)
         self._load_logs_summary()
         QMessageBox.information(self, "Windows Logs Cleared", summary)
+
+    @staticmethod
+    def _append_plain_text(widget, line: str):
+        if not HAS_PYQT6 or widget is None:
+            return
+        cursor = widget.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        if not widget.document().isEmpty():
+            cursor.insertText("\n")
+        cursor.insertText(str(line))
+        widget.setTextCursor(cursor)
+        sb = widget.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
 
     # ── DISM / SFC / Repair Slots ─────────────────────────────────────
 
@@ -1281,6 +1305,14 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         spec = dev_ops.MAINTENANCE_COMMANDS.get(key)
         if not spec:
             return
+        if spec.get("requires_admin") and not dev_ops.is_admin():
+            msg = (
+                f"{spec['title']} requires Administrator privileges.\n\n"
+                "Please restart Crazy Alchemy as Administrator and try again."
+            )
+            self.lbl_repair_status.setText(f"Administrator privileges required to run {spec['title']}.")
+            QMessageBox.warning(self, "Administrator Required", msg)
+            return
         if not self._authorize(f"run {spec['title']}"):
             return
         self._repair_running = True
@@ -1289,30 +1321,51 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
             b.setEnabled(False)
         self.btn_repair_stop.setEnabled(True)
         self.lbl_repair_status.setText(f"Running: {spec['title']}...")
-        self.txt_repair_out.append(f"\n═══ {spec['title']} ═══")
+        self._append_plain_text(self.txt_repair_out, f"\n═══ {spec['title']} ═══")
 
         def worker():
+            def _emit_line(ln: str):
+                try:
+                    self._repair_line.emit(ln)
+                except RuntimeError:
+                    pass
+
             rc = dev_ops.run_streaming_command(
                 spec["args"],
-                line_cb=lambda ln: self._repair_line.emit(ln),
+                line_cb=_emit_line,
                 cancel_event=self._cancel_repair,
             )
-            self._repair_done.emit(spec["title"], rc)
+            try:
+                self._repair_done.emit(spec["title"], rc)
+            except RuntimeError:
+                pass
 
         threading.Thread(target=worker, daemon=True, name=f"devopt-{key}").start()
 
     def _append_repair_line(self, line: str):
-        self.txt_repair_out.append(line)
+        self._append_plain_text(self.txt_repair_out, line)
 
     def _on_repair_done(self, title: str, rc: int):
         self._repair_running = False
         for b in self._repair_buttons:
             b.setEnabled(True)
         self.btn_repair_stop.setEnabled(False)
-        status = f"Finished: {title} (exit code {rc})"
+        if rc == 0:
+            detail = "completed successfully"
+        elif rc == 3010:
+            detail = "completed successfully — reboot required"
+        elif rc == 740:
+            detail = "exit code 740 — Administrator privileges required"
+        elif rc == -2:
+            detail = "stopped by user"
+        elif rc > 0xFFFF:
+            detail = f"exit code {rc} (0x{rc & 0xFFFFFFFF:08X})"
+        else:
+            detail = f"exit code {rc}"
+        status = f"Finished: {title} ({detail})"
         self.lbl_repair_status.setText(status)
-        self.txt_repair_out.append(f"── {status} ──")
-        self._log_event("device_repair_command", "info" if rc == 0 else "warning", status)
+        self._append_plain_text(self.txt_repair_out, f"── {status} ──")
+        self._log_event("device_repair_command", "info" if rc in (0, 3010) else "warning", status)
 
     # ── Extra PC Maintenance Slots ────────────────────────────────────
 
@@ -1373,11 +1426,14 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         threading.Thread(target=worker, daemon=True, name="devopt-net-repair").start()
 
     def _append_net_repair_line(self, line: str):
-        self.txt_net_out.append(line)
+        self._append_plain_text(self.txt_net_out, line)
 
     def _on_net_repair_done(self, ok: bool):
         self.btn_run_net.setEnabled(True)
-        self.txt_net_out.append("✓ Network repair finished." if ok else "⚠️ Finished with some warnings/errors (verify Admin elevation).")
+        self._append_plain_text(
+            self.txt_net_out,
+            "✓ Network repair finished." if ok else "⚠️ Finished with some warnings/errors (verify Admin elevation).",
+        )
         self._load_dns_adapters()
 
     def _load_startup_items(self):

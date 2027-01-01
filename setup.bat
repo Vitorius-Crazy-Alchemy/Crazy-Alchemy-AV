@@ -4,7 +4,7 @@ title Crazy Alchemy - Setup & Installation
 color 0B
 
 echo ===============================================================================
-echo   Crazy Alchemy v4.3.1 Symbiosis - 1-Click Installer
+echo   Crazy Alchemy v4.3.3 Symbiosis - 1-Click Installer
 echo   Prerequisites Installation + Desktop Icon + System Tray Autostart
 echo ===============================================================================
 echo.

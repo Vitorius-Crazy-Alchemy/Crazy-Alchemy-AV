@@ -2653,6 +2653,16 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         btn_reflect.clicked.connect(self._run_reflection)
         bar.addWidget(btn_reflect)
 
+        btn_export_know = QPushButton("📤 Export Knowledge")
+        btn_export_know.setToolTip("Export all collected AegisMind™ concepts, DNA profiles, episodes, Markov transitions, RL policy & baselines")
+        btn_export_know.clicked.connect(self._export_knowledge)
+        bar.addWidget(btn_export_know)
+
+        btn_import_know = QPushButton("📥 Import Knowledge")
+        btn_import_know.setToolTip("Import a previously exported AegisMind™ knowledge bundle (merge or replace)")
+        btn_import_know.clicked.connect(self._import_knowledge)
+        bar.addWidget(btn_import_know)
+
         btn_reset = QPushButton("🧹 Reset AI Memory")
         btn_reset.clicked.connect(self._clear_brain)
         bar.addWidget(btn_reset)
@@ -3912,6 +3922,97 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         am.clear_cognitive_memory(keep_priors=True)
         self._invalidate_render()
         self.refresh()
+
+    def _export_knowledge(self) -> None:
+        am = self._get_aegismind()
+        if not am:
+            QMessageBox.warning(self, "Unavailable", "AegisMind™ engine is not active.")
+            return
+        default_name = f"aegismind_knowledge_{time.strftime('%Y%m%d_%H%M%S')}.json"
+        save_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export AegisMind™ Collected Knowledge",
+            default_name,
+            "AegisMind Knowledge JSON (*.json);;All Files (*)",
+        )
+        if not save_path:
+            return
+        try:
+            bundle = am.export_knowledge(include_baselines=True)
+            with open(save_path, "w", encoding="utf-8") as fh:
+                json.dump(bundle, fh, indent=2, ensure_ascii=False)
+            c = bundle.get("counts") or {}
+            QMessageBox.information(
+                self,
+                "Knowledge Exported",
+                f"Saved AegisMind™ knowledge bundle to:\n{save_path}\n\n"
+                f"Concepts: {c.get('threat_concepts', 0)}  •  Episodes: {c.get('threat_episodes', 0)}\n"
+                f"DNA Profiles: {c.get('entity_dna', 0)}  •  Transitions: {c.get('causal_transitions', 0)}\n"
+                f"Policy Outcomes: {c.get('action_outcomes', 0)}  •  Safe Baselines: {c.get('baselines', 0)}\n\n"
+                f"SHA-256 Digest:\n{bundle.get('integrity_sha256', '')}",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", f"Could not export AegisMind™ knowledge:\n{exc}")
+
+    def _import_knowledge(self) -> None:
+        am = self._get_aegismind()
+        if not am:
+            QMessageBox.warning(self, "Unavailable", "AegisMind™ engine is not active.")
+            return
+        if not self.main_win.authorize_admin_change("import AegisMind™ knowledge"):
+            return
+        open_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import AegisMind™ Collected Knowledge",
+            "",
+            "AegisMind Knowledge JSON (*.json);;All Files (*)",
+        )
+        if not open_path:
+            return
+        try:
+            with open(open_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception as exc:
+            QMessageBox.warning(self, "Import Failed", f"Could not read knowledge file:\n{exc}")
+            return
+
+        if not isinstance(data, dict) or data.get("schema") != "crazyalchemy.aegismind.knowledge.v1":
+            QMessageBox.warning(
+                self,
+                "Invalid Format",
+                "Selected file is not a valid AegisMind™ knowledge bundle (expected schema 'crazyalchemy.aegismind.knowledge.v1').",
+            )
+            return
+
+        c = data.get("counts") or {}
+        choice_box = QMessageBox(self)
+        choice_box.setIcon(QMessageBox.Icon.Question)
+        choice_box.setWindowTitle("Import AegisMind™ Knowledge")
+        choice_box.setText(
+            f"Bundle exported: {data.get('exported_at', 'Unknown')}\n"
+            f"Concepts: {c.get('threat_concepts', 0)}  •  Episodes: {c.get('threat_episodes', 0)}  •  "
+            f"DNA: {c.get('entity_dna', 0)}  •  Baselines: {c.get('baselines', 0)}\n\n"
+            "How would you like to import this knowledge?"
+        )
+        btn_merge = choice_box.addButton("Merge with Existing (Recommended)", QMessageBox.ButtonRole.AcceptRole)
+        btn_replace = choice_box.addButton("Replace Existing", QMessageBox.ButtonRole.DestructiveRole)
+        choice_box.addButton(QMessageBox.StandardButton.Cancel)
+        choice_box.exec()
+        clicked = choice_box.clickedButton()
+        if clicked == btn_merge:
+            merge_mode = True
+        elif clicked == btn_replace:
+            merge_mode = False
+        else:
+            return
+
+        ok, msg, _ = am.import_knowledge(data, merge=merge_mode, verify_integrity=True)
+        if ok:
+            self._invalidate_render()
+            self.refresh()
+            QMessageBox.information(self, "Knowledge Imported", msg)
+        else:
+            QMessageBox.warning(self, "Import Failed", msg)
 
     # ── DNA & Baselines Tab ─────────────────────────────────────────────────
 

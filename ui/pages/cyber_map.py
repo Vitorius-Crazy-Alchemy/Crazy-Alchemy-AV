@@ -85,7 +85,15 @@ if HAS_PYQT6:
         QPolygonF,
         QRadialGradient,
     )
-    from PyQt6.QtWidgets import QAbstractItemView, QMenu, QSlider, QSplitter, QToolButton
+    from PyQt6.QtWidgets import (
+        QAbstractItemView,
+        QMenu,
+        QSlider,
+        QSplitter,
+        QToolButton,
+        QTreeWidget,
+        QTreeWidgetItem,
+    )
 
 
 # Color palette tuned for the Gibson neon cyber-void
@@ -1208,6 +1216,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         # Frame picking buffers: (z_cam, face_polys, bbox_rect, node_id)
         self._hit_nodes: List[Tuple[float, List[QPolygonF], QRectF, str]] = []
         self._hit_edges: List[Tuple[List[Tuple[float, float]], str]] = []
+        self._label_hit_nodes: List[Tuple[QRectF, str]] = []
         self.world_map_overlay: Optional[GibsonWorldMapOverlay] = None
 
         # Precomputed snapshot & frame render caches
@@ -1216,7 +1225,9 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self._scene_pixmap: Optional[QPixmap] = None
         self._scene_sig: Any = None
         self._cached_hit_nodes: List[Tuple[float, List[QPolygonF], QRectF, str]] = []
+        self._cached_label_hit_nodes: List[Tuple[QRectF, str]] = []
         self._dynamic_hit_nodes: List[Tuple[float, List[QPolygonF], QRectF, str]] = []
+        self._selected_peer_ids: Set[str] = set()
         self._cached_hit_edges: List[Tuple[List[Tuple[float, float]], str]] = []
         self._cached_minimap_rect: Optional[QRectF] = None
         self._metadata_rev: int = 0
@@ -2074,7 +2085,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self._dragging_pan = False
         self._dragging_minimap = False
 
-        if not was_minimap and moved < 5.0 and event.button() == Qt.MouseButton.LeftButton:
+        if not was_minimap and moved < 6.0 and event.button() == Qt.MouseButton.LeftButton:
             node_id = self._pick_node_at(pos.x(), pos.y())
             if node_id:
                 self.selected_node_id = node_id
@@ -2452,17 +2463,19 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
     def _pick_node_at(self, sx: float, sy: float) -> Optional[str]:
         pt = QPointF(sx, sy)
-        # Check static buildings & dynamic orbitals sorted frontmost-to-farthest by z_cam
+        # 1. Check floating HUD label pills first (selected/focused/frontmost order)
+        for lbl_rect, nid in self._label_hit_nodes:
+            if lbl_rect.adjusted(-2.0, -2.0, 2.0, 2.0).contains(pt):
+                return nid
+        # 2. Check static buildings & dynamic orbitals sorted frontmost-to-farthest by z_cam
         combined = self._hit_nodes + self._dynamic_hit_nodes
-        if self._dynamic_hit_nodes:
-            combined = sorted(combined, key=lambda item: item[0])
-            candidates = combined
-        else:
-            candidates = reversed(combined)
+        if not combined:
+            return None
+        candidates = sorted(combined, key=lambda item: item[0])
         for _, face_polys, bbox, nid in candidates:
-            if not bbox.adjusted(-4.0, -4.0, 4.0, 4.0).contains(pt):
+            if not bbox.adjusted(-5.0, -5.0, 5.0, 5.0).contains(pt):
                 continue
-            if (bbox.width() <= 10.0 or bbox.height() <= 10.0) and bbox.adjusted(-4.0, -4.0, 4.0, 4.0).contains(pt):
+            if bbox.width() <= 14.0 or bbox.height() <= 14.0:
                 return nid
             if any(poly.containsPoint(pt, Qt.FillRule.OddEvenFill) for poly in face_polys):
                 return nid
@@ -2830,6 +2843,33 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 painter.setPen(QPen(QColor(251, 191, 36, int(190 * opacity)), 1.4))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(QPointF(ax, ay), rx, rx * 0.55)
+            elif kind == "selected_ring":
+                _, nx, ny, nz, base_rad, r_c, g_c, b_c = eff
+                pulse = (self._anim_phase * 1.15) % 1.0
+                wave_r = base_rad + pulse * 24.0
+                wave_a = int(235 * (1.0 - pulse))
+                # Steady inner selection ring
+                inner_pts = [
+                    (nx + (base_rad * 1.08) * cos_a, ny + 1.2, nz + (base_rad * 1.08) * sin_a)
+                    for cos_a, sin_a in _UNIT_CIRCLE_24
+                ]
+                painter.setPen(self._cached_pen(r_c, g_c, b_c, 225, 2.2))
+                self._draw_clipped_world_polyline(painter, inner_pts, w, h)
+                # Expanding pulse wave
+                wave_pts = [
+                    (nx + wave_r * cos_a, ny + 1.4, nz + wave_r * sin_a)
+                    for cos_a, sin_a in _UNIT_CIRCLE_24
+                ]
+                painter.setPen(self._cached_pen(r_c, g_c, b_c, wave_a, 1.8))
+                self._draw_clipped_world_polyline(painter, wave_pts, w, h)
+            elif kind == "peer_ring":
+                _, nx, ny, nz, base_rad, r_c, g_c, b_c = eff
+                peer_pts = [
+                    (nx + base_rad * cos_a, ny + 1.0, nz + base_rad * sin_a)
+                    for cos_a, sin_a in _UNIT_CIRCLE_24
+                ]
+                painter.setPen(self._cached_pen(r_c, g_c, b_c, 155, 1.4, dashed=True))
+                self._draw_clipped_world_polyline(painter, peer_pts, w, h)
 
         for z_cam, orb_node, opacity, is_sel, is_hov in self._dynamic_orbitals:
             self._draw_orbital_node(painter, w, h, orb_node, opacity, is_sel, is_hov, z_cam)
@@ -2843,6 +2883,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         h = float(self.height())
         self._hit_nodes = []
         self._hit_edges = []
+        self._label_hit_nodes = []
         self._minimap_rect = None
 
         snap = self.snapshot
@@ -2880,6 +2921,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             painter.drawPixmap(0, 0, self._scene_pixmap)
             self._hit_nodes = list(self._cached_hit_nodes)
             self._hit_edges = self._cached_hit_edges
+            self._label_hit_nodes = list(self._cached_label_hit_nodes)
             self._minimap_rect = self._cached_minimap_rect
             self._dense_scene = self._cached_dense_scene
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -2900,6 +2942,15 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
 
             self._dynamic_effects = []
             self._dynamic_orbitals = []
+            active_sel = self._active_selected_node_id()
+            peer_ids: Set[str] = set()
+            if active_sel:
+                for ve in visible_edges:
+                    if ve.source_id == active_sel and ve.target_id != active_sel:
+                        peer_ids.add(ve.target_id)
+                    elif ve.target_id == active_sel and ve.source_id != active_sel:
+                        peer_ids.add(ve.source_id)
+            self._selected_peer_ids = peer_ids
 
             sorted_nodes: List[Tuple[float, CyberNode]] = []
             hidden_ids = self._hidden_node_ids
@@ -2954,6 +3005,7 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self._scene_sig = scene_sig
             self._cached_hit_nodes = list(self._hit_nodes)
             self._cached_hit_edges = self._hit_edges
+            self._cached_label_hit_nodes = list(self._label_hit_nodes)
             self._cached_minimap_rect = self._minimap_rect
             self._cached_dense_scene = dense_scene
 
@@ -3320,14 +3372,17 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         fog_keep = 1.0 - fog
         edge_alpha = int((232 * opacity) * (1.0 - fog * 0.42)) if not (is_selected or is_hovered) else 255
         if node.color_role == "geo_attack":
-            fill_alpha = int((150 if is_selected else 120) * opacity)
+            fill_alpha = int((175 if is_selected else 120) * opacity)
         elif node.color_role == "infected":
-            fill_alpha = int((132 if is_selected else 96) * opacity)
+            fill_alpha = int((158 if is_selected else 96) * opacity)
         elif node.kind == "quarantine_vault":
-            fill_alpha = int((138 if is_selected else 108) * opacity)
+            fill_alpha = int((152 if is_selected else 108) * opacity)
+        elif is_selected and self._active_selected_node_id() == node.node_id:
+            fill_alpha = int(156 * opacity)
         else:
             fill_alpha = int((104 if is_selected else 70) * opacity * (1.0 - fog * 0.25))
         seed_bits = self._node_seeds.get(node.node_id, 0)
+        is_active_sel = bool(is_selected and self._active_selected_node_id() == node.node_id)
         # Blend base & glow colors with void fog tint (5, 14, 30)
         p_r = int(primary.red() * fog_keep + 5 * fog)
         p_g = int(primary.green() * fog_keep + 14 * fog)
@@ -3335,7 +3390,11 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         g_r = int(glow_c.red() * fog_keep + 4 * fog)
         g_g = int(glow_c.green() * fog_keep + 11 * fog)
         g_b = int(glow_c.blue() * fog_keep + 24 * fog)
-        border_w = 2.4 if node.color_role == "geo_attack" else (2.2 if (is_selected or is_hovered or node.color_role == "infected") else (1.7 if node.kind in ("citadel", "quarantine_vault") else 1.1))
+        if is_active_sel and node.color_role not in ("geo_attack", "infected"):
+            # Bright emerald/cyan highlight rim on actively clicked building/service
+            p_r, p_g, p_b = 52, 211, 153
+            g_r, g_g, g_b = 16, 185, 129
+        border_w = 2.8 if is_active_sel else (2.4 if node.color_role == "geo_attack" else (2.2 if (is_selected or is_hovered or node.color_role == "infected") else (1.7 if node.kind in ("citadel", "quarantine_vault") else 1.1)))
         border_pen = self._cached_pen(p_r, p_g, p_b, edge_alpha, border_w)
         phase_tick = 0 if defer_anim else int(self._anim_phase * 2.0)
 
@@ -3565,7 +3624,11 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 max(1.0, max(full_xs) - min(full_xs)),
                 max(1.0, max(full_ys) - min(full_ys)),
             )
-            self._dynamic_hit_nodes.append((z_cam, face_polys, bbox, node.node_id))
+            hit_entry = (z_cam, face_polys, bbox, node.node_id)
+            if defer_anim:
+                self._hit_nodes.append(hit_entry)
+            else:
+                self._dynamic_hit_nodes.append(hit_entry)
 
             if is_selected or is_hovered:
                 if node.color_role == "geo_attack":
@@ -3577,6 +3640,12 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 else:
                     ret_col = primary
                 self._draw_target_reticle(painter, bbox.left() - 6, bbox.top() - 6, bbox.right() + 6, bbox.bottom() + 6, ret_col, is_selected)
+                if is_selected and self._active_selected_node_id() == node.node_id and defer_anim:
+                    ring_r = max(hw, hd) * 1.45 + 6.0
+                    self._dynamic_effects.append(("selected_ring", node.x, node.y, node.z, ring_r, ret_col.red(), ret_col.green(), ret_col.blue()))
+            elif node.node_id in self._selected_peer_ids and defer_anim:
+                ring_r = max(hw, hd) * 1.38 + 4.0
+                self._dynamic_effects.append(("peer_ring", node.x, node.y, node.z, ring_r, 34, 197, 94))
             if node.color_role in ("geo_attack", "infected") and roof_center is not None and opacity >= 0.4:
                 if defer_anim:
                     self._dynamic_effects.append(("threat_ring", node.color_role, roof_center[0], roof_center[1], opacity))
@@ -3657,13 +3726,29 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         xs = [p.x() for p in all_pts]
         ys = [p.y() for p in all_pts]
         bbox = QRectF(min(xs), min(ys), max(1.0, max(xs) - min(xs)), max(1.0, max(ys) - min(ys)))
-        self._dynamic_hit_nodes.append((z_cam, face_polys, bbox, node.node_id))
+        hit_entry = (z_cam, face_polys, bbox, node.node_id)
+        if defer_anim:
+            self._hit_nodes.append(hit_entry)
+        else:
+            self._dynamic_hit_nodes.append(hit_entry)
         if is_selected or is_hovered:
             ret_c = (
                 QColor("#ff3b3b") if node.color_role == "infected"
                 else (QColor("#22c55e") if (self._active_selected_node_id() == node.node_id and is_selected) else col)
             )
             self._draw_target_reticle(painter, bbox.left() - 6, bbox.top() - 6, bbox.right() + 6, bbox.bottom() + 6, ret_c, is_selected)
+            if is_selected and self._active_selected_node_id() == node.node_id:
+                orb_pulse = (self._anim_phase * 1.35) % 1.0
+                orb_r = 16.0 + orb_pulse * 18.0
+                painter.setPen(self._cached_pen(ret_c.red(), ret_c.green(), ret_c.blue(), int(220 * (1.0 - orb_pulse)), 1.9))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(bbox.center().x(), bbox.center().y()), orb_r, orb_r)
+            if is_selected and self._active_selected_node_id() == node.node_id and defer_anim:
+                ring_r = max(hw, hd) * 1.45 + 6.0
+                self._dynamic_effects.append(("selected_ring", node.x, node.y, node.z, ring_r, ret_c.red(), ret_c.green(), ret_c.blue()))
+        elif node.node_id in self._selected_peer_ids and defer_anim:
+            ring_r = max(hw, hd) * 1.38 + 4.0
+            self._dynamic_effects.append(("peer_ring", node.x, node.y, node.z, ring_r, 34, 197, 94))
         return (apex[0], apex[1]) if apex is not None else (bbox.center().x(), bbox.top())
 
     def _draw_orbital_node(
@@ -3720,23 +3805,55 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 else (QColor("#22c55e") if (self._active_selected_node_id() == node.node_id and is_selected) else col)
             )
             self._draw_target_reticle(painter, bbox.left() - 6, bbox.top() - 6, bbox.right() + 6, bbox.bottom() + 6, ret_c, is_selected)
+            if is_selected and self._active_selected_node_id() == node.node_id:
+                orb_pulse = (self._anim_phase * 1.35) % 1.0
+                orb_r = 16.0 + orb_pulse * 18.0
+                painter.setPen(self._cached_pen(ret_c.red(), ret_c.green(), ret_c.blue(), int(220 * (1.0 - orb_pulse)), 1.9))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(bbox.center().x(), bbox.center().y()), orb_r, orb_r)
         top_p = self.camera.project(*top_v, w, h)
         return (top_p[0], top_p[1]) if top_p is not None else (bbox.center().x(), bbox.top())
 
     def _draw_target_reticle(
         self, painter: QPainter, x0: float, y0: float, x1: float, y1: float, col: QColor, solid: bool
     ):
-        """Draws iconic Hackers-style corner targeting brackets around selected/hovered node."""
-        arm = min(14.0, max(4.0, (x1 - x0) * 0.3), max(4.0, (y1 - y0) * 0.3))
-        pen = QPen(QColor("#ffffff") if solid else col, 2.2 if solid else 1.6)
-        painter.setPen(pen)
+        """Draws glowing Hackers-style corner targeting brackets around selected/hovered node."""
+        arm = min(16.0, max(6.0, (x1 - x0) * 0.34), max(6.0, (y1 - y0) * 0.34))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        for cx, cy, sx, sy in (
-            (x0, y0, 1, 1), (x1, y0, -1, 1),
-            (x0, y1, 1, -1), (x1, y1, -1, -1),
-        ):
-            painter.drawLine(QPointF(cx, cy), QPointF(cx + sx * arm, cy))
-            painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + sy * arm))
+        if solid:
+            # Soft luminous outer glow matching selection/threat color
+            painter.setPen(self._cached_pen(col.red(), col.green(), col.blue(), 115, 5.2))
+            for cx, cy, sx, sy in (
+                (x0, y0, 1, 1), (x1, y0, -1, 1),
+                (x0, y1, 1, -1), (x1, y1, -1, -1),
+            ):
+                painter.drawLine(QPointF(cx, cy), QPointF(cx + sx * arm, cy))
+                painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + sy * arm))
+            # Crisp colored primary bracket
+            painter.setPen(QPen(col, 2.6))
+            for cx, cy, sx, sy in (
+                (x0, y0, 1, 1), (x1, y0, -1, 1),
+                (x0, y1, 1, -1), (x1, y1, -1, -1),
+            ):
+                painter.drawLine(QPointF(cx, cy), QPointF(cx + sx * arm, cy))
+                painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + sy * arm))
+            # Razor-thin white inner highlight tick for unmistakable focus
+            in_arm = max(4.0, arm * 0.55)
+            painter.setPen(QPen(QColor(255, 255, 255, 230), 1.1))
+            for cx, cy, sx, sy in (
+                (x0 + 1.5, y0 + 1.5, 1, 1), (x1 - 1.5, y0 + 1.5, -1, 1),
+                (x0 + 1.5, y1 - 1.5, 1, -1), (x1 - 1.5, y1 - 1.5, -1, -1),
+            ):
+                painter.drawLine(QPointF(cx, cy), QPointF(cx + sx * in_arm, cy))
+                painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + sy * in_arm))
+        else:
+            painter.setPen(QPen(col, 1.8))
+            for cx, cy, sx, sy in (
+                (x0, y0, 1, 1), (x1, y0, -1, 1),
+                (x0, y1, 1, -1), (x1, y1, -1, -1),
+            ):
+                painter.drawLine(QPointF(cx, cy), QPointF(cx + sx * arm, cy))
+                painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + sy * arm))
 
     def _project_polyline_cached(
         self,
@@ -4171,12 +4288,12 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         max_labels = 18 if len(candidates) > 55 else 24
         shown = 0
         for z_cam, sx, sy, node, opacity in ordered:
-            if shown >= max_labels:
+            is_focus = node.node_id in (self.selected_node_id, self.hovered_node_id)
+            if shown >= max_labels and not is_focus:
                 break
             if sx < -40 or sx > w + 40 or sy < 10 or sy > h - 10:
                 continue
 
-            is_focus = node.node_id in (self.selected_node_id, self.hovered_node_id)
             raw_lbl = node.label
             if node.kind == "remote_host":
                 cc = str(node.metadata.get("country", "") or "").strip()
@@ -4193,13 +4310,16 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             if not is_focus and any(rect.intersects(r) for r in placed_rects):
                 continue
             placed_rects.append(rect)
+            self._label_hit_nodes.append((rect, node.node_id))
             shown += 1
 
             c_prim, _ = _ROLE_QCOLORS.get(node.color_role, _ROLE_QCOLORS["trusted"])
+            if is_focus and node.node_id == self._active_selected_node_id() and node.color_role not in ("geo_attack", "infected"):
+                c_prim = _SELECTED_EDGE_QCOLOR
             dist_fade = 1.0 if is_focus else (0.76 if z_cam > 620.0 else 1.0)
             eff_op = opacity * dist_fade
-            bg_alpha = int((218 if is_focus else 156) * eff_op)
-            painter.setPen(self._cached_pen(c_prim.red(), c_prim.green(), c_prim.blue(), int((225 if is_focus else 92) * eff_op), 1.0))
+            bg_alpha = int((232 if is_focus else 156) * eff_op)
+            painter.setPen(self._cached_pen(c_prim.red(), c_prim.green(), c_prim.blue(), int((245 if is_focus else 92) * eff_op), 1.6 if is_focus else 1.0))
             painter.setBrush(self._cached_color(4, 11, 24, bg_alpha))
             painter.drawRoundedRect(rect, 3.0, 3.0)
 
@@ -4440,11 +4560,17 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 if extra:
                     lines.append(extra[:48])
                 svcs = [str(s) for s in (md.get("services") or ()) if s]
-                progs = [str(p) for p in (md.get("programs") or ()) if p]
+                for sp in (md.get("service_ports") or ()):
+                    sn = str(sp.get("service") or "").strip()
+                    if sn and sn not in svcs:
+                        svcs.append(sn)
+                progs = [str(p) for p in (md.get("live_programs") or md.get("programs") or ()) if p]
+                pids_h = [int(p) for p in (md.get("pids") or ()) if int(p or 0) > 0]
                 if svcs or progs:
                     svc_txt = ", ".join(svcs[:3]) if svcs else "—"
                     prog_txt = ", ".join(progs[:2]) if progs else "—"
-                    lines.append(f"Svc: {svc_txt} • App: {prog_txt}"[:50])
+                    pid_txt = f" (PID {','.join(str(p) for p in pids_h[:3])})" if pids_h else ""
+                    lines.append(f"Svc: {svc_txt} • {prog_txt}{pid_txt}"[:56])
                 if self.active_capture_ip and md.get("ip") == self.active_capture_ip and isinstance(self.active_capture_stats, dict):
                     st = self.active_capture_stats
                     fa = int(st.get("forensic_alert_count", 0) or 0)
@@ -4524,6 +4650,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
     geo_db_synced = pyqtSignal(int, object) if HAS_PYQT6 else None
     bastion_toggle_finished = pyqtSignal(bool, bool) if HAS_PYQT6 else None
     action_result_ready = pyqtSignal(str, str, str, bool) if HAS_PYQT6 else None
+    deep_dossier_ready = pyqtSignal(int, object) if HAS_PYQT6 else None
 
     def __init__(self, main_win):
         if HAS_PYQT6:
@@ -4542,6 +4669,13 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self._snapshot_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="gibson_snapshot_worker"
         )
+        self._deep_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="gibson_deep_worker"
+        )
+        self._deep_req_id = 0
+        self._deep_target_key: str = ""
+        self._last_deep_dossier: Optional[Dict[str, Any]] = None
+        self._deep_preview_text: str = ""
         self._geo_table_dirty: bool = True
 
         self._whois_req_id = 0
@@ -4604,6 +4738,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.trace_hop_received.connect(self._on_trace_hop_received)
             self.bastion_toggle_finished.connect(self._on_bastion_toggle_finished)
             self.action_result_ready.connect(self._on_action_result_ready)
+            self.deep_dossier_ready.connect(self._on_deep_dossier_ready)
             self.trace_ptr_updated.connect(self._on_trace_ptr_updated)
             self.trace_finished.connect(self._on_trace_finished)
             self.wan_enriched.connect(self._on_wan_enriched)
@@ -4878,10 +5013,84 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.lbl_sel_badges.setWordWrap(True)
         ti_lay.addWidget(self.lbl_sel_badges)
 
+        self.lbl_deep_status = QLabel("Click any building, service, or IP to inspect PIDs, open files, DLLs & services.")
+        self.lbl_deep_status.setStyleSheet(
+            "font-family: 'Consolas', monospace; font-size: 10px; color: #38bdf8; "
+            "background: rgba(14, 165, 233, 24); border: 1px solid rgba(56, 189, 248, 80); "
+            "border-radius: 4px; padding: 3px 6px;"
+        )
+        self.lbl_deep_status.setWordWrap(True)
+        ti_lay.addWidget(self.lbl_deep_status)
+
+        self.insp_tabs = QTabWidget()
+
+        # Sub-tab A: Quick Dossier Summary
+        sub_overview = QWidget()
+        so_lay = QVBoxLayout(sub_overview)
+        so_lay.setContentsMargins(0, 4, 0, 0)
+        so_lay.setSpacing(4)
         self.txt_inspector = QTextEdit()
         self.txt_inspector.setReadOnly(True)
         self.txt_inspector.setStyleSheet("font-family: 'Consolas', monospace; font-size: 11px;")
-        ti_lay.addWidget(self.txt_inspector, stretch=1)
+        so_lay.addWidget(self.txt_inspector, stretch=1)
+        self.insp_tabs.addTab(sub_overview, "📋 Dossier")
+
+        # Sub-tab B: Live PIDs, Open Files, DLLs & Audit History
+        sub_files = QWidget()
+        sf_lay = QVBoxLayout(sub_files)
+        sf_lay.setContentsMargins(0, 4, 0, 0)
+        sf_lay.setSpacing(4)
+        sf_bar = QHBoxLayout()
+        sf_bar.setSpacing(4)
+        self.edit_deep_filter = QLineEdit()
+        self.edit_deep_filter.setPlaceholderText("Filter PID, file, DLL, cmdline...")
+        self.edit_deep_filter.setClearButtonEnabled(True)
+        self.edit_deep_filter.textChanged.connect(lambda _t: self._render_deep_dossier_views())
+        sf_bar.addWidget(self.edit_deep_filter, stretch=1)
+        self.btn_deep_refresh = QPushButton("🔄 Live")
+        self.btn_deep_refresh.setToolTip("Re-scan live open files, DLLs, CPU/RAM, cmdline & SHA-256 for this target")
+        self.btn_deep_refresh.clicked.connect(lambda: self._refresh_current_deep_dossier(force=True))
+        sf_bar.addWidget(self.btn_deep_refresh)
+        self.btn_deep_copy = QPushButton("📋 Copy")
+        self.btn_deep_copy.setToolTip("Copy full forensic dossier (IPs, services, PIDs, files, DLLs) to clipboard")
+        self.btn_deep_copy.clicked.connect(self._copy_full_deep_dossier)
+        sf_bar.addWidget(self.btn_deep_copy)
+        sf_lay.addLayout(sf_bar)
+
+        self.tree_deep_files = QTreeWidget()
+        self.tree_deep_files.setHeaderLabels(["Item / Process / File", "Details / Sensitivity / Size"])
+        self.tree_deep_files.setAlternatingRowColors(True)
+        self.tree_deep_files.setUniformRowHeights(False)
+        self.tree_deep_files.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10px;")
+        self.tree_deep_files.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tree_deep_files.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree_deep_files.itemDoubleClicked.connect(self._on_deep_tree_double_clicked)
+        self.tree_deep_files.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree_deep_files.customContextMenuRequested.connect(self._on_deep_tree_context_menu)
+        sf_lay.addWidget(self.tree_deep_files, stretch=1)
+        self.insp_tabs.addTab(sub_files, "📂 PIDs & Files")
+
+        # Sub-tab C: Services & Port Matrix
+        sub_svcs = QWidget()
+        ss_lay = QVBoxLayout(sub_svcs)
+        ss_lay.setContentsMargins(0, 4, 0, 0)
+        ss_lay.setSpacing(4)
+        self.tbl_deep_services = QTableWidget(0, 6)
+        self.tbl_deep_services.setHorizontalHeaderLabels(["Dir", "Service", "Proto", "Ports", "State / Flows", "App / PID"])
+        self.tbl_deep_services.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_deep_services.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_deep_services.setAlternatingRowColors(True)
+        self.tbl_deep_services.setSortingEnabled(True)
+        self.tbl_deep_services.verticalHeader().setVisible(False)
+        self.tbl_deep_services.setStyleSheet("font-family: 'Consolas', monospace; font-size: 10px;")
+        self.tbl_deep_services.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_deep_services.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.tbl_deep_services.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self.tbl_deep_services.cellDoubleClicked.connect(self._on_deep_service_double_clicked)
+        ss_lay.addWidget(self.tbl_deep_services, stretch=1)
+        self.insp_tabs.addTab(sub_svcs, "🔌 Services")
+
+        ti_lay.addWidget(self.insp_tabs, stretch=1)
 
         # Dynamic Kinetic Action Panel (rebuilt for selected node/edge)
         self.actions_box = QWidget()
@@ -5398,6 +5607,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             ex = getattr(self, "_snapshot_executor", None)
             if ex is not None:
                 ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        try:
+            dex = getattr(self, "_deep_executor", None)
+            if dex is not None:
+                dex.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
         if getattr(self, "_packet_dialog", None) is not None:
@@ -6805,6 +7020,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 fw_line,
                 f"Services : {', '.join(services_seen[:8]) if services_seen else 'None observed yet'}",
                 f"Local App: {', '.join(apps_seen[:6]) if apps_seen else 'System / Unknown'}",
+                f"Live PIDs: {', '.join(str(p) for p in (md.get('pids') or [])[:10]) if md.get('pids') else 'None active'}",
                 f"Flows    : OUT={md.get('outbound_count', 0)} | IN={md.get('inbound_count', 0)}",
                 "Intel    : Manual scan only (no auto WHOIS/Tracert/GeoIP)",
             ])
@@ -6976,6 +7192,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 peer_lbl = node_labels.get(peer_id, peer_id)
                 lines.append(f"  🔁 {peer_lbl} ({e.category}): {e.label}")
 
+        if self._deep_target_key == f"node:{node_id}" and self._deep_preview_text:
+            lines.append(self._deep_preview_text)
         insp_text = "\n".join(lines)
         if self._render_sigs.get("insp_text") != ("node", node_id, insp_text):
             self._render_sigs["insp_text"] = ("node", node_id, insp_text)
@@ -6985,6 +7203,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             if vbar:
                 vbar.setValue(min(spos, vbar.maximum()))
         self._build_node_actions(node, out_edges + in_edges)
+        if self._deep_target_key != f"node:{node_id}":
+            self._schedule_deep_dossier(node=node, force=False)
 
     def _on_edge_selected(self, edge_id: str, sync_target: bool = True):
         if not self._snapshot:
@@ -7003,6 +7223,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             self.canvas._has_user_selection = True
         if HAS_PYQT6:
             self.canvas.update()
+        node_labels = {n.node_id: n.label for n in self._snapshot.nodes}
+        src_lbl = node_labels.get(edge.source_id, edge.source_id)
+        dst_lbl = node_labels.get(edge.target_id, edge.target_id)
         self.lbl_sel_title.setText(f"CONDUIT: {edge.direction}")
         self.lbl_sel_badges.setText(f"{edge.protocol} • {edge.category.upper()} • {edge.state}")
         rip = str(edge.metadata.get("remote_ip", "") or "")
@@ -7013,11 +7236,13 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             protocol=edge.protocol, local_port=edge.local_port, remote_port=edge.remote_port, direction=edge.direction
         )
         edge_progs = [str(p) for p in (edge.metadata.get("programs") or ()) if p]
+        edge_pids = [int(p) for p in (edge.metadata.get("pids") or ()) if int(p or 0) > 0]
         lines = [
-            f"Source   : {edge.source_id}",
-            f"Target   : {edge.target_id}",
+            f"Source   : {src_lbl} ({edge.source_id})",
+            f"Target   : {dst_lbl} ({edge.target_id})",
             f"Direction: {edge.direction}",
             f"Service  : {edge_svc or '—'}" + (f" ({', '.join(edge_progs)})" if edge_progs else ""),
+            f"PIDs     : {', '.join(str(p) for p in edge_pids) if edge_pids else '—'}",
             f"Ports    : local={edge.local_port} -> remote={edge.remote_port}",
             f"State    : {edge.state} ({edge.conn_count} flow(s))",
             f"Blocked  : {'YES' if (ip_is_blocked or (not rip and edge.is_blocked)) else 'NO'}",
@@ -7032,10 +7257,14 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             lines.append("INFECTED : FLAGGED RED (Endpoint or flow tied to active infection)")
         if edge.is_beacon:
             lines.append(f"Beacon   : ~{edge.beacon_interval}s periodic interval detected!")
+        if self._deep_target_key == f"edge:{edge_id}" and self._deep_preview_text:
+            lines.append(self._deep_preview_text)
         insp_text = "\n".join(lines)
         if self._render_sigs.get("insp_text") != ("edge", edge_id, insp_text):
             self._render_sigs["insp_text"] = ("edge", edge_id, insp_text)
             self.txt_inspector.setPlainText(insp_text)
+        if self._deep_target_key != f"edge:{edge_id}":
+            self._schedule_deep_dossier(edge=edge, force=False)
 
         act_sig = ("edge", edge_id, rip, ip_is_blocked)
         if self._render_sigs.get("actions") == act_sig:
@@ -7065,6 +7294,417 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
                 btn.setProperty("class", css_cls)
             btn.clicked.connect(cb)
             self.actions_grid.addWidget(btn, idx // 2, idx % 2)
+
+    # ── Deep Local Forensics Dossier (PIDs, Files, DLLs, Services) ──────
+
+    def _schedule_deep_dossier(
+        self,
+        node: Optional[CyberNode] = None,
+        edge: Optional[CyberEdge] = None,
+        force: bool = False,
+    ) -> None:
+        if not HAS_PYQT6:
+            return
+        if node is None and edge is None:
+            return
+        target_key = f"node:{node.node_id}" if node is not None else f"edge:{edge.edge_id}"
+        self._deep_target_key = target_key
+        self._deep_preview_text = ""
+        self._deep_req_id += 1
+        req_id = self._deep_req_id
+        snap = self._snapshot
+
+        if hasattr(self, "lbl_deep_status"):
+            self.lbl_deep_status.setText("⏳ Scanning live PIDs, open files, DLLs & services...")
+
+        def _worker():
+            try:
+                if node is not None:
+                    res = self.telemetry.inspect_node_deep(node, snapshot=snap, force=force)
+                else:
+                    res = self.telemetry.inspect_edge_deep(edge, snapshot=snap, force=force)
+                res["_target_key"] = target_key
+            except Exception as exc:
+                res = {"_target_key": target_key, "error": str(exc), "processes": [], "services": [], "audit_files": []}
+            try:
+                if self.deep_dossier_ready is not None:
+                    self.deep_dossier_ready.emit(req_id, res)
+            except Exception:
+                pass
+
+        ex = getattr(self, "_deep_executor", None)
+        if ex is not None:
+            try:
+                ex.submit(_worker)
+                return
+            except Exception:
+                pass
+        threading.Thread(target=_worker, daemon=True, name="gibson_deep_once").start()
+
+    def _refresh_current_deep_dossier(self, force: bool = True) -> None:
+        if not self._snapshot:
+            return
+        if self.canvas.selected_edge_id:
+            edge = next((e for e in self._snapshot.edges if e.edge_id == self.canvas.selected_edge_id), None)
+            if edge:
+                self._schedule_deep_dossier(edge=edge, force=force)
+        elif self.canvas.selected_node_id:
+            node = next((n for n in self._snapshot.nodes if n.node_id == self.canvas.selected_node_id), None)
+            if node:
+                self._schedule_deep_dossier(node=node, force=force)
+
+    @staticmethod
+    def _fmt_uptime(sec: float) -> str:
+        s = max(0, int(sec or 0))
+        d, rem = divmod(s, 86400)
+        h, rem = divmod(rem, 3600)
+        m, ss = divmod(rem, 60)
+        if d > 0:
+            return f"{d}d {h}h {m}m"
+        if h > 0:
+            return f"{h}h {m}m"
+        if m > 0:
+            return f"{m}m {ss}s"
+        return f"{ss}s"
+
+    def _on_deep_dossier_ready(self, req_id: int, dossier: Any) -> None:
+        if req_id != self._deep_req_id or not isinstance(dossier, dict):
+            return
+        self._last_deep_dossier = dossier
+        procs = list(dossier.get("processes") or [])
+        svcs = list(dossier.get("services") or [])
+        audit_files = list(dossier.get("audit_files") or [])
+
+        total_files = sum(int(p.get("open_files_total", len(p.get("open_files") or [])) or 0) for p in procs)
+        sens_files = sum(int(p.get("sensitive_files_count", 0) or 0) for p in procs)
+        notable_dlls = sum(int(p.get("notable_dlls_count", 0) or 0) for p in procs)
+
+        if hasattr(self, "lbl_deep_status"):
+            parts = [f"{len(procs)} PID{'s' if len(procs) != 1 else ''}"]
+            parts.append(f"{total_files} open file{'s' if total_files != 1 else ''}" + (f" ({sens_files} sensitive!)" if sens_files else ""))
+            if notable_dlls:
+                parts.append(f"{notable_dlls} non-OS DLL{'s' if notable_dlls != 1 else ''}")
+            parts.append(f"{len(svcs)} service{'s' if len(svcs) != 1 else ''}")
+            if audit_files:
+                parts.append(f"{len(audit_files)} audit file{'s' if len(audit_files) != 1 else ''}")
+            prefix = "⚠️" if sens_files else "📂"
+            self.lbl_deep_status.setText(f"{prefix} " + " • ".join(parts))
+
+        if hasattr(self, "insp_tabs"):
+            self.insp_tabs.setTabText(1, f"📂 PIDs & Files ({len(procs)}/{total_files})" if procs else "📂 PIDs & Files")
+            self.insp_tabs.setTabText(2, f"🔌 Services ({len(svcs)})" if svcs else "🔌 Services")
+
+        # Build concise preview appended to main Dossier text so user sees PIDs & files immediately
+        preview_lines: List[str] = []
+        if procs:
+            preview_lines.append("\n── LIVE PROCESS & FILE FORENSICS ──")
+            for p in procs[:5]:
+                pname = p.get("name") or f"PID {p.get('pid')}"
+                pid_v = p.get("pid", 0)
+                user = p.get("username") or "—"
+                ram = p.get("ram_rss_mb", 0.0)
+                cpu = p.get("cpu_percent", 0.0)
+                thr = p.get("num_threads", 0)
+                hnd = p.get("num_handles", 0)
+                up = self._fmt_uptime(p.get("uptime_sec", 0.0))
+                sig = "SIGNED" if p.get("is_signed") else ("STAGING!" if p.get("in_staging_dir") else "UNSIGNED")
+                preview_lines.append(f"• {pname} (PID {pid_v}) [{sig}] • User: {user}")
+                preview_lines.append(f"  CPU {cpu}% | RAM {ram} MB | Thr {thr} | Hnd {hnd} | Up {up}")
+                if p.get("ancestry"):
+                    chain = " → ".join(a.get("name", "?") for a in p["ancestry"][-4:]) + f" → {pname}"
+                    preview_lines.append(f"  Lineage: {chain}")
+                if p.get("exe_path"):
+                    preview_lines.append(f"  Exe    : {p['exe_path']}")
+                if p.get("cmdline"):
+                    preview_lines.append(f"  Cmd    : {p['cmdline'][:140]}" + ("..." if len(p["cmdline"]) > 140 else ""))
+                if p.get("sha256"):
+                    preview_lines.append(f"  SHA-256: {p['sha256'][:24]}..." if len(p["sha256"]) > 24 else f"  SHA-256: {p['sha256']}")
+                ofiles = p.get("open_files") or []
+                if ofiles:
+                    preview_lines.append(f"  Open Files ({p.get('open_files_total', len(ofiles))}):")
+                    for fo in ofiles[:4]:
+                        preview_lines.append(f"    [{fo.get('sensitivity', 'LOW')}] {os.path.basename(fo.get('file_path', ''))} ({fo.get('category', '')})")
+                    if int(p.get("open_files_total", 0) or 0) > 4:
+                        preview_lines.append(f"    ... +{int(p['open_files_total']) - 4} more in '📂 PIDs & Files' tab")
+                elif p.get("open_files_restricted"):
+                    preview_lines.append("  Open Files: Access Denied (run elevated to enumerate)")
+                elif p.get("error"):
+                    preview_lines.append(f"  Note   : {p['error']}")
+        if audit_files:
+            preview_lines.append(f"\n── AUDIT FILE HISTORY ({len(audit_files)}) ──")
+            for af in audit_files[:5]:
+                fp = str(af.get("file_path") or "")
+                preview_lines.append(
+                    f"  [{af.get('sensitivity_level', 'LOW')}] {af.get('process_name', '?')} → {os.path.basename(fp)}"
+                )
+        self._deep_preview_text = "\n".join(preview_lines)
+
+        # Append preview cleanly without resetting scroll
+        cur_key = self._deep_target_key
+        if dossier.get("_target_key") == cur_key and hasattr(self, "txt_inspector") and self._deep_preview_text:
+            base_txt = self.txt_inspector.toPlainText()
+            marker = "\n── LIVE PROCESS & FILE FORENSICS ──"
+            marker2 = "\n── AUDIT FILE HISTORY ("
+            if marker in base_txt:
+                base_txt = base_txt.split(marker, 1)[0].rstrip()
+            elif marker2 in base_txt:
+                base_txt = base_txt.split(marker2, 1)[0].rstrip()
+            merged = base_txt + "\n" + self._deep_preview_text
+            vbar = self.txt_inspector.verticalScrollBar()
+            spos = vbar.value() if vbar else 0
+            self.txt_inspector.setPlainText(merged)
+            self._render_sigs["insp_text"] = ("deep", cur_key, merged)
+            if vbar:
+                vbar.setValue(min(spos, vbar.maximum()))
+
+        self._render_deep_dossier_views()
+
+    def _render_deep_dossier_views(self) -> None:
+        if not HAS_PYQT6:
+            return
+        dossier = self._last_deep_dossier
+        if not dossier:
+            return
+        q = self.edit_deep_filter.text().strip().lower() if hasattr(self, "edit_deep_filter") else ""
+
+        # Populate PIDs / Open Files / DLLs Tree
+        if hasattr(self, "tree_deep_files"):
+            self.tree_deep_files.setUpdatesEnabled(False)
+            try:
+                self.tree_deep_files.clear()
+                sev_colors = {
+                    "CRITICAL": QColor("#ff4d4f"),
+                    "HIGH": QColor("#fbbf24"),
+                    "MEDIUM": QColor("#38bdf8"),
+                    "LOW": QColor("#94a3b8"),
+                }
+
+                for p in dossier.get("processes") or []:
+                    pid_v = int(p.get("pid", 0) or 0)
+                    pname = str(p.get("name") or f"PID {pid_v}")
+                    sig_tag = "SIGNED" if p.get("is_signed") else ("STAGING!" if p.get("in_staging_dir") else "UNSIGNED")
+                    p_blob = f"{pid_v} {pname} {p.get('exe_path', '')} {p.get('cmdline', '')} {p.get('username', '')}".lower()
+
+                    root_it = QTreeWidgetItem([
+                        f"⚙️ {pname} (PID {pid_v})",
+                        f"{sig_tag} • RAM {p.get('ram_rss_mb', 0)}MB • CPU {p.get('cpu_percent', 0)}%",
+                    ])
+                    root_it.setData(0, Qt.ItemDataRole.UserRole, {"type": "pid", "pid": pid_v, "path": p.get("exe_path", "")})
+                    root_it.setForeground(0, QColor("#ff4d4f") if p.get("in_staging_dir") else QColor("#22d3ee"))
+                    any_child_match = (not q) or (q in p_blob)
+
+                    # Identity & Resources
+                    id_grp = QTreeWidgetItem(["🧾 Identity & Resources", f"{p.get('status', 'running')} • Up {self._fmt_uptime(p.get('uptime_sec', 0))}"])
+                    for k_lbl, v_txt, copy_val in (
+                        ("User", p.get("username") or "—", p.get("username") or ""),
+                        ("Parent / PPID", f"{p.get('parent_name') or '—'} ({p.get('ppid', 0)})", str(p.get("ppid", 0))),
+                        ("Lineage", " → ".join(a.get("name", "?") for a in (p.get("ancestry") or [])) or "—", ""),
+                        ("Executable", p.get("exe_path") or "—", p.get("exe_path") or ""),
+                        ("Command Line", p.get("cmdline") or "—", p.get("cmdline") or ""),
+                        ("Working Dir", p.get("cwd") or "—", p.get("cwd") or ""),
+                        ("SHA-256", p.get("sha256") or "—", p.get("sha256") or ""),
+                        ("Threads / Handles", f"{p.get('num_threads', 0)} threads • {p.get('num_handles', 0)} handles", ""),
+                        ("Memory", f"RSS {p.get('ram_rss_mb', 0)} MB | VMS {p.get('ram_vms_mb', 0)} MB ({p.get('ram_percent', 0)}%)", ""),
+                        ("Disk I/O", f"Read {p.get('io_read_mb', 0)} MB | Write {p.get('io_write_mb', 0)} MB", ""),
+                    ):
+                        if q and q not in k_lbl.lower() and q not in str(v_txt).lower() and not any_child_match:
+                            continue
+                        ci = QTreeWidgetItem([k_lbl, str(v_txt)])
+                        if copy_val and os.path.exists(copy_val):
+                            ci.setData(0, Qt.ItemDataRole.UserRole, {"type": "path", "path": copy_val})
+                        elif copy_val:
+                            ci.setData(0, Qt.ItemDataRole.UserRole, {"type": "text", "text": copy_val})
+                        id_grp.addChild(ci)
+                    if id_grp.childCount() > 0:
+                        root_it.addChild(id_grp)
+
+                    # Open Files
+                    ofiles = list(p.get("open_files") or [])
+                    matched_of = [f for f in ofiles if not q or q in f.get("file_path", "").lower() or q in f.get("category", "").lower() or q in f.get("sensitivity", "").lower()]
+                    of_grp = QTreeWidgetItem([
+                        f"📂 Open Files ({len(matched_of)}/{p.get('open_files_total', len(ofiles))})",
+                        f"{p.get('sensitive_files_count', 0)} sensitive" if p.get("sensitive_files_count") else ("Restricted" if p.get("open_files_restricted") else "OK"),
+                    ])
+                    if p.get("open_files_restricted"):
+                        of_grp.addChild(QTreeWidgetItem(["Access denied (run elevated for full handle list)", "RESTRICTED"]))
+                    for fo in matched_of:
+                        sev = str(fo.get("sensitivity", "LOW"))
+                        fp = str(fo.get("file_path", ""))
+                        fi = QTreeWidgetItem([os.path.basename(fp) or fp, f"[{sev}] {fo.get('category', '')} • {fp}"])
+                        fi.setForeground(1, sev_colors.get(sev, QColor("#94a3b8")))
+                        fi.setToolTip(0, fp)
+                        fi.setToolTip(1, fp)
+                        fi.setData(0, Qt.ItemDataRole.UserRole, {"type": "path", "path": fp})
+                        of_grp.addChild(fi)
+                    if of_grp.childCount() > 0 or not q:
+                        root_it.addChild(of_grp)
+                        of_grp.setExpanded(True)
+
+                    # Notable Loaded DLLs / Modules
+                    dlls = list(p.get("dlls") or [])
+                    matched_dlls = [d for d in dlls if not q or q in d.get("path", "").lower() or q in d.get("name", "").lower()]
+                    if matched_dlls or not q:
+                        dll_grp = QTreeWidgetItem([
+                            f"🧩 Loaded DLLs / Modules ({len(matched_dlls)}/{p.get('dlls_total', len(dlls))})",
+                            f"{p.get('notable_dlls_count', 0)} non-Windows",
+                        ])
+                        for dl in matched_dlls:
+                            tag = "⚠️ STAGING" if dl.get("is_staging") else ("3rd-Party" if not dl.get("is_system") else "OS")
+                            dp = str(dl.get("path", ""))
+                            di = QTreeWidgetItem([dl.get("name", dp), f"[{tag}] {dl.get('rss_kb', 0)} KB • {dp}"])
+                            di.setForeground(1, QColor("#ff4d4f") if dl.get("is_staging") else (QColor("#fbbf24") if not dl.get("is_system") else QColor("#64748b")))
+                            di.setToolTip(0, dp)
+                            di.setData(0, Qt.ItemDataRole.UserRole, {"type": "path", "path": dp})
+                            dll_grp.addChild(di)
+                        root_it.addChild(dll_grp)
+
+                    # Live Sockets owned by PID
+                    socks = list(p.get("sockets") or [])
+                    matched_sk = [s for s in socks if not q or q in str(s).lower()]
+                    if matched_sk:
+                        sk_grp = QTreeWidgetItem([f"🌐 Live PID Sockets ({len(matched_sk)})", "TCP / UDP"])
+                        for sk in matched_sk[:40]:
+                            l_ep = f"{sk.get('local_ip') or '*'}:{sk.get('local_port')}"
+                            r_ep = f"{sk.get('remote_ip') or '*'}:{sk.get('remote_port')}" if sk.get("remote_ip") else "LISTEN"
+                            si = QTreeWidgetItem([
+                                f"{sk.get('direction')} {sk.get('protocol')} {sk.get('service')}",
+                                f"{l_ep} ↔ {r_ep} ({sk.get('state')})",
+                            ])
+                            if sk.get("remote_ip") and classify_ip_scope(sk["remote_ip"]) != "LOOPBACK":
+                                si.setData(0, Qt.ItemDataRole.UserRole, {"type": "ip", "ip": sk["remote_ip"]})
+                            sk_grp.addChild(si)
+                        root_it.addChild(sk_grp)
+
+                    if any_child_match or root_it.childCount() > 0:
+                        self.tree_deep_files.addTopLevelItem(root_it)
+                        root_it.setExpanded(len(dossier.get("processes") or []) <= 2)
+
+                # Historical EnterpriseAudit file accesses
+                audit_files = list(dossier.get("audit_files") or [])
+                matched_af = [af for af in audit_files if not q or q in str(af.get("file_path", "")).lower() or q in str(af.get("process_name", "")).lower()]
+                if matched_af:
+                    af_root = QTreeWidgetItem([f"🗄️ Historical Audit Files ({len(matched_af)})", "EnterpriseAudit DB"])
+                    af_root.setForeground(0, QColor("#c084fc"))
+                    for af in matched_af:
+                        fp = str(af.get("file_path") or "")
+                        sev = str(af.get("sensitivity_level") or "LOW")
+                        ts_s = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(af.get("last_seen") or 0))) if af.get("last_seen") else "—"
+                        ai = QTreeWidgetItem([
+                            f"{af.get('process_name', '?')} → {os.path.basename(fp) or fp}",
+                            f"[{sev}] {ts_s} • {af.get('file_category', '')}",
+                        ])
+                        ai.setForeground(1, sev_colors.get(sev, QColor("#94a3b8")))
+                        ai.setToolTip(0, fp)
+                        ai.setData(0, Qt.ItemDataRole.UserRole, {"type": "path", "path": fp})
+                        af_root.addChild(ai)
+                    self.tree_deep_files.addTopLevelItem(af_root)
+                    af_root.setExpanded(True)
+
+                if self.tree_deep_files.topLevelItemCount() == 0:
+                    self.tree_deep_files.addTopLevelItem(QTreeWidgetItem(["No matching live PIDs or files found.", "—"]))
+            finally:
+                self.tree_deep_files.setUpdatesEnabled(True)
+
+        # Populate Services & Ports Matrix Table
+        if hasattr(self, "tbl_deep_services"):
+            svcs = list(dossier.get("services") or [])
+            self.tbl_deep_services.setSortingEnabled(False)
+            self.tbl_deep_services.setRowCount(0)
+            for r_i, sp in enumerate(svcs):
+                self.tbl_deep_services.insertRow(r_i)
+                direction = str(sp.get("direction") or "OUTBOUND")
+                svc_name = str(sp.get("service") or "—")
+                proto = str(sp.get("protocol") or "TCP")
+                lp = int(sp.get("local_port") or 0)
+                rp = int(sp.get("remote_port") or 0)
+                ports_txt = f":{lp} → :{rp}" if (lp and rp) else (f":{lp}" if lp else (f":{rp}" if rp else "—"))
+                st_txt = f"{sp.get('state') or '—'}" + (f" x{sp.get('count')}" if int(sp.get("count") or 1) > 1 else "")
+                pid_i = int(sp.get("pid") or 0)
+                prog_txt = str(sp.get("program") or "—") + (f" ({pid_i})" if pid_i > 0 else "")
+                peer_ip = str(sp.get("remote_ip") or "")
+
+                d_it = QTableWidgetItem(direction)
+                d_it.setForeground(QColor("#38bdf8" if direction == "OUTBOUND" else ("#fb923c" if direction == "INBOUND" else "#34d399")))
+                vals = (d_it, QTableWidgetItem(svc_name), QTableWidgetItem(proto), QTableWidgetItem(ports_txt), QTableWidgetItem(st_txt), QTableWidgetItem(prog_txt))
+                for c_i, cell in enumerate(vals):
+                    if c_i == 0:
+                        cell.setData(Qt.ItemDataRole.UserRole, {"pid": pid_i, "ip": peer_ip})
+                    self.tbl_deep_services.setItem(r_i, c_i, cell)
+            self.tbl_deep_services.setSortingEnabled(True)
+
+    def _on_deep_tree_double_clicked(self, item: Any, _col: int) -> None:
+        meta = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+        if not isinstance(meta, dict):
+            return
+        mtype = meta.get("type")
+        if mtype == "path" and meta.get("path"):
+            fp = str(meta["path"])
+            if os.path.exists(fp):
+                import subprocess
+                try:
+                    subprocess.Popen(["explorer.exe", "/select,", os.path.normpath(fp)])
+                except Exception:
+                    pass
+        elif mtype == "ip" and meta.get("ip"):
+            self.focus_query(str(meta["ip"]))
+        elif mtype == "pid" and meta.get("pid"):
+            self.focus_query(str(meta["pid"]))
+
+    def _on_deep_tree_context_menu(self, pos: Any) -> None:
+        if not HAS_PYQT6:
+            return
+        item = self.tree_deep_files.itemAt(pos)
+        if item is None:
+            return
+        meta = item.data(0, Qt.ItemDataRole.UserRole) or {}
+        menu = QMenu(self)
+        fp = str(meta.get("path") or "")
+        if fp:
+            menu.addAction("📋 Copy Path", lambda _=False, p=fp: self._copy_text_to_clipboard(p))
+            if os.path.exists(fp):
+                menu.addAction("📁 Reveal in Explorer", lambda _=False: self._on_deep_tree_double_clicked(item, 0))
+        val_txt = str(meta.get("text") or item.text(1) or item.text(0))
+        menu.addAction("📋 Copy Value", lambda _=False, t=val_txt: self._copy_text_to_clipboard(t))
+        pid_v = int(meta.get("pid") or 0)
+        if pid_v > 4 and pid_v != os.getpid():
+            menu.addSeparator()
+            menu.addAction(f"💀 Kill PID {pid_v}", lambda _=False, p=pid_v: self._action_kill_pid(p))
+            menu.addAction("⚡ GhostGate Audit", lambda _=False, p=pid_v, pr=item.text(0): self._action_ghostgate_pid(p, pr))
+        ip_v = str(meta.get("ip") or "")
+        if ip_v:
+            menu.addSeparator()
+            menu.addAction(f"🎯 Focus IP {ip_v}", lambda _=False, t=ip_v: self.focus_query(t))
+            menu.addAction(f"📋 Copy IP {ip_v}", lambda _=False, t=ip_v: self._copy_text_to_clipboard(t))
+        menu.exec(self.tree_deep_files.viewport().mapToGlobal(pos))
+
+    def _on_deep_service_double_clicked(self, row: int, _col: int) -> None:
+        if not HAS_PYQT6:
+            return
+        it = self.tbl_deep_services.item(row, 0)
+        meta = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+        if not isinstance(meta, dict):
+            return
+        pid_v = int(meta.get("pid") or 0)
+        ip_v = str(meta.get("ip") or "")
+        if pid_v > 0 and self._snapshot and any(n.node_id == f"proc:pid:{pid_v}" for n in self._snapshot.nodes):
+            nid = f"proc:pid:{pid_v}"
+            if self.canvas.selected_node_id != nid:
+                self.canvas.focus_node(nid, dive=True)
+                self._on_node_selected(nid)
+                return
+        if ip_v and self._snapshot and any(n.node_id == f"ext:{ip_v}" for n in self._snapshot.nodes):
+            nid = f"ext:{ip_v}"
+            self.canvas.focus_node(nid, dive=True)
+            self._on_node_selected(nid)
+
+    def _copy_full_deep_dossier(self) -> None:
+        dossier = self._last_deep_dossier
+        if not dossier:
+            return
+        out = [self.txt_inspector.toPlainText(), "", "=== FULL DEEP FORENSICS JSON ===", json.dumps(dossier, indent=2, default=str)]
+        if self._copy_text_to_clipboard("\n".join(out)):
+            if hasattr(self, "lbl_deep_status"):
+                self.lbl_deep_status.setText("📋 Full forensic dossier copied to clipboard!")
 
     def _build_node_actions(self, node: CyberNode, connected_remote_edges: Optional[List[CyberEdge]] = None):
         md = node.metadata
