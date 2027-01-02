@@ -661,8 +661,8 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
                         trim = total_after - max_rows
                         if trim >= self.pkt_table.rowCount():
                             self.pkt_table.setRowCount(0)
-                        elif trim >= 120:
-                            # Rebuild directly from filtered tail when trimming large bursts
+                        elif trim >= 20:
+                            # Rebuild directly from filtered tail to avoid O(trim * N) removeRow(0) shifts
                             self._rebuild_filtered_table()
                             matched = []
                         else:
@@ -676,19 +676,35 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
                 if at_bottom:
                     self.pkt_table.scrollToBottom()
 
-            # Refresh active Follow Stream / Wire Forensics views dynamically
+            # Refresh active Follow Stream (only if new packet matches stream) / throttle Forensics
             cur_tab = self.payload_tabs.currentIndex()
             if self._cached_stream_key is not None and cur_tab == 2:
-                self._render_follow_stream(self._cached_stream_key)
+                skey = self._cached_stream_key
+                if any(getattr(p, "stream_key", None) == skey for p in new_pkts):
+                    self._render_follow_stream(skey)
             elif cur_tab == 3:
-                self._render_forensics_view()
+                now_m = time.monotonic()
+                if (now_m - getattr(self, "_last_forensics_render_ts", 0.0)) >= 0.75:
+                    self._last_forensics_render_ts = now_m
+                    self._render_forensics_view()
 
-        self._refresh_summary_strip()
+        now_s = time.monotonic()
+        if new_pkts or (now_s - getattr(self, "_last_summary_render_ts", 0.0)) >= 0.5:
+            self._last_summary_render_ts = now_s
+            self._refresh_summary_strip()
 
     def _refresh_summary_strip(self):
         if not HAS_PYQT6 or self._session is None:
             return
         s = self._session.get_summary()
+        sum_sig = (
+            s["paused"], s["running"], s["capture_mode"], s["target_ip"],
+            s["bytes_in"], s["bytes_out"], s["packets_in"], s["packets_out"],
+            s["pps"], int(s.get("forensic_alert_count", 0) or 0),
+        )
+        if getattr(self, "_last_summary_sig", None) == sum_sig:
+            return
+        self._last_summary_sig = sum_sig
         state_dot = "⏸ PAUSED" if s["paused"] else ("● LIVE" if s["running"] else ("📂 PCAP" if s["capture_mode"] == "pcap_offline" else "⏹ STOPPED"))
         alerts_n = int(s.get("forensic_alert_count", 0) or 0)
         alert_str = f" | 🚨 {alerts_n} Alerts" if alerts_n else ""
@@ -918,8 +934,8 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
                 )
             self._sync_countermeasure_buttons()
             if ok:
-                pages = getattr(self.main_win, "pages", None)
-                cmap = pages.get("cybermap") if isinstance(pages, dict) else None
+                from ui.pages.common import get_loaded_page
+                cmap = get_loaded_page(self.main_win, "cybermap")
                 if cmap is not None:
                     try:
                         if hasattr(cmap, "_apply_optimistic_ip_block_state"):
@@ -949,6 +965,9 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
                 return
         ok, err = terminate_process_pid(pid)
         if ok:
+            self._forensics_target_pid = 0
+            if hasattr(self, "btn_cm_kill_pid"):
+                self.btn_cm_kill_pid.setEnabled(False)
             fw_log = getattr(self.main_win, "fw_logger", None)
             if fw_log and hasattr(fw_log, "log_event"):
                 fw_log.log_event("wire_forensics_kill_pid", "warning", f"Terminated PID {pid} from Wire Forensics")
@@ -963,20 +982,24 @@ class PacketAnalyzerWidget(QWidget if HAS_PYQT6 else object):
 
     @staticmethod
     def _decode_stream_chunk_text(payload: bytes) -> str:
+        _MAX_DECOMP = 2 * 1024 * 1024
+        def _safe_decomp(blob: bytes) -> bytes:
+            d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            out = d.decompress(blob, _MAX_DECOMP + 1)
+            if len(out) > _MAX_DECOMP:
+                return out[:_MAX_DECOMP] + b"\n... [truncated at 2 MB]"
+            return out
         view = payload
         if b"\r\n\r\n" in payload and b"\x1f\x8b\x08" in payload:
             head, _, body = payload.partition(b"\r\n\r\n")
             if body.startswith(b"\x1f\x8b\x08"):
                 try:
-                    view = head + b"\r\n\r\n[DECOMPRESSED GZIP]\r\n" + gzip.decompress(body)
+                    view = head + b"\r\n\r\n[DECOMPRESSED GZIP]\r\n" + _safe_decomp(body)
                 except Exception:
-                    try:
-                        view = head + b"\r\n\r\n[DECOMPRESSED]\r\n" + zlib.decompress(body, 16 + zlib.MAX_WBITS)
-                    except Exception:
-                        view = payload
+                    view = payload
         elif payload.startswith(b"\x1f\x8b\x08"):
             try:
-                view = b"[DECOMPRESSED GZIP]\n" + gzip.decompress(payload)
+                view = b"[DECOMPRESSED GZIP]\n" + _safe_decomp(payload)
             except Exception:
                 view = payload
         return "".join(chr(b) if (32 <= b <= 126 or b in (9, 10, 13)) else "." for b in view[:6144])

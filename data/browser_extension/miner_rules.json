@@ -24,7 +24,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||cloudcoins.co^",
+      "urlFilter": "||bmst.pw^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -42,7 +42,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||coin-have.com^",
+      "urlFilter": "||cloudcoins.co^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -60,7 +60,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||coin-hive.com^",
+      "urlFilter": "||coin-have.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -78,7 +78,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||coinhive.com^",
+      "urlFilter": "||coin-hive.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -96,7 +96,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||crypto-loot.com^",
+      "urlFilter": "||coinhive.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -114,7 +114,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||cryptoloot.pro^",
+      "urlFilter": "||coinimp.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -132,7 +132,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||hashing.win^",
+      "urlFilter": "||coinnebula.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -150,7 +150,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||jsecoin.com^",
+      "urlFilter": "||crypto-loot.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -168,7 +168,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||minr.pw^",
+      "urlFilter": "||crypto-webminer.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -186,7 +186,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||monerominer.rocks^",
+      "urlFilter": "||cryptoloot.pro^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",
@@ -204,7 +204,277 @@
       "type": "block"
     },
     "condition": {
+      "urlFilter": "||cryptonoter.com^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 13,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||deepminer.net^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 14,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||hashing.win^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 15,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||hostingcloud.racing^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 16,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||jsecoin.com^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 17,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||minecrunch.co^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 18,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||mineralt.io^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 19,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||minr.pw^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 20,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||monerominer.rocks^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 21,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||papoto.com^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 22,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||ppoi.org^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 23,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||projectpoi.com^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 24,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||webassembly.stream^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 25,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||webmine.pro^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 26,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
       "urlFilter": "||webminepool.com^",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame",
+        "script",
+        "xmlhttprequest",
+        "image",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 27,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "||webminerpool.com^",
       "resourceTypes": [
         "main_frame",
         "sub_frame",

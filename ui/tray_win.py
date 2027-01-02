@@ -58,12 +58,12 @@ class WindowsTrayIndicator(QObject if HAS_PYQT6 else object):
         self.panic_icon = self._load_tray_icon(self.panic_icon_path, "panic")
 
         self.tray_icon = QSystemTrayIcon(self.normal_icon, self.app_win)
-        self.tray_icon.setToolTip("Crazy Alchemy — Protected")
+        self.tray_icon.setToolTip("Crazy Alchemy 27 — Protected")
 
         menu = QMenu()
 
         # Open Window
-        act_open = QAction("🛡️ Open Crazy Alchemy", menu)
+        act_open = QAction("🛡️ Open Crazy Alchemy 27", menu)
         act_open.triggered.connect(self._on_open_clicked)
         menu.addAction(act_open)
 
@@ -154,7 +154,7 @@ class WindowsTrayIndicator(QObject if HAS_PYQT6 else object):
     def _on_exit_clicked(self):
         logger.info("Tray context menu exit clicked.")
         if self.app_win and hasattr(self.app_win, 'authorize_admin_change'):
-            if not self.app_win.authorize_admin_change("exit Crazy Alchemy protection"):
+            if not self.app_win.authorize_admin_change("exit Crazy Alchemy 27 protection"):
                 return
         if self.tray_icon:
             try:
@@ -187,17 +187,27 @@ class WindowsTrayIndicator(QObject if HAS_PYQT6 else object):
             if fm is not None:
                 try:
                     if hasattr(fm, "get_fleet_overview"):
-                        ov = fm.get_fleet_overview()
-                        fleet_suffix = f" | Hub: {ov.get('online_count', 0)}/{ov.get('node_count', 0)} online"
+                        # Avoid synchronous SQLite queries on the Qt main thread inside tray updates
+                        ov = getattr(self.app_win, "_cached_fleet_overview", None)
+                        if isinstance(ov, dict):
+                            fleet_suffix = f" | Hub: {ov.get('online_count', 0)}/{ov.get('node_count', 0)} online"
                     elif hasattr(fm, "get_status"):
                         st = fm.get_status()
                         fleet_suffix = " | Fleet: Linked" if st.get("connected") else " | Fleet: Offline"
                 except Exception:
                     pass
+            vpn_suffix = ""
+            try:
+                from backend.vpn_intel import get_vpn_status
+                vst = get_vpn_status(force=False)
+                if vst.get("state") in ("ACTIVE", "STANDBY"):
+                    vpn_suffix = f" | {vst.get('summary_badge')}"
+            except Exception:
+                pass
             if threats_count > 0:
-                self.tray_icon.setToolTip(f"Crazy Alchemy — {profile_name} (⚠️ {threats_count} Threats Quarantined){fleet_suffix}")
+                self.tray_icon.setToolTip(f"Crazy Alchemy 27 — {profile_name} (⚠️ {threats_count} Threats Quarantined){vpn_suffix}{fleet_suffix}")
             else:
-                self.tray_icon.setToolTip(f"Crazy Alchemy — {profile_name} Protected{fleet_suffix}")
+                self.tray_icon.setToolTip(f"Crazy Alchemy 27 — {profile_name} Protected{vpn_suffix}{fleet_suffix}")
 
     def show_notification(self, title: str, message: str, is_warning: bool = False, duration_ms: int = 4000):
         if not self.tray_icon:

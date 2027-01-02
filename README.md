@@ -1,23 +1,47 @@
-# ⚡ Crazy Alchemy v4.3.3 Symbiosis
+# ⚡ Crazy Alchemy 27 v1.0.1 — Brain Damage GEOS
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
 [![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12-3776AB?style=flat&logo=python&logoColor=white)](https://python.org)
 [![PyQt](https://img.shields.io/badge/GUI-PyQt6-41CD52?style=flat&logo=qt)](https://riverbankcomputing.com/software/pyqt)
 [![YARA](https://img.shields.io/badge/Signatures-YARA%20v4.3%2B-red?style=flat)](https://virustotal.github.io/yara/)
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 ---
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy v4.3.3 Symbiosis** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, LAN fleet management (**AlchemyMesh™**), PC maintenance & DNS hardening (**Device Options**), and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, **Cross-Browser Network Guard with Native Ad-Blocking**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, LAN fleet management (**AlchemyMesh™**), PC maintenance & DNS hardening (**Device Options**), VPN correlation intelligence, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Email Client Shield**, **Cross-Browser Web Shield & AdBlock**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station or older dual-core workstation requiring responsive low-overhead protection, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without stalling the desktop UI.
 
 ---
 
-## 🚀 What's New in Version 4.3.3 Symbiosis
+## 🚀 What's New in Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)
+
+- 🪟 **Windows Defender Coexistence, Auto-Apply & Event Log Correlation ([`backend/defender_manager.py`](backend/defender_manager.py), [`ui/pages/settings.py`](ui/pages/settings.py), [`backend/aegismind_advisor.py`](backend/aegismind_advisor.py), [`main_win.py`](main_win.py), [`ui/app_win.py`](ui/app_win.py)):**
+  - Separates desired coexistence mode from live OS state (`AMRunningMode`, `RealTimeProtectionEnabled`, `BehaviorMonitorEnabled`, `TamperProtection`, `sync_state`, and actionable guidance), replacing silent `-ErrorAction SilentlyContinue` checks with explicit `try/catch` error reporting and `Get-MpPreference` exclusion verification.
+  - Fixes `-DisableBlockAtFirstSeen $false` restoration when leaving `disabled` mode, configures weekly quick scans in `passive_secondary` mode, and adds an on-demand **🔎 Quick Scan** trigger (`MpCmdRun.exe -Scan -ScanType 1` / `Start-MpScan`) plus **🔄 Verify** button in Settings.
+  - Arms a lightweight registry Tamper Protection watcher that skips Event `5013`-inducing writes while Tamper Protection is ON and automatically applies + verifies `passive_secondary` or `disabled` the moment Tamper Protection is switched Off in Windows Security.
+  - Polls `Microsoft-Windows-Windows Defender/Operational` read-only via `wevtutil.exe` (Event IDs `1000`–`1002`, `1116`–`1119`, `5001`, `5007`, `5013`) with a persisted `RecordId` watermark, correlating threats, remediation failures, tamper blocks, and `active_coexist` drift into `fw_logger`, **AegisMind™**, **Enterprise Audit** (`DEFENDER_THREAT` / `DEFENDER_REMEDIATION_FAILED` / `DEFENDER_TAMPER_BLOCKED` / `DEFENDER_DRIFT`), **Fleet HerdPulse**, and AegisMind Advisor (`/defender`).
+- 📧🌐 **Email Scanner ↔ Browser Extension ↔ Main App Correlation ([`backend/email_shield.py`](backend/email_shield.py), [`backend/browser_shield.py`](backend/browser_shield.py), [`backend/enterprise_audit.py`](backend/enterprise_audit.py), [`data/browser_extension/`](data/browser_extension/)):**
+  - Added Unicode bidirectional override (`\u202e`, etc.) & padded double-extension spoofing detection, Windows extended-path (`\\?\`) hashing fix for bidi-spoofed `.exe` attachments, expanded high-risk payload extensions (`.vhdx`, `.chm`, `.msi`, `.xll`, `.one`, macro docs, etc.), conservative HTML/SVG phishing inspection, `:Zone.Identifier` origin URL recovery, partial-download skipping, locked-file retries, and symlink-safe `os.scandir()` polling.
+  - Added a persistent, safe-domain-guarded correlated threat domain store shared bidirectionally between **Email Shield**, **Browser Companion Server**, **MV3 Browser Extension** (including offline caching via `/api/adblock_rules`), **AegisMind™**, **Enterprise Audit** (`EMAIL_THREAT` / `BROWSER_THREAT`), and **Fleet HerdPulse**.
+  - Fixed `check_url_threat()` to audit all candidate domains (URL host + supplied domain), added punycode homograph and ClickFix/fake-CAPTCHA heuristics, upgraded `background.js` (SPA/redirect `changeInfo.url`, dedup, subdomain whitelist, accurate `ON`/`PAU`/`OFF`/`LOC` badges), `content.js` (throttled `MutationObserver`, `WeakSet` counting across all cosmetic selectors, live toggle updates), and `popup.html`/`popup.js` (Correlated IOC & Email Shield counters).
+  - Expanded MV3 Declarative Net Request rulesets: **48** malware/stealer/ClickFix/drainer domains (`malware_rules.json`), **27** cryptojacking domains (`miner_rules.json`) + expanded MAIN-world `miner_block.js`, and **109** ad, popunder, fingerprinting, and tracker domains (`rules.json`).
+- 🔒 **Offline VPN Provider Intelligence & Correlation ([`backend/vpn_intel.py`](backend/vpn_intel.py)):** Recognizes 27 VPN providers offline and correlates active VPN tunnels across AegisMind™, BeaconShaper, AppPrint, AegisMind Advisor (`/vpn`), Dashboard, Tray, Monitor, and Device Options (added `backend.vpn_intel` to PyInstaller packaging in [`build/build_win.spec`](build/build_win.spec)).
+- 🔁 **Persistent Secure DNS & Optimize Win 11 Settings ([`backend/device_options.py`](backend/device_options.py), [`ui/pages/device_options.py`](ui/pages/device_options.py), [`main_win.py`](main_win.py), [`service/vitorius_service.py`](service/vitorius_service.py)):** Saved Secure DNS selections (`restore_saved_secure_dns`) and Win 11 optimization tweaks (`restore_saved_win11_optimizations`, splitting `HKCU` vs `HKLM`/power/hibernation) automatically re-apply on startup/reboot until changed.
+- 📐 **Device Options Resizable Tables & Full-Text Inspectors ([`ui/pages/device_options.py`](ui/pages/device_options.py)):** Upgraded **Startup Programs**, **Temp Cleaner**, and **Registry Cleaner** tables with draggable rows/columns, word wrapping, no elision, and full-text process/entry inspectors.
+- 🤝 **AegisMind™ App & Process Collaboration:** Prevents Crazy Alchemy's own files, processes, child admin tools, and verified Symbiosis AI agents from appearing as threat false positives.
+- 🧹 **Release Cleanup & Version Alignment (`v1.0.1` — `Brain Damage GEOS`):** Cleaned caches/temp files, bumped app metadata, launcher (`CrazyAlchemy.exe`, `build/launcher_win.cs`, `build/launcher.manifest`), installer/uninstaller, browser extension, signature DB metadata, and docs to **`1.0.1`**.
+
+### Previous History (v1.0.0 — Brain Damage GEOS)
+
+- 🧠 **AegisMind™ AI Intelligence, Grounding & Security Upgrades:** Continuous Beta-Binomial concept scoring, boundary-anchored PowerShell Base64 deobfuscation, class-lineage chain priors (`office->shell`, etc.), expanded LOLBin/tamper markers, RAM/SQLite consolidation consistency, strict LLM `<untrusted_telemetry_data>` framing & grounding checks, C2/lateral/tamper playbooks, and safe Security Court abort on LLM failure.
+- ⚡ **NVMe/SSD Turbo Antivirus & Full-App Optimization:** Hardware storage detection (`IOCTL_STORAGE_QUERY_PROPERTY`) scaling up to 32 workers on NVMe, streaming `os.scandir()` + single-pass overlapped YARA for >16 MB files, pooled mmap SQLite hash DBs, and truncated-transfer resilience across MalwareBazaar and community mirrors.
+- 🛡️ **Suite-Wide Hardening & Cleanup:** Closed IPC/pipe/plugin security gaps, rebuilt bundled `.caplugin` archives with all latest fixes, removed dead/legacy files and stale caches, and unified branding under **Crazy Alchemy 27 v1.0 (Brain Damage GEOS)** (codename retained for this and future versions).
+
+### Previous History (v4.3.3 Symbiosis)
 
 - 🛠️ **Device Options & DISM/SFC Reliability Fixes ([`backend/device_options.py`](backend/device_options.py), [`ui/pages/device_options.py`](ui/pages/device_options.py)):**
   - **Fixed UTF-16LE Chinese/CJK Mojibake in `sfc.exe` Output:** Replaced raw byte `readline()` splitting with unbuffered chunked streaming (`bufsize=0`) and `codecs.getincrementaldecoder("utf-16-le" / "utf-16-be")` so un-BOMmed UTF-16LE output is never byte-shifted across lines.
@@ -762,7 +786,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_4_3_3/
+CrazyAlchemy_27_1_0_1/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -784,7 +808,7 @@ CrazyAlchemy_4_3_3/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_4_3_3`).
+1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_27_1_0_1`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 4. To upgrade an older installation in-place without losing settings, profiles, quarantine vaults, or signature databases, double-click `update.bat` or run `python main_win.py --update`.
@@ -792,7 +816,7 @@ CrazyAlchemy_4_3_3/
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd D:\Vitorius\CrazyAlchemy_4_3_3
+cd D:\Vitorius\CrazyAlchemy_27_1_0_1
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -800,7 +824,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy v4.3.3 Symbiosis
+# 4. Launch Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)
 python main_win.py
 ```
 
@@ -830,5 +854,6 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy v4.3.3 Symbiosis
-- **License:** Released under the [MIT License](LICENSE).
+- **Edition:** Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)
+- **Codename:** Brain Damage GEOS (persistent across future releases)
+- **License:** Released under the [Apache License, Version 2.0](LICENSE) (January 2004, http://www.apache.org/licenses/).

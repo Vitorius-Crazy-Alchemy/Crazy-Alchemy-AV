@@ -1,10 +1,10 @@
 @echo off
 setlocal enabledelayedexpansion
-title Crazy Alchemy v4.3.3 - Prerequisites Downloader
+title Crazy Alchemy 27 v1.0.1 - Prerequisites Downloader
 color 0B
 
 echo ===============================================================================
-echo   Crazy Alchemy v4.3.3 Symbiosis - Prerequisites Downloader
+echo   Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) - Prerequisites Downloader
 echo   Downloads Python 3.12 installer and all offline wheels for air-gapped setups
 echo ===============================================================================
 echo.

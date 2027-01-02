@@ -876,21 +876,27 @@ class ProfilesPage(QScrollArea if HAS_PYQT6 else object):
                 self.btn_financial_bastion.setText("🛡️ Engage Financial Bastion (Zero-Trust Banking Mode)")
                 self.btn_financial_bastion.setStyleSheet("")
 
-        # Update Leases Table only when lease rows actually changed
+        # Update Leases Table structurally only when rows change; update MM:SS countdown cell in place
         leases = self.profiles.adaptive.get_active_leases()
-        leases_sig = tuple(
+        struct_sig = tuple(
             (
                 str(l.get("lease_id", "")),
                 l.get("port"),
                 l.get("protocol"),
                 str(l.get("process_name", "")),
-                int(l.get("remaining_sec", 0)),
+                l.get("granted_at", 0),
             )
             for l in leases
         )
-        if getattr(self, "_last_leases_sig", None) == leases_sig and self.table_leases.rowCount() == len(leases):
+        if getattr(self, "_last_leases_struct_sig", None) == struct_sig and self.table_leases.rowCount() == len(leases):
+            for r, l in enumerate(leases):
+                rem = int(l.get("remaining_sec", 0) or 0)
+                item = self.table_leases.item(r, 4)
+                txt = f"{rem // 60:02d}:{rem % 60:02d}"
+                if item is not None and item.text() != txt:
+                    item.setText(txt)
             return
-        self._last_leases_sig = leases_sig
+        self._last_leases_struct_sig = struct_sig
 
         self.table_leases.setUpdatesEnabled(False)
         try:

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Vitorius Firewall Win - Main Executable Entry Point
+Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) - Main Executable Entry Point
 Enterprise-Grade Windows 11 Firewall & Antivirus Security Suite
 Created by Vitorius
-License: MIT
+License: Apache License, Version 2.0
 """
 
 import sys
@@ -13,12 +13,13 @@ from pathlib import Path
 from typing import Any, Dict
 import logging
 
-__version__ = '4.3.3'
-__codename__ = 'Symbiosis'
+__version__ = '1.0.1'
+# Persistent codename for this release and future versions
+__codename__ = 'Brain Damage GEOS'
 __author__ = 'Vitorius'
-__license__ = 'MIT'
-__title__ = 'Crazy Alchemy'
-__full_title__ = 'Crazy Alchemy v4.3.3 Symbiosis'
+__license__ = 'Apache-2.0'
+__title__ = 'Crazy Alchemy 27'
+__full_title__ = 'Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)'
 
 if not getattr(sys, "frozen", False):
     _entry_root = str(Path(__file__).resolve().parent)
@@ -378,7 +379,23 @@ def main():
                     logger.debug(f"Background telemetry rule consolidation notice: {_tel_exc}")
             except Exception as exc:
                 logger.debug(f"Startup firewall posture notice: {exc}")
+            if sys.platform == "win32":
+                try:
+                    from backend.device_options import restore_saved_win11_optimizations
+                    restore_saved_win11_optimizations(
+                        profiles,
+                        fw_logger=fw_logger,
+                        include_hkcu=True,
+                        include_hklm=bool(is_elevated()),
+                    )
+                except Exception as exc:
+                    logger.debug(f"Startup Win11 optimization restore notice: {exc}")
             if sys.platform == "win32" and is_elevated():
+                try:
+                    from backend.device_options import restore_saved_secure_dns
+                    restore_saved_secure_dns(profiles, fw_logger=fw_logger)
+                except Exception as exc:
+                    logger.debug(f"Startup Secure DNS restore notice: {exc}")
                 try:
                     script_path = str(Path(sys.argv[0]).resolve())
                     register_elevation_bypass_task(
@@ -637,7 +654,9 @@ def main():
             av_engine=av_engine,
             fw_logger=fw_logger,
             alert_callback=_on_email_shield_threat,
-            enabled_clients=profiles.get_setting("email_monitored_clients", ["outlook", "thunderbird", "winmail", "emclient", "mailbird"])
+            enabled_clients=profiles.get_setting("email_monitored_clients", ["outlook", "thunderbird", "winmail", "emclient", "mailbird"]),
+            enterprise_audit=enterprise_audit,
+            fleet_manager=fleet_manager,
         )
         if profiles.get_setting("email_shield_enabled", True):
             email_shield.start()
@@ -684,8 +703,13 @@ def main():
                     logger.debug(f"Startup exploit profile sync notice: {exc}")
             threading.Thread(target=_apply_exploit_hardening_bg, daemon=True, name="startup-exploit-profile").start()
 
-        # Windows Defender Antivirus Coexistence & Setting Propagation Manager
-        defender_mgr = WindowsDefenderManager(fw_logger=fw_logger, defer_os_sync=True)
+        # Windows Defender Antivirus Coexistence, Verification & Event Log Correlator
+        defender_mgr = WindowsDefenderManager(
+            fw_logger=fw_logger,
+            defer_os_sync=True,
+            enterprise_audit=enterprise_audit,
+            fleet_manager=fleet_manager,
+        )
         defender_mgr.initialize_startup_coexistence(profiles.get_setting("defender_coexistence_mode", "passive_secondary"))
 
         # Offline Antivirus Scan Manager
@@ -721,6 +745,15 @@ def main():
         )
         aegismind_ref["engine"] = aegismind_engine
         fw_core.aegismind_engine = aegismind_engine
+        if hasattr(defender_mgr, "attach_correlations"):
+            defender_mgr.attach_correlations(
+                aegismind_engine=aegismind_engine,
+                enterprise_audit=enterprise_audit,
+                fleet_manager=fleet_manager,
+            )
+        if hasattr(defender_mgr, "start_monitoring"):
+            defender_mgr.start_monitoring(poll_interval=30.0)
+            started_subsystems.append(defender_mgr)
 
         # Alchemy Symbiosis™ Dual-Sovereign Control Plane
         symbiosis_hub = None
@@ -758,7 +791,25 @@ def main():
             profiles=profiles,
             telemetry_shield=telemetry_shield,
             aegismind_callback=aegismind_engine.record_control_plane_probe,
+            aegismind_engine=aegismind_engine,
+            enterprise_audit=enterprise_audit,
+            fleet_manager=fleet_manager,
+            email_shield=email_shield,
         )
+        # Bidirectional Email Shield <-> Browser Shield correlation
+        if hasattr(email_shield, "attach_correlations"):
+            email_shield.attach_correlations(
+                browser_shield=browser_shield,
+                aegismind_engine=aegismind_engine,
+                enterprise_audit=enterprise_audit,
+                fleet_manager=fleet_manager,
+            )
+        # Refresh integrity baseline synchronously right after companion_token.key load/creation
+        # to eliminate startup races that would otherwise trigger Integrity.ControlFileTampered.
+        try:
+            aegismind_engine.refresh_integrity_baseline()
+        except Exception:
+            pass
         mb_api_key = profiles.get_threat_feed_api_key()
         if mb_api_key:
             browser_shield.set_api_key(mb_api_key)

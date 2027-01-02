@@ -430,11 +430,18 @@ class _WorldMapCanvas(QWidget if HAS_PYQT6 else object):
             self._fm_hint = QFontMetrics(self._font_hint)
 
     def set_anim_phase(self, phase: float):
-        self._anim_phase = float(phase)
-        if HAS_PYQT6 and self.isVisible() and (
-            (self._active_geo and self._active_geo.latitude is not None) or self._busy
-        ):
-            self.update()
+        phase_f = float(phase)
+        if not HAS_PYQT6 or not self.isVisible():
+            self._anim_phase = phase_f
+            return
+        if not ((self._active_geo and self._active_geo.latitude is not None) or self._busy):
+            self._anim_phase = phase_f
+            return
+        # Throttle world-map overlay animation to ~12 FPS instead of 25 FPS
+        if abs(phase_f - self._anim_phase) < 0.08:
+            return
+        self._anim_phase = phase_f
+        self.update()
 
     def set_geo_result(self, res: Optional[GeoIpResult], pending_ip: str = "", manual_only: bool = True, busy: bool = False):
         self._active_geo = res
@@ -669,31 +676,55 @@ class _WorldMapCanvas(QWidget if HAS_PYQT6 else object):
             painter.setPen(QColor("#99f6e4"))
             painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, f"🏠 LOCAL {geo.scope} ({geo.ip})")
         elif geo is not None and geo.success and geo.latitude is not None and geo.longitude is not None:
-            tgt_pt = self._project(float(geo.longitude), float(geo.latitude), rect)
-            src_pt = self._project(self._local_anchor[0], self._local_anchor[1], rect)
-
-            # Curved geodesic arc from IP origin -> Host
-            ctrl_x = (tgt_pt.x() + src_pt.x()) * 0.5
-            ctrl_y = max(rect.top() + 6.0, min(tgt_pt.y(), src_pt.y()) - 22.0)
-            arc = QPainterPath(tgt_pt)
-            arc.quadTo(QPointF(ctrl_x, ctrl_y), src_pt)
-
-            if geo.danger_score >= 80:
-                pin_col = QColor("#ef4444")
-            elif geo.danger_score >= 62:
-                pin_col = QColor("#f59e0b")
-            elif geo.danger_score <= 33:
-                pin_col = QColor("#34d399")
+            arc_key = (geo.ip, geo.latitude, geo.longitude, geo.country_code, geo.city, geo.country_name, geo.danger_score, rect.width(), rect.height())
+            cached_arc = getattr(self, "_cached_arc_data", None)
+            if cached_arc is None or cached_arc[0] != arc_key:
+                tgt_pt = self._project(float(geo.longitude), float(geo.latitude), rect)
+                src_pt = self._project(self._local_anchor[0], self._local_anchor[1], rect)
+                ctrl_x = (tgt_pt.x() + src_pt.x()) * 0.5
+                ctrl_y = max(rect.top() + 6.0, min(tgt_pt.y(), src_pt.y()) - 22.0)
+                ctrl_pt = QPointF(ctrl_x, ctrl_y)
+                arc = QPainterPath(tgt_pt)
+                arc.quadTo(ctrl_pt, src_pt)
+                if geo.danger_score >= 80:
+                    pin_col = QColor("#ef4444")
+                elif geo.danger_score >= 62:
+                    pin_col = QColor("#f59e0b")
+                elif geo.danger_score <= 33:
+                    pin_col = QColor("#34d399")
+                else:
+                    pin_col = QColor("#38bdf8")
+                tag_loc = geo.city or geo.country_name or geo.country_code
+                tag = f"{geo.country_code} • {tag_loc}" if geo.country_code else tag_loc
+                if len(tag) > 22:
+                    tag = tag[:20] + ".."
+                fm = self._fm_map
+                tw = fm.horizontalAdvance(tag) + 10.0
+                th = fm.height() + 4.0
+                lx = tgt_pt.x() + 8.0
+                if lx + tw > rect.right() - 4.0:
+                    lx = max(rect.left() + 4.0, tgt_pt.x() - tw - 8.0)
+                ly = tgt_pt.y() - th - 4.0
+                if ly < rect.top() + 3.0:
+                    ly = min(rect.bottom() - th - 3.0, tgt_pt.y() + 6.0)
+                pill = QRectF(lx, ly, tw, th)
+                arc_pen = QPen(QColor(pin_col.red(), pin_col.green(), pin_col.blue(), 170), 1.3, Qt.PenStyle.DashLine)
+                pill_pen = QPen(pin_col, 1.0)
+                self._cached_arc_data = (arc_key, tgt_pt, src_pt, ctrl_pt, arc, pin_col, tag, pill, arc_pen, pill_pen)
             else:
-                pin_col = QColor("#38bdf8")
+                _, tgt_pt, src_pt, ctrl_pt, arc, pin_col, tag, pill, arc_pen, pill_pen = cached_arc
 
-            painter.setPen(QPen(QColor(pin_col.red(), pin_col.green(), pin_col.blue(), 170), 1.3, Qt.PenStyle.DashLine))
+            painter.setPen(arc_pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(arc)
 
-            # Animated packet along geodesic arc
+            # Animated packet along quadratic Bezier directly (avoids expensive pointAtPercent arc-length integration)
             pkt_t = (self._anim_phase * 0.55) % 1.0
-            pkt_pt = arc.pointAtPercent(pkt_t)
+            inv_t = 1.0 - pkt_t
+            pkt_pt = QPointF(
+                inv_t * inv_t * tgt_pt.x() + 2.0 * inv_t * pkt_t * ctrl_pt.x() + pkt_t * pkt_t * src_pt.x(),
+                inv_t * inv_t * tgt_pt.y() + 2.0 * inv_t * pkt_t * ctrl_pt.y() + pkt_t * pkt_t * src_pt.y(),
+            )
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor("#ffffff"))
             painter.drawEllipse(pkt_pt, 2.3, 2.3)
@@ -712,22 +743,7 @@ class _WorldMapCanvas(QWidget if HAS_PYQT6 else object):
             painter.setBrush(pin_col)
             painter.drawEllipse(tgt_pt, 4.0, 4.0)
 
-            # Crisp location pill near origin pin
-            tag_loc = geo.city or geo.country_name or geo.country_code
-            tag = f"{geo.country_code} • {tag_loc}" if geo.country_code else tag_loc
-            if len(tag) > 22:
-                tag = tag[:20] + ".."
-            fm = self._fm_map
-            tw = fm.horizontalAdvance(tag) + 10.0
-            th = fm.height() + 4.0
-            lx = tgt_pt.x() + 8.0
-            if lx + tw > rect.right() - 4.0:
-                lx = max(rect.left() + 4.0, tgt_pt.x() - tw - 8.0)
-            ly = tgt_pt.y() - th - 4.0
-            if ly < rect.top() + 3.0:
-                ly = min(rect.bottom() - th - 3.0, tgt_pt.y() + 6.0)
-            pill = QRectF(lx, ly, tw, th)
-            painter.setPen(QPen(pin_col, 1.0))
+            painter.setPen(pill_pen)
             painter.setBrush(QColor(4, 11, 24, 232))
             painter.drawRoundedRect(pill, 3.0, 3.0)
             painter.setFont(self._font_map)
@@ -1249,6 +1265,8 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self._pen_cache: Dict[Tuple[int, int, int, int, int, int], QPen] = {}
         self._dense_scene: bool = False
         self._cached_dense_scene: bool = False
+        self._bw_spark_key: Any = None
+        self._bw_spark_paths: Tuple[Any, ...] = ()
         self.btn_ip_visibility: Optional[QToolButton] = None
 
         if HAS_PYQT6:
@@ -1940,7 +1958,10 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             if not self.isVisible():
                 return
             win = self.window()
-            if win is not None and win.isMinimized():
+            if win is not None and (win.isMinimized() or not win.isVisible()):
+                return
+            # Pause expensive 3D flyover redraws while window is behind other applications
+            if win is not None and hasattr(win, "isActiveWindow") and not win.isActiveWindow() and not (self._dragging_orbit or self._dragging_pan):
                 return
         now = time.time()
         dt = min(0.1, max(0.005, now - self._last_tick))
@@ -2812,13 +2833,13 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                     (nx + halo_r * math.cos(a), y1 + 14.0 + 4.0 * math.sin(a * 2.0 + rot), nz + halo_r * math.sin(a))
                     for a in (i * (2.0 * math.pi / 24.0) for i in range(25))
                 ]
-                painter.setPen(QPen(QColor(pri_r, pri_g, pri_b, int(145 + 70 * eapm_val)), 1.3))
+                painter.setPen(self._cached_pen(pri_r, pri_g, pri_b, int(145 + 70 * eapm_val), 1.3))
                 self._draw_clipped_world_polyline(painter, halo_pts, w, h)
             elif kind == "beacon":
                 _, tx, ty = eff
                 pulse = (self._anim_phase * 1.4) % 1.0
                 ring_r = 6.0 + pulse * 16.0
-                painter.setPen(QPen(QColor(251, 113, 133, int(220 * (1.0 - pulse))), 1.6))
+                painter.setPen(self._cached_pen(251, 113, 133, int(220 * (1.0 - pulse)), 1.6))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(QPointF(tx, ty), ring_r, ring_r * 0.55)
             elif kind == "threat_ring":
@@ -2826,21 +2847,21 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 atk_pulse = (self._anim_phase * (2.1 if role == "geo_attack" else 1.5)) % 1.0
                 atk_r = 9.0 + atk_pulse * (20.0 if role == "geo_attack" else 15.0)
                 atk_rgb = (153, 27, 27) if role == "geo_attack" else (255, 59, 59)
-                painter.setPen(QPen(QColor(*atk_rgb, int(235 * (1.0 - atk_pulse) * opacity)), 2.2 if role == "geo_attack" else 1.8))
+                painter.setPen(self._cached_pen(atk_rgb[0], atk_rgb[1], atk_rgb[2], int(235 * (1.0 - atk_pulse) * opacity), 2.2 if role == "geo_attack" else 1.8))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(QPointF(rx, ry), atk_r, atk_r * 0.55)
             elif kind == "capture_tap":
                 _, cx, cy = eff
                 tap_pulse = (self._anim_phase * 1.6) % 1.0
                 tap_r = 8.0 + tap_pulse * 18.0
-                painter.setPen(QPen(QColor(52, 211, 153, int(235 * (1.0 - tap_pulse))), 2.0))
+                painter.setPen(self._cached_pen(52, 211, 153, int(235 * (1.0 - tap_pulse)), 2.0))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(QPointF(cx, cy), tap_r, tap_r * 0.55)
             elif kind == "decoy_spin":
                 _, ax, ay, opacity = eff
                 spin = self._anim_phase * 2.4
                 rx = 11.0 + 2.5 * math.sin(spin)
-                painter.setPen(QPen(QColor(251, 191, 36, int(190 * opacity)), 1.4))
+                painter.setPen(self._cached_pen(251, 191, 36, int(190 * opacity), 1.4))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(QPointF(ax, ay), rx, rx * 0.55)
             elif kind == "selected_ring":
@@ -2926,7 +2947,14 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             self._dense_scene = self._cached_dense_scene
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         else:
-            scene_pix = QPixmap(iw, ih)
+            # Reuse persistent QPixmap buffer in place to avoid 85-200 MB/s allocations during flyover
+            if (
+                self._scene_pixmap is None
+                or self._scene_pixmap.width() != iw
+                or self._scene_pixmap.height() != ih
+            ):
+                self._scene_pixmap = QPixmap(iw, ih)
+            scene_pix = self._scene_pixmap
             sp = QPainter(scene_pix)
             bg_pix = self._ensure_backdrop_pixmap(w, h, bool(panic), eapm >= 0.60)
             sp.drawPixmap(0, 0, bg_pix)
@@ -3035,16 +3063,18 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         self._last_paint_ms = (time.perf_counter() - t_paint0) * 1000.0
 
     def _draw_fleet_constellation_overlay(self, painter: QPainter, w: float, h: float):
-        """Draws a subtle orbiting AlchemyMesh™ Fleet Constellation strip when Server Hub manages clients."""
+        """Draws a subtle orbiting AlchemyMesh™ Fleet Constellation strip from cached snapshot nodes (zero SQLite in paintEvent)."""
         try:
-            win = self.window() if hasattr(self, "window") else None
-            fm = getattr(win, "fleet_manager", None) if win is not None else None
-            if fm is None or not hasattr(fm, "get_constellation_snapshot"):
+            snap = self.snapshot
+            if snap is None or not snap.nodes:
                 return
-            nodes = fm.get_constellation_snapshot()
+            nodes = [
+                (n.metadata or {}).get("fleet") or {"status": "online" if n.color_role == "lan" else "offline"}
+                for n in snap.nodes
+                if n.kind == "fleet_node"
+            ]
             if not nodes:
                 return
-            import math
             cx = w - 135.0
             cy = 112.0
             ov = getattr(self, "world_map_overlay", None)
@@ -3059,14 +3089,14 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setFont(self._font_hud_bold)
-            painter.setPen(QPen(QColor(56, 189, 248, 90), 1.0, Qt.PenStyle.DashLine))
-            painter.setBrush(QColor(15, 23, 42, 175))
+            painter.setPen(self._cached_pen(56, 189, 248, 90, 1.0, dashed=True))
+            painter.setBrush(self._cached_color(15, 23, 42, 175))
             painter.drawRoundedRect(int(cx - 88), int(cy - 76), 176, 158, 10, 10)
-            painter.setPen(QColor(125, 211, 252))
+            painter.setPen(self._cached_color(125, 211, 252, 255))
             painter.drawText(int(cx - 76), int(cy - 58), f"ALCHEMYMESH ({len(nodes)})")
             # Server hub node at center
-            painter.setBrush(QColor(14, 165, 233))
-            painter.setPen(QPen(QColor(224, 242, 254), 1.2))
+            painter.setBrush(self._cached_color(14, 165, 233, 255))
+            painter.setPen(self._cached_pen(224, 242, 254, 255, 1.2))
             painter.drawEllipse(int(cx - 7), int(cy - 7), 14, 14)
             # Orbiting enrolled clients
             cnt = min(len(nodes), 16)
@@ -3077,16 +3107,16 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
                 ny = cy + math.sin(ang) * r_outer
                 st = str(nd.get("status") or "offline")
                 if nd.get("tamper") or nd.get("panic"):
-                    col = QColor(244, 63, 94)
+                    rgb = (244, 63, 94)
                 elif st == "drifted":
-                    col = QColor(245, 158, 11)
+                    rgb = (245, 158, 11)
                 elif st == "online":
-                    col = QColor(34, 197, 94)
+                    rgb = (34, 197, 94)
                 else:
-                    col = QColor(100, 116, 139)
-                painter.setPen(QPen(QColor(col.red(), col.green(), col.blue(), 130), 1.1))
+                    rgb = (100, 116, 139)
+                painter.setPen(self._cached_pen(rgb[0], rgb[1], rgb[2], 130, 1.1))
                 painter.drawLine(int(cx), int(cy), int(nx), int(ny))
-                painter.setBrush(col)
+                painter.setBrush(self._cached_color(rgb[0], rgb[1], rgb[2], 255))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.drawEllipse(int(nx - 4), int(ny - 4), 8, 8)
             painter.restore()
@@ -4417,26 +4447,33 @@ class GibsonCity3DWidget(QWidget if HAS_PYQT6 else object):
         painter.setPen(QColor("#e2e8f0"))
         painter.drawText(QPointF(26.0, 77.0), f"EAPM {eapm_pct}% • ↓{snap.bandwidth_rx_kbps:.0f} ↑{snap.bandwidth_tx_kbps:.0f} KB/s")
 
-        # Mini RX/TX Bandwidth Sparkline
+        # Mini RX/TX Bandwidth Sparkline (cache QPainterPaths between snapshot updates)
         spark = QRectF(152.0, 50.0, 102.0, 28.0)
-        painter.setPen(QPen(QColor(51, 65, 85, 160), 0.8))
-        painter.setBrush(QColor(8, 16, 33, 180))
+        painter.setPen(self._cached_pen(51, 65, 85, 160, 0.8))
+        painter.setBrush(self._cached_color(8, 16, 33, 180))
         painter.drawRoundedRect(spark, 3.0, 3.0)
         if len(self._bw_history) >= 2:
-            samples = list(self._bw_history)
-            peak = max(10.0, max(max(rx, tx) for rx, tx in samples))
-            n_s = len(samples)
-            for idx_col, hex_c in ((0, "#38bdf8"), (1, "#34d399")):
-                sp_path = QPainterPath()
-                for i, pair in enumerate(samples):
-                    px = spark.left() + 3.0 + (i / float(n_s - 1)) * (spark.width() - 6.0)
-                    py = spark.bottom() - 3.0 - (pair[idx_col] / peak) * (spark.height() - 6.0)
-                    if i == 0:
-                        sp_path.moveTo(px, py)
-                    else:
-                        sp_path.lineTo(px, py)
-                painter.setPen(QPen(QColor(hex_c), 1.3))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
+            spark_key = (len(self._bw_history), self._bw_history[-1], spark.left(), spark.bottom())
+            if self._bw_spark_key != spark_key:
+                samples = list(self._bw_history)
+                peak = max(10.0, max(max(rx, tx) for rx, tx in samples))
+                n_s = len(samples)
+                paths = []
+                for idx_col, rgb in ((0, (56, 189, 248)), (1, (52, 211, 153))):
+                    sp_path = QPainterPath()
+                    for i, pair in enumerate(samples):
+                        px = spark.left() + 3.0 + (i / float(n_s - 1)) * (spark.width() - 6.0)
+                        py = spark.bottom() - 3.0 - (pair[idx_col] / peak) * (spark.height() - 6.0)
+                        if i == 0:
+                            sp_path.moveTo(px, py)
+                        else:
+                            sp_path.lineTo(px, py)
+                    paths.append((rgb, sp_path))
+                self._bw_spark_key = spark_key
+                self._bw_spark_paths = tuple(paths)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for rgb, sp_path in self._bw_spark_paths:
+                painter.setPen(self._cached_pen(rgb[0], rgb[1], rgb[2], 255, 1.3))
                 painter.drawPath(sp_path)
 
     def _draw_minimap(self, painter: QPainter, w: float, h: float, snap: CyberCitySnapshot):
@@ -5394,7 +5431,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         self.btn_geo_unblock = QPushButton("🟢 Unblock Geo")
         self.btn_geo_unblock.setProperty("class", "suggested-action")
-        self.btn_geo_unblock.setToolTip("Remove all Vitorius Geo-Block firewall rules for this country")
+        self.btn_geo_unblock.setToolTip("Remove all Crazy Alchemy 27 Geo-Block firewall rules for this country")
         self.btn_geo_unblock.clicked.connect(self._on_click_unblock_geo)
         gbtn_r1.addWidget(self.btn_geo_unblock)
         bl_lay.addLayout(gbtn_r1)
@@ -5549,6 +5586,15 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         return self.drawer_tabs.currentIndex() == 3 and self.geo_subtabs.currentIndex() == 0
 
     def _on_geo_tab_visibility_changed(self, *_args):
+        if HAS_PYQT6 and hasattr(self, "drawer_tabs") and hasattr(self, "geo_subtabs"):
+            if (
+                self.drawer_tabs.currentIndex() == 3
+                and self.geo_subtabs.currentIndex() == 1
+                and getattr(self, "_attack_table_dirty", False)
+                and self._last_attack_report is not None
+            ):
+                self._attack_table_dirty = False
+                self._populate_attack_table(self._last_attack_report)
         if not self._is_geo_blocker_visible() or not self._geo_table_dirty:
             return
         if self._geo_ranked_rows:
@@ -5560,7 +5606,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
     # ── Navigation & Focus API ──────────────────────────────────────────
 
     def _on_live_poll_tick(self):
-        if not HAS_PYQT6 or not self.isVisible():
+        if not HAS_PYQT6 or not self.isVisible() or self._frozen_mode:
             return
         if self.main_win is not None:
             if hasattr(self.main_win, "isVisible") and not self.main_win.isVisible():
@@ -5572,7 +5618,7 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         with self._refresh_lock:
             if self._refresh_in_flight:
                 return
-        self.refresh(force_poll=True)
+        self.refresh(force_poll=False)
 
     def set_animation_active(self, active: bool):
         if HAS_PYQT6 and hasattr(self, "canvas"):
@@ -6432,7 +6478,10 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         if cached_rep is not None and self._last_attack_report is None:
             self._last_attack_report = cached_rep
-            self._populate_attack_table(cached_rep)
+            self._attack_table_dirty = True
+            if hasattr(self, "attack_table") and self.attack_table.isVisible():
+                self._attack_table_dirty = False
+                self._populate_attack_table(cached_rep)
         if snap is not None:
             self._apply_snapshot(snap, geo_payload=geo_payload)
         if rerun:
@@ -6445,6 +6494,12 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         record_history: bool = True,
     ):
         if record_history:
+            # Strip large connection_history lists from archived snapshots to prevent 200k+ duplicate dicts in RAM
+            if self._snapshot_history:
+                prev_snap = self._snapshot_history[-1]
+                for pn in prev_snap.nodes:
+                    if pn.metadata and "connection_history" in pn.metadata:
+                        pn.metadata.pop("connection_history", None)
             self._snapshot_history.append(snap)
             if self._frozen_mode:
                 if HAS_PYQT6 and hasattr(self, "slider_timeline"):
@@ -6510,33 +6565,43 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             if getattr(self, "_geo_alarm_timer", None) is not None and self._geo_alarm_timer.isActive():
                 self._geo_alarm_timer.stop()
             self._geo_alarm_flash_state = False
+            self._geo_alarm_sig = None
             self.btn_geo_alarm.setVisible(False)
             return
 
-        top = self._geo_attack_hits[0]
-        top_ip = str(top.get("ip") or "")
-        cc = str(top.get("country_code") or "").strip()
-        cc_tag = f" [{cc}]" if cc else ""
-        cnt = len(self._geo_attack_hits)
-        tip_lines = [
-            f"GEO-ATTACK DATABASE MATCH ({cnt} IP{'s' if cnt != 1 else ''})",
-            "Flagged in darker red on the Gibson 3D Map. Click to locate & inspect:",
-        ]
-        for h in self._geo_attack_hits[:8]:
-            tip_lines.append(
-                f"  • {h.get('ip')} [{h.get('country_code') or '??'}] — {h.get('state')} "
-                f"({h.get('vector') or h.get('source') or 'Geo-Attack DB'})"
-            )
-        self.btn_geo_alarm.setToolTip("\n".join(tip_lines))
-        icon = "🚨" if not self._geo_alarm_flash_state else "☣️"
-        if cnt == 1:
-            self.btn_geo_alarm.setText(f"{icon} GEO-ATTACK: {top_ip}{cc_tag}")
-        else:
-            self.btn_geo_alarm.setText(f"{icon} GEO-ATTACK: {cnt} IPs ({top_ip}{cc_tag})")
-        self.btn_geo_alarm.setVisible(True)
+        new_sig = tuple(
+            (str(h.get("ip") or ""), str(h.get("country_code") or ""), str(h.get("state") or ""))
+            for h in self._geo_attack_hits[:8]
+        ) + (len(self._geo_attack_hits),)
+        sig_changed = (getattr(self, "_geo_alarm_sig", None) != new_sig)
+        self._geo_alarm_sig = new_sig
+        if sig_changed:
+            top = self._geo_attack_hits[0]
+            top_ip = str(top.get("ip") or "")
+            cc = str(top.get("country_code") or "").strip()
+            cc_tag = f" [{cc}]" if cc else ""
+            cnt = len(self._geo_attack_hits)
+            tip_lines = [
+                f"GEO-ATTACK DATABASE MATCH ({cnt} IP{'s' if cnt != 1 else ''})",
+                "Flagged in darker red on the Gibson 3D Map. Click to locate & inspect:",
+            ]
+            for h in self._geo_attack_hits[:8]:
+                tip_lines.append(
+                    f"  • {h.get('ip')} [{h.get('country_code') or '??'}] — {h.get('state')} "
+                    f"({h.get('vector') or h.get('source') or 'Geo-Attack DB'})"
+                )
+            self.btn_geo_alarm.setToolTip("\n".join(tip_lines))
+            icon = "🚨" if not self._geo_alarm_flash_state else "☣️"
+            if cnt == 1:
+                set_text_if_changed(self.btn_geo_alarm, f"{icon} GEO-ATTACK: {top_ip}{cc_tag}")
+            else:
+                set_text_if_changed(self.btn_geo_alarm, f"{icon} GEO-ATTACK: {cnt} IPs ({top_ip}{cc_tag})")
+        if not self.btn_geo_alarm.isVisible():
+            self.btn_geo_alarm.setVisible(True)
         if getattr(self, "_geo_alarm_timer", None) is not None and not self._geo_alarm_timer.isActive():
             self._geo_alarm_timer.start()
-        self._apply_geo_alarm_flash_style()
+        if sig_changed:
+            self._apply_geo_alarm_flash_style()
 
     def _apply_geo_alarm_flash_style(self):
         if not HAS_PYQT6 or not hasattr(self, "btn_geo_alarm") or not self._geo_attack_hits:
@@ -6548,9 +6613,9 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         cnt = len(self._geo_attack_hits)
         icon = "☣️" if self._geo_alarm_flash_state else "🚨"
         if cnt == 1:
-            self.btn_geo_alarm.setText(f"{icon} GEO-ATTACK: {top_ip}{cc_tag}")
+            set_text_if_changed(self.btn_geo_alarm, f"{icon} GEO-ATTACK: {top_ip}{cc_tag}")
         else:
-            self.btn_geo_alarm.setText(f"{icon} GEO-ATTACK: {cnt} IPs ({top_ip}{cc_tag})")
+            set_text_if_changed(self.btn_geo_alarm, f"{icon} GEO-ATTACK: {cnt} IPs ({top_ip}{cc_tag})")
         if self._geo_alarm_flash_state:
             self.btn_geo_alarm.setStyleSheet(
                 "QPushButton { background-color: #7f1d1d; color: #ffffff; "
@@ -6567,6 +6632,11 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
             if not self._geo_attack_hits and getattr(self, "_geo_alarm_timer", None) is not None:
                 self._geo_alarm_timer.stop()
             return
+        if self.main_win is not None:
+            if hasattr(self.main_win, "isVisible") and not self.main_win.isVisible():
+                return
+            if hasattr(self.main_win, "isMinimized") and self.main_win.isMinimized():
+                return
         self._geo_alarm_flash_state = not self._geo_alarm_flash_state
         self._apply_geo_alarm_flash_style()
 
@@ -6816,8 +6886,8 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
         self.canvas.selected_edge_id = None
         if sync_target:
             self.canvas._has_user_selection = True
-        if HAS_PYQT6:
-            self.canvas.update()
+            if HAS_PYQT6:
+                self.canvas.update()
 
         self.lbl_sel_title.setText(node.label)
         flags_txt = " • ".join(node.status_flags) if node.status_flags else node.zone
@@ -6825,19 +6895,18 @@ class CyberMapPage(QWidget if HAS_PYQT6 else object):
 
         node_labels = {n.node_id: n.label for n in self._snapshot.nodes}
 
-        # Match edges where this node is either source OR target (fixes remote_host flow lists!)
-        in_edges = [
-            e for e in self._snapshot.edges
-            if (e.target_id == node_id or e.source_id == node_id) and e.direction == "INBOUND"
-        ]
-        out_edges = [
-            e for e in self._snapshot.edges
-            if (e.source_id == node_id or e.target_id == node_id) and e.direction == "OUTBOUND"
-        ]
-        int_edges = [
-            e for e in self._snapshot.edges
-            if (e.source_id == node_id or e.target_id == node_id) and e.direction == "INTERNAL"
-        ]
+        # Single-pass partition of edges connected to this node
+        in_edges = []
+        out_edges = []
+        int_edges = []
+        for e in self._snapshot.edges:
+            if e.target_id == node_id or e.source_id == node_id:
+                if e.direction == "INBOUND":
+                    in_edges.append(e)
+                elif e.direction == "OUTBOUND":
+                    out_edges.append(e)
+                elif e.direction == "INTERNAL":
+                    int_edges.append(e)
 
         lines: List[str] = [
             f"Summary : {node.subtitle}",

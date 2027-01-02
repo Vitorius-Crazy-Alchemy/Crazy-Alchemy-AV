@@ -172,22 +172,33 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         self.combo_defender_mode.addItem("⚡ Co-Active Parallel (Simultaneous Active Shields)", "active_coexist")
         self.combo_defender_mode.currentIndexChanged.connect(self._on_defender_mode_changed)
 
+        self.btn_defender_verify = QPushButton("🔄 Verify")
+        self.btn_defender_verify.setToolTip("Re-apply desired coexistence mode, verify real Windows Defender status, and correlate Event Log entries")
+        self.btn_defender_verify.clicked.connect(self._verify_and_apply_defender_now)
+
+        self.btn_defender_quick_scan = QPushButton("🔎 Quick Scan")
+        self.btn_defender_quick_scan.setToolTip("Run a secondary Windows Defender Quick Scan in the background (ideal for Passive Mode)")
+        self.btn_defender_quick_scan.clicked.connect(self._run_defender_secondary_scan)
+
         self.btn_open_defender_sec = QPushButton("🛡️ Windows Security")
         self.btn_open_defender_sec.setToolTip("Open Windows Security settings to manage Tamper Protection & Defender scanning")
         self.btn_open_defender_sec.clicked.connect(self._open_windows_security_settings)
 
         def_ctrl_lay.addWidget(self.combo_defender_mode)
+        def_ctrl_lay.addWidget(self.btn_defender_verify)
+        def_ctrl_lay.addWidget(self.btn_defender_quick_scan)
         def_ctrl_lay.addWidget(self.btn_open_defender_sec)
 
         c1_lay.addWidget(create_antivirus_option_row(
             "🪟", "Windows Defender Antivirus Coexistence",
-            "Choose whether to completely disable Windows Defender, keep it as secondary antivirus, or run co-active parallel shields",
+            "Choose whether to disable Defender, keep it as secondary passive scanner, or run co-active parallel shields (real live verification + Event Log correlation)",
             defender_ctrl
         ))
 
         self.lbl_defender_live_status = QLabel("Windows Defender Live Status: Checking...")
         self.lbl_defender_live_status.setProperty("class", "subtitle-text")
         self.lbl_defender_live_status.setStyleSheet("font-size: 11px; padding-left: 38px;")
+        self.lbl_defender_live_status.setWordWrap(True)
         c1_lay.addWidget(self.lbl_defender_live_status)
 
         # Real-Time OS Setting Propagation Row
@@ -869,6 +880,50 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         except Exception as e:
             QMessageBox.warning(self, "Windows Security", f"Could not launch Windows Security: {e}")
 
+    def _verify_and_apply_defender_now(self):
+        if not self.main_win.authorize_admin_change("verify and re-apply Windows Defender coexistence mode"):
+            return
+        mgr = getattr(self.main_win, "defender_mgr", None)
+        if not mgr:
+            QMessageBox.information(self, "Windows Defender", "Windows Defender Manager is not available.")
+            return
+        desired = self.combo_defender_mode.currentData() or self.profiles.get_setting("defender_coexistence_mode", "passive_secondary")
+        mgr.set_defender_mode(desired, verify=True)
+        ev_cnt = mgr.correlate_events_once() if hasattr(mgr, "correlate_events_once") else 0
+        res = mgr.get_last_apply_result() if hasattr(mgr, "get_last_apply_result") else {}
+        self._update_defender_status_label(mgr.get_correlation_snapshot() if hasattr(mgr, "get_correlation_snapshot") else None)
+        QMessageBox.information(
+            self,
+            "Windows Defender Verification",
+            f"Desired Mode: {desired}\n"
+            f"Actual Effective Mode: {res.get('actual_effective_mode', 'unknown')}\n"
+            f"Sync State: {res.get('sync_state', 'unknown')}\n"
+            f"AMRunningMode: {res.get('am_running_mode', 'Unknown')}\n"
+            f"Real-Time Shield: {'ON' if res.get('realtime_protection_enabled', True) else 'OFF'}\n"
+            f"Behavior Monitoring: {'ON' if res.get('behavior_monitor_enabled', True) else 'OFF'}\n"
+            f"Tamper Protection: {'ON' if res.get('tamper_protection_active', False) else 'OFF'}\n"
+            f"Exclusions Verified: {'Yes' if res.get('exclusions_verified') else 'No'} (missing: {res.get('missing_exclusions_count', 0)})\n"
+            f"New Correlated Events: {ev_cnt}\n\n"
+            f"{res.get('guidance', '')}"
+        )
+
+    def _run_defender_secondary_scan(self):
+        mgr = getattr(self.main_win, "defender_mgr", None)
+        if not mgr or not hasattr(mgr, "run_secondary_quick_scan"):
+            QMessageBox.information(self, "Windows Defender", "Secondary scan is unavailable.")
+            return
+        started = mgr.run_secondary_quick_scan()
+        if started:
+            QMessageBox.information(
+                self,
+                "Secondary Quick Scan Started",
+                "Windows Defender secondary Quick Scan is running in the background.\n"
+                "Any detections will be automatically correlated into AegisMind, Enterprise Audit, and Event Log."
+            )
+            self._update_defender_status_label()
+        else:
+            QMessageBox.information(self, "Scan Already Running", "A Windows Defender secondary scan is already in progress.")
+
     def _update_defender_status_label(self, live: Optional[Dict[str, Any]] = None):
         if not HAS_PYQT6 or not hasattr(self, "lbl_defender_live_status"):
             return
@@ -876,42 +931,69 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         if not mgr:
             self.lbl_defender_live_status.setText("Windows Defender Manager: Unavailable")
             return
-        if live is None:
-            st = mgr.get_status()
-            tp = st.get("tamper_protection_active", False)
-            am = st.get("am_running_mode", "Unknown")
-            rt = st.get("realtime_monitoring", True)
-        else:
-            tp = live.get("tamper_protection_active", False)
-            am = live.get("am_running_mode", "Unknown")
-            rt = live.get("realtime_protection_enabled", True)
-        mode_str = mgr._current_mode
-        rt_txt = "Active" if rt else "Off"
-        tp_txt = "ON (Blocks policy changes)" if tp else "OFF"
-        self.lbl_defender_live_status.setText(
-            f"Configured Mode: {mode_str} • Defender Mode: {am} • Real-Time Shield: {rt_txt} • Tamper Protection: {tp_txt}"
+        st = live if (live is not None and "sync_state" in live) else (
+            mgr.get_correlation_snapshot() if hasattr(mgr, "get_correlation_snapshot") else mgr.get_status()
         )
+        tp = bool(st.get("tamper_protection_active", False))
+        am = st.get("am_running_mode", "Unknown")
+        rt = bool(st.get("realtime_monitoring", st.get("realtime_protection_enabled", True)))
+        bm = bool(st.get("behavior_monitoring", st.get("behavior_monitor_enabled", True)))
+        desired = st.get("desired_mode") or getattr(mgr, "_current_mode", "passive_secondary")
+        sync_state = st.get("sync_state", "unknown")
+        ev_corr = int(st.get("events_correlated", 0) or 0)
+        excl_ok = bool(st.get("exclusions_verified", False))
+        guidance = str(st.get("guidance", "") or "")
+        sync_badge = {
+            "synced": "✅ Synced",
+            "active_rtp_off_passive_pending": "🟡 RTP Off (Passive Pending WSC/Reboot)",
+            "pending_tamper_protection": "🟠 Waiting for Tamper Protection Off (Auto-Apply Armed)",
+            "pending_service_refresh": "🟡 Pending Refresh / Reboot",
+            "requires_admin": "🔒 Requires Admin",
+            "manual_enable_required": "🟠 Enable RTP in Windows Security",
+            "partial": "🟡 Partial",
+            "drift_detected": "🔴 Drift Detected",
+        }.get(sync_state, f"ℹ️ {sync_state}")
+        rt_txt = "ON" if rt else "OFF"
+        bm_txt = "ON" if bm else "OFF"
+        tp_txt = "ON" if tp else "OFF"
+        excl_txt = "OK" if excl_ok else "Pending"
+        scan_txt = " • 🔎 Scan Running" if st.get("scan_in_progress") else ""
+        base_line = (
+            f"{sync_badge} | Desired: {desired} • AM Mode: {am} • RTP: {rt_txt} • BM: {bm_txt} • "
+            f"TP: {tp_txt} • Exclusions: {excl_txt} • Correlated: {ev_corr}{scan_txt}"
+        )
+        if guidance and sync_state != "synced":
+            base_line += f"\n↳ {guidance}"
+        self.lbl_defender_live_status.setText(base_line)
 
     def _prompt_tamper_protection_flow(self, target_mode: str, mode_label: str):
         from backend.defender_manager import open_tamper_protection_settings
+        mgr = getattr(self.main_win, 'defender_mgr', None)
+        res_prev = mgr.get_last_apply_result() if (mgr and hasattr(mgr, "get_last_apply_result")) else {}
+        excl_note = (
+            "Mutual AV & ASR exclusions have been applied."
+            if res_prev.get("exclusions_verified")
+            else "Mutual AV & ASR exclusions were queued (some entries still require elevation/refresh)."
+        )
         box = QMessageBox(self)
         box.setWindowTitle("Windows Defender — Tamper Protection Active")
         box.setIcon(QMessageBox.Icon.Warning)
         box.setText(
             "<h3>⚠️ Tamper Protection is Currently ON</h3>"
-            "<p>Windows 10/11 Tamper Protection (kernel-enforced by Microsoft) blocks third-party software from "
-            f"disabling Defender Real-Time scanning for <b>{mode_label}</b> until Tamper Protection is toggled <b>Off</b> in Windows Security.</p>"
-            "<p>Crazy Alchemy has written the Group Policy keys and configured mutual exclusions.</p>"
-            "<p><b>To finalize this mode immediately:</b></p>"
+            "<p>Windows 10/11 Tamper Protection (enforced by Microsoft) blocks third-party software from "
+            f"changing Defender Real-Time scanning for <b>{mode_label}</b> while Tamper Protection is <b>On</b>.</p>"
+            f"<p>Crazy Alchemy did <b>not</b> write blocked disablement policies (to avoid Event ID 5013 tampering alarms). {excl_note}</p>"
+            "<p><b>Auto-Apply is ARMED:</b> The moment you switch <b>Tamper Protection</b> to <b>Off</b> in Windows Security, "
+            "Crazy Alchemy automatically detects it and enforces this mode — or click <b>'✅ Confirm & Apply'</b> below right away.</p>"
             "<ol>"
             "<li>Click <b>'🛡️ Open Windows Security'</b> below.</li>"
             "<li>Switch <b>'Tamper Protection'</b> to <b>Off</b>.</li>"
-            "<li>Click <b>'✅ Confirm & Apply'</b> below to apply the mode immediately.</li>"
+            "<li>Click <b>'✅ Confirm & Apply'</b> to verify live status immediately.</li>"
             "</ol>"
         )
         btn_open = box.addButton("🛡️ Open Windows Security", QMessageBox.ButtonRole.ActionRole)
         btn_apply = box.addButton("✅ Confirm & Apply", QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
+        box.addButton("Keep Waiting (Auto-Apply)", QMessageBox.ButtonRole.RejectRole)
         box.exec()
 
         clicked = box.clickedButton()
@@ -922,31 +1004,38 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             verify_box.setIcon(QMessageBox.Icon.Information)
             verify_box.setText(
                 "After toggling 'Tamper Protection' to Off in the Windows Security window, "
-                f"click 'Apply Now' to verify and apply {mode_label} immediately."
+                f"click 'Apply Now' to verify and apply {mode_label} immediately "
+                "(or close to let the background watcher auto-apply it)."
             )
             btn_v_apply = verify_box.addButton("Apply Now", QMessageBox.ButtonRole.AcceptRole)
-            verify_box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            verify_box.addButton("Auto-Apply in Background", QMessageBox.ButtonRole.RejectRole)
             verify_box.exec()
             if verify_box.clickedButton() != btn_v_apply:
                 return
         elif clicked != btn_apply:
             return
 
-        if hasattr(self.main_win, 'defender_mgr') and self.main_win.defender_mgr:
-            self.main_win.defender_mgr.set_defender_mode(target_mode)
-            live = self.main_win.defender_mgr.get_live_status()
-            self._update_defender_status_label(live)
-            if not live.get("realtime_protection_enabled", True):
+        if mgr:
+            mgr.set_defender_mode(target_mode, verify=True)
+            res = mgr.get_last_apply_result() if hasattr(mgr, "get_last_apply_result") else {}
+            self._update_defender_status_label(mgr.get_correlation_snapshot() if hasattr(mgr, "get_correlation_snapshot") else None)
+            sync_state = res.get("sync_state", "unknown")
+            if sync_state in ("synced", "active_rtp_off_passive_pending"):
                 QMessageBox.information(
                     self, f"{mode_label} Applied",
-                    f"✅ {mode_label} is now active!\n\nWindows Defender Real-Time Protection is OFF."
+                    f"✅ {mode_label} applied & verified!\n\n"
+                    f"AMRunningMode: {res.get('am_running_mode', 'Unknown')}\n"
+                    f"Real-Time Protection: {'ON' if res.get('realtime_protection_enabled', True) else 'OFF'}\n\n"
+                    f"{res.get('guidance', '')}"
                 )
             else:
                 QMessageBox.information(
                     self, "Windows Defender Status",
-                    f"Policies for {mode_label} have been applied.\n\n"
-                    "If Tamper Protection is still ON or was just turned off, disable it in Windows Security "
-                    "or sign out/restart for Windows to refresh its protection state."
+                    f"Current Sync State: {sync_state}\n"
+                    f"AMRunningMode: {res.get('am_running_mode', 'Unknown')}\n"
+                    f"Real-Time Protection: {'ON' if res.get('realtime_protection_enabled', True) else 'OFF'}\n"
+                    f"Tamper Protection: {'ON' if res.get('tamper_protection_active', False) else 'OFF'}\n\n"
+                    f"{res.get('guidance', '')}"
                 )
 
     def _on_defender_mode_changed(self, index: int):
@@ -962,78 +1051,73 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
         self._dispatch_config_changed({"defender_coexistence_mode": val})
 
         mgr = getattr(self.main_win, 'defender_mgr', None)
-        apply_ok = mgr.set_defender_mode(val) if mgr else False
-        live = mgr.get_live_status() if mgr else {}
-        self._update_defender_status_label(live)
+        if not mgr:
+            return
+        mgr.set_defender_mode(val, verify=True)
+        res = mgr.get_last_apply_result() if hasattr(mgr, "get_last_apply_result") else {}
+        self._update_defender_status_label(mgr.get_correlation_snapshot() if hasattr(mgr, "get_correlation_snapshot") else None)
 
-        tp_active = bool(live.get("tamper_protection_active", False))
-        rt_enabled = bool(live.get("realtime_protection_enabled", True))
+        sync_state = str(res.get("sync_state", "unknown"))
+        tp_active = bool(res.get("tamper_protection_active", False))
+        rt_enabled = bool(res.get("realtime_protection_enabled", True))
+        am_mode = str(res.get("am_running_mode", "Unknown"))
+        guidance = str(res.get("guidance", "") or "")
 
         if val == "disabled":
-            if tp_active and rt_enabled:
+            if sync_state == "pending_tamper_protection" or (tp_active and rt_enabled):
                 self._prompt_tamper_protection_flow("disabled", "Completely Disable Windows Defender")
-            elif not apply_ok:
-                QMessageBox.warning(
-                    self, "Administrator Privileges Required",
-                    "Could not write Windows Defender Group Policy keys.\n"
-                    "Please run Crazy Alchemy as Administrator to disable Windows Defender."
-                )
-            elif not rt_enabled:
+            elif sync_state == "synced":
                 QMessageBox.information(
-                    self, "Windows Defender Disabled",
-                    "✅ Windows Defender has been completely DISABLED!\n\n"
-                    "• Real-time file scanning: OFF\n"
-                    "• Behavior monitoring & script scanning: OFF\n"
-                    "• Group Policy & live preferences: APPLIED\n\n"
+                    self, "Windows Defender Disabled (Verified)",
+                    "✅ Live check verified Windows Defender Real-Time and Behavior Monitoring are OFF!\n\n"
                     "Crazy Alchemy Antivirus is now running as your sole active security shield."
                 )
+            elif sync_state == "requires_admin":
+                QMessageBox.warning(self, "Administrator Privileges Required", guidance)
             else:
                 QMessageBox.warning(
-                    self, "Windows Defender Partially Applied",
-                    "Group Policy disablement keys were written, but Windows Defender Real-Time Protection "
-                    "still reports active. Ensure Tamper Protection is Off in Windows Security or restart Windows."
+                    self, "Windows Defender Disable Status",
+                    f"Sync State: {sync_state} (AM: {am_mode}, RTP: {'ON' if rt_enabled else 'OFF'})\n\n{guidance}"
                 )
 
         elif val == "passive_secondary":
-            if tp_active and rt_enabled:
+            if sync_state == "pending_tamper_protection" or (tp_active and rt_enabled):
                 self._prompt_tamper_protection_flow("passive_secondary", "Secondary Antivirus (Passive Mode)")
-            elif not apply_ok:
-                QMessageBox.warning(
-                    self, "Administrator Privileges Required",
-                    "Could not write Windows Defender Passive Mode policies.\n"
-                    "Please run Crazy Alchemy as Administrator."
-                )
-            else:
+            elif sync_state == "synced":
                 QMessageBox.information(
-                    self, "Secondary Antivirus Configured",
-                    "🛡️ Windows Defender is now configured as a Secondary Antivirus (Passive Mode).\n\n"
-                    "• Real-time file scanning: " + ("OFF (Passive)" if not rt_enabled else "Pending Policy Refresh") + "\n"
-                    "• Background periodic scanning: ON (available for secondary scans)\n"
-                    "• Mutual exclusions: CONFIGURED (Crazy Alchemy & Defender will not scan or lock each other)"
+                    self, "Secondary Antivirus Active (Verified)",
+                    "✅ Windows Defender is verified in true Passive Mode!\n\n"
+                    "• Real-Time file hooks: OFF (Passive)\n"
+                    "• Periodic / Secondary Quick Scans: AVAILABLE\n"
+                    "• Mutual exclusions: " + ("VERIFIED" if res.get("exclusions_verified") else "Check pending")
+                )
+            elif sync_state == "active_rtp_off_passive_pending":
+                QMessageBox.information(
+                    self, "Passive Mode Applied (RTP Off)",
+                    f"🛡️ {guidance}\n\n"
+                    "• Real-Time Protection: OFF (no duplicate scanning)\n"
+                    "• ForceDefenderPassiveMode policy: SET\n"
+                    "• Secondary Quick Scan button: READY"
+                )
+            elif sync_state == "requires_admin":
+                QMessageBox.warning(self, "Administrator Privileges Required", guidance)
+            else:
+                QMessageBox.warning(
+                    self, "Passive Mode Status",
+                    f"Sync State: {sync_state} (AM: {am_mode}, RTP: {'ON' if rt_enabled else 'OFF'})\n\n{guidance}"
                 )
 
         elif val == "active_coexist":
-            if not apply_ok:
-                QMessageBox.warning(
-                    self, "Administrator Privileges Required",
-                    "Could not clear Windows Defender disablement policies.\n"
-                    "Please run Crazy Alchemy as Administrator."
-                )
-            elif rt_enabled:
+            if sync_state == "synced":
                 QMessageBox.information(
-                    self, "Co-Active Parallel Mode Configured",
-                    "⚡ Co-Active Parallel Mode is now ACTIVE.\n\n"
-                    "• Crazy Alchemy Real-Time Shield: ACTIVE\n"
-                    "• Windows Defender Real-Time Shield: ACTIVE\n"
-                    "• Mutual Exclusions: CONFIGURED in both engines to guarantee smooth simultaneous "
-                    "parallel protection without lock contention or scanning loops."
+                    self, "Co-Active Parallel Mode Active (Verified)",
+                    "⚡ Both Crazy Alchemy and Windows Defender Real-Time Shields are ACTIVE!\n\n"
+                    "• Mutual exclusions: " + ("VERIFIED" if res.get("exclusions_verified") else "Check pending")
                 )
             else:
                 QMessageBox.information(
-                    self, "Co-Active Parallel Mode Updated",
-                    "⚡ Co-Active Parallel policies and mutual exclusions have been applied.\n\n"
-                    "Note: Windows Defender Real-Time Protection currently reports OFF "
-                    "(it may be turned off manually in Windows Security or controlled by Tamper Protection)."
+                    self, "Co-Active Parallel Mode Status",
+                    f"Sync State: {sync_state} (AM: {am_mode}, RTP: {'ON' if rt_enabled else 'OFF'})\n\n{guidance}"
                 )
 
     def _update_autostart_status_label(self, registered: Optional[bool] = None):
@@ -1292,8 +1376,9 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
             t_count = int(getattr(bs, "threats_blocked", 0)) if bs else 0
             a_count = int(getattr(bs, "ads_blocked", 0)) if bs else 0
             d_count = int(bs.get_domain_count()) if (bs and hasattr(bs, "get_domain_count")) else count
+            corr_cnt = int((bs.get_correlation_stats() or {}).get("correlated_domains_count", 0)) if (bs and hasattr(bs, "get_correlation_stats")) else 0
             self.lbl_browser_stats.setText(
-                f"🛡️ Threats: {t_count:,} | 🚫 Ads Neutralized: {a_count:,} | 🌐 Abuse.ch Domains: {d_count:,}"
+                f"🛡️ Threats: {t_count:,} | 🚫 Ads Neutralized: {a_count:,} | 🌐 Abuse.ch: {d_count:,} | 🔗 Correlated: {corr_cnt:,}"
             )
         except Exception:
             pass
@@ -1879,9 +1964,13 @@ class SettingsPage(QScrollArea if HAS_PYQT6 else object):
                 d_count = int(bs.get_domain_count()) if hasattr(bs, "get_domain_count") else 0
             except Exception:
                 d_count = 0
+            try:
+                corr_cnt = int((bs.get_correlation_stats() or {}).get("correlated_domains_count", 0)) if hasattr(bs, "get_correlation_stats") else 0
+            except Exception:
+                corr_cnt = 0
             set_text_if_changed(
                 self.lbl_browser_stats,
-                f"🛡️ Threats: {t_count:,} | 🚫 Ads Neutralized: {a_count:,} | 🌐 Abuse.ch Domains: {d_count:,}",
+                f"🛡️ Threats: {t_count:,} | 🚫 Ads Neutralized: {a_count:,} | 🌐 Abuse.ch: {d_count:,} | 🔗 Correlated: {corr_cnt:,}",
             )
 
     def _get_browser_icon_pixmap(self, browser_id: str, info: Dict[str, Any], size: int = 32) -> Any:

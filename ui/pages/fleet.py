@@ -36,7 +36,6 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
         if HAS_PYQT6:
             super().__init__()
         self.main_win = main_win
-        self._last_sig = None
         if HAS_PYQT6:
             self._async_done.connect(self._on_async_done)
         self._init_ui()
@@ -88,10 +87,8 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
         self.warn_banner.setVisible(False)
         root.addWidget(self.warn_banner)
 
-        self.mode_stack = QStackedWidget() if hasattr(globals(), "QStackedWidget") else None
-        if self.mode_stack is None:
-            from PyQt6.QtWidgets import QStackedWidget as _QSW
-            self.mode_stack = _QSW()
+        from PyQt6.QtWidgets import QStackedWidget as _QSW
+        self.mode_stack = _QSW()
         root.addWidget(self.mode_stack, stretch=1)
 
         self.standalone_view = self._build_standalone_view()
@@ -558,68 +555,110 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
         self.kpi_labels["tamper"].setText(str(ov["log_tamper_alerts"]))
         self.kpi_labels["hashes"].setText(f"{ov['server_hashes']:,}")
         self.kpi_labels["domains"].setText(f"{ov['server_domains']:,}")
-        self.srv_info_text.setPlainText(
+        info_txt = (
             f"Server ID: {ov['server_id']}   |   Listening: Port {ov['port']}   |   Running: {ov['running']}\n"
             f"Crypto Mode: {ov['crypto_mode']} (TLS={ov['tls_enabled']})\n"
             f"CA Fingerprint: {ov['ca_fingerprint']}\n"
             f"YARA Rule Files: {ov['server_yara']}"
         )
-        self.av_merkle_view.setPlainText(json.dumps(ov.get("merkle_roots") or {}, indent=2))
+        if getattr(self, "_last_srv_info_txt", None) != info_txt:
+            self._last_srv_info_txt = info_txt
+            self.srv_info_text.setPlainText(info_txt)
+        merkle_txt = json.dumps(ov.get("merkle_roots") or {}, indent=2)
+        if getattr(self, "_last_merkle_txt", None) != merkle_txt:
+            self._last_merkle_txt = merkle_txt
+            self.av_merkle_view.setPlainText(merkle_txt)
         self.hp_auto_chk.blockSignals(True)
         self.hp_auto_chk.setChecked(bool(fm.herdpulse.auto_inoculate))
         self.hp_auto_chk.blockSignals(False)
 
-        # Pending enrollments
+        # Pending enrollments (dirty-checked + updates disabled)
         pend = fm.db.list_pending_enrollments()
-        self.pending_table.setRowCount(len(pend))
-        for r, p in enumerate(pend):
-            for c, k in enumerate(("node_name", "ip_address", "sas_code", "default_group", "req_id")):
-                self.pending_table.setItem(r, c, QTableWidgetItem(str(p.get(k, ""))))
+        pend_sig = tuple(tuple(str(p.get(k, "")) for k in ("node_name", "ip_address", "sas_code", "default_group", "req_id")) for p in pend)
+        if getattr(self, "_last_pend_sig", None) != pend_sig:
+            self._last_pend_sig = pend_sig
+            self.pending_table.setUpdatesEnabled(False)
+            try:
+                self.pending_table.setRowCount(len(pend))
+                for r, p in enumerate(pend):
+                    for c, k in enumerate(("node_name", "ip_address", "sas_code", "default_group", "req_id")):
+                        self.pending_table.setItem(r, c, QTableWidgetItem(str(p.get(k, ""))))
+            finally:
+                self.pending_table.setUpdatesEnabled(True)
 
-        # Nodes
+        # Nodes (dirty-checked + keep dropdowns intact when node IDs/names unchanged)
         nodes = fm.db.list_nodes()
-        self.nodes_table.setRowCount(len(nodes))
-        prev_tgt = self.edit_target_combo.currentData()
-        self.edit_target_combo.blockSignals(True)
-        self.edit_target_combo.clear()
-        self.edit_target_combo.addItem("All Online Clients", "__all__")
-        prev_lg = self.lg_node_combo.currentData()
-        self.lg_node_combo.blockSignals(True)
-        self.lg_node_combo.clear()
-        self.lg_node_combo.addItem("All Nodes", "all")
-        for r, n in enumerate(nodes):
-            vals = [
-                n["display_name"], n["effective_status"], n["ip_address"],
-                n["group_name"], n["active_profile"], str(n["hash_count"]),
-                str(n["domain_count"]), "TAMPER!" if n["log_tamper_flag"] else "OK", n["node_id"],
-            ]
-            for c, v in enumerate(vals):
-                self.nodes_table.setItem(r, c, QTableWidgetItem(v))
-            self.edit_target_combo.addItem(f"{n['display_name']} ({n['ip_address']})", n["node_id"])
-            self.lg_node_combo.addItem(n["display_name"], n["node_id"])
-        idx = self.edit_target_combo.findData(prev_tgt)
-        if idx >= 0:
-            self.edit_target_combo.setCurrentIndex(idx)
-        self.edit_target_combo.blockSignals(False)
-        idx_l = self.lg_node_combo.findData(prev_lg)
-        if idx_l >= 0:
-            self.lg_node_combo.setCurrentIndex(idx_l)
-        self.lg_node_combo.blockSignals(False)
+        nodes_sig = tuple(
+            (n["display_name"], n["effective_status"], n["ip_address"], n["group_name"], n["active_profile"], n["hash_count"], n["domain_count"], bool(n["log_tamper_flag"]), n["node_id"])
+            for n in nodes
+        )
+        if getattr(self, "_last_nodes_sig", None) != nodes_sig:
+            self._last_nodes_sig = nodes_sig
+            self.nodes_table.setUpdatesEnabled(False)
+            try:
+                self.nodes_table.setRowCount(len(nodes))
+                for r, n in enumerate(nodes):
+                    vals = [
+                        n["display_name"], n["effective_status"], n["ip_address"],
+                        n["group_name"], n["active_profile"], str(n["hash_count"]),
+                        str(n["domain_count"]), "TAMPER!" if n["log_tamper_flag"] else "OK", n["node_id"],
+                    ]
+                    for c, v in enumerate(vals):
+                        self.nodes_table.setItem(r, c, QTableWidgetItem(v))
+            finally:
+                self.nodes_table.setUpdatesEnabled(True)
+
+            combo_sig = tuple((n["node_id"], n["display_name"], n["ip_address"]) for n in nodes)
+            if getattr(self, "_last_node_combo_sig", None) != combo_sig:
+                self._last_node_combo_sig = combo_sig
+                prev_tgt = self.edit_target_combo.currentData()
+                self.edit_target_combo.blockSignals(True)
+                self.edit_target_combo.clear()
+                self.edit_target_combo.addItem("All Online Clients", "__all__")
+                prev_lg = self.lg_node_combo.currentData()
+                self.lg_node_combo.blockSignals(True)
+                self.lg_node_combo.clear()
+                self.lg_node_combo.addItem("All Nodes", "all")
+                for n in nodes:
+                    self.edit_target_combo.addItem(f"{n['display_name']} ({n['ip_address']})", n["node_id"])
+                    self.lg_node_combo.addItem(n["display_name"], n["node_id"])
+                idx = self.edit_target_combo.findData(prev_tgt)
+                if idx >= 0:
+                    self.edit_target_combo.setCurrentIndex(idx)
+                self.edit_target_combo.blockSignals(False)
+                idx_l = self.lg_node_combo.findData(prev_lg)
+                if idx_l >= 0:
+                    self.lg_node_combo.setCurrentIndex(idx_l)
+                self.lg_node_combo.blockSignals(False)
 
         # Jobs
         jobs = fm.db.list_jobs(limit=50)
-        self.jobs_table.setRowCount(len(jobs))
-        for r, j in enumerate(jobs):
-            t_sum = f"{sum(1 for t in j['targets'] if t['status'] == 'ok')}/{len(j['targets'])}"
-            for c, v in enumerate((j["job_id"], j["job_type"], j["status"], t_sum, j.get("summary", ""), j.get("created_at", ""))):
-                self.jobs_table.setItem(r, c, QTableWidgetItem(str(v)))
+        jobs_sig = tuple((j["job_id"], j["job_type"], j["status"], sum(1 for t in j["targets"] if t["status"] == "ok"), len(j["targets"]), j.get("summary", ""), j.get("created_at", "")) for j in jobs)
+        if getattr(self, "_last_jobs_sig", None) != jobs_sig:
+            self._last_jobs_sig = jobs_sig
+            self.jobs_table.setUpdatesEnabled(False)
+            try:
+                self.jobs_table.setRowCount(len(jobs))
+                for r, j in enumerate(jobs):
+                    t_sum = f"{sum(1 for t in j['targets'] if t['status'] == 'ok')}/{len(j['targets'])}"
+                    for c, v in enumerate((j["job_id"], j["job_type"], j["status"], t_sum, j.get("summary", ""), j.get("created_at", ""))):
+                        self.jobs_table.setItem(r, c, QTableWidgetItem(str(v)))
+            finally:
+                self.jobs_table.setUpdatesEnabled(True)
 
         # HerdPulse
         iocs = fm.db.list_herdpulse_iocs()
-        self.hp_table.setRowCount(len(iocs))
-        for r, ioc in enumerate(iocs):
-            for c, v in enumerate((ioc["ioc_type"], ioc["ioc_value"], ioc["family_or_reason"], ioc["severity"], str(ioc["sighting_count"]), ioc["status"], ioc["ioc_id"])):
-                self.hp_table.setItem(r, c, QTableWidgetItem(str(v)))
+        hp_sig = tuple((ioc["ioc_id"], ioc["sighting_count"], ioc["status"], ioc["severity"]) for ioc in iocs)
+        if getattr(self, "_last_hp_sig", None) != hp_sig:
+            self._last_hp_sig = hp_sig
+            self.hp_table.setUpdatesEnabled(False)
+            try:
+                self.hp_table.setRowCount(len(iocs))
+                for r, ioc in enumerate(iocs):
+                    for c, v in enumerate((ioc["ioc_type"], ioc["ioc_value"], ioc["family_or_reason"], ioc["severity"], str(ioc["sighting_count"]), ioc["status"], ioc["ioc_id"])):
+                        self.hp_table.setItem(r, c, QTableWidgetItem(str(v)))
+            finally:
+                self.hp_table.setUpdatesEnabled(True)
 
         self._refresh_srv_logs()
 
@@ -633,11 +672,21 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
             search=self.lg_search.text().strip(),
             limit=300,
         )
-        self.srv_logs_table.setRowCount(len(rows))
-        for r, e in enumerate(rows):
-            vals = (e.get("timestamp", ""), e.get("node_name", ""), str(e.get("seq", 0)), e.get("severity", "").upper(), e.get("event_type", ""), e.get("message", ""))
-            for c, v in enumerate(vals):
-                self.srv_logs_table.setItem(r, c, QTableWidgetItem(str(v)))
+        first_k = (rows[0].get("timestamp"), rows[0].get("seq"), rows[0].get("message")) if rows else None
+        last_k = (rows[-1].get("timestamp"), rows[-1].get("seq"), rows[-1].get("message")) if rows else None
+        lg_sig = (len(rows), first_k, last_k, self.lg_node_combo.currentData(), self.lg_sev_combo.currentText(), self.lg_search.text().strip())
+        if getattr(self, "_last_srv_logs_sig", None) == lg_sig:
+            return
+        self._last_srv_logs_sig = lg_sig
+        self.srv_logs_table.setUpdatesEnabled(False)
+        try:
+            self.srv_logs_table.setRowCount(len(rows))
+            for r, e in enumerate(rows):
+                vals = (e.get("timestamp", ""), e.get("node_name", ""), str(e.get("seq", 0)), e.get("severity", "").upper(), e.get("event_type", ""), e.get("message", ""))
+                for c, v in enumerate(vals):
+                    self.srv_logs_table.setItem(r, c, QTableWidgetItem(str(v)))
+        finally:
+            self.srv_logs_table.setUpdatesEnabled(True)
 
     def _refresh_client(self):
         fm = self._fm()
@@ -871,6 +920,7 @@ class FleetPage(QWidget if HAS_PYQT6 else object):
         if fm and hasattr(fm, "herdpulse"):
             fm.herdpulse.auto_inoculate = bool(checked)
         if fm and getattr(fm, "policy", None) is not None:
+            from backend.fleet.config import save_fleet_policy
             fm.policy.fleet_herdpulse_auto_inoculate = bool(checked)
             save_fleet_policy(fm.policy)
 

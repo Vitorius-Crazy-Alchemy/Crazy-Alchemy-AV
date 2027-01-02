@@ -1617,25 +1617,27 @@ class AuditEnterprisePage(QWidget if HAS_PYQT6 else object):
             items = self.telemetry_shield.search_telemetry_indicators(query=q, kind=k)
             shown = items[:600]
             tbl.setUpdatesEnabled(False)
-            tbl.setRowCount(len(shown))
-            for r_idx, row in enumerate(shown):
-                vals = [
-                    row["indicator"],
-                    row["kind"].upper(),
-                    row["vendor"],
-                    row["source"],
-                    row["description"],
-                ]
-                for c_idx, txt_v in enumerate(vals):
-                    cell = QTableWidgetItem(str(txt_v))
-                    if c_idx == 0:
-                        cell.setData(Qt.ItemDataRole.UserRole, row)
-                    if row["source"] == "Online Synced":
-                        cell.setForeground(QColor("#38bdf8"))
-                    elif row["source"] == "Custom":
-                        cell.setForeground(QColor("#fbbf24"))
-                    tbl.setItem(r_idx, c_idx, cell)
-            tbl.setUpdatesEnabled(True)
+            try:
+                tbl.setRowCount(len(shown))
+                for r_idx, row in enumerate(shown):
+                    vals = [
+                        row["indicator"],
+                        row["kind"].upper(),
+                        row["vendor"],
+                        row["source"],
+                        row["description"],
+                    ]
+                    for c_idx, txt_v in enumerate(vals):
+                        cell = QTableWidgetItem(str(txt_v))
+                        if c_idx == 0:
+                            cell.setData(Qt.ItemDataRole.UserRole, row)
+                        if row["source"] == "Online Synced":
+                            cell.setForeground(QColor("#38bdf8"))
+                        elif row["source"] == "Custom":
+                            cell.setForeground(QColor("#fbbf24"))
+                        tbl.setItem(r_idx, c_idx, cell)
+            finally:
+                tbl.setUpdatesEnabled(True)
             posture = self.telemetry_shield.get_privacy_posture(include_os_audit=False)
             sync_txt = posture.get("last_online_sync_summary") or "Never"
             lbl_stats.setText(

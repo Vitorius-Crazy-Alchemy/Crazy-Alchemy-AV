@@ -1,10 +1,10 @@
 @echo off
 setlocal enabledelayedexpansion
-title Crazy Alchemy - Safe Version Updater (Zero Data Loss)
+title Crazy Alchemy 27 - Safe Version Updater (Zero Data Loss)
 color 0B
 
 echo ===============================================================================
-echo   Crazy Alchemy - Safe In-Place Version Updater (Zero Data Loss)
+echo   Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) - Safe In-Place Version Updater (Zero Data Loss)
 echo   Preserves Profiles, Settings, Signatures, Quarantine Vault, and DBs
 echo ===============================================================================
 echo.

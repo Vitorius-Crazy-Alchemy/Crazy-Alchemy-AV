@@ -301,7 +301,7 @@ class RulesPage(QScrollArea if HAS_PYQT6 else object):
             return
 
         filter_mode = self.rule_filter_combo.currentText()
-        vitorius_only = (filter_mode in ("Crazy Alchemy Managed Rules", "Vitorius Managed Rules"))
+        vitorius_only = (filter_mode == "Crazy Alchemy Managed Rules")
         search_txt = self.search_input.text().strip().lower()
 
         rules = self.app_core.list_all_rules(vitorius_only=vitorius_only)

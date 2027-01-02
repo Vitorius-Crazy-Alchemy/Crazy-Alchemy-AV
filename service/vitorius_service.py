@@ -184,6 +184,32 @@ class CoreServiceDaemon:
                 self.fleet_manager.start()
             except Exception as _fl_start_exc:
                 logger.debug(f"Service AlchemyMesh start notice: {_fl_start_exc}")
+        if self.profiles is not None and sys.platform == "win32":
+            def _restore_dns_on_boot():
+                try:
+                    from backend.device_options import restore_saved_secure_dns
+                    ok, msg = restore_saved_secure_dns(self.profiles, fw_logger=self.fw_logger)
+                    # Re-check once after DHCP/Wi-Fi settles following Windows boot
+                    if self.running:
+                        time.sleep(15.0)
+                        if self.running:
+                            restore_saved_secure_dns(self.profiles, fw_logger=self.fw_logger)
+                    if ok:
+                        logger.info(f"Service DNS persistence check: {msg}")
+                except Exception as _dns_exc:
+                    logger.debug(f"Service Secure DNS restore notice: {_dns_exc}")
+                try:
+                    from backend.device_options import restore_saved_win11_optimizations
+                    # Service runs as LocalSystem: restore machine-wide HKLM/power/hibernation only (never SYSTEM HKCU)
+                    restore_saved_win11_optimizations(
+                        self.profiles,
+                        fw_logger=self.fw_logger,
+                        include_hkcu=False,
+                        include_hklm=True,
+                    )
+                except Exception as _opt_exc:
+                    logger.debug(f"Service Win11 optimization restore notice: {_opt_exc}")
+            threading.Thread(target=_restore_dns_on_boot, daemon=True, name="service-dns-restore").start()
         logger.info("Vitorius Background Service running.")
 
     def stop(self):
@@ -206,6 +232,12 @@ class CoreServiceDaemon:
         self.shield.stop()
         if self._pipe_thread and self._pipe_thread.is_alive():
             self._pipe_thread.join(timeout=2.0)
+        if HAS_WIN32SERVICE and self._stop_pipe_event:
+            try:
+                win32file.CloseHandle(self._stop_pipe_event)
+            except Exception:
+                pass
+            self._stop_pipe_event = None
         logger.info("Vitorius Background Service stopped.")
 
     @staticmethod
@@ -425,12 +457,20 @@ class CoreServiceDaemon:
                 handed_off = True
                 client_pipe = pipe
                 pipe = None
-                threading.Thread(
-                    target=self._handle_pipe_client,
-                    args=(client_pipe,),
-                    daemon=True,
-                    name="service-pipe-worker",
-                ).start()
+                try:
+                    threading.Thread(
+                        target=self._handle_pipe_client,
+                        args=(client_pipe,),
+                        daemon=True,
+                        name="service-pipe-worker",
+                    ).start()
+                except Exception:
+                    self._pipe_sem.release()
+                    try:
+                        win32file.CloseHandle(client_pipe)
+                    except Exception:
+                        pass
+                    raise
             except Exception as e:
                 if handed_off:
                     try:

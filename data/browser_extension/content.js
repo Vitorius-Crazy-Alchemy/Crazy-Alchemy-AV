@@ -1,12 +1,40 @@
-// Crazy Alchemy Crazy-Style In-Page AdBlock & Miner Neutralizer
+// Crazy Alchemy 27 Crazy-Style In-Page AdBlock & Miner Neutralizer
 (function() {
     'use strict';
 
-    let reportedAds = 0;
+    const COSMETIC_STYLE_ID = 'crazy-alchemy-adblock-styles';
+    const AD_SELECTORS = [
+        '.ad-container', '.ad-banner', '.advertisement', '.adsbygoogle', 'ins.adsbygoogle',
+        '[id*="google_ads"]', '[id*="div-gpt-ad"]', '[class*="google-ad"]',
+        '[id*="taboola-"]', '[class*="taboola-"]', '[id*="outbrain_"]', '[class*="outbrain-"]',
+        '[class*="sponsored-post"]', '[class*="sponsored-content"]', '[class*="native-ad"]',
+        '[class*="mgid-"]', '[id*="mgid-"]', '[class*="revcontent"]', '[id*="zergnet-"]',
+        '[class*="adsterra"]', '[data-ad-client]', '[data-adsbygoogle-status]',
+        'iframe[src*="doubleclick"]', 'iframe[src*="adroll"]', 'iframe[src*="amazon-adsystem"]',
+        'iframe[src*="adsterra"]', 'iframe[src*="exoclick"]', 'iframe[src*="propellerads"]',
+        'div[data-ad-unit]', 'div[data-ad-slot]', 'div[class*="ad_wrapper"]',
+        'div[class*="ad-slot"]', 'div[id*="ad_banner"]', 'div[id*="adv_box"]',
+        'aside[class*="ad-"]'
+    ].join(', ');
+
+    const countedEls = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+    let reportedCount = 0;
     let pollTimer = null;
+    let scanTimer = null;
+    let observer = null;
+    let activeHostWhitelisted = false;
+
+    function isHostWhitelisted(whitelist) {
+        const host = (window.location && window.location.hostname ? window.location.hostname : '').trim().replace(/\.+$/, '').toLowerCase();
+        if (!host || !Array.isArray(whitelist)) return false;
+        return whitelist.some((entry) => {
+            const w = String(entry || '').trim().replace(/^\*\./, '').replace(/\.+$/, '').toLowerCase();
+            return w && (host === w || host.endsWith('.' + w));
+        });
+    }
 
     function applyCosmeticBlock() {
-        if (document.getElementById('crazy-alchemy-adblock-styles')) return;
+        if (document.getElementById(COSMETIC_STYLE_ID)) return;
         const mountTarget = document.head || document.documentElement;
         if (!mountTarget) {
             if (document.readyState === 'loading') {
@@ -15,14 +43,9 @@
             return;
         }
         const style = document.createElement('style');
-        style.id = 'crazy-alchemy-adblock-styles';
+        style.id = COSMETIC_STYLE_ID;
         style.textContent = `
-            .ad-container, .ad-banner, .advertisement, .adsbygoogle,
-            [id*="google_ads"], [class*="google-ad"], [id*="taboola-"],
-            [id*="outbrain_"], [class*="sponsored-post"], [class*="native-ad"],
-            iframe[src*="doubleclick"], iframe[src*="adroll"], iframe[src*="amazon-adsystem"],
-            div[data-ad-unit], div[data-ad-slot], div[class*="ad_wrapper"],
-            div[class*="ad-slot"], div[id*="ad_banner"], div[id*="adv_box"] {
+            ${AD_SELECTORS} {
                 display: none !important;
                 visibility: hidden !important;
                 height: 0px !important;
@@ -35,38 +58,90 @@
         mountTarget.appendChild(style);
     }
 
+    function removeCosmeticBlock() {
+        const el = document.getElementById(COSMETIC_STYLE_ID);
+        if (el && el.parentNode) el.parentNode.removeChild(el);
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
+        if (observer) { observer.disconnect(); observer = null; }
+    }
+
     function scanAndCountAds() {
-        const adElements = document.querySelectorAll(
-            '.adsbygoogle, [id*="google_ads"], iframe[src*="doubleclick"], [class*="sponsored-post"]'
-        );
-        if (adElements.length > reportedAds) {
-            const delta = adElements.length - reportedAds;
-            reportedAds = adElements.length;
+        if (activeHostWhitelisted) return;
+        let nodes;
+        try {
+            nodes = document.querySelectorAll(AD_SELECTORS);
+        } catch (e) {
+            return;
+        }
+        let delta = 0;
+        if (countedEls) {
+            for (const el of nodes) {
+                if (!countedEls.has(el)) {
+                    countedEls.add(el);
+                    delta++;
+                }
+            }
+        } else if (nodes.length > reportedCount) {
+            delta = nodes.length - reportedCount;
+            reportedCount = nodes.length;
+        }
+        if (delta > 0 && typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
             chrome.runtime.sendMessage({ type: "ADS_BLOCKED_REPORT", count: delta }, () => {
                 if (chrome.runtime.lastError) {}
             });
         }
     }
 
+    function scheduleScan() {
+        if (scanTimer) return;
+        scanTimer = setTimeout(() => {
+            scanTimer = null;
+            scanAndCountAds();
+        }, 750);
+    }
+
+    function startAdObserver() {
+        applyCosmeticBlock();
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', scanAndCountAds, { once: true });
+        } else {
+            scanAndCountAds();
+        }
+        if (!observer && typeof MutationObserver !== 'undefined') {
+            const root = document.documentElement || document;
+            try {
+                observer = new MutationObserver(scheduleScan);
+                observer.observe(root, { childList: true, subtree: true });
+            } catch (e) {}
+        }
+        if (!pollTimer) pollTimer = setInterval(scanAndCountAds, 10000);
+    }
+
     function initWithSettings(s) {
-        const host = (window.location && window.location.hostname ? window.location.hostname : "").toLowerCase();
-        const whitelist = Array.isArray(s.whitelist) ? s.whitelist : [];
-        if (whitelist.includes(host)) return;
-
-        if (s.miner_protection !== false) {
-            if (window.CoinHive) window.CoinHive = undefined;
-            if (window.CryptoLoot) window.CryptoLoot = undefined;
+        activeHostWhitelisted = isHostWhitelisted(s && s.whitelist);
+        if (activeHostWhitelisted) {
+            removeCosmeticBlock();
+            return;
         }
-
-        if (s.adblock_enabled !== false) {
-            applyCosmeticBlock();
-            if (document.readyState === 'loading') {
-                document.addEventListener('DOMContentLoaded', scanAndCountAds);
-            } else {
-                scanAndCountAds();
+        if (!s || s.miner_protection !== false) {
+            for (const g of ['CoinHive', 'CryptoLoot', 'CoinImp', 'DeepMiner', 'JSEcoin']) {
+                try { if (window[g]) window[g] = undefined; } catch (e) {}
             }
-            if (!pollTimer) pollTimer = setInterval(scanAndCountAds, 4000);
         }
+        if (!s || s.adblock_enabled !== false) {
+            startAdObserver();
+        } else {
+            removeCosmeticBlock();
+        }
+    }
+
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged) {
+        chrome.storage.onChanged.addListener((changes, area) => {
+            if (area === 'local' && changes.settings && changes.settings.newValue) {
+                initWithSettings(changes.settings.newValue);
+            }
+        });
     }
 
     if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {

@@ -152,7 +152,7 @@ class LogsPage(QWidget if HAS_PYQT6 else object):
             sev = e.get('severity', '').upper()
             if sev_filter == "CRITICAL Only" and sev != "CRITICAL":
                 continue
-            if sev_filter == "WARNING Only" and sev != "WARNING":
+            if sev_filter == "WARNING Only" and sev not in ("WARNING", "WARN"):
                 continue
             if sev_filter == "INFO Only" and sev != "INFO":
                 continue

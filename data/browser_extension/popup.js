@@ -1,16 +1,42 @@
 document.addEventListener('DOMContentLoaded', () => {
     chrome.runtime.sendMessage({ type: "GET_STATUS" }, (resp) => {
         if (chrome.runtime.lastError || !resp) return;
-        document.getElementById('stat-threats').textContent = (resp.stats?.threats_blocked || 0).toLocaleString();
-        document.getElementById('stat-ads').textContent = (resp.stats?.ads_blocked || 0).toLocaleString();
+        const localThreats = Number(resp.stats?.threats_blocked || 0);
+        const desktopThreats = Number(resp.desktop_stats?.threats_blocked || 0);
+        const localAds = Number(resp.stats?.ads_blocked || 0);
+        const desktopAds = Number(resp.desktop_stats?.ads_blocked || 0);
+        document.getElementById('stat-threats').textContent = Math.max(localThreats, desktopThreats).toLocaleString();
+        document.getElementById('stat-ads').textContent = Math.max(localAds, desktopAds).toLocaleString();
 
-        const pill = document.getElementById('status-pill');
-        if (pill) {
-            pill.textContent = resp.companion_online ? 'Connected' : 'Local';
-            pill.style.backgroundColor = resp.companion_online ? '#238636' : '#e65100';
+        const corrEl = document.getElementById('stat-correlated');
+        if (corrEl) {
+            const corrCnt = Number(resp.correlated_count || resp.desktop_stats?.correlated_domains_count || 0);
+            corrEl.textContent = corrCnt.toLocaleString();
+        }
+        const emailEl = document.getElementById('stat-email');
+        if (emailEl) {
+            const emCnt = Number(resp.desktop_stats?.email_threats_intercepted || 0);
+            emailEl.textContent = emCnt.toLocaleString();
         }
 
+        const pill = document.getElementById('status-pill');
         const s = resp.settings || {};
+        if (pill) {
+            if (s.malware_protection === false && s.adblock_enabled === false && s.miner_protection === false) {
+                pill.textContent = 'Paused';
+                pill.style.backgroundColor = '#30363d';
+                pill.style.color = '#8b949e';
+            } else if (s.malware_protection === false) {
+                pill.textContent = 'Partial';
+                pill.style.backgroundColor = '#5c4100';
+                pill.style.color = '#e3b341';
+            } else {
+                pill.textContent = resp.companion_online ? 'Connected' : 'Local';
+                pill.style.backgroundColor = resp.companion_online ? '#238636' : '#e65100';
+                pill.style.color = '#ffffff';
+            }
+        }
+
         document.getElementById('chk-malware').checked = s.malware_protection !== false;
         document.getElementById('chk-adblock').checked = s.adblock_enabled !== false;
         document.getElementById('chk-miner').checked = s.miner_protection !== false;

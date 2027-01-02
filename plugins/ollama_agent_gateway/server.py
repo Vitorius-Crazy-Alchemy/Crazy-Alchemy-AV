@@ -408,8 +408,11 @@ class _GatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             except ValueError:
                 since_seq = 0
             try:
+                import math as _m
                 timeout_s = float((qs.get("timeout_s") or ["12"])[0])
-            except ValueError:
+                if not _m.isfinite(timeout_s) or timeout_s < 0:
+                    timeout_s = 12.0
+            except (TypeError, ValueError):
                 timeout_s = 12.0
             try:
                 limit = int((qs.get("limit") or ["50"])[0])
@@ -430,8 +433,11 @@ class _GatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             if route == "/v1/symbiosis/missions":
                 st_flt = str((qs.get("status") or [""])[0]).strip().upper()
                 try:
+                    import math as _m
                     wait_sec = float((qs.get("wait_sec") or ["0"])[0])
-                except ValueError:
+                    if not _m.isfinite(wait_sec) or wait_sec < 0:
+                        wait_sec = 0.0
+                except (TypeError, ValueError):
                     wait_sec = 0.0
                 try:
                     limit = int((qs.get("limit") or ["40"])[0])
@@ -582,6 +588,16 @@ class _GatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"agent": ag, "autonomy_mode": hub.get_autonomy_mode()})
                 return
             if route == "/v1/symbiosis/missions/create":
+                if not principal.is_admin():
+                    self._send_json(403, {"error": "Admin-scoped token required to create Symbiosis missions."})
+                    return
+                import math as _math
+                try:
+                    dd_w = float(payload.get("dedup_window_sec", 60.0))
+                    if not _math.isfinite(dd_w):
+                        dd_w = 60.0
+                except (TypeError, ValueError):
+                    dd_w = 60.0
                 m = hub.create_mission(
                     mission_type=str(payload.get("mission_type") or "HUNT_ANOMALY"),
                     title=str(payload.get("title") or "Agent-requested mission"),
@@ -590,19 +606,32 @@ class _GatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     target_ip=str(payload.get("target_ip") or ""),
                     payload=payload.get("payload") if isinstance(payload.get("payload"), dict) else {},
                     created_by=header_aid or principal.label,
-                    dedup_window_sec=float(payload.get("dedup_window_sec", 60.0)),
+                    dedup_window_sec=dd_w,
                 )
                 self._send_json(200, {"mission": m, "deduplicated": m is None})
                 return
             if route == "/v1/symbiosis/missions/claim":
+                if not principal.is_admin():
+                    self._send_json(403, {"error": "Admin-scoped token required to claim Symbiosis missions."})
+                    return
+                import math as _math
+                try:
+                    l_sec = float(payload.get("lease_sec", 180.0))
+                    if not _math.isfinite(l_sec):
+                        l_sec = 180.0
+                except (TypeError, ValueError):
+                    l_sec = 180.0
                 ok_c, m_obj, msg_c = hub.claim_mission(
                     str(payload.get("mission_id") or ""),
                     header_aid or principal.label,
-                    lease_sec=float(payload.get("lease_sec", 180.0)),
+                    lease_sec=l_sec,
                 )
                 self._send_json(200 if ok_c else 409, {"ok": ok_c, "mission": m_obj, "message": msg_c})
                 return
             if route == "/v1/symbiosis/missions/complete":
+                if not principal.is_admin():
+                    self._send_json(403, {"error": "Admin-scoped token required to complete Symbiosis missions."})
+                    return
                 ok_m, m_obj, msg_m = hub.complete_mission(
                     str(payload.get("mission_id") or ""),
                     header_aid or principal.label,
@@ -646,6 +675,9 @@ class _GatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"verdict": v_obj})
                 return
             if route == "/v1/symbiosis/court":
+                if not principal.is_admin():
+                    self._send_json(403, {"error": "Admin-scoped token required to convene Security Court."})
+                    return
                 ok_ct, st_ct, res_ct = gw.agent_bridge.run_adversarial_court(
                     target_id=str(payload.get("target_id") or ""),
                     ollama=ollama,

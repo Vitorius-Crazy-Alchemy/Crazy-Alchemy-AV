@@ -17,6 +17,7 @@ from backend import device_options as dev_ops
 
 if HAS_PYQT6:
     from PyQt6.QtGui import QTextCursor
+    from PyQt6.QtWidgets import QAbstractItemView
 
 
 class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
@@ -53,6 +54,10 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         self._dns_latencies: Dict[str, Dict[str, Any]] = {}
         self._opt_checks: Dict[str, Any] = {}
         self._net_checks: Dict[str, Any] = {}
+        self._pending_dns_action: str = ""
+        self._pending_dns_cfg: Optional[Dict[str, Any]] = None
+        self._dns_ui_restored_once: bool = False
+        self._opt_ui_restored_once: bool = False
         self._initial_loaded = False
 
         if HAS_PYQT6:
@@ -89,6 +94,81 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
     def _authorize(self, desc: str) -> bool:
         fn = getattr(self.main_win, "authorize_admin_change", None)
         return True if not callable(fn) else bool(fn(desc))
+
+    def _configure_resizable_table(
+        self,
+        table: Any,
+        col_widths: List[int],
+        *,
+        row_height: int = 34,
+        min_row_height: int = 28,
+        min_col_width: int = 56,
+    ) -> None:
+        """Enables interactive column dragging, draggable row heights, word-wrap, and smooth scrolling."""
+        hh = table.horizontalHeader()
+        hh.setMinimumSectionSize(min_col_width)
+        hh.setStretchLastSection(False)
+        for ci, width in enumerate(col_widths):
+            hh.setSectionResizeMode(ci, QHeaderView.ResizeMode.Interactive)
+            hh.resizeSection(ci, int(width))
+
+        vh = table.verticalHeader()
+        vh.setVisible(True)
+        vh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        vh.setSectionsClickable(True)
+        vh.setMinimumSectionSize(min_row_height)
+        vh.setDefaultSectionSize(row_height)
+        vh.setFixedWidth(34)
+        vh.setStyleSheet(
+            "QHeaderView::section { padding: 0px 4px; font-size: 11px; "
+            "border-bottom: 1px solid rgba(128, 128, 128, 0.35); font-weight: normal; }"
+        )
+
+        table.setWordWrap(True)
+        table.setTextElideMode(Qt.TextElideMode.ElideNone)
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+
+    def _autofit_table_rows(self, table: Any, min_row_height: int = 34) -> None:
+        """Expands every row to display wrapped full text while respecting a usable minimum height."""
+        table.resizeRowsToContents()
+        for r in range(table.rowCount()):
+            if table.rowHeight(r) < min_row_height:
+                table.setRowHeight(r, min_row_height)
+
+    def _reset_table_layout(self, table: Any, col_widths: List[int], row_height: int = 34) -> None:
+        """Restores default column widths and row heights."""
+        hh = table.horizontalHeader()
+        for ci, width in enumerate(col_widths):
+            hh.resizeSection(ci, int(width))
+        for r in range(table.rowCount()):
+            table.setRowHeight(r, row_height)
+
+    @staticmethod
+    def _extract_startup_exe_path(command: str) -> str:
+        """Extracts an existing executable path from a Windows startup command line."""
+        raw = os.path.expandvars(str(command or "").strip())
+        if not raw:
+            return ""
+        if raw.startswith('"'):
+            end_q = raw.find('"', 1)
+            if end_q > 1:
+                cand = raw[1:end_q].strip()
+                if os.path.exists(cand):
+                    return cand
+        lower = raw.lower()
+        for ext in (".exe", ".bat", ".cmd", ".msc", ".lnk", ".vbs", ".ps1"):
+            idx = lower.find(ext)
+            if idx != -1:
+                cand = raw[: idx + len(ext)].strip().strip('"')
+                if os.path.exists(cand):
+                    return cand
+        head = raw.split(" ", 1)[0].strip().strip('"')
+        return head if os.path.exists(head) else ""
 
     def _init_ui(self):
         if not HAS_PYQT6:
@@ -179,30 +259,31 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
 
         self.table_temp = QTableWidget(0, 5)
         self.table_temp.setHorizontalHeaderLabels(["Select", "Category", "Files", "Size", "Description"])
-        th = self.table_temp.horizontalHeader()
-        th.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        th.resizeSection(0, 62)
-        th.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        th.resizeSection(1, 240)
-        th.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        th.resizeSection(2, 80)
-        th.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        th.resizeSection(3, 100)
-        th.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self.table_temp.verticalHeader().setDefaultSectionSize(34)
-        self.table_temp.setMinimumHeight(290)
-        self.table_temp.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._temp_col_widths = [64, 240, 82, 102, 460]
+        self._configure_resizable_table(self.table_temp, self._temp_col_widths, row_height=34, min_row_height=28)
+        self.table_temp.setMinimumHeight(260)
+        self.table_temp.itemSelectionChanged.connect(self._on_temp_selection_changed)
         lay.addWidget(self.table_temp, stretch=1)
+
+        self.txt_temp_detail = QTextEdit()
+        self.txt_temp_detail.setReadOnly(True)
+        self.txt_temp_detail.setMaximumHeight(64)
+        self.txt_temp_detail.setPlaceholderText("Select a category row above to view its full description...")
+        lay.addWidget(self.txt_temp_detail)
 
         foot = QHBoxLayout()
         btn_sel_safe = QPushButton("Select Safe Defaults")
         btn_sel_safe.clicked.connect(lambda: self._select_temp_preset("safe"))
         btn_sel_all = QPushButton("Select / Deselect All")
         btn_sel_all.clicked.connect(lambda: self._select_temp_preset("toggle"))
+        btn_temp_fit = QPushButton("↕ Auto-Fit Rows")
+        btn_temp_fit.setToolTip("Expand rows vertically to show full wrapped text")
+        btn_temp_fit.clicked.connect(lambda: self._autofit_table_rows(self.table_temp, 34))
         self.lbl_temp_status = QLabel("Click 'Scan Junk Files' to analyze reclaimable space.")
         self.lbl_temp_status.setProperty("class", "subtitle-text")
         foot.addWidget(btn_sel_safe)
         foot.addWidget(btn_sel_all)
+        foot.addWidget(btn_temp_fit)
         foot.addSpacing(12)
         foot.addWidget(self.lbl_temp_status, stretch=1)
         lay.addLayout(foot)
@@ -277,9 +358,24 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
             subtitle = f"{opt['description']}  [{' • '.join(tags)}]"
             lay.addWidget(create_antivirus_option_row("⚡", opt["title"], subtitle, ctrl))
 
+        persist_opt_row = QHBoxLayout()
+        persist_opt_row.setSpacing(12)
+        self.chk_opt_persist = QCheckBox("Remember & re-apply automatically after reboot")
+        self.chk_opt_persist.setChecked(True)
+        self.chk_opt_persist.setToolTip(
+            "Saves applied/reverted Windows 11 optimizations, power plan, and hibernation preference, and re-applies them automatically on startup/reboot if reset."
+        )
+        self.chk_opt_persist.toggled.connect(self._on_opt_persist_toggled)
+        self.lbl_opt_saved = QLabel("Saved Profile: None yet")
+        self.lbl_opt_saved.setProperty("class", "meta-text")
+        persist_opt_row.addWidget(self.chk_opt_persist)
+        persist_opt_row.addWidget(self.lbl_opt_saved, stretch=1)
+        lay.addLayout(persist_opt_row)
+
         self.lbl_opt_status = QLabel("Ready. All tweaks are reversible with one click.")
         self.lbl_opt_status.setProperty("class", "subtitle-text")
         lay.addWidget(self.lbl_opt_status)
+        self._update_saved_opt_label()
         lay.addStretch()
         return w
 
@@ -316,27 +412,29 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
 
         self.table_reg = QTableWidget(0, 5)
         self.table_reg.setHorizontalHeaderLabels(["Select", "Category", "Risk", "Registry Entry", "Reason"])
-        rh = self.table_reg.horizontalHeader()
-        rh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        rh.resizeSection(0, 62)
-        rh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        rh.resizeSection(1, 155)
-        rh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        rh.resizeSection(2, 76)
-        rh.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        rh.resizeSection(3, 280)
-        rh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self.table_reg.verticalHeader().setDefaultSectionSize(32)
-        self.table_reg.setMinimumHeight(290)
-        self.table_reg.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._reg_col_widths = [64, 155, 76, 360, 340]
+        self._configure_resizable_table(self.table_reg, self._reg_col_widths, row_height=34, min_row_height=28)
+        self.table_reg.setMinimumHeight(250)
+        self.table_reg.itemSelectionChanged.connect(self._on_reg_selection_changed)
         lay.addWidget(self.table_reg, stretch=1)
+
+        self.txt_reg_detail = QTextEdit()
+        self.txt_reg_detail.setReadOnly(True)
+        self.txt_reg_detail.setMaximumHeight(74)
+        self.txt_reg_detail.setStyleSheet("font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11px;")
+        self.txt_reg_detail.setPlaceholderText("Select a registry row above to view the full key path, value data, and reason...")
+        lay.addWidget(self.txt_reg_detail)
 
         foot = QHBoxLayout()
         btn_reg_all = QPushButton("Select / Deselect All")
         btn_reg_all.clicked.connect(self._toggle_select_all_reg)
+        btn_reg_fit = QPushButton("↕ Auto-Fit Rows")
+        btn_reg_fit.setToolTip("Expand rows vertically to show full wrapped registry paths")
+        btn_reg_fit.clicked.connect(lambda: self._autofit_table_rows(self.table_reg, 34))
         self.lbl_reg_status = QLabel("Click 'Scan Registry' to find safe-to-clean stale references.")
         self.lbl_reg_status.setProperty("class", "subtitle-text")
         foot.addWidget(btn_reg_all)
+        foot.addWidget(btn_reg_fit)
         foot.addSpacing(12)
         foot.addWidget(self.lbl_reg_status, stretch=1)
         lay.addLayout(foot)
@@ -378,25 +476,17 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         self.lbl_current_dns.setProperty("class", "subtitle-text")
         lay.addWidget(self.lbl_current_dns)
 
+        self.lbl_vpn_dns_note = QLabel("")
+        self.lbl_vpn_dns_note.setProperty("class", "meta-text")
+        self.lbl_vpn_dns_note.setWordWrap(True)
+        self.lbl_vpn_dns_note.setVisible(False)
+        lay.addWidget(self.lbl_vpn_dns_note)
+
         # Rich DNS provider catalog table (all 6 requested vendors + variants)
         self.table_dns = QTableWidget(len(dev_ops.SECURE_DNS_PROVIDERS), 6)
         self.table_dns.setHorizontalHeaderLabels(["Provider / Profile", "Filtering", "IPv4 Servers", "Encryption", "Ping (ms)", "Description"])
-        dh = self.table_dns.horizontalHeader()
-        dh.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        dh.resizeSection(0, 235)
-        dh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        dh.resizeSection(1, 145)
-        dh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        dh.resizeSection(2, 165)
-        dh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        dh.resizeSection(3, 108)
-        dh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        dh.resizeSection(4, 88)
-        dh.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        self.table_dns.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table_dns.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.table_dns.setWordWrap(True)
-        self.table_dns.verticalHeader().setDefaultSectionSize(44)
+        self._dns_col_widths = [235, 145, 165, 112, 88, 360]
+        self._configure_resizable_table(self.table_dns, self._dns_col_widths, row_height=44, min_row_height=32)
         self.table_dns.setMinimumHeight(250)
 
         for r, prov in enumerate(dev_ops.SECURE_DNS_PROVIDERS):
@@ -507,6 +597,19 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         opt_row.addWidget(self.btn_dns_apply)
         cl.addLayout(opt_row)
 
+        persist_row = QHBoxLayout()
+        persist_row.setSpacing(12)
+        self.chk_dns_persist = QCheckBox("Remember & re-apply automatically after reboot")
+        self.chk_dns_persist.setChecked(True)
+        self.chk_dns_persist.setToolTip(
+            "Saves your chosen DNS provider/custom servers and re-applies them automatically on boot/startup if Windows or DHCP resets them."
+        )
+        self.lbl_dns_saved = QLabel("Saved DNS: None (Automatic / DHCP)")
+        self.lbl_dns_saved.setProperty("class", "meta-text")
+        persist_row.addWidget(self.chk_dns_persist)
+        persist_row.addWidget(self.lbl_dns_saved, stretch=1)
+        cl.addLayout(persist_row)
+
         self.lbl_dns_status = QLabel("Tip: DoH blends with HTTPS traffic and has the broadest Windows 11 support; DoT uses dedicated TLS port 853.")
         self.lbl_dns_status.setProperty("class", "subtitle-text")
         self.lbl_dns_status.setWordWrap(True)
@@ -515,6 +618,7 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
 
         self.table_dns.selectRow(0)
         self._on_dns_combo_changed(0)
+        self._update_saved_dns_label()
         return w
 
     # ── Tab 5: Clear Windows Logs ─────────────────────────────────────
@@ -707,27 +811,54 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         st = QLabel("🚀 Startup Programs Manager")
         st.setStyleSheet("font-size: 14px; font-weight: bold;")
         sh.addWidget(st, stretch=1)
+        btn_su_fit = QPushButton("↕ Auto-Fit Rows")
+        btn_su_fit.setToolTip("Expand all rows vertically to show full wrapped process commands")
+        btn_su_fit.clicked.connect(lambda: self._autofit_table_rows(self.table_startup, 36))
+        btn_su_reset = QPushButton("↺ Reset Layout")
+        btn_su_reset.setToolTip("Reset column widths and row heights to defaults")
+        btn_su_reset.clicked.connect(lambda: self._reset_table_layout(self.table_startup, self._startup_col_widths, 36))
         btn_su_ref = QPushButton("Refresh Startup List")
         btn_su_ref.clicked.connect(self._load_startup_items)
+        sh.addWidget(btn_su_fit)
+        sh.addWidget(btn_su_reset)
         sh.addWidget(btn_su_ref)
         sl.addLayout(sh)
 
+        su_hint = QLabel("Tip: Drag row dividers (left gutter) or column borders to resize freely, double-click a divider to fit, or select a process below for full text.")
+        su_hint.setProperty("class", "meta-text")
+        su_hint.setWordWrap(True)
+        sl.addWidget(su_hint)
+
         self.table_startup = QTableWidget(0, 5)
         self.table_startup.setHorizontalHeaderLabels(["Status", "Program", "Location", "Command / Path", "Action"])
-        suh = self.table_startup.horizontalHeader()
-        suh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        suh.resizeSection(0, 82)
-        suh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        suh.resizeSection(1, 185)
-        suh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        suh.resizeSection(2, 130)
-        suh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        suh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        suh.resizeSection(4, 96)
-        self.table_startup.verticalHeader().setDefaultSectionSize(34)
-        self.table_startup.setMinimumHeight(210)
-        self.table_startup.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._startup_col_widths = [92, 210, 150, 500, 100]
+        self._configure_resizable_table(self.table_startup, self._startup_col_widths, row_height=36, min_row_height=30)
+        self.table_startup.setMinimumHeight(250)
+        self.table_startup.itemSelectionChanged.connect(self._on_startup_selection_changed)
         sl.addWidget(self.table_startup)
+
+        # Selected process full-text inspector
+        su_det_hdr = QHBoxLayout()
+        lbl_su_det = QLabel("Selected Process Details (Full Text)")
+        lbl_su_det.setProperty("class", "subtitle-text")
+        su_det_hdr.addWidget(lbl_su_det, stretch=1)
+        self.btn_su_copy = QPushButton("📋 Copy Command")
+        self.btn_su_copy.setEnabled(False)
+        self.btn_su_copy.clicked.connect(self._copy_selected_startup_command)
+        self.btn_su_open = QPushButton("📂 Open Location")
+        self.btn_su_open.setEnabled(False)
+        self.btn_su_open.clicked.connect(self._open_selected_startup_location)
+        su_det_hdr.addWidget(self.btn_su_copy)
+        su_det_hdr.addWidget(self.btn_su_open)
+        sl.addLayout(su_det_hdr)
+
+        self.txt_startup_detail = QTextEdit()
+        self.txt_startup_detail.setReadOnly(True)
+        self.txt_startup_detail.setMaximumHeight(82)
+        self.txt_startup_detail.setStyleSheet("font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11px;")
+        self.txt_startup_detail.setPlaceholderText("Select any startup program row above to inspect its full name, location, and complete command line...")
+        sl.addWidget(self.txt_startup_detail)
+
         lay.addWidget(su_card, stretch=1)
         return w
 
@@ -801,7 +932,9 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
             chk.setCheckState(Qt.CheckState.Checked if item.get("default") else Qt.CheckState.Unchecked)
             chk.setData(Qt.ItemDataRole.UserRole, item["id"])
             self.table_temp.setItem(r, 0, chk)
-            self.table_temp.setItem(r, 1, QTableWidgetItem(item["name"]))
+            name_it = QTableWidgetItem(item["name"])
+            name_it.setToolTip(item["name"])
+            self.table_temp.setItem(r, 1, name_it)
             self.table_temp.setItem(r, 2, QTableWidgetItem(f"{item['file_count']:,}"))
             sz_item = QTableWidgetItem(item["size_label"])
             sz_item.setForeground(QColor("#58a6ff" if item["bytes"] > 0 else "#8b949e"))
@@ -810,7 +943,19 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
             d_item.setToolTip(item["description"])
             self.table_temp.setItem(r, 4, d_item)
         self.btn_temp_clean.setEnabled(bool(self._temp_results))
+        self._on_temp_selection_changed()
         self.lbl_temp_status.setText(f"Scan complete: {dev_ops.format_bytes(total_b)} found across {len(self._temp_results)} categories.")
+
+    def _on_temp_selection_changed(self):
+        row = self.table_temp.currentRow()
+        if row < 0 or row >= len(self._temp_results):
+            self.txt_temp_detail.clear()
+            return
+        itm = self._temp_results[row]
+        self.txt_temp_detail.setPlainText(
+            f"Category: {itm.get('name', '')}  |  Files: {int(itm.get('file_count', 0)):,}  |  Size: {itm.get('size_label', '')}\n"
+            f"{itm.get('description', '')}"
+        )
 
     def _select_temp_preset(self, mode: str):
         rows = self.table_temp.rowCount()
@@ -884,7 +1029,58 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
 
         threading.Thread(target=worker, daemon=True, name="devopt-opt-load").start()
 
+    def _get_saved_opt_config(self) -> Dict[str, Any]:
+        profiles = getattr(self.main_win, "profiles", None)
+        if profiles is None or not hasattr(profiles, "get_setting"):
+            return {}
+        cfg = profiles.get_setting("win11_optimizations_config", None)
+        return dict(cfg) if isinstance(cfg, dict) else {}
+
+    def _save_opt_config(self, updates: Dict[str, Any]) -> None:
+        profiles = getattr(self.main_win, "profiles", None)
+        if profiles is None or not hasattr(profiles, "update_settings"):
+            return
+        cfg = self._get_saved_opt_config()
+        cfg.update(updates)
+        cfg["updated_at"] = time.time()
+        try:
+            profiles.update_settings({"win11_optimizations_config": cfg})
+        except Exception as exc:
+            logger.debug(f"Could not persist win11_optimizations_config: {exc}")
+        self._update_saved_opt_label()
+
+    def _on_opt_persist_toggled(self, checked: bool) -> None:
+        cfg = self._get_saved_opt_config()
+        if cfg:
+            self._save_opt_config({"persist_on_reboot": bool(checked)})
+
+    def _update_saved_opt_label(self) -> None:
+        if not hasattr(self, "lbl_opt_saved"):
+            return
+        cfg = self._get_saved_opt_config()
+        if not cfg:
+            self.lbl_opt_saved.setText("Saved Profile: None yet (apply a tweak, power plan, or hibernation toggle to remember it)")
+            return
+        parts: List[str] = []
+        en_cnt = len(cfg.get("enabled_ids") or [])
+        rev_cnt = len(cfg.get("reverted_ids") or [])
+        if en_cnt:
+            parts.append(f"{en_cnt} enabled")
+        if rev_cnt:
+            parts.append(f"{rev_cnt} reverted")
+        if cfg.get("power_plan_name"):
+            parts.append(f"Plan: {cfg['power_plan_name']}")
+        elif cfg.get("power_plan_guid"):
+            parts.append("Power plan saved")
+        if isinstance(cfg.get("hibernation_enabled"), bool):
+            parts.append(f"Hibernation: {'ON' if cfg['hibernation_enabled'] else 'OFF'}")
+        mode_s = "persists on reboot" if cfg.get("persist_on_reboot", True) else "remembered only"
+        self.lbl_opt_saved.setText(f"Saved ({mode_s}): " + (" • ".join(parts) if parts else "No items"))
+
     def _apply_opt_states(self, states: list, plans: list, hib: Any):
+        saved_cfg = self._get_saved_opt_config()
+        saved_enabled = set(str(x) for x in (saved_cfg.get("enabled_ids") or []))
+        saved_reverted = set(str(x) for x in (saved_cfg.get("reverted_ids") or []))
         for s in states or []:
             lbl = self._opt_status_labels.get(s["id"])
             if lbl:
@@ -894,16 +1090,34 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
                 else:
                     lbl.setText("Default")
                     lbl.setStyleSheet("color: #8b949e; font-size: 11px;")
+        if not self._opt_ui_restored_once and saved_cfg:
+            self._opt_ui_restored_once = True
+            for oid, chk in self._opt_checks.items():
+                if oid in saved_enabled:
+                    chk.setChecked(True)
+                elif oid in saved_reverted:
+                    chk.setChecked(False)
+            if hasattr(self, "chk_opt_persist"):
+                self.chk_opt_persist.blockSignals(True)
+                self.chk_opt_persist.setChecked(bool(saved_cfg.get("persist_on_reboot", True)))
+                self.chk_opt_persist.blockSignals(False)
         self.combo_power.clear()
+        saved_guid = str(saved_cfg.get("power_plan_guid") or "").strip().lower()
+        selected_idx = -1
         for idx, p in enumerate(plans or []):
             label = f"{p['name']}{' (Active)' if p.get('active') else ''}"
             self.combo_power.addItem(label, p["guid"])
             if p.get("active"):
-                self.combo_power.setCurrentIndex(idx)
+                selected_idx = idx
+            elif selected_idx == -1 and saved_guid and str(p.get("guid") or "").lower() == saved_guid:
+                selected_idx = idx
+        if selected_idx >= 0:
+            self.combo_power.setCurrentIndex(selected_idx)
         if hib is True:
             self.btn_hiber.setText("Disable Hibernation (Free Space)")
         elif hib is False:
             self.btn_hiber.setText("Enable Hibernation")
+        self._update_saved_opt_label()
 
     def _apply_selected_optimizations(self, enable: bool):
         chosen = [oid for oid, chk in self._opt_checks.items() if chk.isChecked()]
@@ -914,13 +1128,35 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
             return
         ok_msgs = []
         err_msgs = []
+        ok_ids: List[str] = []
         for oid in chosen:
             ok, msg = dev_ops.apply_optimization(oid, enable=enable)
-            (ok_msgs if ok else err_msgs).append(msg)
+            if ok:
+                ok_msgs.append(msg)
+                ok_ids.append(oid)
+            else:
+                err_msgs.append(msg)
+        if ok_ids:
+            cfg = self._get_saved_opt_config()
+            en_set = set(str(x) for x in (cfg.get("enabled_ids") or []))
+            rev_set = set(str(x) for x in (cfg.get("reverted_ids") or []))
+            if enable:
+                en_set.update(ok_ids)
+                rev_set.difference_update(ok_ids)
+            else:
+                rev_set.update(ok_ids)
+                en_set.difference_update(ok_ids)
+            self._save_opt_config({
+                "persist_on_reboot": bool(self.chk_opt_persist.isChecked()) if hasattr(self, "chk_opt_persist") else True,
+                "enabled_ids": sorted(en_set),
+                "reverted_ids": sorted(rev_set),
+            })
         self._load_opt_states()
         self.lbl_opt_status.setText(f"Applied {len(ok_msgs)} optimization(s)" + (f", {len(err_msgs)} failed." if err_msgs else "."))
         self._log_event("device_optimize_win11", "info", f"Win11 optimizations ({'enable' if enable else 'revert'}): {len(ok_msgs)} ok, {len(err_msgs)} failed")
         summary = "\n".join([f"✓ {m}" for m in ok_msgs] + [f"✗ {m}" for m in err_msgs])
+        if ok_ids and hasattr(self, "chk_opt_persist") and self.chk_opt_persist.isChecked():
+            summary += "\n\n(Saved — will persist after reboot.)"
         (QMessageBox.warning if err_msgs else QMessageBox.information)(self, "Windows 11 Optimizations", summary)
 
     def _apply_power_plan(self):
@@ -929,7 +1165,15 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
             return
         if not self._authorize("change Windows power plan"):
             return
+        plan_name = self.combo_power.currentText().replace(" (Active)", "").strip()
         ok, msg = dev_ops.set_power_plan(str(guid))
+        if ok:
+            self._save_opt_config({
+                "persist_on_reboot": bool(self.chk_opt_persist.isChecked()) if hasattr(self, "chk_opt_persist") else True,
+                "power_plan_guid": str(guid),
+                "power_plan_name": plan_name,
+            })
+            msg = f"{msg} (Saved — will persist after reboot.)" if (hasattr(self, "chk_opt_persist") and self.chk_opt_persist.isChecked()) else msg
         self._load_opt_states()
         (QMessageBox.information if ok else QMessageBox.warning)(self, "Power Plan", msg)
 
@@ -939,6 +1183,12 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         cur = dev_ops.is_hibernation_enabled()
         target = False if cur else True
         ok, msg = dev_ops.set_hibernation(target)
+        if ok:
+            self._save_opt_config({
+                "persist_on_reboot": bool(self.chk_opt_persist.isChecked()) if hasattr(self, "chk_opt_persist") else True,
+                "hibernation_enabled": bool(target),
+            })
+            msg = f"{msg} (Saved — will persist after reboot.)" if (hasattr(self, "chk_opt_persist") and self.chk_opt_persist.isChecked()) else msg
         self._load_opt_states()
         self._load_health()
         (QMessageBox.information if ok else QMessageBox.warning)(self, "Hibernation", msg)
@@ -969,12 +1219,33 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
             ei = QTableWidgetItem(entry_str)
             ei.setToolTip(f"{entry_str}\nValue: {itm.get('value_data', '')}")
             self.table_reg.setItem(r, 3, ei)
-            self.table_reg.setItem(r, 4, QTableWidgetItem(itm["reason"]))
+            reason_it = QTableWidgetItem(itm["reason"])
+            reason_it.setToolTip(itm["reason"])
+            self.table_reg.setItem(r, 4, reason_it)
         self.btn_reg_clean.setEnabled(bool(self._reg_results))
+        self._on_reg_selection_changed()
         self.lbl_reg_status.setText(
             f"Found {len(self._reg_results)} stale registry reference(s)." if self._reg_results
             else "Registry looks clean — no stale references found."
         )
+
+    def _on_reg_selection_changed(self):
+        row = self.table_reg.currentRow()
+        if row < 0 or row >= len(self._reg_results):
+            self.txt_reg_detail.clear()
+            return
+        itm = self._reg_results[row]
+        entry_str = f"{itm.get('hive', '')}\\{itm.get('subkey', '')}" + (
+            f" -> {itm.get('value_name', '')}" if itm.get("value_name") else ""
+        )
+        lines = [
+            f"Entry: {entry_str}",
+            f"Category: {itm.get('category', '')}  |  Risk: {itm.get('risk', '')}",
+        ]
+        if itm.get("value_data"):
+            lines.append(f"Value: {itm['value_data']}")
+        lines.append(f"Reason: {itm.get('reason', '')}")
+        self.txt_reg_detail.setPlainText("\n".join(lines))
 
     def _toggle_select_all_reg(self):
         rows = self.table_reg.rowCount()
@@ -1051,27 +1322,143 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
 
         threading.Thread(target=worker, daemon=True, name="devopt-dns-load").start()
 
+    def _get_saved_dns_config(self) -> Optional[Dict[str, Any]]:
+        profiles = getattr(self.main_win, "profiles", None)
+        if profiles is None or not hasattr(profiles, "get_setting"):
+            return None
+        cfg = profiles.get_setting("secure_dns_config", None)
+        return cfg if isinstance(cfg, dict) else None
+
+    def _update_saved_dns_label(self):
+        if not hasattr(self, "lbl_dns_saved"):
+            return
+        cfg = self._get_saved_dns_config()
+        if not cfg or not cfg.get("enabled"):
+            self.lbl_dns_saved.setText("Saved DNS: None (Automatic / DHCP)")
+            return
+        pid = str(cfg.get("provider_id") or "")
+        if pid == "custom":
+            ips = ", ".join(cfg.get("custom_ipv4") or cfg.get("custom_ipv6") or [])
+            name = f"Custom ({ips})" if ips else "Custom DNS"
+        else:
+            prov = dev_ops.get_dns_provider(pid)
+            name = prov["name"] if prov else pid
+        tags = []
+        if cfg.get("enable_doh"):
+            tags.append("DoH")
+        if cfg.get("enable_dot"):
+            tags.append("DoT")
+        enc_s = f" [{', '.join(tags)}]" if tags else ""
+        persist_s = "persists on reboot" if cfg.get("persist_on_reboot", True) else "remembered only"
+        adp_s = str(cfg.get("adapter_name") or cfg.get("adapter_description") or "adapter")
+        self.lbl_dns_saved.setText(f"Saved DNS ({persist_s}): {name}{enc_s} on '{adp_s}'")
+
+    def _restore_saved_dns_ui_selection(self):
+        cfg = self._get_saved_dns_config()
+        if not cfg or not cfg.get("enabled"):
+            return
+        pid = str(cfg.get("provider_id") or "")
+        if pid:
+            for i in range(self.combo_dns_provider.count()):
+                if self.combo_dns_provider.itemData(i) == pid:
+                    self.combo_dns_provider.blockSignals(True)
+                    self.combo_dns_provider.setCurrentIndex(i)
+                    self.combo_dns_provider.blockSignals(False)
+                    self._refresh_dns_detail(pid)
+                    for r in range(self.table_dns.rowCount()):
+                        it = self.table_dns.item(r, 0)
+                        if it and it.data(Qt.ItemDataRole.UserRole) == pid:
+                            self.table_dns.blockSignals(True)
+                            self.table_dns.selectRow(r)
+                            self.table_dns.blockSignals(False)
+                            break
+                    break
+        if pid == "custom":
+            self.txt_custom_ipv4.setText(", ".join(cfg.get("custom_ipv4") or []))
+            self.txt_custom_ipv6.setText(", ".join(cfg.get("custom_ipv6") or []))
+            self.txt_custom_doh.setText(str(cfg.get("custom_doh_url") or ""))
+            self.txt_custom_dot.setText(str(cfg.get("custom_dot_host") or ""))
+        if self.chk_dns_doh.isEnabled():
+            self.chk_dns_doh.setChecked(bool(cfg.get("enable_doh", True)))
+        if self.chk_dns_dot.isEnabled():
+            self.chk_dns_dot.setChecked(bool(cfg.get("enable_dot", False)))
+        self.chk_dns_fallback.setChecked(bool(cfg.get("allow_udp_fallback", True)))
+        if self.chk_dns_ipv6.isEnabled():
+            self.chk_dns_ipv6.setChecked(bool(cfg.get("enable_ipv6", True)))
+        if hasattr(self, "chk_dns_persist"):
+            self.chk_dns_persist.setChecked(bool(cfg.get("persist_on_reboot", True)))
+        self._update_saved_dns_label()
+
     def _apply_dns_adapters(self, adapters: list, enc: dict):
         prev = self.combo_adapter.currentData()
+        saved_cfg = self._get_saved_dns_config()
+        saved_adp_name = str((saved_cfg or {}).get("adapter_name") or "").strip().lower() if (saved_cfg and saved_cfg.get("enabled")) else ""
+        saved_adp_desc = str((saved_cfg or {}).get("adapter_description") or "").strip().lower() if (saved_cfg and saved_cfg.get("enabled")) else ""
         self.combo_adapter.blockSignals(True)
         self.combo_adapter.clear()
         for a in adapters or []:
             tag = "Connected" if str(a.get("status", "")).lower() == "up" else a.get("status", "")
             self.combo_adapter.addItem(f"{a['name']}  [{tag}]  ({a.get('description', '')})", a)
-        # Re-select previous adapter or first connected one
+        # Re-select previous adapter, else saved adapter (first load), else first connected one
         target_idx = 0
+        matched_pref = False
         for i in range(self.combo_adapter.count()):
             data = self.combo_adapter.itemData(i)
             if prev and isinstance(prev, dict) and data and data.get("name") == prev.get("name"):
                 target_idx = i
+                matched_pref = True
                 break
-            if target_idx == 0 and data and str(data.get("status", "")).lower() == "up":
-                target_idx = i
+        if not matched_pref and (saved_adp_name or saved_adp_desc):
+            for i in range(self.combo_adapter.count()):
+                data = self.combo_adapter.itemData(i)
+                if not isinstance(data, dict):
+                    continue
+                if saved_adp_name and str(data.get("name") or "").strip().lower() == saved_adp_name:
+                    target_idx = i
+                    matched_pref = True
+                    break
+                if saved_adp_desc and str(data.get("description") or "").strip().lower() == saved_adp_desc:
+                    target_idx = i
+                    matched_pref = True
+                    break
+        if not matched_pref:
+            for i in range(self.combo_adapter.count()):
+                data = self.combo_adapter.itemData(i)
+                if data and str(data.get("status", "")).lower() == "up":
+                    target_idx = i
+                    break
         if self.combo_adapter.count() > 0:
             self.combo_adapter.setCurrentIndex(target_idx)
         self.combo_adapter.blockSignals(False)
         self._dot_global_state = str((enc or {}).get("dot_global", "unknown"))
         self._on_adapter_changed(self.combo_adapter.currentIndex())
+        if hasattr(self, "lbl_vpn_dns_note"):
+            try:
+                from backend.vpn_intel import get_vpn_status
+                vst = get_vpn_status(force=False)
+                if vst.get("state") == "ACTIVE":
+                    adps = ", ".join(
+                        str(t.get("name") or "") for t in (vst.get("tunnel_adapters") or []) if t.get("name")
+                    ) or "virtual tunnel"
+                    self.lbl_vpn_dns_note.setText(
+                        f"🔒 VPN Active: {vst.get('primary_provider')} ({vst.get('primary_protocol')}, adapter: {adps}) — "
+                        "VPN clients may override DNS on their tunnel adapter; apply DNS to the VPN adapter or enable DNS leak protection in your VPN app."
+                    )
+                    self.lbl_vpn_dns_note.setVisible(True)
+                elif vst.get("state") == "STANDBY":
+                    self.lbl_vpn_dns_note.setText(
+                        f"🟡 VPN Client Running (Standby): {vst.get('primary_provider')} — no active tunnel adapter detected yet."
+                    )
+                    self.lbl_vpn_dns_note.setVisible(True)
+                else:
+                    self.lbl_vpn_dns_note.setVisible(False)
+            except Exception:
+                self.lbl_vpn_dns_note.setVisible(False)
+        if not self._dns_ui_restored_once:
+            self._dns_ui_restored_once = True
+            self._restore_saved_dns_ui_selection()
+        else:
+            self._update_saved_dns_label()
 
     def _on_adapter_changed(self, _idx: int):
         data = self.combo_adapter.currentData()
@@ -1183,6 +1570,25 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         cdoh = self.txt_custom_doh.text().strip()
         cdot = self.txt_custom_dot.text().strip()
 
+        persist_reboot = bool(self.chk_dns_persist.isChecked()) if hasattr(self, "chk_dns_persist") else True
+        self._pending_dns_action = "apply"
+        self._pending_dns_cfg = {
+            "enabled": True,
+            "persist_on_reboot": persist_reboot,
+            "adapter_name": str(adp.get("name") or ""),
+            "adapter_description": str(adp.get("description") or ""),
+            "provider_id": pid,
+            "enable_doh": bool(enable_doh),
+            "enable_dot": bool(enable_dot),
+            "allow_udp_fallback": bool(fallback),
+            "enable_ipv6": bool(use_v6),
+            "custom_ipv4": c4,
+            "custom_ipv6": c6,
+            "custom_doh_url": cdoh,
+            "custom_dot_host": cdot,
+            "updated_at": time.time(),
+        }
+
         self.btn_dns_apply.setEnabled(False)
         self.lbl_dns_status.setText(f"Applying DNS configuration to '{adp['name']}'...")
 
@@ -1203,6 +1609,24 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
 
     def _apply_dns_result(self, ok: bool, msg: str):
         self.btn_dns_apply.setEnabled(True)
+        action = self._pending_dns_action
+        pending_cfg = self._pending_dns_cfg
+        self._pending_dns_action = ""
+        self._pending_dns_cfg = None
+
+        profiles = getattr(self.main_win, "profiles", None)
+        if ok and profiles is not None and hasattr(profiles, "update_settings"):
+            try:
+                if action == "apply" and isinstance(pending_cfg, dict):
+                    profiles.update_settings({"secure_dns_config": pending_cfg})
+                    if pending_cfg.get("persist_on_reboot"):
+                        msg = f"{msg} (Saved — will persist after reboot.)"
+                elif action == "reset":
+                    profiles.update_settings({"secure_dns_config": {"enabled": False, "persist_on_reboot": False}})
+            except Exception as exc:
+                logger.debug(f"Could not persist secure_dns_config: {exc}")
+
+        self._update_saved_dns_label()
         self.lbl_dns_status.setText(msg)
         self._log_event("device_dns_changed", "info" if ok else "warning", msg)
         self._load_dns_adapters()
@@ -1219,6 +1643,8 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
             return
         if not self._authorize("reset DNS to Automatic DHCP"):
             return
+        self._pending_dns_action = "reset"
+        self._pending_dns_cfg = None
         self.btn_dns_apply.setEnabled(False)
         threading.Thread(
             target=lambda: self._dns_apply_ready.emit(*dev_ops.reset_dns_to_dhcp(adp["name"])),
@@ -1444,18 +1870,78 @@ class DeviceOptionsPage(QScrollArea if HAS_PYQT6 else object):
         self.table_startup.setRowCount(len(self._startup_items))
         for r, itm in enumerate(self._startup_items):
             enabled = bool(itm.get("enabled", True))
-            st_it = QTableWidgetItem("Enabled" if enabled else "Disabled")
+            status_str = "Enabled" if enabled else "Disabled"
+            name_str = str(itm.get("name", ""))
+            loc_str = str(itm.get("location", ""))
+            cmd_str = str(itm.get("command", ""))
+            st_it = QTableWidgetItem(status_str)
             st_it.setForeground(QColor("#3fb950" if enabled else "#8b949e"))
+            st_it.setToolTip(status_str)
             self.table_startup.setItem(r, 0, st_it)
-            self.table_startup.setItem(r, 1, QTableWidgetItem(str(itm.get("name", ""))))
-            self.table_startup.setItem(r, 2, QTableWidgetItem(str(itm.get("location", ""))))
-            cmd_it = QTableWidgetItem(str(itm.get("command", "")))
-            cmd_it.setToolTip(str(itm.get("command", "")))
+            name_it = QTableWidgetItem(name_str)
+            name_it.setToolTip(name_str)
+            self.table_startup.setItem(r, 1, name_it)
+            loc_it = QTableWidgetItem(loc_str)
+            loc_it.setToolTip(loc_str)
+            self.table_startup.setItem(r, 2, loc_it)
+            cmd_it = QTableWidgetItem(cmd_str)
+            cmd_it.setToolTip(cmd_str)
             self.table_startup.setItem(r, 3, cmd_it)
             btn = QPushButton("Disable" if enabled else "Enable")
             btn.setProperty("class", "table-action")
             btn.clicked.connect(lambda _=False, row=r: self._toggle_startup_row(row))
             self.table_startup.setCellWidget(r, 4, btn)
+        self._on_startup_selection_changed()
+
+    def _on_startup_selection_changed(self):
+        row = self.table_startup.currentRow()
+        if row < 0 or row >= len(self._startup_items):
+            self.txt_startup_detail.clear()
+            self.btn_su_copy.setEnabled(False)
+            self.btn_su_open.setEnabled(False)
+            return
+        itm = self._startup_items[row]
+        enabled = bool(itm.get("enabled", True))
+        cmd_str = str(itm.get("command", ""))
+        exe_path = self._extract_startup_exe_path(cmd_str)
+        self.txt_startup_detail.setPlainText(
+            f"Program:  {itm.get('name', '')}  [{('Enabled' if enabled else 'Disabled')} — {itm.get('location', '')}]\n"
+            f"Command:  {cmd_str}"
+        )
+        self.btn_su_copy.setEnabled(bool(cmd_str))
+        self.btn_su_open.setEnabled(bool(exe_path))
+
+    def _copy_selected_startup_command(self):
+        row = self.table_startup.currentRow()
+        if row < 0 or row >= len(self._startup_items):
+            return
+        cmd_str = str(self._startup_items[row].get("command", ""))
+        if cmd_str and HAS_PYQT6:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(cmd_str)
+                self.btn_su_copy.setText("✓ Copied")
+                QTimer.singleShot(1400, lambda: self.btn_su_copy.setText("📋 Copy Command"))
+
+    def _open_selected_startup_location(self):
+        row = self.table_startup.currentRow()
+        if row < 0 or row >= len(self._startup_items):
+            return
+        exe_path = self._extract_startup_exe_path(str(self._startup_items[row].get("command", "")))
+        if not exe_path:
+            QMessageBox.information(self, "Open Location", "Could not resolve an existing file path from this startup command.")
+            return
+        if sys.platform == "win32":
+            import subprocess
+            try:
+                subprocess.Popen(["explorer.exe", f"/select,{exe_path}"])
+                return
+            except Exception:
+                pass
+            try:
+                os.startfile(str(Path(exe_path).parent))
+            except Exception as exc:
+                QMessageBox.warning(self, "Open Location", f"Failed to open location: {exc}")
 
     def _toggle_startup_row(self, row: int):
         if row < 0 or row >= len(self._startup_items):

@@ -301,7 +301,7 @@ class PluginsPage(QWidget if HAS_PYQT6 else object):
         runtime_note = "" if plugins_enabled else " • Runtime: Disabled"
         self.lbl_summary.setText(
             f"Plugin API v{st.get('plugin_api_version', PLUGIN_API_VERSION)} • "
-            f"Host App v{st.get('app_version', '4.3.2')} • "
+            f"Host App v{st.get('app_version', '1.0.1')} • "
             f"Installed: {st.get('total', 0)} • Active: {st.get('loaded', 0)}{runtime_note} • "
             f"Store: {st.get('plugins_dir', '')}"
         )
@@ -334,42 +334,46 @@ class PluginsPage(QWidget if HAS_PYQT6 else object):
         self._render_sig = sig
 
         selected_pid = self._selected_plugin_id()
-        self.table_plugins.setRowCount(len(plugins))
-        row_to_select = -1
-        for r, p in enumerate(plugins):
-            m = p.manifest
-            if m.plugin_id == selected_pid:
-                row_to_select = r
-            perms_full = ", ".join(m.permissions) if m.permissions else "Minimal"
-            perms = ", ".join(m.permissions[:4]) + ("..." if len(m.permissions) > 4 else "") if m.permissions else "Minimal"
-            if p.loaded:
-                status_txt = f"ACTIVE ({len(p.hooks)} hooks)" if p.hooks else "ACTIVE"
-            elif not p.compatible:
-                status_txt = "INCOMPATIBLE"
-            elif p.enabled and not p.integrity_ok:
-                status_txt = "BLOCKED (Integrity)"
-            elif p.last_error:
-                status_txt = f"ERROR: {p.last_error[:60]}"
-            elif p.enabled and not plugins_enabled:
-                status_txt = "ENABLED (Runtime Off)"
-            elif p.enabled:
-                status_txt = "ENABLED (Pending)"
-            else:
-                status_txt = "Disabled"
+        self.table_plugins.setUpdatesEnabled(False)
+        try:
+            self.table_plugins.setRowCount(len(plugins))
+            row_to_select = -1
+            for r, p in enumerate(plugins):
+                m = p.manifest
+                if m.plugin_id == selected_pid:
+                    row_to_select = r
+                perms_full = ", ".join(m.permissions) if m.permissions else "Minimal"
+                perms = ", ".join(m.permissions[:4]) + ("..." if len(m.permissions) > 4 else "") if m.permissions else "Minimal"
+                if p.loaded:
+                    status_txt = f"ACTIVE ({len(p.hooks)} hooks)" if p.hooks else "ACTIVE"
+                elif not p.compatible:
+                    status_txt = "INCOMPATIBLE"
+                elif p.enabled and not p.integrity_ok:
+                    status_txt = "BLOCKED (Integrity)"
+                elif p.last_error:
+                    status_txt = f"ERROR: {p.last_error[:60]}"
+                elif p.enabled and not plugins_enabled:
+                    status_txt = "ENABLED (Runtime Off)"
+                elif p.enabled:
+                    status_txt = "ENABLED (Pending)"
+                else:
+                    status_txt = "Disabled"
 
-            integ_txt = "Verified" if p.integrity_ok else p.integrity_reason
-            items = [
-                (QTableWidgetItem(m.name), m.description or m.name),
-                (QTableWidgetItem(m.version), f"v{m.version}"),
-                (QTableWidgetItem(p.compatibility_reason), p.compatibility_reason),
-                (QTableWidgetItem(perms), perms_full),
-                (QTableWidgetItem(integ_txt), integ_txt),
-                (QTableWidgetItem(status_txt), p.last_error or status_txt),
-                (QTableWidgetItem(m.plugin_id), m.plugin_id),
-            ]
-            for col, (it, tip) in enumerate(items):
-                it.setToolTip(tip)
-                self.table_plugins.setItem(r, col, it)
+                integ_txt = "Verified" if p.integrity_ok else p.integrity_reason
+                items = [
+                    (QTableWidgetItem(m.name), m.description or m.name),
+                    (QTableWidgetItem(m.version), f"v{m.version}"),
+                    (QTableWidgetItem(p.compatibility_reason), p.compatibility_reason),
+                    (QTableWidgetItem(perms), perms_full),
+                    (QTableWidgetItem(integ_txt), integ_txt),
+                    (QTableWidgetItem(status_txt), p.last_error or status_txt),
+                    (QTableWidgetItem(m.plugin_id), m.plugin_id),
+                ]
+                for col, (it, tip) in enumerate(items):
+                    it.setToolTip(tip)
+                    self.table_plugins.setItem(r, col, it)
+        finally:
+            self.table_plugins.setUpdatesEnabled(True)
 
         if row_to_select >= 0:
             self.table_plugins.selectRow(row_to_select)
@@ -716,8 +720,8 @@ class PluginsPage(QWidget if HAS_PYQT6 else object):
             '     "version": "1.0.0",\n'
             '     "author": "Author",\n'
             '     "description": "What this plugin provides",\n'
-            '     "min_app_version": "3.5.0",\n'
-            '     "max_app_version": "4.99.99",\n'
+            '     "min_app_version": "1.0.0",\n'
+            '     "max_app_version": "5.99.99",\n'
             f'     "plugin_api_version": {PLUGIN_API_VERSION},\n'
             '     "entry_point": "plugin.py",\n'
             '     "permissions": ["read_telemetry", "aegismind_events", "ui_panel"]\n'

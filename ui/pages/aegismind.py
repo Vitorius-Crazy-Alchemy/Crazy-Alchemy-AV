@@ -304,6 +304,9 @@ class CausalMarkovCanvas(QWidget if HAS_PYQT6 else object):
         if not self.isVisible():
             self.set_animation_active(False)
             return
+        win = self.window()
+        if win is not None and (win.isMinimized() or not win.isVisible()):
+            return
         self._anim_phase = (self._anim_phase + 0.014) % 1.0
         self.update()
 
@@ -1902,6 +1905,10 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         if not HAS_PYQT6 or not hasattr(self, "advisor_chat"):
             return
         pal = _get_palette(self.main_win)
+        key = (pal["bg"], pal["text"], pal["border"])
+        if getattr(self, "_last_advisor_theme_key", None) == key:
+            return
+        self._last_advisor_theme_key = key
         self.advisor_chat.setStyleSheet(
             f"QTextBrowser {{ background-color: {pal['bg']}; color: {pal['text']}; "
             f"border: 1px solid {pal['border']}; border-radius: 8px; padding: 8px; }}"
@@ -1975,7 +1982,11 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
 
         low = clean.lower()
         llm_cfg = adv.agent._get_llm_config()
-        is_sug_nl = bool(re.match(r"^(?:i\s+suggest|suggestion\s*:|feature\s+request\s*:|we\s+should\s+(?:add|make|build)|please\s+(?:add|make|build)|idea\s*:|todo\s*:)\s+", clean, re.IGNORECASE))
+        _sug_m = re.match(r"^(?:i\s+suggest|suggestion\s*:|feature\s+request\s*:|we\s+should\s+(?:add|make|build)|please\s+(?:add|make|build)|idea\s*:|todo\s*:)\s+(.+)", clean, re.IGNORECASE)
+        is_sug_nl = bool(_sug_m and not (
+            re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", _sug_m.group(1))
+            or re.search(r"\b(?:blocklist|whitelist|allowlist|playbook|trap|traps|exclusion|rule\s+for)\b", _sug_m.group(1), re.IGNORECASE)
+        ))
         is_async_cmd = low.startswith(("/hunt", "/brief", "/mitre", "/court", "/triage"))
         is_fastpath = adv.is_grounded_fastpath(clean) if hasattr(adv, "is_grounded_fastpath") else False
         use_async_llm = bool(not clean.startswith("/") and not is_sug_nl and not is_fastpath and llm_cfg.get("enabled") and llm_cfg.get("model"))
@@ -3156,6 +3167,10 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
         if not HAS_PYQT6 or not hasattr(self, "_sim_ctrl_w"):
             return
         pal = _get_palette(self.main_win)
+        key = (pal["surface"], pal["border"], pal["text"])
+        if getattr(self, "_last_sim_ctrl_theme_key", None) == key:
+            return
+        self._last_sim_ctrl_theme_key = key
         self._sim_ctrl_scroll.setStyleSheet(
             f"QScrollArea {{ background-color: {pal['surface']}; border: 1px solid {pal['border']}; border-radius: 8px; }}"
         )
@@ -3210,10 +3225,13 @@ class AegisMindPage(QWidget if HAS_PYQT6 else object):
             sev = str(latest.get("severity") or "warning").lower()
             bg_hex = pal["danger_soft"] if sev == "critical" else pal["warn_soft"]
             bd_hex = pal["danger"] if sev == "critical" else pal["warn"]
-            self.warn_banner.setStyleSheet(
-                f"QFrame#AegisWarnBanner {{ background-color: {bg_hex}; border: 1px solid {bd_hex}; border-radius: 7px; }}"
-                f"QFrame#AegisWarnBanner QLabel {{ color: {pal['text']}; background: transparent; }}"
-            )
+            warn_key = (bg_hex, bd_hex, pal["text"])
+            if getattr(self, "_last_warn_banner_style_key", None) != warn_key:
+                self._last_warn_banner_style_key = warn_key
+                self.warn_banner.setStyleSheet(
+                    f"QFrame#AegisWarnBanner {{ background-color: {bg_hex}; border: 1px solid {bd_hex}; border-radius: 7px; }}"
+                    f"QFrame#AegisWarnBanner QLabel {{ color: {pal['text']}; background: transparent; }}"
+                )
             extra = f" (+{len(unack_warns) - 1} more)" if len(unack_warns) > 1 else ""
             self.lbl_warn_banner.setText(
                 f"[{latest.get('time_str', '')}] {latest.get('title', '')}{extra}  —  {latest.get('action_taken', '')}"

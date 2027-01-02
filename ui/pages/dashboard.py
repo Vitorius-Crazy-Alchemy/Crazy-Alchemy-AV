@@ -155,7 +155,11 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
         btn_scan.setProperty("class", "suggested-action action-card-btn")
         btn_scan.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         btn_scan.setToolTip("Rapidly scan system memory, hotspots, and active processes")
-        btn_scan.clicked.connect(lambda: self.main_win.navigate_to("antivirus"))
+        btn_scan.clicked.connect(
+            lambda: self.main_win.start_quick_scan()
+            if hasattr(self.main_win, "start_quick_scan")
+            else self.main_win.navigate_to("antivirus")
+        )
         btns_grid.addWidget(btn_scan, 0, 1)
 
         btn_block_ip = QPushButton("🚫 Quick Block IP")
@@ -342,16 +346,28 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
                 self.btn_quick_panic.style().unpolish(self.btn_quick_panic)
                 self.btn_quick_panic.style().polish(self.btn_quick_panic)
 
+        vpn_badge = "VPN: Off (Direct)"
+        vpn_state = "INACTIVE"
+        try:
+            from backend.vpn_intel import get_vpn_status
+            vst = get_vpn_status(force=False)
+            vpn_state = str(vst.get("state") or "INACTIVE")
+            vpn_badge = str(vst.get("summary_badge") or vpn_badge)
+        except Exception:
+            pass
+
         banner_sig = (
             bool(is_panic_active),
             is_offline_pending,
             str(active_prof),
             summary.get('total_ports'),
             summary.get('blocked_ips'),
+            vpn_badge,
         )
         if getattr(self, "_last_banner_sig", None) != banner_sig:
             prev_panic_pending = getattr(self, "_last_banner_btn_state", None)
             self._last_banner_sig = banner_sig
+            vpn_seg = f" • 🔒 {vpn_badge}" if vpn_state == "ACTIVE" else (f" • 🟡 {vpn_badge}" if vpn_state == "STANDBY" else f" • {vpn_badge}")
             if is_panic_active:
                 self.banner_title.setText("⚠️ PANIC LOCKDOWN ACTIVE")
                 self.banner_sub.setText("All network traffic is currently severed across all Windows network adapters")
@@ -361,14 +377,14 @@ class DashboardPage(QScrollArea if HAS_PYQT6 else object):
                     self._last_banner_btn_state = "panic"
             elif is_offline_pending:
                 self.banner_title.setText(f"Corporate Protection Active — {active_prof} Mode")
-                self.banner_sub.setText("⚠️ Offline Reboot Scan scheduled for next Windows startup • Auto-Remediation Active")
+                self.banner_sub.setText(f"⚠️ Offline Reboot Scan scheduled for next Windows startup • Auto-Remediation Active{vpn_seg}")
                 if prev_panic_pending != "normal":
                     self.btn_reload.setText("Reload")
                     repolish_widget(self.btn_reload, "")
                     self._last_banner_btn_state = "normal"
             else:
                 self.banner_title.setText(f"Corporate Protection Active — {active_prof} Mode")
-                self.banner_sub.setText(f"Windows Firewall Active • {summary.get('total_ports')} ports open, {summary.get('blocked_ips')} IPs blocked")
+                self.banner_sub.setText(f"Windows Firewall Active • {summary.get('total_ports')} ports open, {summary.get('blocked_ips')} IPs blocked{vpn_seg}")
                 if prev_panic_pending != "normal":
                     self.btn_reload.setText("Reload")
                     repolish_widget(self.btn_reload, "")

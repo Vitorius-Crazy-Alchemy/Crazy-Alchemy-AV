@@ -1,10 +1,10 @@
 @echo off
 setlocal enabledelayedexpansion
-title Crazy Alchemy - Setup.exe Builder
+title Crazy Alchemy 27 - Setup.exe Builder
 color 0B
 
 echo ===============================================================================
-echo   Crazy Alchemy v4.3.3 Symbiosis - 1-Click Setup.exe Compiler
+echo   Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) - 1-Click Setup.exe Compiler
 echo   Builds standalone native Windows installer (setup.exe)
 echo ===============================================================================
 echo.
@@ -104,7 +104,7 @@ echo     1. %SCRIPT_DIR%setup.exe
 echo     2. %SCRIPT_DIR%dist_installer\setup.exe
 echo.
 echo   You can now double-click setup.exe on any Windows machine to install
-echo   all prerequisites, Vitorius Firewall Win, Desktop icon, and Tray autostart!
+echo   all prerequisites, Crazy Alchemy 27, Desktop icon, and Tray autostart!
 echo ===============================================================================
 echo.
 pause

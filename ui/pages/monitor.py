@@ -1188,7 +1188,10 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             rip = r["remote_ip"]
             if rip and rip not in ("0.0.0.0", "::", "127.0.0.1", "::1", "*", "::ffff:127.0.0.1"):
                 if rip not in ip_block_cache:
-                    ip_block_cache[rip] = bool(self.app_core.is_ip_blocked(rip)) if can_check_ip else False
+                    try:
+                        ip_block_cache[rip] = bool(self.app_core.is_ip_blocked(rip, allow_stale=True)) if can_check_ip else False
+                    except TypeError:
+                        ip_block_cache[rip] = bool(self.app_core.is_ip_blocked(rip)) if can_check_ip else False
                 ip_blk = ip_block_cache[rip]
             else:
                 ip_blk = False
@@ -1234,10 +1237,28 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
                     dir_item.setForeground(dir_col)
                     self.table_sockets.setItem(row, 1, dir_item)
 
+                    vpn_tag = None
+                    try:
+                        from backend.vpn_intel import get_vpn_intel
+                        vpn_tag = get_vpn_intel().correlate_socket(
+                            pid=int(r.get("pid") or 0),
+                            process_name=str(r.get("program") or ""),
+                            remote_ip=str(r.get("remote_ip") or ""),
+                            remote_port=int(r.get("remote_port") or 0),
+                        )
+                    except Exception:
+                        vpn_tag = None
                     prog_label = f"{r['program']} ({r['pid']}) [TrapNet Decoy]" if r["is_trap"] else (
                         f"{r['program']} ({r['pid']})" if r["pid"] else r["program"]
                     )
-                    self.table_sockets.setItem(row, 2, QTableWidgetItem(prog_label))
+                    if vpn_tag:
+                        prog_label = f"{prog_label} [VPN: {vpn_tag['provider_name']}]"
+                    prog_item = QTableWidgetItem(prog_label)
+                    if vpn_tag:
+                        prog_item.setToolTip(
+                            f"Correlated VPN: {vpn_tag['provider_name']} ({vpn_tag['role']} • {vpn_tag['protocol']})"
+                        )
+                    self.table_sockets.setItem(row, 2, prog_item)
                     self.table_sockets.setItem(row, 3, QTableWidgetItem(f"{r['local_ip']}:{r['local_port']}"))
                     self.table_sockets.setItem(row, 4, QTableWidgetItem(f"{r['remote_ip']}:{r['remote_port']}"))
                     self.table_sockets.setItem(row, 5, QTableWidgetItem(r["state"]))
@@ -2878,10 +2899,13 @@ class MonitorPage(QWidget if HAS_PYQT6 else object):
             f"ASR Rules: {act_asr}/{tot_asr} Enforced • "
             f"Core Isolation: {act_core}/{tot_core} Active"
         )
-        if intercepted > 0:
-            self.lbl_ex_stats.setStyleSheet("color: #F85149; font-size: 11px; font-weight: bold;")
-        else:
-            self.lbl_ex_stats.setStyleSheet("color: #388bfd; font-size: 11px; font-weight: bold;")
+        ex_flag = bool(intercepted > 0)
+        if getattr(self, "_last_ex_intercepted_flag", None) != ex_flag:
+            self._last_ex_intercepted_flag = ex_flag
+            if ex_flag:
+                self.lbl_ex_stats.setStyleSheet("color: #F85149; font-size: 11px; font-weight: bold;")
+            else:
+                self.lbl_ex_stats.setStyleSheet("color: #388bfd; font-size: 11px; font-weight: bold;")
 
         # 1. Populate Intercepted Exploit Events
         events = stats.get("recent_events", [])

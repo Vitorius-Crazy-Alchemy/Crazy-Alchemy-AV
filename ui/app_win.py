@@ -261,6 +261,12 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                 self.browser_shield.telemetry_shield = self.telemetry_shield
             if getattr(self.browser_shield, "aegismind_callback", None) is None and self.aegismind_engine is not None:
                 self.browser_shield.aegismind_callback = self.aegismind_engine.record_control_plane_probe
+            if hasattr(self.browser_shield, "attach_correlations"):
+                self.browser_shield.attach_correlations(
+                    aegismind_engine=self.aegismind_engine,
+                    enterprise_audit=self.enterprise_audit,
+                    email_shield=self.email_shield,
+                )
         else:
             try:
                 from backend.browser_shield import BrowserCompanionServer, ExtensionDeployer
@@ -276,12 +282,25 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                     profiles=self.profiles,
                     telemetry_shield=self.telemetry_shield,
                     aegismind_callback=getattr(self.aegismind_engine, "record_control_plane_probe", None),
+                    aegismind_engine=self.aegismind_engine,
+                    enterprise_audit=self.enterprise_audit,
+                    email_shield=self.email_shield,
                 )
                 if self.profiles.get_setting("browser_protection", True):
                     self.browser_shield.start()
             except Exception as e:
                 logger.debug(f"Browser companion setup notice: {e}")
                 self.browser_shield = None
+
+        if self.email_shield is not None and self.browser_shield is not None and hasattr(self.email_shield, "attach_correlations"):
+            try:
+                self.email_shield.attach_correlations(
+                    browser_shield=self.browser_shield,
+                    aegismind_engine=self.aegismind_engine,
+                    enterprise_audit=self.enterprise_audit,
+                )
+            except Exception:
+                pass
 
         # Versioned Plugin Manager (persists user plugins across future Crazy Alchemy versions)
         created_plugin_mgr = False
@@ -310,8 +329,14 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         }
         if self.plugin_manager is None:
             try:
-                from backend.plugins import PluginManager
-                self.plugin_manager = PluginManager(subsystems=subsystem_map)
+                from backend.plugins import PluginManager, DEFAULT_APP_VERSION
+                _app_ver = DEFAULT_APP_VERSION
+                try:
+                    import __main__ as _mm
+                    _app_ver = str(getattr(_mm, "__version__", "") or DEFAULT_APP_VERSION)
+                except Exception:
+                    pass
+                self.plugin_manager = PluginManager(subsystems=subsystem_map, app_version=_app_ver)
                 self.plugin_manager.attach_subsystems(plugin_manager=self.plugin_manager)
                 created_plugin_mgr = True
                 try:
@@ -345,7 +370,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                 self.dispatch_plugin_hook("on_aegismind_event", evt)
             self.aegismind_engine.alert_callback = _win_am_alert_bridge
 
-        self.setWindowTitle("Crazy Alchemy")
+        self.setWindowTitle("Crazy Alchemy 27")
         self.resize(1120, 740)
         if HAS_PYQT6:
             self.setMinimumSize(960, 640)
@@ -408,7 +433,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             self.refresh_timer.timeout.connect(self._on_scheduled_timer_tick)
             if self.profiles.get_setting("auto_refresh", True):
                 self.refresh_timer.start(4000)
-            QTimer.singleShot(0, self._on_scheduled_timer_tick)
+            QTimer.singleShot(200, self._on_scheduled_timer_tick)
 
         # Single-instance local IPC endpoint for Explorer right-click --scan & window activation
         self.gui_ipc = None
@@ -424,7 +449,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                 logger.debug(f"GUI IPC server startup notice: {e}")
 
         # Startup log
-        self.fw_logger.log_event("app_startup", "info", "Crazy Alchemy started successfully")
+        self.fw_logger.log_event("app_startup", "info", "Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) started successfully")
 
     def _init_ui(self):
         if not HAS_PYQT6:
@@ -485,7 +510,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         brand_box = QHBoxLayout()
         brand_icon = QLabel("🛡️")
         brand_icon.setStyleSheet("font-size: 20px;")
-        brand_lbl = QLabel("Crazy Alchemy")
+        brand_lbl = QLabel("Crazy Alchemy 27")
         brand_lbl.setStyleSheet("font-size: 14px; font-weight: bold; color: #58a6ff;")
         brand_box.addWidget(brand_icon)
         brand_box.addWidget(brand_lbl)
@@ -529,7 +554,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         try:
             from backend.admin_auth import is_guest_or_restricted_session
             if is_guest_or_restricted_session():
-                self.setWindowTitle("Crazy Alchemy (Protected Guest Mode — Admin Password Required for Changes)")
+                self.setWindowTitle("Crazy Alchemy 27 (Protected Guest Mode — Admin Password Required for Changes)")
                 guest_badge = QLabel("🔒 Guest Lock: Admin Password Required")
                 guest_badge.setStyleSheet("color: #f0883e; font-size: 11px; font-weight: bold; padding: 4px;")
                 guest_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -571,7 +596,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         h_layout.addWidget(btn_reload)
 
         btn_about = QPushButton("ℹ️")
-        btn_about.setToolTip("About Crazy Alchemy")
+        btn_about.setToolTip("About Crazy Alchemy 27")
         btn_about.clicked.connect(self._show_about_dialog)
         h_layout.addWidget(btn_about)
 
@@ -882,11 +907,13 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
     def _show_about_dialog(self):
         QMessageBox.about(
             self,
-            "About Crazy Alchemy",
-            "<h2>Crazy Alchemy v4.3.3 Symbiosis</h2>"
+            "About Crazy Alchemy 27",
+            "<h2>Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
-            "<p>Featuring AegisMind™ AI Guard, Versioned Plugins, ALCHEMAP™ Gibson 3D Map, 167 Forensics, Audit Enterprise, Telemetry Shield, TrapNet Deception, ChainGuard Ancestry, AppPrint DNA, and Device Options Suite.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 4.3.3 Symbiosis<br><b>License:</b> MIT License<br><b>Target:</b> Windows 11</p>"
+            "<p>Featuring AegisMind™ AI Guard, Versioned Plugins, ALCHEMAP™ Gibson 3D Map, 167 Forensics, Audit Enterprise, Telemetry Shield, TrapNet Deception, ChainGuard Ancestry, AppPrint DNA, VPN Correlation, and Device Options Suite.</p>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 1.0.1<br><b>Codename:</b> Brain Damage GEOS<br><b>License:</b> Apache License, Version 2.0, January 2004<br>"
+            "<a href='http://www.apache.org/licenses/'>http://www.apache.org/licenses/</a><br>"
+            "<b>Target:</b> Windows 11</p>"
         )
 
     def switch_profile(self, name: str, *, skip_auth: bool = False):
@@ -1141,6 +1168,14 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         """Pre-warms firewall and active-page subsystem caches in a persistent background worker."""
         if getattr(self, "_force_quit", False):
             return
+        cur_widget = self.stack.currentWidget() if HAS_PYQT6 and hasattr(self, "stack") else None
+        is_vis = bool(self.isVisible() and not self.isMinimized()) if HAS_PYQT6 else False
+        now_m = time.monotonic()
+        # Skip live COM/netsh probes every 4s while hidden to tray or minimized (reconcile gently every 30s)
+        if not is_vis and (now_m - getattr(self, "_last_hidden_prewarm_ts", 0.0)) < 30.0:
+            return
+        if not is_vis:
+            self._last_hidden_prewarm_ts = now_m
         with self._prewarm_lock:
             if self._prewarm_in_flight:
                 return
@@ -1148,8 +1183,6 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             self._prewarm_seq += 1
             seq = self._prewarm_seq
 
-        cur_widget = self.stack.currentWidget() if HAS_PYQT6 and hasattr(self, "stack") else None
-        is_vis = bool(self.isVisible() and not self.isMinimized()) if HAS_PYQT6 else False
         get_loaded = getattr(self.pages, "get_if_loaded", self.pages.get) if hasattr(self, "pages") else (lambda _k: None)
 
         def _prewarm_worker():
@@ -1186,12 +1219,19 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                         if hasattr(self, "aegismind_engine") and self.aegismind_engine:
                             self.aegismind_engine.get_stats()
                     elif cur_widget is get_loaded("monitor"):
+                        if self.fw_core is not None and hasattr(self.fw_core, "get_cyber_map_rule_index"):
+                            self.fw_core.get_cyber_map_rule_index()
                         if hasattr(self, "chainguard_engine") and self.chainguard_engine:
                             self.chainguard_engine.get_stats()
                         if hasattr(self, "appprint_engine") and self.appprint_engine:
                             self.appprint_engine.get_stats()
                         if hasattr(self, "darkweb_monitor") and self.darkweb_monitor:
                             self.darkweb_monitor.get_stats()
+                    elif cur_widget is get_loaded("fleet"):
+                        fm = getattr(self, "fleet_manager", None)
+                        if fm is not None and hasattr(fm, "get_fleet_overview"):
+                            ov = fm.get_fleet_overview()
+                            setattr(self, "_cached_fleet_overview", ov)
             except Exception:
                 pass
             finally:
@@ -1490,6 +1530,9 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
             except Exception: pass
         if hasattr(self, 'profiles') and hasattr(self.profiles, 'adaptive'):
             try: self.profiles.adaptive.stop()
+            except Exception: pass
+        if hasattr(self, 'defender_mgr') and self.defender_mgr and hasattr(self.defender_mgr, 'stop'):
+            try: self.defender_mgr.stop()
             except Exception: pass
         if hasattr(self, 'browser_shield') and self.browser_shield:
             try: self.browser_shield.stop()
