@@ -19,7 +19,7 @@ import re
 import socket
 import ssl
 import http.client
-from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait as _futures_wait
 import ipaddress
 import subprocess
 import sqlite3
@@ -65,7 +65,280 @@ _WINERROR_10013_RE = re.compile(r"\b(?:WinError\s+10013|WSAEACCES)\b", re.IGNORE
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 _FULL_EXPORT_RESUME_MAX_AGE_SEC = 86400.0
 _FULL_EXPORT_MAX_RESUMES = 32
-_FULL_EXPORT_META_SAVE_INTERVAL_BYTES = 8 * 1024 * 1024
+_FULL_EXPORT_META_SAVE_INTERVAL_BYTES = 4 * 1024 * 1024
+_FULL_EXPORT_DEFAULT_WORKERS = 32
+_FULL_EXPORT_MIN_INITIAL_WORKERS = 16
+_FULL_EXPORT_MAX_WORKERS_CAP = 64
+_FULL_EXPORT_CHUNK_SIZE = 2 * 1024 * 1024
+_FULL_EXPORT_LARGE_CHUNK_SIZE = 4 * 1024 * 1024
+_FULL_EXPORT_PROBE_BYTES = 65536
+_FULL_EXPORT_CHUNK_MAX_RETRIES = 5
+_FULL_EXPORT_RAMP_CHUNKS_PER_STEP = 4
+_FULL_EXPORT_RAMP_STEP = 4
+_COMMUNITY_DEFAULT_WORKERS = 24
+_MAX_REDIRECTS = 8
+_SENSITIVE_HEADERS = frozenset({"auth-key", "api-key", "authorization"})
+
+
+def _get_download_worker_count(default: int = _FULL_EXPORT_DEFAULT_WORKERS) -> int:
+    """Returns configured parallel download worker count (env-overridable, clamped 1..64)."""
+    raw = os.environ.get("CRAZYALCHEMY_DOWNLOAD_THREADS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            return max(1, min(_FULL_EXPORT_MAX_WORKERS_CAP, val))
+        except ValueError:
+            pass
+    return max(1, min(_FULL_EXPORT_MAX_WORKERS_CAP, int(default)))
+
+
+def _get_community_worker_count() -> int:
+    return min(_COMMUNITY_DEFAULT_WORKERS, _get_download_worker_count(_COMMUNITY_DEFAULT_WORKERS))
+
+
+def _merge_ranges(ranges: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """Merges overlapping or adjacent half-open [start, end) byte intervals."""
+    valid = sorted((int(s), int(e)) for s, e in ranges if int(e) > int(s) and int(s) >= 0)
+    if not valid:
+        return []
+    merged: List[Tuple[int, int]] = [valid[0]]
+    for s, e in valid[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            if e > pe:
+                merged[-1] = (ps, e)
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _total_covered_bytes(ranges: List[Tuple[int, int]]) -> int:
+    return sum(e - s for s, e in _merge_ranges(ranges))
+
+
+def _missing_ranges(total: int, completed: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """Returns sorted half-open [start, end) byte gaps inside [0, total)."""
+    if total <= 0:
+        return []
+    gaps: List[Tuple[int, int]] = []
+    cursor = 0
+    for s, e in _merge_ranges(completed):
+        if s >= total:
+            break
+        if s > cursor:
+            gaps.append((cursor, min(s, total)))
+        if e > cursor:
+            cursor = min(e, total)
+    if cursor < total:
+        gaps.append((cursor, total))
+    return gaps
+
+
+def _split_ranges(gaps: List[Tuple[int, int]], chunk_size: int) -> List[Tuple[int, int]]:
+    """Splits [start, end) gaps into bounded segments of at most chunk_size bytes."""
+    step = max(65536, int(chunk_size))
+    out: List[Tuple[int, int]] = []
+    for s, e in gaps:
+        pos = s
+        while pos < e:
+            nxt = min(e, pos + step)
+            out.append((pos, nxt))
+            pos = nxt
+    return out
+
+
+def _choose_export_chunk_size(remaining_bytes: int, expected_total: int, max_workers: int) -> int:
+    """Chooses segment size balancing high parallelism with minimal HTTP request overhead."""
+    if remaining_bytes <= 0:
+        return _FULL_EXPORT_CHUNK_SIZE
+    if remaining_bytes <= 16 * 1024 * 1024:
+        target = max(1, min(max_workers, 16))
+        return max(262144, min(_FULL_EXPORT_CHUNK_SIZE, (remaining_bytes + target - 1) // target))
+    if expected_total >= 512 * 1024 * 1024:
+        return _FULL_EXPORT_LARGE_CHUNK_SIZE
+    return _FULL_EXPORT_CHUNK_SIZE
+
+
+def _should_use_system_proxy(url: str) -> bool:
+    """Returns True if an environment/OS HTTP(S) proxy applies to the given URL."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname or ""
+        if not host or scheme not in ("http", "https"):
+            return False
+        proxies = urllib.request.getproxies() or {}
+        if scheme not in proxies and "all" not in proxies:
+            return False
+        if urllib.request.proxy_bypass(host):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _strip_sensitive_headers(headers: Dict[str, str]) -> Dict[str, str]:
+    return {k: v for k, v in headers.items() if k.lower() not in _SENSITIVE_HEADERS}
+
+
+def _close_thread_conns(conn_map: Dict[Tuple[str, str], http.client.HTTPConnection]) -> None:
+    for conn in list(conn_map.values()):
+        try:
+            conn.close()
+        except Exception:
+            pass
+    conn_map.clear()
+
+
+def _open_keepalive_request(
+    url: str,
+    method: str,
+    headers: Dict[str, str],
+    timeout: float,
+    conn_map: Optional[Dict[Tuple[str, str], http.client.HTTPConnection]] = None,
+    orig_host: Optional[str] = None,
+):
+    """
+    Executes an HTTP/HTTPS request using persistent per-thread keep-alive sockets (with Windows CA
+    store verification and cross-host Auth-Key stripping on redirects). Falls back to
+    urlopen_with_windows_ca when a system proxy applies.
+    Returns (status, hdrs_dict_lower, final_url, final_send_auth, body_obj, close_fn).
+    """
+    cur_url = url
+    cur_headers = dict(headers or {})
+    parsed_initial = urllib.parse.urlparse(url)
+    base_host = (orig_host or parsed_initial.hostname or "").lower()
+    if (parsed_initial.hostname or "").lower() != base_host:
+        cur_headers = _strip_sensitive_headers(cur_headers)
+
+    for _hop in range(_MAX_REDIRECTS + 1):
+        parsed = urllib.parse.urlparse(cur_url)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname or ""
+        if scheme not in ("http", "https") or not host:
+            raise ValueError(f"Unsupported URL scheme or host: {scheme!r}")
+        if (host.lower() != base_host):
+            cur_headers = _strip_sensitive_headers(cur_headers)
+
+        if _should_use_system_proxy(cur_url):
+            req = urllib.request.Request(cur_url, headers=cur_headers, method=method)
+            try:
+                resp = urlopen_with_windows_ca(req, timeout=int(max(5, round(timeout))))
+                status = int(getattr(resp, "status", 200) or 200)
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                final_url = resp.geturl() or cur_url
+                final_host = (urllib.parse.urlparse(final_url).hostname or "").lower()
+                return status, hdrs, final_url, (final_host == base_host), resp, (lambda force_close_conn=False, _r=resp: _r.close())
+            except urllib.error.HTTPError as he:
+                status = int(he.code)
+                hdrs = {k.lower(): v for k, v in (he.headers.items() if he.headers else [])}
+                final_url = he.geturl() or cur_url
+                final_host = (urllib.parse.urlparse(final_url).hostname or "").lower()
+                return status, hdrs, final_url, (final_host == base_host), he, (lambda force_close_conn=False, _h=he: _h.close())
+
+        port = parsed.port or (443 if scheme == "https" else 80)
+        netloc_key = (scheme, parsed.netloc.lower())
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        req_hdrs = dict(cur_headers)
+        has_conn_hdr = any(k.lower() == "connection" for k in req_hdrs)
+        if not has_conn_hdr:
+            req_hdrs["Connection"] = "keep-alive"
+
+        resp = None
+        conn = None
+        reused = False
+        aia_warmed = False
+        for attempt in range(2):
+            conn = conn_map.get(netloc_key) if conn_map is not None else None
+            reused = conn is not None
+            if conn is None:
+                if scheme == "https":
+                    conn = http.client.HTTPSConnection(
+                        host, port=port, timeout=timeout, context=build_windows_ssl_context()
+                    )
+                else:
+                    conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
+                if conn_map is not None:
+                    conn_map[netloc_key] = conn
+            else:
+                conn.timeout = timeout
+                if getattr(conn, "sock", None) is not None:
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except OSError:
+                        pass
+
+            try:
+                conn.request(method, path, headers=req_hdrs)
+                resp = conn.getresponse()
+                break
+            except (http.client.HTTPException, OSError, ssl.SSLError) as err:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if conn_map is not None and conn_map.get(netloc_key) is conn:
+                    conn_map.pop(netloc_key, None)
+                if sys.platform == "win32" and not aia_warmed and "CERTIFICATE_VERIFY_FAILED" in str(err):
+                    aia_warmed = True
+                    _warm_windows_aia_origin(cur_url)
+                    build_windows_ssl_context(force_refresh=True)
+                    continue
+                if reused and attempt == 0:
+                    continue
+                raise
+
+        if resp is None:
+            raise IOError("Failed to obtain HTTP response")
+
+        status = int(resp.status)
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        conn_token = hdrs.get("connection", "").lower()
+
+        if status in (301, 302, 303, 307, 308):
+            location = hdrs.get("location")
+            try:
+                resp.read(4096)
+                resp.close()
+            except Exception:
+                pass
+            if "close" in conn_token or conn_map is None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if conn_map is not None and conn_map.get(netloc_key) is conn:
+                    conn_map.pop(netloc_key, None)
+            if not location:
+                raise IOError(f"HTTP {status} redirect missing Location header")
+            next_url = urllib.parse.urljoin(cur_url, location)
+            next_host = (urllib.parse.urlparse(next_url).hostname or "").lower()
+            if next_host != base_host:
+                cur_headers = _strip_sensitive_headers(cur_headers)
+            cur_url = next_url
+            continue
+
+        def _close_resp(force_close_conn: bool = False, _resp=resp, _conn=conn, _key=netloc_key, _ct=conn_token):
+            try:
+                _resp.close()
+            except Exception:
+                pass
+            should_drop = force_close_conn or ("close" in _ct) or (conn_map is None) or (not _resp.isclosed())
+            if should_drop:
+                try:
+                    _conn.close()
+                except Exception:
+                    pass
+                if conn_map is not None and conn_map.get(_key) is _conn:
+                    conn_map.pop(_key, None)
+
+        final_host = (urllib.parse.urlparse(cur_url).hostname or "").lower()
+        return status, hdrs, cur_url, (final_host == base_host), resp, _close_resp
+
+    raise IOError("Too many HTTP redirects")
 
 
 def _select_if_range_token(etag: str, last_modified: str) -> str:
@@ -438,6 +711,9 @@ class SignatureUpdater:
         self._last_status: Optional[str] = None
         self._last_source_errors: Dict[str, str] = {}
         self._last_source_retry_after: Dict[str, float] = {}
+        self._last_dl_speed_bps: float = 0.0
+        self._last_dl_workers: int = 0
+        self._last_dl_peak_workers: int = 0
         self._stats_cache: Optional[Tuple[tuple, Dict[str, Any]]] = None
 
     def set_api_key_provider(self, provider: Optional[Callable[[], Optional[str]]]):
@@ -713,7 +989,7 @@ class SignatureUpdater:
             "last_sync": "Never",
             "full_sync": None,
             "mb_full_sync": None,
-            "version": "1.0.1",
+            "version": "1.0.2",
             "auto_update_enabled": self._running,
             "interval_hours": self.interval_hours,
             "allowed_intervals": list(ALLOWED_UPDATE_INTERVALS),
@@ -1134,8 +1410,13 @@ class SignatureUpdater:
         expected_total: Optional[int],
         downloaded: int,
         accepts_ranges: bool,
+        completed_ranges: Optional[List[Tuple[int, int]]] = None,
     ) -> None:
-        if meta_path is None or downloaded <= 0:
+        if meta_path is None:
+            return
+        merged = _merge_ranges(completed_ranges) if completed_ranges is not None else ([(0, int(downloaded))] if downloaded > 0 else [])
+        total_cov = _total_covered_bytes(merged) if merged else int(downloaded)
+        if total_cov <= 0:
             return
         try:
             payload = {
@@ -1143,8 +1424,9 @@ class SignatureUpdater:
                 "etag": etag,
                 "last_modified": last_modified,
                 "expected_total": expected_total,
-                "downloaded": downloaded,
+                "downloaded": total_cov,
                 "accepts_ranges": bool(accepts_ranges),
+                "completed_ranges": [[s, e] for s, e in merged],
                 "saved_at": time.time(),
             }
             tmp_meta = meta_path.with_suffix(meta_path.suffix + ".tmp")
@@ -1153,29 +1435,27 @@ class SignatureUpdater:
         except OSError:
             pass
 
-    def _load_partial_state(
+    def _load_partial_state_ranges(
         self,
         part_path: Path,
         meta_path: Path,
         url_hash: str,
-    ) -> Tuple[int, Optional[int], str, str, bool]:
-        """Loads a validated disk-backed partial full-export state without ever persisting raw Auth-Keys."""
+    ) -> Tuple[List[Tuple[int, int]], Optional[int], str, str, bool]:
+        """
+        Loads a validated disk-backed partial full-export state (both legacy contiguous `downloaded`
+        and multi-range `completed_ranges`) without ever persisting raw Auth-Keys.
+        """
         try:
             if not part_path.exists() or not meta_path.exists():
-                return 0, None, "", "", False
+                return [], None, "", "", False
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if not isinstance(meta, dict) or meta.get("url_hash") != url_hash:
                 self._cleanup_partial_files(part_path, meta_path)
-                return 0, None, "", "", False
+                return [], None, "", "", False
             saved_at = float(meta.get("saved_at") or 0.0)
             if (time.time() - saved_at) >= _FULL_EXPORT_RESUME_MAX_AGE_SEC:
                 self._cleanup_partial_files(part_path, meta_path)
-                return 0, None, "", "", False
-            downloaded = int(meta.get("downloaded") or 0)
-            actual_size = part_path.stat().st_size
-            if downloaded <= 0 or actual_size != downloaded:
-                self._cleanup_partial_files(part_path, meta_path)
-                return 0, None, "", "", False
+                return [], None, "", "", False
             etag = str(meta.get("etag") or "").strip()
             last_mod = str(meta.get("last_modified") or "").strip()
             accepts_ranges = bool(meta.get("accepts_ranges"))
@@ -1183,11 +1463,844 @@ class SignatureUpdater:
             expected_total = int(exp_raw) if isinstance(exp_raw, int) and exp_raw > 0 else None
             if not accepts_ranges or not _select_if_range_token(etag, last_mod):
                 self._cleanup_partial_files(part_path, meta_path)
-                return 0, None, "", "", False
-            return downloaded, expected_total, etag, last_mod, accepts_ranges
+                return [], None, "", "", False
+
+            actual_size = part_path.stat().st_size
+            raw_ranges = meta.get("completed_ranges")
+            ranges: List[Tuple[int, int]] = []
+            if isinstance(raw_ranges, list) and raw_ranges:
+                for item in raw_ranges:
+                    if not isinstance(item, (list, tuple)) or len(item) != 2:
+                        continue
+                    s, e = int(item[0]), int(item[1])
+                    if s < 0 or e <= s:
+                        continue
+                    if expected_total is not None and e > expected_total:
+                        self._cleanup_partial_files(part_path, meta_path)
+                        return [], None, "", "", False
+                    if e > actual_size:
+                        self._cleanup_partial_files(part_path, meta_path)
+                        return [], None, "", "", False
+                    ranges.append((s, e))
+                ranges = _merge_ranges(ranges)
+                if not ranges:
+                    self._cleanup_partial_files(part_path, meta_path)
+                    return [], None, "", "", False
+            else:
+                downloaded = int(meta.get("downloaded") or 0)
+                if downloaded <= 0 or actual_size != downloaded:
+                    self._cleanup_partial_files(part_path, meta_path)
+                    return [], None, "", "", False
+                if expected_total is not None and downloaded > expected_total:
+                    self._cleanup_partial_files(part_path, meta_path)
+                    return [], None, "", "", False
+                ranges = [(0, downloaded)]
+            return ranges, expected_total, etag, last_mod, accepts_ranges
         except Exception:
             self._cleanup_partial_files(part_path, meta_path)
-            return 0, None, "", "", False
+            return [], None, "", "", False
+
+    def _load_partial_state(
+        self,
+        part_path: Path,
+        meta_path: Path,
+        url_hash: str,
+    ) -> Tuple[int, Optional[int], str, str, bool]:
+        """Backward-compatible wrapper returning contiguous downloaded prefix bytes."""
+        ranges, expected_total, etag, last_mod, accepts_ranges = self._load_partial_state_ranges(
+            part_path, meta_path, url_hash
+        )
+        prefix = ranges[0][1] if (ranges and ranges[0][0] == 0) else 0
+        return prefix, expected_total, etag, last_mod, accepts_ranges
+
+    def _format_dl_telemetry(self) -> str:
+        spd = getattr(self, "_last_dl_speed_bps", 0.0) or 0.0
+        wrk = int(getattr(self, "_last_dl_workers", 0) or 0)
+        parts: List[str] = []
+        if spd >= 1024 * 1024:
+            parts.append(f"{spd / (1024 * 1024):.1f} MB/s")
+        elif spd >= 1024:
+            parts.append(f"{spd / 1024:.0f} KB/s")
+        if wrk > 1:
+            parts.append(f"{wrk} threads")
+        return (" • " + " • ".join(parts)) if parts else ""
+
+    @staticmethod
+    def _is_quota_429(ra_sec: Optional[float], snippet: str) -> bool:
+        if ra_sec is not None and ra_sec >= 60.0:
+            return True
+        low = (snippet or "").lower()
+        return any(tok in low for tok in ("daily", "quota", "00:00 utc", "4 times", "per account"))
+
+    def _download_full_export_parallel(
+        self,
+        url: str,
+        headers: Optional[Dict[str, str]],
+        label: str,
+        tmp_file,
+        part_path: Optional[Path],
+        meta_path: Optional[Path],
+        url_hash: str,
+        completed_ranges: List[Tuple[int, int]],
+        expected_total: Optional[int],
+        etag: str,
+        last_modified: str,
+        accepts_ranges: bool,
+        req_timeout: int,
+        progress_cb: Optional[Callable[[int, Optional[int], bool], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Downloads a full Abuse.ch archive using adaptive multi-threaded HTTP Range segments
+        with persistent keep-alive TLS sockets, safe redirect caching (stripping Auth-Key
+        cross-host), exact byte-interval resume metadata, zero wasted bytes on HEAD/probe,
+        and instant abort/fallback on non-rangeable responses or daily quota 429s.
+        """
+        from collections import deque
+
+        base_headers: Dict[str, str] = {"User-Agent": _USER_AGENT, "Accept-Encoding": "identity"}
+        if headers:
+            base_headers.update(headers)
+        orig_host = (urllib.parse.urlparse(url).hostname or "").lower()
+
+        max_workers = _get_download_worker_count(_FULL_EXPORT_DEFAULT_WORKERS)
+        chunk_timeout = float(min(max(25, req_timeout), 45))
+        head_timeout = float(min(max(10, req_timeout), 20))
+        self._last_dl_speed_bps = 0.0
+        self._last_dl_workers = 0
+        self._last_dl_peak_workers = 0
+
+        resolved_url = url
+        resolved_send_auth = True
+        url_gen = 0
+        re_resolves = 0
+        max_re_resolves = 4
+        resolve_lock = threading.Lock()
+        main_conns: Dict[Tuple[str, str], http.client.HTTPConnection] = {}
+        range_reset_done = False
+
+        def _make_req_headers(use_auth: bool, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+            hdrs = dict(base_headers) if use_auth else _strip_sensitive_headers(base_headers)
+            if extra:
+                hdrs.update(extra)
+            return hdrs
+
+        def _reset_partial_state() -> None:
+            nonlocal completed_ranges, expected_total, etag, last_modified, accepts_ranges
+            tmp_file.seek(0)
+            tmp_file.truncate(0)
+            tmp_file.flush()
+            completed_ranges = []
+            expected_total = None
+            etag = ""
+            last_modified = ""
+            accepts_ranges = False
+            if meta_path is not None:
+                try:
+                    meta_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        try:
+            # 1. Zero-byte HEAD check to resolve redirects once and detect hourly rotation cleanly
+            try:
+                h_status, h_hdrs, h_url, h_auth, h_body, h_close = _open_keepalive_request(
+                    resolved_url, "HEAD", _make_req_headers(resolved_send_auth), head_timeout,
+                    conn_map=main_conns, orig_host=orig_host,
+                )
+                try:
+                    try:
+                        h_body.read(512)
+                    except Exception:
+                        pass
+                finally:
+                    h_close(force_close_conn=(h_status >= 400))
+
+                if h_status == 200:
+                    resolved_url = h_url
+                    resolved_send_auth = h_auth
+                    h_ar = h_hdrs.get("accept-ranges", "").lower().strip()
+                    h_enc = h_hdrs.get("content-encoding", "").lower().strip()
+                    h_etag = (h_hdrs.get("etag") or "").strip()
+                    h_lm = (h_hdrs.get("last-modified") or "").strip()
+                    h_cl_raw = (h_hdrs.get("content-length") or "").strip()
+                    h_total = int(h_cl_raw) if h_cl_raw.isdigit() else None
+
+                    if h_ar == "none" or h_enc not in ("", "identity"):
+                        return {"status": "fallback_single", "keep_partial": False, "force_identity": True}
+
+                    if completed_ranges:
+                        old_tok = _select_if_range_token(etag, last_modified)
+                        new_tok = _select_if_range_token(h_etag, h_lm)
+                        rotated = (
+                            (expected_total is not None and h_total is not None and h_total != expected_total)
+                            or (old_tok and new_tok and old_tok != new_tok)
+                            or (h_ar != "" and "bytes" not in h_ar)
+                        )
+                        if rotated:
+                            logger.info(f"{label} upstream archive updated; restarting cleanly with {max_workers} threads.")
+                            _reset_partial_state()
+                    if h_total and h_total > 0:
+                        expected_total = h_total
+                    if h_etag:
+                        etag = h_etag
+                    if h_lm:
+                        last_modified = h_lm
+                    if "bytes" in h_ar:
+                        accepts_ranges = True
+                elif h_status in (401, 403) and h_auth:
+                    err_detail = f"HTTP {h_status}: Invalid or unauthorized Auth-Key"
+                    self._record_source_error(label, err_detail)
+                    with self._lock:
+                        self._last_source_retry_after[label] = time.time() + 3600.0
+                    logger.warning(f"{label} {err_detail}")
+                    return {"status": "fatal", "keep_partial": False}
+                elif h_status == 429:
+                    ra_sec = _parse_retry_after(h_hdrs.get("retry-after"))
+                    if ra_sec is None:
+                        ra_sec = 21600.0
+                    with self._lock:
+                        self._last_source_retry_after[label] = time.time() + max(60.0, ra_sec)
+                    mins = int(round(ra_sec / 60.0))
+                    self._record_source_error(label, f"HTTP 429 (Abuse.ch quota/rate limit; retry in ~{mins} min)")
+                    return {"status": "fatal", "keep_partial": bool(completed_ranges and accepts_ranges and _select_if_range_token(etag, last_modified))}
+                # Note: cross-host 403/405/501 (e.g. GET-only presigned S3 URLs) simply falls through to GET probe
+            except Exception as head_err:
+                if is_socket_permission_error(head_err):
+                    msg = self._format_source_error(url, head_err)
+                    self._record_source_error(label, msg)
+                    logger.warning(f"{label} blocked by socket permissions/firewall: {msg}")
+                    return {"status": "fatal", "keep_partial": bool(completed_ranges and accepts_ranges and _select_if_range_token(etag, last_modified))}
+
+            # 2. If HEAD didn't give expected_total/accepts_ranges (or to confirm Range support keeping every byte), run 64 KB GET probe
+            probe_retries = 0
+            while not (expected_total and expected_total > 0 and accepts_ranges):
+                if completed_ranges and expected_total is not None:
+                    gaps = _missing_ranges(expected_total, completed_ranges)
+                    if not gaps:
+                        return {
+                            "status": "complete",
+                            "downloaded": expected_total,
+                            "expected_total": expected_total,
+                            "etag": etag,
+                            "last_modified": last_modified,
+                            "accepts_ranges": accepts_ranges,
+                            "completed_ranges": completed_ranges,
+                        }
+                    p_start = gaps[0][0]
+                    p_end_excl = min(gaps[0][1], p_start + _FULL_EXPORT_PROBE_BYTES)
+                    if_tok = _select_if_range_token(etag, last_modified)
+                else:
+                    p_start = 0
+                    p_end_excl = _FULL_EXPORT_PROBE_BYTES
+                    if_tok = ""
+
+                extra_hdrs = {"Range": f"bytes={p_start}-{p_end_excl - 1}"}
+                if if_tok:
+                    extra_hdrs["If-Range"] = if_tok
+
+                try:
+                    p_status, p_hdrs, p_url, p_auth, p_body, p_close = _open_keepalive_request(
+                        resolved_url, "GET", _make_req_headers(resolved_send_auth, extra_hdrs), chunk_timeout,
+                        conn_map=main_conns, orig_host=orig_host,
+                    )
+                except Exception as p_err:
+                    if is_socket_permission_error(p_err):
+                        msg = self._format_source_error(url, p_err)
+                        self._record_source_error(label, msg)
+                        return {"status": "fatal", "keep_partial": bool(completed_ranges and accepts_ranges and _select_if_range_token(etag, last_modified))}
+                    probe_retries += 1
+                    if probe_retries <= 3:
+                        time.sleep(1.5 * probe_retries)
+                        continue
+                    msg = self._format_source_error(url, p_err)
+                    self._record_source_error(label, msg)
+                    return {"status": "fallback_single", "keep_partial": bool(completed_ranges and accepts_ranges and _select_if_range_token(etag, last_modified)), "force_identity": True}
+
+                if p_status == 206:
+                    p_enc = p_hdrs.get("content-encoding", "").lower().strip()
+                    if p_enc not in ("", "identity"):
+                        p_close(force_close_conn=True)
+                        return {"status": "fallback_single", "keep_partial": False, "force_identity": True}
+                    parsed_cr = _parse_content_range(p_hdrs.get("content-range"))
+                    if parsed_cr is None or parsed_cr[0] != p_start or parsed_cr[2] is None:
+                        p_close(force_close_conn=True)
+                        return {"status": "fallback_single", "keep_partial": False, "force_identity": True}
+                    cr_start, cr_end, cr_total = parsed_cr
+                    if expected_total is not None and cr_total != expected_total:
+                        p_close(force_close_conn=True)
+                        if not range_reset_done:
+                            range_reset_done = True
+                            _reset_partial_state()
+                            continue
+                        self._record_source_error(label, "Remote archive changed during resume")
+                        return {"status": "fatal", "keep_partial": False}
+
+                    # Read & persist probe bytes immediately (0 bytes wasted)
+                    p_limit = min(cr_end + 1, p_end_excl)
+                    cursor = cr_start
+                    non_csv_err = None
+                    try:
+                        while cursor < p_limit:
+                            want = min(65536, p_limit - cursor)
+                            buf = p_body.read(want)
+                            if not buf:
+                                break
+                            if cursor == 0 and buf:
+                                peek = buf.lstrip()
+                                if peek.startswith(b"{") or peek.lower().startswith((b"<!doctype", b"<html")):
+                                    non_csv_err = self._extract_error_snippet(peek[:1024])
+                                    break
+                            tmp_file.seek(cursor)
+                            tmp_file.write(buf)
+                            cursor += len(buf)
+                    except http.client.IncompleteRead as ir:
+                        if ir.partial:
+                            part_b = ir.partial[:max(0, p_limit - cursor)]
+                            if part_b:
+                                tmp_file.seek(cursor)
+                                tmp_file.write(part_b)
+                                cursor += len(part_b)
+                    except Exception:
+                        p_close(force_close_conn=True)
+                    else:
+                        p_close(force_close_conn=(cursor < cr_end + 1 or non_csv_err is not None))
+
+                    if non_csv_err is not None:
+                        self._record_source_error(label, f"Server returned non-CSV response: {non_csv_err}")
+                        return {"status": "corrupt", "keep_partial": False}
+
+                    resolved_url = p_url
+                    resolved_send_auth = p_auth
+                    expected_total = cr_total
+                    accepts_ranges = True
+                    if p_hdrs.get("etag"):
+                        etag = p_hdrs["etag"].strip()
+                    if p_hdrs.get("last-modified"):
+                        last_modified = p_hdrs["last-modified"].strip()
+                    if cursor > cr_start:
+                        completed_ranges = _merge_ranges(completed_ranges + [(cr_start, cursor)])
+                        tmp_file.flush()
+                        if meta_path is not None and _select_if_range_token(etag, last_modified):
+                            self._save_partial_meta(
+                                meta_path, url_hash, etag, last_modified, expected_total,
+                                _total_covered_bytes(completed_ranges), True, completed_ranges=completed_ranges,
+                            )
+                        if progress_cb:
+                            progress_cb(_total_covered_bytes(completed_ranges), expected_total, p_start > 0)
+                    break
+
+                if p_status == 200:
+                    if completed_ranges and not range_reset_done:
+                        # Hourly dump rotated (If-Range triggered 200) — drop old partial cleanly and re-probe once!
+                        p_close(force_close_conn=True)
+                        range_reset_done = True
+                        logger.info(f"{label} upstream archive rotated during resume; restarting with {max_workers} threads.")
+                        _reset_partial_state()
+                        continue
+                    p_close(force_close_conn=True)
+                    return {"status": "fallback_single", "keep_partial": False, "force_identity": True}
+
+                if p_status == 416:
+                    p_close(force_close_conn=True)
+                    if not range_reset_done:
+                        range_reset_done = True
+                        _reset_partial_state()
+                        continue
+                    return {"status": "fallback_single", "keep_partial": False, "force_identity": True}
+
+                try:
+                    raw_err = p_body.read(512)
+                except Exception:
+                    raw_err = b""
+                p_close(force_close_conn=True)
+                snippet = self._extract_error_snippet(raw_err) if raw_err else ""
+                if p_status in (401, 403):
+                    if not p_auth and resolved_url != url and re_resolves < max_re_resolves:
+                        re_resolves += 1
+                        resolved_url = url
+                        resolved_send_auth = True
+                        continue
+                    self._record_source_error(label, f"HTTP {p_status}: {snippet or 'Unauthorized Auth-Key'}")
+                    with self._lock:
+                        self._last_source_retry_after[label] = time.time() + 3600.0
+                    return {"status": "fatal", "keep_partial": False}
+                if p_status == 429:
+                    ra_sec = _parse_retry_after(p_hdrs.get("retry-after"))
+                    if self._is_quota_429(ra_sec, snippet):
+                        wait_s = ra_sec if ra_sec is not None else 21600.0
+                        with self._lock:
+                            self._last_source_retry_after[label] = time.time() + max(60.0, wait_s)
+                        mins = int(round(wait_s / 60.0))
+                        self._record_source_error(label, f"HTTP 429: {snippet or 'rate limit'} (Abuse.ch quota; retry in ~{mins} min)")
+                        return {"status": "fatal", "keep_partial": bool(completed_ranges and accepts_ranges and _select_if_range_token(etag, last_modified))}
+                    probe_retries += 1
+                    if probe_retries <= 3:
+                        time.sleep(min(25.0, max(1.0, ra_sec or 3.0)))
+                        continue
+                    self._record_source_error(label, f"HTTP 429: {snippet or 'rate limited'}")
+                    return {"status": "fatal", "keep_partial": bool(completed_ranges and accepts_ranges and _select_if_range_token(etag, last_modified))}
+                if p_status in _RETRYABLE_HTTP_CODES and probe_retries < 4:
+                    probe_retries += 1
+                    ra_sec = _parse_retry_after(p_hdrs.get("retry-after"))
+                    delay = min(20.0, ra_sec) if (ra_sec is not None and ra_sec <= 60.0) else min(12.0, 1.5 * (2 ** (probe_retries - 1)))
+                    time.sleep(delay)
+                    continue
+                self._record_source_error(label, f"HTTP {p_status}: {snippet or 'Export request failed'}")
+                return {"status": "fatal", "keep_partial": bool(completed_ranges and accepts_ranges and _select_if_range_token(etag, last_modified))}
+
+            # 3. Check if already complete after HEAD/probe
+            assert expected_total is not None and expected_total > 0
+            gaps = _missing_ranges(expected_total, completed_ranges)
+            if not gaps:
+                return {
+                    "status": "complete",
+                    "downloaded": expected_total,
+                    "expected_total": expected_total,
+                    "etag": etag,
+                    "last_modified": last_modified,
+                    "accepts_ranges": accepts_ranges,
+                    "completed_ranges": completed_ranges,
+                }
+
+            # 4. Adaptive Multi-Threaded Segmented Range Download
+            remaining_bytes = sum(e - s for s, e in gaps)
+            was_resumed = bool(completed_ranges)
+            chunk_size = _choose_export_chunk_size(remaining_bytes, expected_total, max_workers)
+            segments = _split_ranges(gaps, chunk_size)
+            pool_size = max(1, min(max_workers, len(segments)))
+            initial_workers = min(pool_size, _FULL_EXPORT_MIN_INITIAL_WORKERS)
+            if remaining_bytes <= 16 * 1024 * 1024:
+                initial_workers = pool_size
+
+            work_q: deque = deque((s, e, 0, 0) for s, e in segments)  # (start, end_excl, retries, partial_drops)
+            state_lock = threading.Lock()
+            state_cond = threading.Condition(state_lock)
+            abort_event = threading.Event()
+            validator_tok = _select_if_range_token(etag, last_modified)
+
+            shared: Dict[str, Any] = {
+                "completed_ranges": list(completed_ranges),
+                "covered_bytes": _total_covered_bytes(completed_ranges),
+                "session_bytes": 0,
+                "bytes_since_meta": 0,
+                "last_prog_ts": time.monotonic(),
+                "start_ts": time.monotonic(),
+                "speed_samples": deque(),  # (ts, bytes_delta)
+                "in_flight": 0,
+                "target_workers": initial_workers,
+                "peak_workers": initial_workers,
+                "clean_chunks_since_ramp": 0,
+                "throttled": False,
+                "backoff_until": 0.0,
+                "fallback_single": False,
+                "upstream_changed": False,
+                "corrupt": False,
+                "fatal_error": None,
+                "keep_partial": False,
+            }
+
+            logger.info(
+                f"{label} downloading {remaining_bytes / (1024 * 1024):.1f} MB remaining "
+                f"in {len(segments)} parallel segments (starting {initial_workers} threads, max {pool_size})..."
+            )
+
+            def _update_speed_and_progress(force: bool = False) -> None:
+                now_m = time.monotonic()
+                samples = shared["speed_samples"]
+                cutoff = now_m - 4.0
+                while samples and samples[0][0] < cutoff:
+                    samples.popleft()
+                if samples:
+                    win_bytes = sum(b for _, b in samples)
+                    dt = max(0.25, now_m - samples[0][0])
+                    self._last_dl_speed_bps = win_bytes / dt
+                else:
+                    dt_all = max(0.25, now_m - shared["start_ts"])
+                    self._last_dl_speed_bps = shared["session_bytes"] / dt_all
+                self._last_dl_workers = shared["target_workers"]
+                self._last_dl_peak_workers = shared["peak_workers"]
+                if progress_cb and (force or (now_m - shared["last_prog_ts"]) >= 0.35):
+                    shared["last_prog_ts"] = now_m
+                    cov = shared["covered_bytes"]
+                    progress_cb(cov, expected_total, was_resumed)
+
+            def _persist_meta_locked(force: bool = False) -> None:
+                if meta_path is None or not accepts_ranges or not validator_tok:
+                    return
+                if not force and shared["bytes_since_meta"] < _FULL_EXPORT_META_SAVE_INTERVAL_BYTES:
+                    return
+                try:
+                    tmp_file.flush()
+                except Exception:
+                    return
+                merged_now = _merge_ranges(shared["completed_ranges"])
+                shared["completed_ranges"] = merged_now
+                shared["covered_bytes"] = _total_covered_bytes(merged_now)
+                shared["bytes_since_meta"] = 0
+                self._save_partial_meta(
+                    meta_path, url_hash, etag, last_modified, expected_total,
+                    shared["covered_bytes"], accepts_ranges, completed_ranges=merged_now,
+                )
+
+            def _record_written_locked(start_pos: int, data: bytes) -> None:
+                tmp_file.seek(start_pos)
+                tmp_file.write(data)
+                n = len(data)
+                shared["completed_ranges"].append((start_pos, start_pos + n))
+                shared["covered_bytes"] += n
+                shared["session_bytes"] += n
+                shared["bytes_since_meta"] += n
+                now_m = time.monotonic()
+                shared["speed_samples"].append((now_m, n))
+                if len(shared["completed_ranges"]) > 64:
+                    shared["completed_ranges"] = _merge_ranges(shared["completed_ranges"])
+                    shared["covered_bytes"] = _total_covered_bytes(shared["completed_ranges"])
+                _update_speed_and_progress(force=False)
+                _persist_meta_locked(force=False)
+
+            def _throttle_down_locked(delay_sec: float) -> None:
+                shared["throttled"] = True
+                shared["clean_chunks_since_ramp"] = 0
+                if shared["target_workers"] > 1:
+                    shared["target_workers"] = max(1, shared["target_workers"] // 2)
+                shared["backoff_until"] = max(shared["backoff_until"], time.monotonic() + delay_sec)
+                state_cond.notify_all()
+
+            def _on_clean_chunk_locked() -> None:
+                if not shared["throttled"] and shared["target_workers"] < pool_size:
+                    shared["clean_chunks_since_ramp"] += 1
+                    if shared["clean_chunks_since_ramp"] >= _FULL_EXPORT_RAMP_CHUNKS_PER_STEP:
+                        shared["clean_chunks_since_ramp"] = 0
+                        shared["target_workers"] = min(pool_size, shared["target_workers"] + _FULL_EXPORT_RAMP_STEP)
+                        shared["peak_workers"] = max(shared["peak_workers"], shared["target_workers"])
+                        state_cond.notify_all()
+
+            def _re_resolve_url(stale_gen: int, seg_start: int, seg_end: int) -> Tuple[str, bool, int]:
+                nonlocal resolved_url, resolved_send_auth, url_gen, re_resolves
+                with resolve_lock:
+                    if url_gen != stale_gen:
+                        return resolved_url, resolved_send_auth, url_gen
+                    if re_resolves >= max_re_resolves:
+                        return resolved_url, resolved_send_auth, url_gen
+                    re_resolves += 1
+                    r_conns: Dict[Tuple[str, str], http.client.HTTPConnection] = {}
+                    try:
+                        rh = _make_req_headers(True, {"Range": f"bytes={seg_start}-{min(seg_end - 1, seg_start + 63)}"})
+                        rs, rhdrs, rurl, rauth, rbody, rclose = _open_keepalive_request(
+                            url, "GET", rh, head_timeout, conn_map=r_conns, orig_host=orig_host
+                        )
+                        try:
+                            if rs == 206:
+                                resolved_url = rurl
+                                resolved_send_auth = rauth
+                                url_gen += 1
+                        finally:
+                            rclose(force_close_conn=True)
+                    finally:
+                        _close_thread_conns(r_conns)
+                    return resolved_url, resolved_send_auth, url_gen
+
+            def _worker_loop() -> None:
+                local_conns: Dict[Tuple[str, str], http.client.HTTPConnection] = {}
+                try:
+                    while not abort_event.is_set():
+                        sleep_wait = 0.0
+                        with state_cond:
+                            while not abort_event.is_set():
+                                if not work_q:
+                                    return
+                                if shared["in_flight"] >= shared["target_workers"]:
+                                    state_cond.wait(timeout=0.25)
+                                    continue
+                                wait_b = shared["backoff_until"] - time.monotonic()
+                                if wait_b > 0:
+                                    sleep_wait = min(wait_b, 2.0)
+                                    break
+                                seg_start, seg_end, retries, partial_drops = work_q.popleft()
+                                shared["in_flight"] += 1
+                                break
+                            else:
+                                return
+                        if sleep_wait > 0:
+                            abort_event.wait(timeout=sleep_wait)
+                            continue
+
+                        cursor = seg_start
+                        bytes_this = 0
+                        req_ok = False
+                        force_close_sock = False
+                        requeue_item = None
+                        try:
+                            with resolve_lock:
+                                cur_url = resolved_url
+                                cur_send_auth = resolved_send_auth
+                                cur_gen = url_gen
+
+                            extra = {"Range": f"bytes={seg_start}-{seg_end - 1}"}
+                            if validator_tok:
+                                extra["If-Range"] = validator_tok
+
+                            status, hdrs, final_url, final_auth, body_obj, close_fn = _open_keepalive_request(
+                                cur_url, "GET", _make_req_headers(cur_send_auth, extra), chunk_timeout,
+                                conn_map=local_conns, orig_host=orig_host,
+                            )
+
+                            if status == 206:
+                                c_enc = hdrs.get("content-encoding", "").lower().strip()
+                                parsed_cr = _parse_content_range(hdrs.get("content-range"))
+                                if c_enc not in ("", "identity") or parsed_cr is None or parsed_cr[0] != seg_start:
+                                    close_fn(force_close_conn=True)
+                                    with state_cond:
+                                        shared["fallback_single"] = True
+                                        shared["keep_partial"] = bool(accepts_ranges and validator_tok and shared["covered_bytes"] > 0)
+                                    abort_event.set()
+                                    continue
+                                _cr_s, cr_e, cr_tot = parsed_cr
+                                if cr_tot is not None and cr_tot != expected_total:
+                                    close_fn(force_close_conn=True)
+                                    with state_cond:
+                                        shared["upstream_changed"] = True
+                                    abort_event.set()
+                                    continue
+                                seg_limit = min(cr_e + 1, seg_end)
+                                if seg_limit <= seg_start:
+                                    close_fn(force_close_conn=True)
+                                    raise IOError(f"Invalid Content-Range end {cr_e} for start {seg_start}")
+
+                                try:
+                                    while cursor < seg_limit and not abort_event.is_set():
+                                        buf = body_obj.read(min(262144, seg_limit - cursor))
+                                        if not buf:
+                                            break
+                                        if len(buf) > (seg_limit - cursor):
+                                            buf = buf[:seg_limit - cursor]
+                                        with state_lock:
+                                            _record_written_locked(cursor, buf)
+                                        cursor += len(buf)
+                                        bytes_this += len(buf)
+                                except http.client.IncompleteRead as ir:
+                                    force_close_sock = True
+                                    if ir.partial and not abort_event.is_set():
+                                        part_b = ir.partial[:max(0, seg_limit - cursor)]
+                                        if part_b:
+                                            with state_lock:
+                                                _record_written_locked(cursor, part_b)
+                                            cursor += len(part_b)
+                                            bytes_this += len(part_b)
+                                except (http.client.HTTPException, OSError, EOFError, ssl.SSLError) as r_err:
+                                    force_close_sock = True
+                                    if is_socket_permission_error(r_err):
+                                        msg = self._format_source_error(url, r_err)
+                                        self._record_source_error(label, msg)
+                                        with state_cond:
+                                            shared["fatal_error"] = msg
+                                            shared["keep_partial"] = bool(accepts_ranges and validator_tok and shared["covered_bytes"] > 0)
+                                        abort_event.set()
+                                        continue
+                                finally:
+                                    close_fn(force_close_conn=(force_close_sock or abort_event.is_set() or cursor < cr_e + 1))
+
+                                if abort_event.is_set():
+                                    continue
+
+                                if cursor >= seg_end:
+                                    req_ok = True
+                                elif bytes_this > 0 and cursor == cr_e + 1:
+                                    # Valid bounded sub-range; fetch remainder without burning retries
+                                    req_ok = True
+                                    requeue_item = (cursor, seg_end, retries, partial_drops)
+                                elif bytes_this > 0 and partial_drops < 16:
+                                    requeue_item = (cursor, seg_end, retries, partial_drops + 1)
+                                elif retries < _FULL_EXPORT_CHUNK_MAX_RETRIES:
+                                    requeue_item = (cursor, seg_end, retries + 1, partial_drops)
+                                    time.sleep(min(8.0, 1.0 * (2 ** retries)))
+                                else:
+                                    msg = f"Truncated transfer ({shared['covered_bytes']}/{expected_total} bytes)"
+                                    self._record_source_error(label, msg)
+                                    with state_cond:
+                                        shared["fatal_error"] = msg
+                                        shared["keep_partial"] = bool(accepts_ranges and validator_tok and shared["covered_bytes"] > 0)
+                                    abort_event.set()
+
+                            elif status == 200:
+                                close_fn(force_close_conn=True)
+                                with state_cond:
+                                    shared["upstream_changed"] = True
+                                    shared["keep_partial"] = False
+                                abort_event.set()
+
+                            elif status == 416:
+                                close_fn(force_close_conn=True)
+                                with state_cond:
+                                    shared["upstream_changed"] = True
+                                    shared["keep_partial"] = False
+                                abort_event.set()
+
+                            elif status in (401, 403, 404, 410):
+                                try:
+                                    raw_e = body_obj.read(512)
+                                except Exception:
+                                    raw_e = b""
+                                close_fn(force_close_conn=True)
+                                if not cur_send_auth and cur_url != url and re_resolves < max_re_resolves and retries < _FULL_EXPORT_CHUNK_MAX_RETRIES:
+                                    _re_resolve_url(cur_gen, cursor, seg_end)
+                                    requeue_item = (cursor, seg_end, retries + 1, partial_drops)
+                                else:
+                                    snippet = self._extract_error_snippet(raw_e) if raw_e else f"HTTP {status}"
+                                    msg = f"HTTP {status}: {snippet}"
+                                    self._record_source_error(label, msg)
+                                    if status in (401, 403):
+                                        with self._lock:
+                                            self._last_source_retry_after[label] = time.time() + 3600.0
+                                    with state_cond:
+                                        shared["fatal_error"] = msg
+                                        shared["keep_partial"] = status not in (401, 403) and bool(accepts_ranges and validator_tok and shared["covered_bytes"] > 0)
+                                    abort_event.set()
+
+                            elif status == 429:
+                                try:
+                                    raw_e = body_obj.read(512)
+                                except Exception:
+                                    raw_e = b""
+                                close_fn(force_close_conn=True)
+                                snippet = self._extract_error_snippet(raw_e) if raw_e else ""
+                                ra_sec = _parse_retry_after(hdrs.get("retry-after"))
+                                if self._is_quota_429(ra_sec, snippet):
+                                    wait_s = ra_sec if ra_sec is not None else 21600.0
+                                    with self._lock:
+                                        self._last_source_retry_after[label] = time.time() + max(60.0, wait_s)
+                                    mins = int(round(wait_s / 60.0))
+                                    msg = f"HTTP 429: {snippet or 'rate limit'} (Abuse.ch quota/rate limit; retry in ~{mins} min)"
+                                    self._record_source_error(label, msg)
+                                    with state_cond:
+                                        shared["fatal_error"] = msg
+                                        shared["keep_partial"] = bool(accepts_ranges and validator_tok and shared["covered_bytes"] > 0)
+                                    abort_event.set()
+                                elif retries < _FULL_EXPORT_CHUNK_MAX_RETRIES:
+                                    delay = min(25.0, max(1.5, ra_sec or (2.0 * (retries + 1))))
+                                    with state_cond:
+                                        _throttle_down_locked(delay)
+                                    requeue_item = (cursor, seg_end, retries + 1, partial_drops)
+                                else:
+                                    msg = f"HTTP 429: {snippet or 'rate limited'}"
+                                    self._record_source_error(label, msg)
+                                    with state_cond:
+                                        shared["fatal_error"] = msg
+                                        shared["keep_partial"] = bool(accepts_ranges and validator_tok and shared["covered_bytes"] > 0)
+                                    abort_event.set()
+
+                            elif status in _RETRYABLE_HTTP_CODES and retries < _FULL_EXPORT_CHUNK_MAX_RETRIES:
+                                try:
+                                    body_obj.read(512)
+                                except Exception:
+                                    pass
+                                close_fn(force_close_conn=True)
+                                ra_sec = _parse_retry_after(hdrs.get("retry-after"))
+                                delay = min(20.0, ra_sec) if (ra_sec is not None and ra_sec <= 60.0) else min(12.0, 1.5 * (2 ** retries))
+                                if status == 503:
+                                    with state_cond:
+                                        _throttle_down_locked(delay)
+                                else:
+                                    abort_event.wait(timeout=delay)
+                                requeue_item = (cursor, seg_end, retries + 1, partial_drops)
+                            else:
+                                try:
+                                    raw_e = body_obj.read(512)
+                                except Exception:
+                                    raw_e = b""
+                                close_fn(force_close_conn=True)
+                                snippet = self._extract_error_snippet(raw_e) if raw_e else f"HTTP {status}"
+                                msg = f"HTTP {status}: {snippet}"
+                                self._record_source_error(label, msg)
+                                with state_cond:
+                                    shared["fatal_error"] = msg
+                                    shared["keep_partial"] = bool(accepts_ranges and validator_tok and shared["covered_bytes"] > 0)
+                                abort_event.set()
+                        except Exception as w_err:
+                            if is_socket_permission_error(w_err):
+                                msg = self._format_source_error(url, w_err)
+                                self._record_source_error(label, msg)
+                                with state_cond:
+                                    shared["fatal_error"] = msg
+                                    shared["keep_partial"] = bool(accepts_ranges and validator_tok and shared["covered_bytes"] > 0)
+                                abort_event.set()
+                            elif bytes_this > 0 and partial_drops < 16:
+                                requeue_item = (cursor, seg_end, retries, partial_drops + 1)
+                            elif retries < _FULL_EXPORT_CHUNK_MAX_RETRIES:
+                                requeue_item = (cursor, seg_end, retries + 1, partial_drops)
+                                abort_event.wait(timeout=min(10.0, 1.25 * (2 ** retries)))
+                            else:
+                                msg = self._format_source_error(url, w_err)
+                                self._record_source_error(label, msg)
+                                with state_cond:
+                                    shared["fatal_error"] = msg
+                                    shared["keep_partial"] = bool(accepts_ranges and validator_tok and shared["covered_bytes"] > 0)
+                                abort_event.set()
+                        finally:
+                            with state_cond:
+                                shared["in_flight"] -= 1
+                                if requeue_item is not None and not abort_event.is_set():
+                                    # Prioritize remaining sub-ranges of current segment so gaps close quickly
+                                    work_q.appendleft(requeue_item)
+                                if req_ok and not abort_event.is_set():
+                                    _on_clean_chunk_locked()
+                                state_cond.notify_all()
+                finally:
+                    _close_thread_conns(local_conns)
+
+            with ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix="sig_dl") as pool:
+                futs = [pool.submit(_worker_loop) for _ in range(pool_size)]
+                for fut in futs:
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass
+
+            with state_lock:
+                final_ranges = _merge_ranges(shared["completed_ranges"])
+                final_cov = _total_covered_bytes(final_ranges)
+                shared["completed_ranges"] = final_ranges
+                shared["covered_bytes"] = final_cov
+                _update_speed_and_progress(force=True)
+                if accepts_ranges and validator_tok and final_cov > 0 and meta_path is not None:
+                    try:
+                        tmp_file.flush()
+                    except Exception:
+                        pass
+                    self._save_partial_meta(
+                        meta_path, url_hash, etag, last_modified, expected_total,
+                        final_cov, accepts_ranges, completed_ranges=final_ranges,
+                    )
+
+            if shared["upstream_changed"]:
+                return {"status": "restart", "keep_partial": False}
+            if shared["fallback_single"]:
+                return {"status": "fallback_single", "keep_partial": shared["keep_partial"], "force_identity": True}
+            if shared["corrupt"]:
+                return {"status": "corrupt", "keep_partial": False}
+            if not _missing_ranges(expected_total, final_ranges):
+                elapsed = max(0.05, time.monotonic() - shared["start_ts"])
+                rate_mb = (shared["session_bytes"] / (1024 * 1024)) / elapsed
+                logger.info(
+                    f"{label} parallel download complete ({expected_total / (1024 * 1024):.1f} MB, "
+                    f"avg {rate_mb:.2f} MB/s, peak {shared['peak_workers']} threads)."
+                )
+                return {
+                    "status": "complete",
+                    "downloaded": expected_total,
+                    "expected_total": expected_total,
+                    "etag": etag,
+                    "last_modified": last_modified,
+                    "accepts_ranges": accepts_ranges,
+                    "completed_ranges": final_ranges,
+                }
+            return {
+                "status": "fatal",
+                "keep_partial": shared["keep_partial"],
+                "error": shared["fatal_error"] or f"Truncated transfer ({final_cov}/{expected_total} bytes)",
+            }
+        finally:
+            _close_thread_conns(main_conns)
 
     def _iter_remote_csv_rows(
         self,
@@ -1198,9 +2311,10 @@ class SignatureUpdater:
         progress_cb: Optional[Callable[[int, Optional[int], bool], None]] = None,
     ) -> Iterator[List[str]]:
         """
-        Streams a remote Abuse.ch CSV, .gz, or .zip export with validator-safe HTTP Range/If-Range
-        resume (including disk-backed partial resume for full exports), Content-Length / Content-Range /
-        archive completeness checks, progress reporting, and resilient CSV line decoding.
+        Streams a remote Abuse.ch CSV, .gz, or .zip export. Full exports use adaptive
+        multi-threaded HTTP Range downloading with exact interval resume metadata; smaller
+        exports and non-rangeable servers use validator-safe single-stream resume with
+        full Content-Length / archive completeness checks and resilient CSV line decoding.
         """
         is_full_export = ("full" in label.lower() or "/full." in url.lower())
         max_resumes = _FULL_EXPORT_MAX_RESUMES if is_full_export else 4
@@ -1215,30 +2329,35 @@ class SignatureUpdater:
         archive_parsed_ok = False
         is_zip = url.lower().endswith(".zip")
         is_gzip = url.lower().endswith(".gz")
+        completed_ranges: List[Tuple[int, int]] = []
         downloaded = 0
         expected_total: Optional[int] = None
         etag = ""
         last_modified = ""
         accepts_ranges = False
         last_content_enc = ""
+        self._last_dl_speed_bps = 0.0
+        self._last_dl_workers = 0
+        self._last_dl_peak_workers = 0
 
         try:
             if is_full_export:
                 try:
                     self.db_path.parent.mkdir(parents=True, exist_ok=True)
                     cand_part, cand_meta = self._get_export_cache_paths(label)
-                    downloaded, expected_total, etag, last_modified, accepts_ranges = self._load_partial_state(
+                    completed_ranges, expected_total, etag, last_modified, accepts_ranges = self._load_partial_state_ranges(
                         cand_part, cand_meta, url_hash
                     )
-                    if downloaded > 0:
+                    downloaded = _total_covered_bytes(completed_ranges)
+                    if completed_ranges:
                         tmp_file = open(cand_part, "r+b")
-                        tmp_file.seek(downloaded)
                     else:
                         tmp_file = open(cand_part, "w+b")
                     part_path, meta_path = cand_part, cand_meta
                 except OSError:
                     part_path = None
                     meta_path = None
+                    completed_ranges = []
                     downloaded = 0
                     expected_total = None
                     etag = ""
@@ -1258,17 +2377,24 @@ class SignatureUpdater:
             no_progress_errors = 0
 
             # If a previous run finished downloading the exact full archive before parsing, validate & reuse it
-            if downloaded > 0 and expected_total is not None and downloaded >= expected_total:
+            if (
+                expected_total is not None
+                and expected_total > 0
+                and completed_ranges
+                and not _missing_ranges(expected_total, completed_ranges)
+            ):
                 tmp_file.seek(0)
                 if is_zip and zipfile.is_zipfile(tmp_file):
                     tmp_file.seek(0)
                     with zipfile.ZipFile(tmp_file) as zf_chk:
                         if zf_chk.namelist():
                             archive_ready = True
+                            downloaded = expected_total
                             logger.info(f"{label} reusing completed cached archive ({downloaded:,} bytes).")
                 if not archive_ready:
                     tmp_file.seek(0)
                     tmp_file.truncate(0)
+                    completed_ranges = []
                     downloaded = 0
                     expected_total = None
                     etag = ""
@@ -1278,6 +2404,102 @@ class SignatureUpdater:
                     if part_path is not None:
                         tmp_file.close()
                         tmp_file = open(part_path, "w+b")
+
+            # Fast path for full exports: adaptive multi-threaded segmented HTTP Range download
+            if not archive_ready and is_full_export and _get_download_worker_count(_FULL_EXPORT_DEFAULT_WORKERS) >= 1:
+                parallel_restarts = 0
+                while parallel_restarts < 2 and not archive_ready:
+                    p_res = self._download_full_export_parallel(
+                        url=url,
+                        headers=headers,
+                        label=label,
+                        tmp_file=tmp_file,
+                        part_path=part_path,
+                        meta_path=meta_path,
+                        url_hash=url_hash,
+                        completed_ranges=completed_ranges,
+                        expected_total=expected_total,
+                        etag=etag,
+                        last_modified=last_modified,
+                        accepts_ranges=accepts_ranges,
+                        req_timeout=req_timeout,
+                        progress_cb=progress_cb,
+                    )
+                    p_status = p_res.get("status")
+                    if p_status == "complete":
+                        downloaded = int(p_res["downloaded"])
+                        expected_total = int(p_res["expected_total"])
+                        etag = str(p_res.get("etag") or etag)
+                        last_modified = str(p_res.get("last_modified") or last_modified)
+                        accepts_ranges = bool(p_res.get("accepts_ranges", True))
+                        completed_ranges = list(p_res.get("completed_ranges") or [(0, downloaded)])
+                        tmp_file.flush()
+                        tmp_file.seek(0)
+                        magic = tmp_file.read(16)
+                        tmp_file.seek(0)
+                        if magic.startswith(b"PK"):
+                            is_zip = True
+                        if magic.startswith(b"\x1f\x8b"):
+                            is_gzip = True
+                        if is_zip:
+                            try:
+                                if not zipfile.is_zipfile(tmp_file):
+                                    raise zipfile.BadZipFile("Downloaded archive incomplete or invalid ZIP")
+                                tmp_file.seek(0)
+                                with zipfile.ZipFile(tmp_file) as zf_chk:
+                                    if not zf_chk.namelist():
+                                        raise zipfile.BadZipFile("ZIP archive is empty")
+                            except zipfile.BadZipFile as bz_err:
+                                self._record_source_error(label, str(bz_err))
+                                logger.warning(f"{label} corrupt archive discarded: {bz_err}")
+                                corrupt_discarded = True
+                                self._cleanup_partial_files(part_path, meta_path)
+                                return
+                        with self._lock:
+                            self._last_source_errors.pop(label, None)
+                        archive_ready = True
+                        break
+                    if p_status == "restart":
+                        parallel_restarts += 1
+                        tmp_file.seek(0)
+                        tmp_file.truncate(0)
+                        completed_ranges = []
+                        downloaded = 0
+                        expected_total = None
+                        etag = ""
+                        last_modified = ""
+                        accepts_ranges = False
+                        if meta_path is not None:
+                            try:
+                                meta_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        continue
+                    if p_status == "corrupt":
+                        corrupt_discarded = True
+                        self._cleanup_partial_files(part_path, meta_path)
+                        return
+                    if p_status == "fatal":
+                        keep_partial_on_exit = bool(p_res.get("keep_partial"))
+                        logger.warning(f"{label} parallel download stopped: {p_res.get('error') or self._last_source_errors.get(label, '')}")
+                        return
+                    # p_status == "fallback_single"
+                    force_identity = bool(p_res.get("force_identity", True))
+                    range_unsupported = True
+                    tmp_file.seek(0)
+                    tmp_file.truncate(0)
+                    completed_ranges = []
+                    downloaded = 0
+                    expected_total = None
+                    etag = ""
+                    last_modified = ""
+                    accepts_ranges = False
+                    if meta_path is not None:
+                        try:
+                            meta_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    break
 
             while not archive_ready:
                 bytes_this_attempt = 0
@@ -1434,30 +2656,44 @@ class SignatureUpdater:
                             if progress_cb:
                                 progress_cb(downloaded, expected_total, resumed_this_attempt)
 
-                        while True:
-                            chunk = resp.read(262144)
-                            if not chunk:
-                                break
-                            tmp_file.write(chunk)
-                            c_len = len(chunk)
-                            downloaded += c_len
-                            bytes_this_attempt += c_len
-                            bytes_since_meta += c_len
-                            now_m = time.monotonic()
-                            if progress_cb and (now_m - last_prog_ts) >= 0.5:
-                                last_prog_ts = now_m
-                                progress_cb(downloaded, expected_total, resumed_this_attempt)
-                            if (
-                                is_full_export
-                                and meta_path is not None
-                                and accepts_ranges
-                                and bytes_since_meta >= _FULL_EXPORT_META_SAVE_INTERVAL_BYTES
-                            ):
+                        try:
+                            while True:
+                                chunk = resp.read(262144)
+                                if not chunk:
+                                    break
+                                tmp_file.write(chunk)
+                                c_len = len(chunk)
+                                downloaded += c_len
+                                bytes_this_attempt += c_len
+                                bytes_since_meta += c_len
+                                now_m = time.monotonic()
+                                if progress_cb and (now_m - last_prog_ts) >= 0.5:
+                                    last_prog_ts = now_m
+                                    progress_cb(downloaded, expected_total, resumed_this_attempt)
+                                if (
+                                    is_full_export
+                                    and meta_path is not None
+                                    and accepts_ranges
+                                    and bytes_since_meta >= _FULL_EXPORT_META_SAVE_INTERVAL_BYTES
+                                ):
+                                    tmp_file.flush()
+                                    self._save_partial_meta(
+                                        meta_path, url_hash, etag, last_modified, expected_total, downloaded, accepts_ranges
+                                    )
+                                    bytes_since_meta = 0
+                        except http.client.IncompleteRead as ir:
+                            if ir.partial:
+                                tmp_file.write(ir.partial)
+                                p_len = len(ir.partial)
+                                downloaded += p_len
+                                bytes_this_attempt += p_len
+                                bytes_since_meta += p_len
                                 tmp_file.flush()
-                                self._save_partial_meta(
-                                    meta_path, url_hash, etag, last_modified, expected_total, downloaded, accepts_ranges
-                                )
-                                bytes_since_meta = 0
+                                if is_full_export and meta_path is not None and accepts_ranges and _select_if_range_token(etag, last_modified):
+                                    self._save_partial_meta(
+                                        meta_path, url_hash, etag, last_modified, expected_total, downloaded, accepts_ranges
+                                    )
+                            raise IOError(f"Truncated transfer ({downloaded}/{expected_total or chunk_expected_end or '?'} bytes)") from ir
 
                         if chunk_expected_end is not None and downloaded < chunk_expected_end:
                             raise IOError(f"Truncated transfer ({downloaded}/{expected_total or chunk_expected_end} bytes)")
@@ -1594,10 +2830,10 @@ class SignatureUpdater:
                             continue
                         logger.warning(f"{label} HTTP 429 rate-limited/quota exceeded (retry after ~{int(ra_sec)}s).")
                         return
-                    if e.code in _RETRYABLE_HTTP_CODES and not is_full_export and no_progress_errors < 2:
+                    if e.code in _RETRYABLE_HTTP_CODES and no_progress_errors < (4 if is_full_export else 2):
                         no_progress_errors += 1
                         ra_sec = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
-                        delay = min(25, int(ra_sec)) if (ra_sec is not None and ra_sec <= 60) else (3 * no_progress_errors)
+                        delay = min(25, int(ra_sec)) if (ra_sec is not None and ra_sec <= 60) else min(15, 3 * no_progress_errors)
                         logger.info(f"{label} temporary HTTP {e.code}; retrying in {delay}s...")
                         time.sleep(delay)
                         continue
@@ -1675,7 +2911,7 @@ class SignatureUpdater:
                         time.sleep(delay)
                         continue
 
-                    no_progress_limit = 2 if is_full_export else 3
+                    no_progress_limit = 5 if is_full_export else 3
                     no_progress_errors += 1
                     if no_progress_errors < no_progress_limit:
                         if not resumable_now:
@@ -1689,7 +2925,7 @@ class SignatureUpdater:
                             is_zip = url.lower().endswith(".zip")
                             is_gzip = url.lower().endswith(".gz")
                             keep_partial_on_exit = False
-                        delay = 3 * no_progress_errors
+                        delay = min(15, 2 * no_progress_errors)
                         logger.info(
                             f"{label} interrupted ({e}); retrying in {delay}s ({no_progress_errors}/{no_progress_limit})..."
                         )
@@ -1708,29 +2944,37 @@ class SignatureUpdater:
                 return
 
             tmp_file.seek(0)
-            if is_zip:
-                with zipfile.ZipFile(tmp_file) as zf:
-                    csv_members = [
-                        info.filename for info in zf.infolist()
-                        if not info.is_dir() and info.filename.lower().endswith(".csv")
-                    ]
-                    if not csv_members:
-                        csv_members = [info.filename for info in zf.infolist() if not info.is_dir()]
-                    if not csv_members:
-                        corrupt_discarded = True
-                        return
-                    for member_name in csv_members:
-                        with zf.open(member_name) as member:
-                            text_stream = io.TextIOWrapper(member, encoding="utf-8", errors="ignore", newline="")
-                            yield from self._iter_resilient_csv_stream(text_stream)
-            elif is_gzip:
-                with gzip.GzipFile(fileobj=tmp_file) as gz:
-                    text_stream = io.TextIOWrapper(gz, encoding="utf-8", errors="ignore", newline="")
+            try:
+                if is_zip:
+                    with zipfile.ZipFile(tmp_file) as zf:
+                        csv_members = [
+                            info.filename for info in zf.infolist()
+                            if not info.is_dir() and info.filename.lower().endswith(".csv")
+                        ]
+                        if not csv_members:
+                            csv_members = [info.filename for info in zf.infolist() if not info.is_dir()]
+                        if not csv_members:
+                            corrupt_discarded = True
+                            self._record_source_error(label, "ZIP archive contained no CSV files")
+                            return
+                        for member_name in csv_members:
+                            with zf.open(member_name) as member:
+                                text_stream = io.TextIOWrapper(member, encoding="utf-8", errors="ignore", newline="")
+                                yield from self._iter_resilient_csv_stream(text_stream)
+                elif is_gzip:
+                    with gzip.GzipFile(fileobj=tmp_file) as gz:
+                        text_stream = io.TextIOWrapper(gz, encoding="utf-8", errors="ignore", newline="")
+                        yield from self._iter_resilient_csv_stream(text_stream)
+                else:
+                    text_stream = io.TextIOWrapper(tmp_file, encoding="utf-8", errors="ignore", newline="")
                     yield from self._iter_resilient_csv_stream(text_stream)
-            else:
-                text_stream = io.TextIOWrapper(tmp_file, encoding="utf-8", errors="ignore", newline="")
-                yield from self._iter_resilient_csv_stream(text_stream)
-            archive_parsed_ok = True
+                archive_parsed_ok = True
+            except (zipfile.BadZipFile, zlib.error, EOFError, OSError) as parse_err:
+                corrupt_discarded = True
+                keep_partial_on_exit = False
+                self._record_source_error(label, f"Corrupt or incomplete archive while parsing: {parse_err}")
+                logger.warning(f"{label} failed during archive extraction (cache discarded): {parse_err}")
+                return
         finally:
             if decoded_tmp is not None:
                 try:
@@ -1961,7 +3205,11 @@ class SignatureUpdater:
         return entries
 
     def _iter_threatfox_hashes(
-        self, api_key: Optional[str], timeout: int = 45, prefer_full: bool = True
+        self,
+        api_key: Optional[str],
+        timeout: int = 45,
+        prefer_full: bool = True,
+        progress_cb: Optional[Callable[[int, Optional[int], bool], None]] = None,
     ) -> Iterator[Tuple[str, str, str, str, str, str]]:
         """Streams malware file hashes from Abuse.ch ThreatFox (full export -> recent export -> live IOCs API)."""
         yielded_any = False
@@ -1980,6 +3228,7 @@ class SignatureUpdater:
                     timeout=max(timeout, 90 if kind == "full" else 45),
                     headers={"Auth-Key": clean_key},
                     label=f"ThreatFox {kind} Export",
+                    progress_cb=(progress_cb if kind == "full" else None),
                 )
                 for item in self._parse_threatfox_rows(rows):
                     yielded_any = True
@@ -2393,6 +3642,66 @@ class SignatureUpdater:
             pass
         return state
 
+    def _download_community_feed_to_temp(
+        self,
+        url: str,
+        src_name: str,
+        etag_hdr: Optional[str],
+        timeout: int,
+    ) -> Tuple[int, Optional[str], Optional[Any], Optional[str]]:
+        """
+        Downloads a community hash feed into a TemporaryFile with automatic retry,
+        transparent gzip/deflate decompression, Content-Length verification, and
+        identity-encoding Range resume if a stream truncates mid-transfer.
+        Returns (http_status, new_etag, temp_file_or_None, error_str_or_None).
+        """
+        last_status = 0
+        last_err: Optional[str] = None
+        for attempt in range(1, 4):
+            force_id = attempt > 1
+            status, new_etag, lines_iter = self._open_remote_hash_stream(
+                url,
+                timeout=max(timeout, 35),
+                if_none_match=etag_hdr,
+                max_bytes=None,
+                force_identity=force_id,
+            )
+            last_status = status
+            if status == 304:
+                return 304, etag_hdr, None, None
+            if status == 404:
+                return 404, None, None, "HTTP 404"
+            if status not in (200, 206) or lines_iter is None:
+                last_err = f"HTTP {status or 'network error'}"
+                if status in (0, 429, 500, 502, 503, 504) and attempt < 3:
+                    time.sleep(min(6, 1.5 * attempt))
+                    continue
+                return status, None, None, last_err
+
+            tmp = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="ignore", newline="")
+            try:
+                wrote_any = False
+                for line in lines_iter:
+                    tmp.write(line)
+                    tmp.write("\n")
+                    wrote_any = True
+                tmp.flush()
+                tmp.seek(0)
+                if not wrote_any:
+                    tmp.close()
+                    return status, new_etag, None, None
+                return status, new_etag, tmp, None
+            except Exception as stream_err:
+                try:
+                    tmp.close()
+                except Exception:
+                    pass
+                last_err = str(stream_err)
+                logger.warning(f"Stream interrupted for {src_name} (attempt {attempt}/3): {stream_err}")
+                if attempt < 3:
+                    time.sleep(min(6, 1.5 * attempt))
+        return last_status, None, None, last_err
+
     def _sync_community_feeds_to_db(
         self,
         cur,
@@ -2404,8 +3713,10 @@ class SignatureUpdater:
         progress_cb: Optional[Callable[[int, int, str, int], None]] = None
     ) -> Tuple[int, int, int, bool]:
         """
-        Discovers and streams all community feeds directly into SQLite in bounded WAL transactions.
-        Uses GitHub blob SHA / HTTP ETag for incremental skipping when feeds are already completely synced.
+        Discovers and downloads all community feeds concurrently using up to 24 worker threads,
+        then ingests completed feeds into SQLite on the single writer thread in bounded WAL
+        transactions. Uses GitHub blob SHA / HTTP ETag for incremental skipping when feeds are
+        already completely synced.
         Returns (fetched_count, added_count, feeds_verified_or_synced, any_network_ok).
         """
         feeds, _ = self._discover_community_feeds(timeout=min(timeout, 15), include_md5=include_md5)
@@ -2419,45 +3730,131 @@ class SignatureUpdater:
         stopped_probe_groups: Set[str] = set()
 
         total_feeds = max(1, len(feeds))
-        for idx, feed in enumerate(feeds, start=1):
-            p_group = feed.get("probe_group")
-            if p_group and p_group in stopped_probe_groups:
-                continue
+        completed_idx = 0
+        pending_parallel: List[Tuple[Dict[str, Optional[str]], Optional[str], Optional[Dict[str, Any]]]] = []
+        pending_probes: List[Tuple[Dict[str, Optional[str]], Optional[str], Optional[Dict[str, Any]]]] = []
 
+        for feed in feeds:
             url = str(feed["url"])
             src_name = str(feed["source"])
-            h_type = str(feed.get("hash_type") or "sha256")
             blob_sha = feed.get("blob_sha")
             prev = feed_state.get(url)
 
             # Skip download only if previous complete ingestion matches exact upstream blob SHA
             if not force_full and prev and prev.get("completed") and blob_sha and prev.get("blob_sha") == blob_sha:
+                completed_idx += 1
                 synced_or_verified += 1
                 any_network_ok = True
                 if progress_cb:
-                    progress_cb(idx, total_feeds, f"Verified unchanged {src_name}", total_added)
+                    progress_cb(completed_idx, total_feeds, f"Verified unchanged {src_name}", total_added)
                 continue
 
             etag_hdr = prev.get("etag") if (not force_full and prev and prev.get("completed")) else None
+            if feed.get("is_probe"):
+                pending_probes.append((feed, etag_hdr, prev))
+            else:
+                pending_parallel.append((feed, etag_hdr, prev))
+
+        # 1. Parallel download of all known/tree-discovered community feeds, single-writer SQLite ingest
+        if pending_parallel:
+            comm_workers = max(1, min(_get_community_worker_count(), len(pending_parallel)))
             if progress_cb:
-                progress_cb(idx, total_feeds, f"Streaming {src_name}...", total_added)
-
-            stream_completed = False
-            fetched_this = 0
-            added_this = 0
-            new_etag = None
-            last_status = 0
-
-            for shard_try in range(1, 3):
-                status, new_etag, lines_iter = self._open_remote_hash_stream(
-                    url,
-                    timeout=max(timeout, 35),
-                    if_none_match=etag_hdr,
-                    max_bytes=None,
-                    force_identity=(shard_try > 1),
+                progress_cb(
+                    completed_idx,
+                    total_feeds,
+                    f"Downloading {len(pending_parallel)} community feeds ({comm_workers} threads)...",
+                    total_added,
                 )
-                last_status = status
+            with ThreadPoolExecutor(max_workers=comm_workers, thread_name_prefix="comm_dl") as pool:
+                fut_map = {
+                    pool.submit(self._download_community_feed_to_temp, str(feed["url"]), str(feed["source"]), etag_hdr, timeout): (feed, etag_hdr, prev)
+                    for feed, etag_hdr, prev in pending_parallel
+                }
+                for fut in as_completed(fut_map):
+                    feed, etag_hdr, prev = fut_map[fut]
+                    url = str(feed["url"])
+                    src_name = str(feed["source"])
+                    h_type = str(feed.get("hash_type") or "sha256")
+                    blob_sha = feed.get("blob_sha")
+                    completed_idx += 1
+                    tmp_file = None
+                    try:
+                        status, new_etag, tmp_file, err_str = fut.result()
+                    except Exception as f_err:
+                        status, new_etag, tmp_file, err_str = 0, None, None, str(f_err)
 
+                    try:
+                        if status == 304:
+                            synced_or_verified += 1
+                            any_network_ok = True
+                            cur.execute(
+                                "INSERT OR REPLACE INTO feed_state (feed_url, etag, blob_sha, entries_seen, completed, updated_at) "
+                                "VALUES (?, ?, ?, ?, 1, ?)",
+                                (url, etag_hdr, blob_sha, prev.get("entries_seen", 0) if prev else 0, now_iso)
+                            )
+                            conn.commit()
+                            with self._lock:
+                                self._last_source_errors.pop(src_name, None)
+                            continue
+
+                        if status not in (200, 206) or err_str is not None:
+                            self._record_source_error(src_name, err_str or f"HTTP {status or 'network error'}")
+                            continue
+
+                        if tmp_file is None:
+                            continue
+
+                        if progress_cb:
+                            progress_cb(completed_idx, total_feeds, f"Indexing {src_name} ({comm_workers} threads)...", total_added)
+
+                        def _on_batch(f_cnt: int, a_cnt: int, _src=src_name, _idx=completed_idx):
+                            if progress_cb:
+                                progress_cb(_idx, total_feeds, f"Indexing {_src} ({f_cnt:,} hashes)...", total_added + a_cnt)
+
+                        fetched_this, added_this = self._ingest_entry_stream_to_db(
+                            cur,
+                            cols,
+                            self._iter_feed_tuples(tmp_file, src_name, h_type),
+                            now_iso,
+                            batch_size=25000,
+                            commit_per_batch=True,
+                            on_batch_cb=_on_batch,
+                        )
+                        with self._lock:
+                            self._last_source_errors.pop(src_name, None)
+                        total_fetched += fetched_this
+                        total_added += added_this
+                        if fetched_this > 0:
+                            synced_or_verified += 1
+                            any_network_ok = True
+                            cur.execute(
+                                "INSERT OR REPLACE INTO feed_state (feed_url, etag, blob_sha, entries_seen, completed, updated_at) "
+                                "VALUES (?, ?, ?, ?, 1, ?)",
+                                (url, new_etag, blob_sha, fetched_this, now_iso)
+                            )
+                            conn.commit()
+                    finally:
+                        if tmp_file is not None:
+                            try:
+                                tmp_file.close()
+                            except Exception:
+                                pass
+
+        # 2. Sequential fallback shard probing (only when GitHub Tree API failed), stopping on first 404
+        for feed, etag_hdr, prev in pending_probes:
+            p_group = feed.get("probe_group")
+            if p_group and p_group in stopped_probe_groups:
+                continue
+            url = str(feed["url"])
+            src_name = str(feed["source"])
+            h_type = str(feed.get("hash_type") or "sha256")
+            blob_sha = feed.get("blob_sha")
+            completed_idx += 1
+            if progress_cb:
+                progress_cb(min(completed_idx, total_feeds), total_feeds, f"Checking {src_name}...", total_added)
+
+            status, new_etag, tmp_file, err_str = self._download_community_feed_to_temp(url, src_name, etag_hdr, timeout)
+            try:
                 if status == 304:
                     synced_or_verified += 1
                     any_network_ok = True
@@ -2467,59 +3864,39 @@ class SignatureUpdater:
                         (url, etag_hdr, blob_sha, prev.get("entries_seen", 0) if prev else 0, now_iso)
                     )
                     conn.commit()
-                    stream_completed = True
-                    break
-
-                if status == 404 and feed.get("is_probe") and p_group:
+                    continue
+                if status == 404 and p_group:
                     stopped_probe_groups.add(str(p_group))
-                    break
-
-                if status not in (200, 206) or lines_iter is None:
-                    if status in (0, 429, 500, 502, 503, 504) and shard_try < 2:
-                        time.sleep(2)
-                        continue
-                    if not feed.get("is_probe"):
-                        self._record_source_error(src_name, f"HTTP {status or 'network error'}")
-                    break
-
-                try:
-                    def _on_batch(f_cnt: int, a_cnt: int):
-                        if progress_cb:
-                            progress_cb(idx, total_feeds, f"Indexing {src_name} ({f_cnt:,} hashes)...", total_added + a_cnt)
-
-                    fetched_this, added_this = self._ingest_entry_stream_to_db(
-                        cur,
-                        cols,
-                        self._iter_feed_tuples(lines_iter, src_name, h_type),
-                        now_iso,
-                        batch_size=25000,
-                        commit_per_batch=True,
-                        on_batch_cb=_on_batch
-                    )
-                    with self._lock:
-                        self._last_source_errors.pop(src_name, None)
-                    stream_completed = True
-                    break
-                except Exception as stream_err:
-                    logger.warning(f"Stream interrupted for {src_name} (attempt {shard_try}/2): {stream_err}")
-                    self._record_source_error(src_name, str(stream_err))
-                    if shard_try < 2:
-                        time.sleep(2)
-
-            if last_status == 304:
-                continue
-
-            total_fetched += fetched_this
-            total_added += added_this
-            if stream_completed and fetched_this > 0:
-                synced_or_verified += 1
-                any_network_ok = True
-                cur.execute(
-                    "INSERT OR REPLACE INTO feed_state (feed_url, etag, blob_sha, entries_seen, completed, updated_at) "
-                    "VALUES (?, ?, ?, ?, 1, ?)",
-                    (url, new_etag, blob_sha, fetched_this, now_iso)
+                    continue
+                if status not in (200, 206) or err_str is not None or tmp_file is None:
+                    continue
+                fetched_this, added_this = self._ingest_entry_stream_to_db(
+                    cur,
+                    cols,
+                    self._iter_feed_tuples(tmp_file, src_name, h_type),
+                    now_iso,
+                    batch_size=25000,
+                    commit_per_batch=True,
                 )
-                conn.commit()
+                with self._lock:
+                    self._last_source_errors.pop(src_name, None)
+                total_fetched += fetched_this
+                total_added += added_this
+                if fetched_this > 0:
+                    synced_or_verified += 1
+                    any_network_ok = True
+                    cur.execute(
+                        "INSERT OR REPLACE INTO feed_state (feed_url, etag, blob_sha, entries_seen, completed, updated_at) "
+                        "VALUES (?, ?, ?, ?, 1, ?)",
+                        (url, new_etag, blob_sha, fetched_this, now_iso)
+                    )
+                    conn.commit()
+            finally:
+                if tmp_file is not None:
+                    try:
+                        tmp_file.close()
+                    except Exception:
+                        pass
 
         return total_fetched, total_added, synced_or_verified, any_network_ok
 
@@ -2747,16 +4124,17 @@ class SignatureUpdater:
                             )
                             _notify(25, "MalwareBazaar full export cooling down; fetching recent export...")
                         else:
-                            _notify(12, "Streaming MalwareBazaar full database archive (full.csv.zip)...")
+                            _notify(12, "Downloading MalwareBazaar full database archive (full.csv.zip)...")
                             def _on_mb_dl(dl_bytes: int, total_bytes: Optional[int], resumed: bool):
                                 dl_mb = dl_bytes / (1024 * 1024)
                                 verb = "Resuming" if resumed else "Downloading"
+                                telem = self._format_dl_telemetry()
                                 if total_bytes and total_bytes > 0:
                                     tot_mb = total_bytes / (1024 * 1024)
                                     pct = 12 + min(14, int((dl_bytes / total_bytes) * 14))
-                                    _notify(pct, f"{verb} MalwareBazaar Full ({dl_mb:.1f} / {tot_mb:.1f} MB)...")
+                                    _notify(pct, f"{verb} MalwareBazaar Full ({dl_mb:.1f} / {tot_mb:.1f} MB{telem})...")
                                 else:
-                                    _notify(12, f"{verb} MalwareBazaar Full ({dl_mb:.1f} MB)...")
+                                    _notify(12, f"{verb} MalwareBazaar Full ({dl_mb:.1f} MB{telem})...")
 
                             mb_fetched, mb_added = self._ingest_entry_stream_to_db(
                                 cur, cols, self._iter_malwarebazaar_export(api_key, timeout=max(timeout, 120), full=True, progress_cb=_on_mb_dl),
@@ -2805,9 +4183,20 @@ class SignatureUpdater:
                                 any_network_ok = True
                                 sources_used.append("MalwareBazaar API")
 
-                        _notify(50, "Streaming ThreatFox IOC dataset & URLhaus payloads...")
+                        _notify(50, "Downloading ThreatFox IOC dataset & URLhaus payloads...")
+                        def _on_tf_dl(dl_bytes: int, total_bytes: Optional[int], resumed: bool):
+                            dl_mb = dl_bytes / (1024 * 1024)
+                            verb = "Resuming" if resumed else "Downloading"
+                            telem = self._format_dl_telemetry()
+                            if total_bytes and total_bytes > 0:
+                                tot_mb = total_bytes / (1024 * 1024)
+                                pct = 50 + min(8, int((dl_bytes / total_bytes) * 8))
+                                _notify(pct, f"{verb} ThreatFox Full ({dl_mb:.1f} / {tot_mb:.1f} MB{telem})...")
+                            else:
+                                _notify(50, f"{verb} ThreatFox Full ({dl_mb:.1f} MB{telem})...")
+
                         tf_fetched, tf_added = self._ingest_entry_stream_to_db(
-                            cur, cols, self._iter_threatfox_hashes(api_key, timeout=max(timeout, 90), prefer_full=(tf_cooldown_until <= now_ts)),
+                            cur, cols, self._iter_threatfox_hashes(api_key, timeout=max(timeout, 90), prefer_full=(tf_cooldown_until <= now_ts), progress_cb=_on_tf_dl),
                             now_iso, batch_size=25000, commit_per_batch=True
                         )
                         if tf_fetched > 0:

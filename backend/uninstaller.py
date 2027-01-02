@@ -1,5 +1,5 @@
 """
-Crazy Alchemy 27 v1.0.1 - Standalone Windows Uninstaller Engine
+Crazy Alchemy 27 v1.0.2 - Standalone Windows Uninstaller Engine
 Enterprise-Grade Windows 11 Endpoint Security Suite Uninstaller
 
 Handles comprehensive, clean, and complete uninstallation:
@@ -40,12 +40,12 @@ if not logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 APP_NAME = "Crazy Alchemy 27"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 # Persistent codename for this release and future versions
 APP_CODENAME = "Brain Damage GEOS"
 PUBLISHER = "Crazy Alchemy 27"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy27.SecuritySuite.1.0.1"
+APP_USER_MODEL_ID = "CrazyAlchemy27.SecuritySuite.1.0.2"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 

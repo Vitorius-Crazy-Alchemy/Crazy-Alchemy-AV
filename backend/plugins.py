@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 logger = logging.getLogger("crazyalchemy.plugins")
 
 PLUGIN_API_VERSION = 1
-DEFAULT_APP_VERSION = "1.0.1"
+DEFAULT_APP_VERSION = "1.0.2"
 
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 SEMVER_RE = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")

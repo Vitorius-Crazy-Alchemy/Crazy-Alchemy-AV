@@ -665,9 +665,9 @@ class WindowsProfileManager:
     @staticmethod
     def _build_fallback_factory_config() -> Dict[str, Any]:
         return {
-            "version": "1.0.1",
+            "version": "1.0.2",
             "codename": "Brain Damage GEOS",
-            "app_name": "Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)",
+            "app_name": "Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS)",
             "active_profile": "Home",
             "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
             "settings": {

@@ -3,12 +3,12 @@
 ; Generates standalone setup.exe with Desktop Icon and System Tray Startup
 
 #define MyAppName "Crazy Alchemy 27"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.0.2"
 ; Persistent codename for this release and future versions
 #define MyAppCodename "Brain Damage GEOS"
 #define MyAppPublisher "Crazy Alchemy 27"
 #define MyAppExeName "CrazyAlchemy.exe"
-#define MyAppUserModelID "CrazyAlchemy27.SecuritySuite.1.0.1"
+#define MyAppUserModelID "CrazyAlchemy27.SecuritySuite.1.0.2"
 
 [Setup]
 AppId={{E72F9A3B-4D1C-4B33-90AE-8B7C2A1E5092}

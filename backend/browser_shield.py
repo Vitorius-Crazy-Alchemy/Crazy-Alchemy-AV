@@ -1,5 +1,5 @@
 """
-Crazy Alchemy 27 v1.0.1 - Browser Web Shield & Crazy-Style AdBlock Companion
+Crazy Alchemy 27 v1.0.2 - Browser Web Shield & Crazy-Style AdBlock Companion
 Provides real-time malware interception, Crazy-style ad and tracker blocking,
 and companion bridge integration for Firefox, Brave, Chrome, Edge, and Opera.
 """
@@ -988,7 +988,7 @@ class ExtensionDeployer:
         manifest_data = {
             "manifest_version": 3,
             "name": "Crazy Alchemy 27 Web Shield & Crazy AdBlock",
-            "version": "1.0.1",
+            "version": "1.0.2",
             "description": "Real-time malware, phishing, and crypto-drainer defense powered by Crazy Alchemy 27 Desktop Antivirus, with ultra-fast Ad & Tracker blocking.",
             "permissions": [
                 "declarativeNetRequest",
@@ -1898,7 +1898,7 @@ document.addEventListener('DOMContentLoaded', () => {
         </label>
     </div>
     <div class="footer">
-        Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) Desktop Suite
+        Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS) Desktop Suite
     </div>
     <script src="popup.js"></script>
 </body>
@@ -2185,9 +2185,9 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
                 corr_stats = server.get_correlation_stats() if server and hasattr(server, "get_correlation_stats") else {}
                 data = {
                     "status": "online",
-                    "version": "1.0.1",
+                    "version": "1.0.2",
                     "codename": "Brain Damage GEOS",
-                    "app": "Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)",
+                    "app": "Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS)",
                     "threats_blocked": server.threats_blocked if server else 0,
                     "ads_blocked": server.ads_blocked if server else 0,
                     "abuse_ch_domains": server.get_domain_count() if server else 0,
@@ -2196,7 +2196,7 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
                     **corr_stats,
                 }
             else:
-                data = {"status": "online", "version": "1.0.1", "authenticated": False}
+                data = {"status": "online", "version": "1.0.2", "authenticated": False}
             self._send_json(200, data)
         elif not self._is_authorized():
             self._notify_probe(f"unauthorized_get:{path}")

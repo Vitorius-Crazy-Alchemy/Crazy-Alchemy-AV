@@ -62,12 +62,12 @@ except (ImportError, AttributeError):
     wintypes = None
 
 APP_NAME = "Crazy Alchemy 27"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 # Persistent codename for this release and future versions
 APP_CODENAME = "Brain Damage GEOS"
 PUBLISHER = "Crazy Alchemy 27"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy27.SecuritySuite.1.0.1"
+APP_USER_MODEL_ID = "CrazyAlchemy27.SecuritySuite.1.0.2"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 
 REQUIRED_PREREQUISITES = {

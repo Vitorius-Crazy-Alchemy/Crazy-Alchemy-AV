@@ -1619,7 +1619,7 @@ class EnterpriseAuditEngine:
 
         dossier = {
             "generated_at": local_now_iso(timespec="seconds"),
-            "app": "Crazy Alchemy 27 Audit Enterprise v1.0.1 (Brain Damage GEOS)",
+            "app": "Crazy Alchemy 27 Audit Enterprise v1.0.2 (Brain Damage GEOS)",
             "codename": "Brain Damage GEOS",
             "summary": summary,
             "telemetry_posture": self.telemetry_shield.get_privacy_posture(include_os_audit=False),

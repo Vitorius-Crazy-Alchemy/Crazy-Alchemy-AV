@@ -1,4 +1,4 @@
-// Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) - Native Windows Launcher
+// Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS) - Native Windows Launcher
 // Enables direct taskbar drag-and-drop, right-click "Pin to taskbar",
 // embedded crazyalchemy.ico application icon, and zero-console Python launch.
 
@@ -13,18 +13,18 @@ using System.Text;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Crazy Alchemy 27")]
-[assembly: AssemblyDescription("Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) - Enterprise Firewall & Antivirus")]
+[assembly: AssemblyDescription("Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS) - Enterprise Firewall & Antivirus")]
 [assembly: AssemblyProduct("Crazy Alchemy 27")]
 [assembly: AssemblyCompany("Vitorius")]
 [assembly: AssemblyCopyright("Apache License, Version 2.0 - Vitorius")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
 
 namespace CrazyAlchemyLauncher
 {
     internal static class Program
     {
-        private const string AppUserModelId = "CrazyAlchemy27.SecuritySuite.1.0.1";
+        private const string AppUserModelId = "CrazyAlchemy27.SecuritySuite.1.0.2";
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
