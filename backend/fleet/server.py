@@ -345,6 +345,9 @@ class FleetServerHub:
                     except Exception:
                         self._send_json(400, {"error": "invalid_json"})
                         return
+                    if not isinstance(req_obj, dict):
+                        self._send_json(400, {"error": "json_object_required"})
+                        return
                     code, resp = hub._handle_enroll_submit(ip, req_obj)
                     self._send_json(code, resp)
                     return
@@ -365,6 +368,9 @@ class FleetServerHub:
                     else:
                         raw = body
                     payload = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not isinstance(payload, dict):
+                        self._send_json(400, {"error": "json_object_required"})
+                        return
                 except Exception:
                     self._send_json(400, {"error": "invalid_json"})
                     return
@@ -448,11 +454,14 @@ class FleetServerHub:
             )
             self._beacon.start()
 
-        # Publish baseline artifacts so freshly enrolled nodes sync immediately
-        try:
-            self.publish_all_av_artifacts()
-        except Exception as exc:
-            logger.debug(f"Initial artifact publish notice: {exc}")
+        # Publish baseline artifacts asynchronously so Server Hub startup doesn't block compressing malware_hashes.db
+        def _bg_publish():
+            try:
+                self.publish_all_av_artifacts()
+            except Exception as exc:
+                logger.debug(f"Initial artifact publish notice: {exc}")
+
+        threading.Thread(target=_bg_publish, daemon=True, name="fleet-initial-publish").start()
 
         self._log("fleet_server_started", "info", f"AlchemyMesh™ Server Hub listening on {bind_host}:{self.bound_port} ({self.crypto_mode})")
         return self.bound_port
@@ -475,11 +484,20 @@ class FleetServerHub:
             self._housekeeper_thread.join(timeout=1.5)
 
     def _housekeeper_loop(self) -> None:
+        last_prune_ts = 0.0
         while not self._stop_event.is_set():
             try:
                 self.evaluate_canary_jobs()
             except Exception as exc:
                 logger.debug(f"CanaryGate housekeeper notice: {exc}")
+            now_m = time.monotonic()
+            if (now_m - last_prune_ts) >= 3600.0:
+                last_prune_ts = now_m
+                if hasattr(self.db, "prune_old_logs"):
+                    try:
+                        self.db.prune_old_logs()
+                    except Exception:
+                        pass
             self._stop_event.wait(timeout=5.0)
 
     # ── Enrollment handlers ───────────────────────────────────────────

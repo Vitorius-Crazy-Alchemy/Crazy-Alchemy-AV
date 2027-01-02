@@ -103,13 +103,12 @@ def send_service_ipc_request(payload: dict) -> Optional[dict]:
                         finally:
                             win32api.CloseHandle(hp)
                     except pywintypes.error as sec_err:
-                        # ERROR_ACCESS_DENIED (5) when a non-elevated user probes a protected SYSTEM service is expected;
-                        # still verify via pipe SD owner SID if readable.
-                        if getattr(sec_err, "winerror", None) != 5:
-                            logger.warning(f"Refused admin IPC auth after server PID verification error: {sec_err}")
-                            return None
+                        # Fail closed whenever server identity cannot be verified before sending plaintext credentials.
+                        logger.warning(f"Refused admin IPC auth after server PID verification error: {sec_err}")
+                        return None
                 except Exception as ver_err:
-                    logger.debug(f"IPC pipe server verification notice: {ver_err}")
+                    logger.warning(f"Refused admin IPC auth due to server verification failure: {ver_err}")
+                    return None
             win32file.WriteFile(handle, msg_bytes)
             resp_data = win32file.ReadFile(handle, 64 * 1024)
             if resp_data and len(resp_data) > 1:

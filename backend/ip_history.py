@@ -237,6 +237,7 @@ class IPConnectionHistoryStore:
         max_records_per_ip: int = 32,
     ):
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
         self.storage_path: Path = Path(storage_path) if storage_path is not None else _default_history_path()
         self._max_live_ips = max(50, int(max_live_ips))
         self._max_blocked_ips = max(50, int(max_blocked_ips))
@@ -309,7 +310,6 @@ class IPConnectionHistoryStore:
             self._dirty = True
             return
         try:
-            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
             if len(self._blocked_entries) > self._max_blocked_ips:
                 ordered = sorted(
                     self._blocked_entries.items(),
@@ -333,11 +333,19 @@ class IPConnectionHistoryStore:
                     "records": recs,
                 }
             payload = {"version": 1, "updated_at": time.time(), "blocked_ips": serializable}
-            tmp_path = self.storage_path.with_name(f"{self.storage_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            tmp_path.replace(self.storage_path)
+            # Compact JSON avoids multi-MB whitespace inflation; keep writes serialized by _io_lock
+            json_text = json.dumps(payload, separators=(",", ":"))
             self._last_disk_save = now
             self._dirty = False
+        except Exception as exc:
+            logger.debug(f"Could not serialize blocked IP history: {exc}")
+            return
+        try:
+            with self._io_lock:
+                self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = self.storage_path.with_name(f"{self.storage_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp_path.write_text(json_text, encoding="utf-8")
+                tmp_path.replace(self.storage_path)
         except Exception as exc:
             logger.debug(f"Could not save blocked IP history: {exc}")
 
@@ -474,6 +482,7 @@ class IPConnectionHistoryStore:
         reason: str = "",
         timestamp: Optional[float] = None,
         extra_observations: Optional[Iterable[Dict[str, Any]]] = None,
+        save: bool = True,
     ) -> None:
         """Promotes live connection+service history into persistent blocked-IP storage."""
         norm_ip = normalize_history_ip(raw_ip)
@@ -531,9 +540,18 @@ class IPConnectionHistoryStore:
                     for fn in ("app_name", "exe_path", "service", "state", "details"):
                         if r_dict.get(fn) and not ex.get(fn):
                             ex[fn] = r_dict[fn]
-            self._save_locked(force=True)
+            if save:
+                self._save_locked(force=True)
+            else:
+                self._dirty = True
 
-    def mark_ip_unblocked(self, raw_ip: str, *, timestamp: Optional[float] = None) -> None:
+    def flush(self, force: bool = True) -> None:
+        """Persists pending history changes to disk in a single atomic write."""
+        with self._lock:
+            if self._dirty or force:
+                self._save_locked(force=force)
+
+    def mark_ip_unblocked(self, raw_ip: str, *, timestamp: Optional[float] = None, save: bool = True) -> None:
         """Records unblock timestamp while preserving historical connection records for inspection."""
         norm_ip = normalize_history_ip(raw_ip)
         if not norm_ip:
@@ -544,7 +562,10 @@ class IPConnectionHistoryStore:
             entry = self._blocked_entries.get(norm_ip)
             if entry is not None:
                 entry["unblocked_at"] = now
-                self._save_locked(force=True)
+                if save:
+                    self._save_locked(force=True)
+                else:
+                    self._dirty = True
 
     def get_last_unblocked_at(self, raw_ip: str) -> float:
         norm_ip = normalize_history_ip(raw_ip)
@@ -665,11 +686,6 @@ class IPConnectionHistoryStore:
             ]
             items.sort(key=lambda kv: -float(kv[1].get("blocked_at") or 0.0))
             return [ip for ip, _ in items]
-
-    def flush(self) -> None:
-        with self._lock:
-            if self._dirty:
-                self._save_locked(force=True)
 
     def clear_all(self, remove_file: bool = True) -> None:
         with self._lock:

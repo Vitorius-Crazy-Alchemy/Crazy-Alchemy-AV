@@ -61,7 +61,6 @@ PRESERVED_DATA_SUBDIRS: Set[str] = {
     "logs",
     "backups",
     "honeytokens",
-    "browser_extension",
     "plugins",
     "fleet",
 }
@@ -642,6 +641,8 @@ def merge_sqlite_database(src_db: Path, dst_db: Path) -> int:
             return 0
 
     inserted_total = 0
+    src_conn = None
+    dst_conn = None
     try:
         src_uri = f"{src_db.resolve().as_uri()}?mode=ro"
         src_conn = sqlite3.connect(src_uri, uri=True, timeout=10.0)

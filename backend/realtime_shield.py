@@ -108,57 +108,69 @@ class ShieldEventHandler:
         if mtime_age < 0.25:
             time.sleep(max(0.05, 0.25 - max(0.0, mtime_age)))
 
-        # Retry once if file was temporarily locked by Windows (ERROR_SHARING_VIOLATION)
-        for attempt in range(2):
-            try:
-                # ChronoVault™ in-RAM anti-ransomware entropy evaluation
-                if hasattr(self.av_engine, "chronovault") and self.av_engine.chronovault.is_enabled():
-                    is_ransomware, alert = self.av_engine.chronovault.evaluate_post_write_state(
-                        pid=0, process_name="ActiveWriter", file_path=file_path
-                    )
-                    if is_ransomware and alert:
-                        logger.critical(f"CHRONOVAULT RANSOMWARE INTERCEPTED & ROLLED BACK: {file_path}")
-                        if self.on_threat_cb:
-                            t = ThreatDetection(
-                                file_path=file_path,
-                                file_name=Path(file_path).name,
-                                threat_name="ChronoVault.Ransomware.EntropyBurst",
-                                threat_category="Ransomware.ActiveBurst",
-                                severity="critical",
-                                detection_engine="chronovault_ram_mirage",
-                                hash_sha256="",
-                                hash_md5="",
-                                detected_at=time.time()
-                            )
-                            self.on_threat_cb(t)
-                        break
+        has_pool = hasattr(self.av_engine, "_begin_hash_pool_session") and hasattr(self.av_engine, "_end_hash_pool_session")
+        _pool_sess = None
+        if has_pool:
+            _pool_sess = self.av_engine._begin_hash_pool_session()
+            if hasattr(self.av_engine, "_scan_tls"):
+                self.av_engine._scan_tls.pool = _pool_sess
+        try:
+            # Retry once if file was temporarily locked by Windows (ERROR_SHARING_VIOLATION)
+            for attempt in range(2):
+                try:
+                    # ChronoVault™ in-RAM anti-ransomware entropy evaluation
+                    if hasattr(self.av_engine, "chronovault") and self.av_engine.chronovault.is_enabled():
+                        is_ransomware, alert = self.av_engine.chronovault.evaluate_post_write_state(
+                            pid=0, process_name="ActiveWriter", file_path=file_path
+                        )
+                        if is_ransomware and alert:
+                            logger.critical(f"CHRONOVAULT RANSOMWARE INTERCEPTED & ROLLED BACK: {file_path}")
+                            if self.on_threat_cb:
+                                t = ThreatDetection(
+                                    file_path=file_path,
+                                    file_name=Path(file_path).name,
+                                    threat_name="ChronoVault.Ransomware.EntropyBurst",
+                                    threat_category="Ransomware.ActiveBurst",
+                                    severity="critical",
+                                    detection_engine="chronovault_ram_mirage",
+                                    hash_sha256="",
+                                    hash_md5="",
+                                    detected_at=time.time()
+                                )
+                                self.on_threat_cb(t)
+                            break
 
-                threat = self.av_engine.scan_file(file_path, _prechecked_path_excl=True)
-                if threat:
-                    # Entropy-only heuristic hits on unpacked/installer helpers must not delete live files or kill processes
-                    if getattr(threat, "detection_engine", "") == "heuristic_entropy":
-                        logger.warning(f"REAL-TIME SHIELD advisory (no auto-quarantine): {threat.threat_name} in {file_path}")
-                        break
-                    logger.critical(f"REAL-TIME SHIELD TRIGGERED: {threat.threat_name} in {file_path}")
-                    # Auto quarantine
-                    q_ok = self.av_engine.quarantine.quarantine_file(file_path, threat)
-                    if not q_ok:
-                        q_err = getattr(self.av_engine.quarantine, "last_error", "")
-                        logger.warning(f"REAL-TIME SHIELD could not quarantine {file_path}: {q_err}")
-                    elif self.on_threat_cb:
-                        self.on_threat_cb(threat)
-                elif hasattr(self.av_engine, "chronovault") and self.av_engine.chronovault.is_enabled():
-                    # Refresh clean pre-write snapshot so subsequent in-place encryption can be detected and rolled back
-                    self.av_engine.chronovault.record_pre_write_snapshot(0, file_path)
-                break
-            except (PermissionError, OSError):
-                if attempt == 0:
-                    time.sleep(0.5)
-                else:
-                    logger.debug(f"File locked or inaccessible: {file_path}")
-            except Exception as e:
-                logger.debug(f"Shield scan error on {file_path}: {e}")
-                break
+                    threat = self.av_engine.scan_file(file_path, _prechecked_path_excl=True)
+                    if threat:
+                        # Entropy-only heuristic hits on unpacked/installer helpers must not delete live files or kill processes
+                        if getattr(threat, "detection_engine", "") == "heuristic_entropy":
+                            logger.warning(f"REAL-TIME SHIELD advisory (no auto-quarantine): {threat.threat_name} in {file_path}")
+                            break
+                        logger.critical(f"REAL-TIME SHIELD TRIGGERED: {threat.threat_name} in {file_path}")
+                        # Auto quarantine
+                        q_ok = self.av_engine.quarantine.quarantine_file(file_path, threat)
+                        if not q_ok:
+                            q_err = getattr(self.av_engine.quarantine, "last_error", "")
+                            logger.warning(f"REAL-TIME SHIELD could not quarantine {file_path}: {q_err}")
+                        elif self.on_threat_cb:
+                            self.on_threat_cb(threat)
+                    elif hasattr(self.av_engine, "chronovault") and self.av_engine.chronovault.is_enabled():
+                        # Refresh clean pre-write snapshot so subsequent in-place encryption can be detected and rolled back
+                        self.av_engine.chronovault.record_pre_write_snapshot(0, file_path)
+                    break
+                except (PermissionError, OSError):
+                    if attempt == 0:
+                        time.sleep(0.5)
+                    else:
+                        logger.debug(f"File locked or inaccessible: {file_path}")
+                except Exception as e:
+                    logger.debug(f"Shield scan error on {file_path}: {e}")
+                    break
+        finally:
+            if has_pool:
+                if hasattr(self.av_engine, "_scan_tls"):
+                    self.av_engine._scan_tls.pool = None
+                self.av_engine._end_hash_pool_session(_pool_sess)
 
 
 if HAS_WATCHDOG:
@@ -262,45 +274,46 @@ class RealtimeShield:
         return dirs
 
     def _poll_loop(self, watch_dirs: List[str]):
-        """Polling fallback when watchdog is unavailable: detects new or updated files recursively."""
+        """Polling fallback when watchdog is unavailable: detects new or updated files recursively via os.scandir."""
         seen_mtimes: dict = {}
+
+        def _iter_scandir_files(root_dir: str):
+            stack = [root_dir]
+            while stack and not self._poll_stop_event.is_set():
+                cur = stack.pop()
+                try:
+                    with os.scandir(cur) as it:
+                        for entry in it:
+                            if self._poll_stop_event.is_set():
+                                return
+                            try:
+                                if entry.is_symlink():
+                                    continue
+                                if entry.is_dir(follow_symlinks=False):
+                                    stack.append(entry.path)
+                                else:
+                                    yield entry.path, entry.stat(follow_symlinks=False).st_mtime_ns
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+
         for d in watch_dirs:
             if self._poll_stop_event.is_set():
                 return
-            try:
-                for root, _, files in os.walk(d):
-                    if self._poll_stop_event.is_set():
-                        return
-                    for fn in files:
-                        fp = os.path.join(root, fn)
-                        try:
-                            seen_mtimes[fp] = os.stat(fp, follow_symlinks=False).st_mtime_ns
-                        except OSError:
-                            pass
-            except OSError:
-                pass
+            for fp, mtime in _iter_scandir_files(d):
+                seen_mtimes[fp] = mtime
 
-        while not self._poll_stop_event.wait(2.0):
+        while not self._poll_stop_event.wait(3.5):
             current_paths = set()
             for d in watch_dirs:
                 if self._poll_stop_event.is_set():
                     return
-                try:
-                    for root, _, files in os.walk(d):
-                        if self._poll_stop_event.is_set():
-                            return
-                        for fn in files:
-                            p = os.path.join(root, fn)
-                            current_paths.add(p)
-                            try:
-                                mtime = os.stat(p, follow_symlinks=False).st_mtime_ns
-                            except OSError:
-                                continue
-                            if seen_mtimes.get(p) != mtime:
-                                seen_mtimes[p] = mtime
-                                self.handler.process_path(p)
-                except OSError:
-                    continue
+                for p, mtime in _iter_scandir_files(d):
+                    current_paths.add(p)
+                    if seen_mtimes.get(p) != mtime:
+                        seen_mtimes[p] = mtime
+                        self.handler.process_path(p)
             # Prune removed files so map stays bounded
             for gone in [p for p in seen_mtimes if p not in current_paths]:
                 seen_mtimes.pop(gone, None)

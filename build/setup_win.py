@@ -61,12 +61,13 @@ except (ImportError, AttributeError):
     ctypes = None
     wintypes = None
 
-APP_NAME = "Crazy Alchemy"
-APP_VERSION = "4.3.3"
-APP_CODENAME = "Symbiosis"
-PUBLISHER = "Crazy Alchemy"
+APP_NAME = "Crazy Alchemy 27"
+APP_VERSION = "1.0.1"
+# Persistent codename for this release and future versions
+APP_CODENAME = "Brain Damage GEOS"
+PUBLISHER = "Crazy Alchemy 27"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.4.3.3"
+APP_USER_MODEL_ID = "CrazyAlchemy27.SecuritySuite.1.0.1"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 
 REQUIRED_PREREQUISITES = {
@@ -136,7 +137,15 @@ def find_system_python() -> str:
                                     idx += 1
                                 except OSError:
                                     break
-                            for ver_sub in sorted(versions, reverse=True):
+                            def _ver_tuple(v_s: str):
+                                parts = []
+                                for tok in str(v_s).split("-")[0].split("."):
+                                    try:
+                                        parts.append(int(tok))
+                                    except ValueError:
+                                        parts.append(0)
+                                return tuple(parts)
+                            for ver_sub in sorted(versions, key=_ver_tuple, reverse=True):
                                 try:
                                     with winreg.OpenKey(ck, f"{ver_sub}\\InstallPath", 0, winreg.KEY_READ | access_flag) as ik:
                                         for val_name in ("ExecutablePath", ""):
@@ -343,7 +352,7 @@ def ensure_npcap_installed(prereq_dir: Optional[Path] = None, silent: bool = Fal
             target_dl.parent.mkdir(parents=True, exist_ok=True)
             print(f"  [→] Downloading Npcap installer from {NPCAP_DOWNLOAD_URL} ...")
             import urllib.request
-            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy-Setup/4.3.3"})
+            req = urllib.request.Request(NPCAP_DOWNLOAD_URL, headers={"User-Agent": "CrazyAlchemy27-Setup/1.0"})
             with urllib.request.urlopen(req, timeout=45) as resp, open(target_dl, "wb") as fh:
                 shutil.copyfileobj(resp, fh)
             if target_dl.is_file() and target_dl.stat().st_size > 100_000:
@@ -741,7 +750,7 @@ def register_windows_uninstall(install_dir: Path, target_exe: str):
                     winreg.SetValueEx(k, "NoRepair", 0, winreg.REG_DWORD, 1)
                     winreg.SetValueEx(k, "URLInfoAbout", 0, winreg.REG_SZ, "https://github.com/vitorius/crazy-alchemy")
                     winreg.SetValueEx(k, "HelpLink", 0, winreg.REG_SZ, "https://github.com/vitorius/crazy-alchemy")
-                    winreg.SetValueEx(k, "Comments", 0, winreg.REG_SZ, f"Crazy Alchemy v{APP_VERSION} ({APP_CODENAME}) - Endpoint Security Suite")
+                    winreg.SetValueEx(k, "Comments", 0, winreg.REG_SZ, f"Crazy Alchemy 27 v{APP_VERSION} ({APP_CODENAME}) - Endpoint Security Suite")
                     winreg.SetValueEx(k, "VersionMajor", 0, winreg.REG_DWORD, major_ver)
                     winreg.SetValueEx(k, "VersionMinor", 0, winreg.REG_DWORD, minor_ver)
                     winreg.SetValueEx(k, "WindowsInstaller", 0, winreg.REG_DWORD, 0)
@@ -1879,6 +1888,10 @@ def run_installation(
                     return [n for n in names if n in ("data", "config.json", "portable.txt", ".portable")]
                 return []
             shutil.copytree(cand_dir, target_dir, dirs_exist_ok=True, ignore=_dist_ignore)
+            # Always refresh app icon assets from frozen payload so desktop shortcuts always display the image icon
+            src_icons = cand_dir / "data" / "icons"
+            if src_icons.is_dir():
+                shutil.copytree(src_icons, target_dir / "data" / "icons", dirs_exist_ok=True)
             break
     # Ensure legacy executable name also maps to CrazyAlchemy.exe if only VitoriusFirewallWin.exe existed
     if not (target_dir / EXE_NAME).exists() and (target_dir / "VitoriusFirewallWin.exe").exists():
@@ -1996,12 +2009,19 @@ def run_installation(
                 lnk = d / f"{APP_NAME}.lnk"
                 if create_native_shortcut(
                     target_exe, str(lnk), icon_file,
-                    "Crazy Alchemy — Enterprise Firewall & Antivirus",
+                    f"{APP_NAME} — Enterprise Firewall & Antivirus",
                     app_id=APP_USER_MODEL_ID,
                     relaunch_cmd=relaunch_cmd,
                     relaunch_name=APP_NAME,
                     relaunch_icon=relaunch_icon,
                 ):
+                    for old_lnk_name in ("Crazy Alchemy.lnk", "Vitorius Firewall Win.lnk"):
+                        old_lnk = d / old_lnk_name
+                        if old_lnk != lnk and old_lnk.exists():
+                            try:
+                                old_lnk.unlink()
+                            except OSError:
+                                pass
                     print(f" [✓] Desktop shortcut created: {lnk}")
                     break
 
@@ -2019,7 +2039,7 @@ def run_installation(
                 sm_lnk = sm / f"{APP_NAME}.lnk"
                 if create_native_shortcut(
                     target_exe, str(sm_lnk), icon_file,
-                    "Crazy Alchemy — Enterprise Firewall & Antivirus",
+                    f"{APP_NAME} — Enterprise Firewall & Antivirus",
                     app_id=APP_USER_MODEL_ID,
                     relaunch_cmd=relaunch_cmd,
                     relaunch_name=APP_NAME,
@@ -2036,6 +2056,12 @@ def run_installation(
                 break
             except Exception:
                 continue
+
+        # Flush Windows Explorer shell/icon cache so the Crazy Alchemy 27 desktop icon renders immediately
+        try:
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+        except Exception:
+            pass
     else:
         print(" [✓] Desktop and Start Menu shortcut creation verified (cross-platform mock).")
 
@@ -2118,7 +2144,7 @@ def run_installation(
         print(" [✓] Background Windows Service registered & started.")
 
     print("\n" + "=" * 65)
-    print("  [SUCCESS] Vitorius Firewall Win Installation Completed!")
+    print(f"  [SUCCESS] {APP_NAME} v{APP_VERSION} Installation Completed!")
     print(f"  Installed Location: {target_dir}")
     print("  Desktop Icon: Ready")
     print("  System Tray Bar & Startup: Configured")

@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 logger = logging.getLogger("crazyalchemy.plugins")
 
 PLUGIN_API_VERSION = 1
-DEFAULT_APP_VERSION = "4.3.3"
+DEFAULT_APP_VERSION = "1.0.1"
 
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 SEMVER_RE = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
@@ -59,7 +59,7 @@ IGNORED_HASH_SUFFIXES = (".pyc", ".pyo")
 
 
 def _parse_semver(ver_str: str) -> Tuple[int, int, int]:
-    """Extracts (major, minor, patch) integers from version strings like '4.3.3 Symbiosis'."""
+    """Extracts (major, minor, patch) integers from version strings like '1.0.0' or '1.0'."""
     m = SEMVER_RE.search(str(ver_str or "").strip())
     if not m:
         return (0, 0, 0)
@@ -132,7 +132,7 @@ class PluginManifest:
     author: str = "Community"
     description: str = ""
     category: str = "Extension"
-    min_app_version: str = "3.5.0"
+    min_app_version: str = "1.0.0"
     max_app_version: str = ""
     plugin_api_version: int = PLUGIN_API_VERSION
     entry_point: str = "plugin.py"
@@ -176,7 +176,7 @@ class PluginManifest:
             author=str(raw.get("author") or "Unknown").strip()[:80],
             description=str(raw.get("description") or "").strip()[:400],
             category=str(raw.get("category") or "Extension").strip()[:40],
-            min_app_version=str(raw.get("min_app_version") or "3.5.0").strip()[:32],
+            min_app_version=str(raw.get("min_app_version") or "1.0.0").strip()[:32],
             max_app_version=str(raw.get("max_app_version") or "").strip()[:32],
             plugin_api_version=api_ver,
             entry_point=str(raw.get("entry_point") or "plugin.py").strip(),
@@ -540,9 +540,18 @@ class PluginManager:
                 compat_ok = False
                 compat_msg = ep_msg
 
+            # Compute directory hashes outside self._lock and reuse entry-point hash (avoids double read)
+            cur_hashes = _compute_dir_hashes(entry)
+            ep_rel = ""
+            if ep_file is not None:
+                try:
+                    ep_rel = str(ep_file.relative_to(entry)).replace("\\", "/")
+                except Exception:
+                    ep_rel = ""
+            ep_hash = cur_hashes.get(ep_rel) if ep_rel else None
+
             with self._lock:
                 st = self._state.get(manifest.plugin_id)
-                cur_hashes = _compute_dir_hashes(entry)
 
                 if st is None:
                     # Dropped manually on disk without GUI authorization: do not auto-execute
@@ -560,7 +569,9 @@ class PluginManager:
                     elif saved_hashes != cur_hashes:
                         integrity_ok = False
                         integrity_msg = "SHA-256 mismatch (files modified externally since install)"
-                    elif manifest.expected_sha256 and ep_file is not None and _sha256_file(ep_file).lower() != manifest.expected_sha256:
+                    elif manifest.expected_sha256 and ep_file is not None and (
+                        (ep_hash or _sha256_file(ep_file)).lower() != manifest.expected_sha256
+                    ):
                         integrity_ok = False
                         integrity_msg = "Entry-point SHA-256 does not match manifest 'sha256'"
                     else:
@@ -1205,7 +1216,7 @@ class PluginManager:
             "author": "Crazy Alchemy SDK",
             "description": "Reference API v1 plugin observing AegisMind™ & profile events cleanly.",
             "category": "Intelligence",
-            "min_app_version": "3.5.0",
+            "min_app_version": "1.0.0",
             "max_app_version": "5.99.99",
             "plugin_api_version": PLUGIN_API_VERSION,
             "entry_point": "plugin.py",
@@ -1222,7 +1233,7 @@ class Plugin(CrazyAlchemyPlugin):
         self.ctx = context
         self.events_seen = 0
         context.register_hook("on_aegismind_event", self.handle_aegismind)
-        context.log("info", f"Sample Observer loaded on Crazy Alchemy v{context.app_version}")
+        context.log("info", f"Sample Observer loaded on Crazy Alchemy 27 v{context.app_version}")
 
     def handle_aegismind(self, evt) -> None:
         self.events_seen += 1

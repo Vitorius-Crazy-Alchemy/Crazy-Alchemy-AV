@@ -646,9 +646,12 @@ class SymbiosisHub:
             return False, f"Invalid autonomy mode '{mode}'. Valid: {', '.join(AUTONOMY_MODES)}"
         prev = self.get_autonomy_mode()
         updates: Dict[str, Any] = {"autonomy_mode": norm}
-        if lease_holder or norm == "AEGIS_OVERRIDE":
-            updates["lease_holder"] = "" if norm == "AEGIS_OVERRIDE" else str(lease_holder)[:64]
-            updates["lease_expires_at"] = 0.0 if norm == "AEGIS_OVERRIDE" else (time.time() + max(0.0, float(lease_sec or 0.0)))
+        if lease_holder:
+            updates["lease_holder"] = str(lease_holder)[:64]
+            updates["lease_expires_at"] = time.time() + max(0.0, float(lease_sec or 0.0))
+        else:
+            updates["lease_holder"] = ""
+            updates["lease_expires_at"] = 0.0
         self._set_state_vals(updates)
         if self.profiles is not None and hasattr(self.profiles, "update_settings"):
             try:
@@ -766,7 +769,12 @@ class SymbiosisHub:
                 return False, f"Court verdict '{verdict_id}' has already been consumed."
             v_target = str(verdict.get("target_id") or "").strip()
             exp_target = str(target_id or "").strip()
-            if not exp_target or (v_target and v_target != exp_target):
+            # Global control tools (set_mode/set_autocontain/set_autolearn/disarm_traps) take no target_id
+            _global_tools = {"set_mode", "set_autocontain", "set_autolearn", "disarm_traps"}
+            if tool_name in _global_tools:
+                if v_target and v_target not in ("global", "system", tool_name):
+                    return False, f"Court verdict '{verdict_id}' target '{v_target}' is not valid for '{tool_name}'."
+            elif not exp_target or not v_target or v_target != exp_target:
                 return False, f"Court verdict '{verdict_id}' target '{v_target}' does not match '{exp_target}'."
 
         # Rate budget guard prevents runaway agent loops
@@ -1200,6 +1208,8 @@ class SymbiosisHub:
             row = conn.execute("SELECT status, assigned_agent_id FROM symbiosis_missions WHERE mission_id = ?", (str(mission_id),)).fetchone()
             if row is None:
                 return False, None, "Mission not found."
+            if row["status"] in ("COMPLETED", "FAILED", "EXPIRED"):
+                return False, None, f"Mission already finished ({row['status']})."
             if row["status"] != "PENDING" and str(row["assigned_agent_id"]) != aid:
                 return False, None, f"Mission already {row['status']} by {row['assigned_agent_id']}."
             conn.execute(
@@ -1226,9 +1236,17 @@ class SymbiosisHub:
         aid = str(agent_id or "").strip()
         with self._lock:
             conn = self._get_conn_locked()
-            row = conn.execute("SELECT mission_id, title FROM symbiosis_missions WHERE mission_id = ?", (str(mission_id),)).fetchone()
+            row = conn.execute(
+                "SELECT mission_id, title, status, assigned_agent_id FROM symbiosis_missions WHERE mission_id = ?",
+                (str(mission_id),),
+            ).fetchone()
             if row is None:
                 return False, None, "Mission not found."
+            if row["status"] not in ("PENDING", "CLAIMED"):
+                return False, None, f"Mission already {row['status']}."
+            assigned = str(row["assigned_agent_id"] or "")
+            if assigned and assigned != aid:
+                return False, None, f"Mission is assigned to '{assigned}', not '{aid}'."
             conn.execute(
                 "UPDATE symbiosis_missions SET status = ?, result_json = ?, lease_until = 0, updated_at = ? WHERE mission_id = ?",
                 (st, _safe_json(result or {}), now, str(mission_id)),
@@ -1453,13 +1471,22 @@ class SymbiosisHub:
         actor: str = "operator",
         reason: str = "",
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
-        rec = self.get_receipt(receipt_id)
-        if not rec:
-            return False, f"Receipt '{receipt_id}' not found.", None
-        if rec["status"] == "ROLLED_BACK":
-            return True, f"Receipt '{receipt_id}' was already rolled back.", rec
-        if not rec["reversible"] or not rec["undo_tool"]:
-            return False, f"Receipt '{receipt_id}' ({rec['tool_name']}) is not reversible.", rec
+        with self._lock:
+            rec = self.get_receipt(receipt_id)
+            if not rec:
+                return False, f"Receipt '{receipt_id}' not found.", None
+            if rec["status"] == "ROLLED_BACK":
+                return True, f"Receipt '{receipt_id}' was already rolled back.", rec
+            if rec["status"] == "ROLLING_BACK":
+                return False, f"Receipt '{receipt_id}' rollback is already in progress.", rec
+            if not rec["reversible"] or not rec["undo_tool"]:
+                return False, f"Receipt '{receipt_id}' ({rec['tool_name']}) is not reversible.", rec
+            conn = self._get_conn_locked()
+            conn.execute(
+                "UPDATE symbiosis_receipts SET status = 'ROLLING_BACK' WHERE receipt_id = ?",
+                (str(receipt_id),),
+            )
+            conn.commit()
         ok, msg = executor_cb(rec["undo_tool"], dict(rec["undo_args"] or {}))
         now = time.time()
         new_status = "ROLLED_BACK" if ok else "ROLLBACK_FAILED"

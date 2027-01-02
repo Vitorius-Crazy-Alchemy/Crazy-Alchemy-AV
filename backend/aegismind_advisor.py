@@ -107,7 +107,8 @@ _CONCEPT_EXPLANATIONS: Dict[str, str] = {
     ),
     "gateway": (
         "**Ollama Encrypted AI Agent Gateway** hosts a TLS 1.2+/1.3 HTTPS server on `https://127.0.0.1:49410` bridging "
-        "external AI agents to Ollama and all 36 AegisMind™ + Symbiosis tools."
+        # Refresh baseline/tool count text (actual registry has 37 tools)
+        "external AI agents to Ollama and all 37 AegisMind™ + Symbiosis tools."
     ),
     "aegismind": (
         "**AegisMind™** is Crazy Alchemy's deterministic Bayesian + Welford DNA + causal Markov security engine, "
@@ -510,11 +511,13 @@ class AegisMindAdvisor:
         dw = getattr(mw, "darkweb_monitor", None) if mw else None
         cg = getattr(mw, "chainguard_engine", None) if mw else None
 
+        subsystem_errors: List[str] = []
         am_stats: Dict[str, Any] = {}
         if eng and hasattr(eng, "get_stats"):
             try:
                 am_stats = eng.get_stats() or {}
-            except Exception:
+            except Exception as exc:
+                subsystem_errors.append(f"aegismind:{type(exc).__name__}")
                 am_stats = {}
 
         fw_sum: Dict[str, Any] = {}
@@ -522,54 +525,70 @@ class AegisMindAdvisor:
         if fw:
             try:
                 fw_sum = fw.get_summary() or {}
-            except Exception:
-                pass
+            except Exception as exc:
+                subsystem_errors.append(f"fw_core:{type(exc).__name__}")
             try:
                 panic_mode = bool(fw.get_panic_mode())
-            except Exception:
-                pass
+            except Exception as exc:
+                subsystem_errors.append(f"fw_panic:{type(exc).__name__}")
 
         active_profile = "Unknown"
         if profs and hasattr(profs, "get_active_profile"):
             try:
                 active_profile = str(profs.get_active_profile() or "Home")
-            except Exception:
-                pass
+            except Exception as exc:
+                subsystem_errors.append(f"profiles:{type(exc).__name__}")
 
         live_conns = 0
         if mon and hasattr(mon, "get_connection_stats"):
             try:
                 live_conns = int((mon.get_connection_stats() or {}).get("total", 0))
-            except Exception:
-                pass
+            except Exception as exc:
+                subsystem_errors.append(f"monitor:{type(exc).__name__}")
 
         quarantined_cnt = 0
         if av and hasattr(av, "quarantine"):
             try:
                 quarantined_cnt = len(av.quarantine.list_quarantined() or [])
-            except Exception:
-                pass
+            except Exception as exc:
+                subsystem_errors.append(f"antivirus:{type(exc).__name__}")
 
         dw_breached = 0
         if dw and hasattr(dw, "get_stats"):
             try:
                 dw_breached = int((dw.get_stats() or {}).get("compromised_accounts", 0))
-            except Exception:
-                pass
+            except Exception as exc:
+                subsystem_errors.append(f"darkweb:{type(exc).__name__}")
 
         cg_active = 0
         if cg and hasattr(cg, "get_stats"):
             try:
                 cg_active = int((cg.get_stats() or {}).get("active_suspicious_count", 0))
-            except Exception:
-                pass
+            except Exception as exc:
+                subsystem_errors.append(f"chainguard:{type(exc).__name__}")
 
         hp_traps = 0
         if hp and hasattr(hp, "get_trap_stats"):
             try:
                 hp_traps = int((hp.get_trap_stats() or {}).get("total_traps", 0))
-            except Exception:
-                pass
+            except Exception as exc:
+                subsystem_errors.append(f"honeypot:{type(exc).__name__}")
+
+        extra_subsystems: Dict[str, Any] = {}
+        if mw is not None:
+            for attr_name in ("exploit_shield", "lineage_guard", "packet_analyzer", "telemetry_shield", "defender_mgr"):
+                sub = getattr(mw, attr_name, None)
+                if sub is None:
+                    continue
+                try:
+                    if hasattr(sub, "get_stats"):
+                        extra_subsystems[attr_name] = sub.get_stats() or {}
+                    elif hasattr(sub, "get_summary"):
+                        extra_subsystems[attr_name] = sub.get_summary() or {}
+                    elif hasattr(sub, "is_enabled"):
+                        extra_subsystems[attr_name] = {"enabled": bool(sub.is_enabled())}
+                except Exception as exc:
+                    subsystem_errors.append(f"{attr_name}:{type(exc).__name__}")
 
         # Compute transparent 0-100 Security Posture Score
         score = 100
@@ -617,6 +636,15 @@ class AegisMindAdvisor:
             pen = min(10, cg_active * 3)
             score -= pen
             deductions.append(f"{cg_active} ChainGuard active alert(s) (-{pen})")
+        def_info = extra_subsystems.get("defender_mgr") or {}
+        def_rem_fail = int(def_info.get("remediation_failures", 0) or 0)
+        if def_rem_fail > 0:
+            pen = min(15, def_rem_fail * 8)
+            score -= pen
+            deductions.append(f"{def_rem_fail} unmitigated Windows Defender remediation failure(s) (-{pen})")
+        if def_info.get("sync_state") == "drift_detected":
+            score -= 8
+            deductions.append("Windows Defender drifted from desired Co-Active mode (-8)")
         if panic_mode:
             score = max(score, 85)  # Locked down is safe, though isolated
 
@@ -625,6 +653,13 @@ class AegisMindAdvisor:
             "HARDENED" if score >= 90
             else ("PROTECTED" if score >= 75 else ("ATTENTION" if score >= 55 else "AT RISK"))
         )
+        vpn_state: Dict[str, Any] = {"active": False, "state": "INACTIVE", "summary_badge": "VPN: Off (Direct)"}
+        try:
+            from backend.vpn_intel import get_vpn_status
+            vpn_state = get_vpn_status(force=False)
+        except Exception as exc:
+            subsystem_errors.append(f"vpn:{type(exc).__name__}")
+
         return {
             "posture_score": score,
             "posture_grade": grade,
@@ -639,6 +674,9 @@ class AegisMindAdvisor:
             "dw_breached": dw_breached,
             "cg_active": cg_active,
             "hp_traps": hp_traps,
+            "vpn": vpn_state,
+            "extra_subsystems": extra_subsystems,
+            "subsystem_errors": subsystem_errors,
             "am": am_stats,
         }
 
@@ -654,6 +692,28 @@ class AegisMindAdvisor:
                 "title": f"Review {am['unack_warnings_count']} unacknowledged defense warning(s)",
                 "reason": "Inspect what trap or threat fired and clear the alert badge once verified.",
                 "action_cmd": "/warnings",
+            })
+        def_info = (s.get("extra_subsystems") or {}).get("defender_mgr") or {}
+        if int(def_info.get("remediation_failures", 0) or 0) > 0:
+            recs.append({
+                "priority": "HIGH",
+                "title": f"Review {def_info['remediation_failures']} Windows Defender remediation failure(s)",
+                "reason": "Defender detected a threat but failed to clean it (Event 1118/1119); threat may remain active.",
+                "action_cmd": "/defender",
+            })
+        elif def_info.get("sync_state") == "pending_tamper_protection":
+            recs.append({
+                "priority": "MEDIUM",
+                "title": f"Finalize Windows Defender '{def_info.get('desired_mode')}' mode",
+                "reason": "Tamper Protection is ON; auto-apply is armed to switch Defender the moment you toggle it Off in Windows Security.",
+                "action_cmd": "/defender",
+            })
+        elif def_info.get("sync_state") == "drift_detected":
+            recs.append({
+                "priority": "HIGH",
+                "title": "Resolve Windows Defender Co-Active mode drift",
+                "reason": "Desired mode expects Defender Real-Time Protection ON, but it reports OFF.",
+                "action_cmd": "/defender",
             })
         if int(am.get("elevated_clusters", 0)) > 0:
             recs.append({
@@ -794,6 +854,8 @@ class AegisMindAdvisor:
                 "/symbiosis                       Dual-sovereign autonomy status & online agents\n"
                 "/agents  |  /swarm               Show live Symbiosis & AI Swarm plugin agents\n"
                 "/plugins                         Show installed plugins, versions & gateway state\n"
+                "/vpn                             Show detected VPN provider, tunnel adapter & gateway IPs\n"
+                "/defender                        Show Windows Defender mode correlation, sync state & events\n"
                 "/autonomy <mode>                 Set ADVISORY|CO_PILOT|DUAL_AUTONOMOUS|SWARM_LEAD|AEGIS_OVERRIDE\n"
                 "/court [cluster_id]              Convene Adversarial Dual-Brain Security Court\n"
                 "/missions                        List pending & recent autonomous missions\n"
@@ -1061,6 +1123,12 @@ class AegisMindAdvisor:
         if cmd == "/plugins":
             return self._fmt_plugins(), {"suggestions": ["/agents", "/symbiosis", "/status"]}
 
+        if cmd == "/vpn":
+            return self._fmt_vpn(), {"suggestions": ["/status", "/advise"]}
+
+        if cmd == "/defender":
+            return self._fmt_defender(), {"suggestions": ["/status", "/advise"]}
+
         if cmd == "/autonomy":
             hub = self.agent._get_symbiosis_hub()
             if not hub:
@@ -1115,6 +1183,8 @@ class AegisMindAdvisor:
                 low_u = str(out_u or "").strip().lower()
                 failed = (isinstance(meta_u, dict) and meta_u.get("ok") is False) or any(
                     low_u.startswith(p) for p in ("notice:", "action canceled", "error", "refused", "invalid", "unhandled", "unavailable", "could not", "tool ", "usage:", "provide ", "unknown", "failed", "cannot ")
+                ) or any(
+                    frag in low_u for frag in ("is not a valid ip", "is not initialized", "is not available", "no longer active")
                 )
                 return (not failed), str(out_u or "")
             ok, msg, _ = hub.execute_rollback(rid, _undo, actor="advisor_operator")
@@ -1136,9 +1206,11 @@ class AegisMindAdvisor:
         low = (text or "").lower().strip()
         if not low:
             return None
-        if re.search(r"\b(?:explain|what\s+is|what\s+does|how\s+does)\b", low):
+        if re.search(r"\b(?:explain|what\s+is|what\s+does|how\s+does)\b", low) and not (
+            _CLUSTER_ID_RE.search(text) or _IP_RE.search(text) or re.search(r"\bpid\s+\d+\b", low)
+        ):
             for key, explanation in _CONCEPT_EXPLANATIONS.items():
-                if key in low:
+                if re.search(rf"(?<![a-z0-9_]){re.escape(key)}(?![a-z0-9_])", low):
                     return explanation, {"suggestions": ["/symbiosis", "/agents", "/status", "/help"]}
 
         # Do not hijack threat-hunting or playbook questions that happen to mention "rogue agents" / "ai agents"
@@ -1151,6 +1223,9 @@ class AegisMindAdvisor:
 
         if re.search(r"\b(?:plugins?|gateway|legacy_v1|49410)\b", low):
             return self._fmt_plugins(), {"suggestions": ["/agents", "/symbiosis", "/status"]}
+
+        if not is_hunt_or_pb and re.search(r"\b(?:vpn|wireguard|openvpn|nordvpn|protonvpn|mullvad|surfshark|tailscale|zerotier|warp)\b", low):
+            return self._fmt_vpn(), {"suggestions": ["/status", "/advise"]}
 
         if re.search(r"\b(?:missions?|mission\s+queue)\b", low):
             return self._handle_slash_command("/missions")
@@ -1174,8 +1249,11 @@ class AegisMindAdvisor:
     def is_grounded_fastpath(self, text: str) -> bool:
         """Returns True if the query has a 100%-grounded deterministic local handler."""
         low = (text or "").lower().strip()
-        if re.search(r"\b(?:explain|what\s+is|what\s+does|how\s+does)\b", low) and any(k in low for k in _CONCEPT_EXPLANATIONS):
-            return True
+        if re.search(r"\b(?:explain|what\s+is|what\s+does|how\s+does)\b", low) and not (
+            _CLUSTER_ID_RE.search(text) or _IP_RE.search(text) or re.search(r"\bpid\s+\d+\b", low)
+        ):
+            if any(re.search(rf"(?<![a-z0-9_]){re.escape(k)}(?![a-z0-9_])", low) for k in _CONCEPT_EXPLANATIONS):
+                return True
         is_hunt_or_pb = bool(re.search(r"\b(?:hunt|playbook|triage|remediate|contain|freeze)\b", low))
         if not is_hunt_or_pb and (
             any(k in low for k in ("running agent", "online agent", "ai swarm", "swarm agent", "connected agent", "recognize agent", "recognise agent", "see agent"))
@@ -1189,13 +1267,16 @@ class AegisMindAdvisor:
     def _handle_natural_language(self, text: str, *, _allow_llm: bool = True, _allow_mutations: bool = True) -> Tuple[str, Dict[str, Any]]:
         low = text.lower().strip()
 
-        # Natural suggestion saving ALWAYS handled deterministically first
+        # Natural suggestion saving (skip operational requests like "please add 1.2.3.4 to blocklist" or "build a playbook")
         sug_match = re.match(
             r"^(?:i\s+suggest|suggestion\s*:|feature\s+request\s*:|we\s+should\s+(?:add|make|build)|please\s+(?:add|make|build)|idea\s*:|todo\s*:)\s+(.+)",
             text,
             re.IGNORECASE,
         )
-        if sug_match:
+        if sug_match and not (
+            _IP_RE.search(sug_match.group(1))
+            or re.search(r"\b(?:blocklist|whitelist|allowlist|playbook|trap|traps|exclusion|rule\s+for)\b", sug_match.group(1), re.IGNORECASE)
+        ):
             idea = sug_match.group(1).strip()
             item = self.add_suggestion(idea, source="user")
             return (
@@ -1229,8 +1310,17 @@ class AegisMindAdvisor:
             if len(target) >= 4 and not any(w in target.lower() for w in ("my system", "status", "traps", "warnings")):
                 return self._fmt_analyze(target), {"suggestions": ["/status", "/advise"]}
 
-        # Block/unblock IP in plain English
-        ip_m = _IP_RE.search(text)
+        # Block/unblock valid IP in plain English (ignore version strings like 1.0.0.1 / 4.3.3.1 or invalid octets)
+        ip_m = None
+        for _cand_m in _IP_RE.finditer(text):
+            _cand_ip = _cand_m.group(0)
+            try:
+                _octs = [int(x) for x in _cand_ip.split(".")]
+                if len(_octs) == 4 and all(0 <= x <= 255 for x in _octs) and not _cand_ip.startswith(("1.0.0.", "4.3.3.")):
+                    ip_m = _cand_m
+                    break
+            except ValueError:
+                continue
         if _allow_mutations and ip_m and re.search(r"\b(?:block|ban|unblock|unban)\b", low):
             if re.search(r"\b(?:unblock|unban)\b", low):
                 return self._exec_unblock_ip(ip_m.group(0))
@@ -1266,6 +1356,10 @@ class AegisMindAdvisor:
         # Firewall / profile / ports / zone / panic
         if re.search(r"\b(?:firewall|blocked\s+ips?|open\s+ports?|profile|zone|panic|gaming)\b", low):
             return self._fmt_firewall(), {"suggestions": ["/status", "/hunt network", "/traps"]}
+
+        # Windows Defender coexistence / passive mode / correlation
+        if re.search(r"\b(?:windows\s+defender|defender|tamper\s+protection|passive\s+mode)\b", low):
+            return self._fmt_defender(), {"suggestions": ["/defender", "/status", "/advise"]}
 
         # Antivirus / quarantine / DarkWeb
         if re.search(r"\b(?:antivirus|quarantine|dark\s*web|breach(?:es|ed)?|malware\s+scan)\b", low):
@@ -1445,9 +1539,11 @@ class AegisMindAdvisor:
             else ("ACTIVE GUARD" if (am.get("is_enabled") and am.get("is_running")) else ("PAUSED" if not am.get("is_enabled") else "STANDBY"))
         )
         traps_lbl = f"ON ({am.get('trap_profile', 'adaptive')}, {am.get('brain_managed_ports_count', 0)} ports / {am.get('brain_managed_canaries_count', 0)} canaries)" if am.get("brain_traps_enabled") else "OFF"
+        vpn_info = s.get("vpn") or {}
+        vpn_lbl = str(vpn_info.get("summary_badge") or "VPN: Off (Direct)")
         lines = [
             f"**Security Posture: {s['posture_score']}/100 — {s['posture_grade']}**",
-            f"- Profile: **{s['active_profile']}** | Zone: `{s['default_zone']}` | Panic Lockdown: `{'ON' if s['panic_mode'] else 'OFF'}`",
+            f"- Profile: **{s['active_profile']}** | Zone: `{s['default_zone']}` | Panic Lockdown: `{'ON' if s['panic_mode'] else 'OFF'}` | **{vpn_lbl}**",
             f"- Network: **{s['live_conns']}** live sockets | **{s['blocked_ips']}** blocked IPs | **{s['open_ports']}** open ports",
             f"- AegisMind™: **{state}** | Auto-Contain: `{'ON' if am.get('auto_contain') else 'OFF'}` | Auto-Learn: `{'ON' if am.get('auto_learn') else 'OFF'}`",
             f"- Brain Traps: **{traps_lbl}** | Phantom MCP: `127.0.0.1:{am.get('phantom_port') or 'OFF'}` | Warnings: `{'ON' if am.get('warn_on_action', True) else 'OFF'}`",
@@ -1458,6 +1554,57 @@ class AegisMindAdvisor:
             lines.append("\n**Score deductions:** " + "; ".join(s["deductions"]))
         else:
             lines.append("\nEverything monitored is hardened and green.")
+        return "\n".join(lines)
+
+    def _fmt_defender(self) -> str:
+        mw = self.main_win
+        mgr = getattr(mw, "defender_mgr", None) if mw else None
+        if not mgr:
+            return "Windows Defender correlation manager is not initialized."
+        st = mgr.get_correlation_snapshot() if hasattr(mgr, "get_correlation_snapshot") else (mgr.get_stats() if hasattr(mgr, "get_stats") else {})
+        lines = [
+            f"**Windows Defender Correlation — Sync: `{st.get('sync_state', 'unknown')}`**",
+            f"- Desired Mode: **{st.get('desired_mode', 'unknown')}** | Actual Effective: `{st.get('actual_effective_mode', 'unknown')}` | AMRunningMode: `{st.get('am_running_mode', 'Unknown')}`",
+            f"- Real-Time Protection: `{'ON' if st.get('realtime_monitoring', True) else 'OFF'}` | Behavior Monitor: `{'ON' if st.get('behavior_monitoring', True) else 'OFF'}` | Tamper Protection: `{'ON' if st.get('tamper_protection_active', False) else 'OFF'}`",
+            f"- Exclusions Verified: `{'Yes' if st.get('exclusions_verified') else 'No'}` (missing: `{st.get('missing_exclusions_count', 0)}`) | Signatures Out-of-Date: `{'YES' if st.get('signatures_out_of_date') else 'No'}`",
+            f"- Correlated Events: **{st.get('events_correlated', 0)}** | Threats Detected: **{st.get('threats_detected', 0)}** | Remediation Failures: **{st.get('remediation_failures', 0)}** | Tamper Blocks: **{st.get('tamper_blocks_seen', 0)}**",
+        ]
+        guidance = str(st.get("guidance") or "").strip()
+        if guidance:
+            lines.append(f"- Guidance: {guidance}")
+        rec = st.get("recent_events") or []
+        if rec:
+            lines.append("\n**Recent Correlated Defender Events:**")
+            for ev in rec[:6]:
+                lines.append(f"- `[ID {ev.get('event_id')}]` ({ev.get('severity', 'info')}) {ev.get('summary', '')}")
+        return "\n".join(lines)
+
+    def _fmt_vpn(self) -> str:
+        try:
+            from backend.vpn_intel import get_vpn_status
+            vst = get_vpn_status(force=True)
+        except Exception as exc:
+            return f"VPN correlation engine unavailable: `{exc}`"
+        state = str(vst.get("state") or "INACTIVE")
+        if state == "INACTIVE":
+            return (
+                "**VPN Status: Off (Direct Connection)**\n"
+                "- No recognized VPN client daemon or active virtual tunnel adapter detected.\n"
+                "- Supports 25+ providers (NordVPN, Proton VPN, Mullvad, Surfshark, ExpressVPN, CyberGhost, PIA, Windscribe, Tailscale, Cloudflare WARP, ZeroTier, WireGuard, OpenVPN, Cisco, GlobalProtect, FortiClient, and more)."
+            )
+        lines = [
+            f"**VPN Status: {state}** — **{vst.get('primary_provider') or 'VPN'}** (`{vst.get('primary_protocol') or 'Tunnel'}`)",
+        ]
+        for prov in (vst.get("providers") or [])[:6]:
+            t_lbl = "TUNNEL UP" if prov.get("tunnel_active") else "STANDBY"
+            adps = ", ".join(prov.get("adapter_names") or []) or "no adapter up"
+            tips = ", ".join(prov.get("tunnel_ips") or []) or "—"
+            gws = ", ".join((prov.get("gateway_endpoints") or [])[:4]) or "—"
+            procs = ", ".join((prov.get("processes") or [])[:4]) or "—"
+            lines.append(
+                f"- **{prov.get('name')}** [{t_lbl}] ({prov.get('category')}, `{prov.get('protocol')}`)\n"
+                f"  Adapter: `{adps}` | Tunnel IP: `{tips}` | Gateway: `{gws}` | Process: `{procs}`"
+            )
         return "\n".join(lines)
 
     def _fmt_threats(self) -> str:
@@ -1539,10 +1686,27 @@ class AegisMindAdvisor:
     def _fmt_analyze(self, target: str) -> str:
         if not self.engine:
             return "AegisMind engine is not initialized."
+        decoded_chunks: List[str] = []
+        try:
+            from backend.aegismind_brain import _deobfuscate_command_line
+            _canon, decoded_chunks, _was_obf = _deobfuscate_command_line(target)
+        except Exception:
+            decoded_chunks = []
         sim = self.engine.simulate_counterfactual(command_or_path=target, compute_ablations=True, compute_replay=False)
         res = sim.get("result") or {}
         tp = sim.get("tipping_point")
         factors = res.get("top_factors") or ["No elevated factors"]
+        mitre = []
+        try:
+            from backend.aegismind_agent import map_mitre_techniques
+            mitre = map_mitre_techniques([target] + decoded_chunks + list(factors))
+        except Exception:
+            mitre = []
+        if hasattr(self, "agent") and self.agent is not None:
+            self.agent.memory.last_command = target[:500]
+            if mitre:
+                self.agent.memory.last_mitre_ids = [m["technique_id"] for m in mitre[:6]]
+            self.agent.memory.updated_at = time.time()
         lines = [
             f"**Counterfactual AI Analysis** (`{target[:90]}`):",
             f"- Threat Probability: **{res.get('threat_pct', 0)}%** (logit `{res.get('total_logit', 0):+.2f}`)",
@@ -1550,6 +1714,10 @@ class AegisMindAdvisor:
             f"- Predicted Next Phase: `{res.get('predicted_next_phase') or 'None'}`",
             "- Top Factors: " + "; ".join(factors[:4]),
         ]
+        if decoded_chunks:
+            lines.append(f"- **Decoded Payload Preview:** `{decoded_chunks[0][:180]}`")
+        if mitre:
+            lines.append("- **MITRE ATT&CK:** " + ", ".join(f"`{m['technique_id']}`" for m in mitre[:6]))
         if tp:
             lines.append(f"- **Tipping Point:** removing `{tp['item']}` shifts risk `{tp['delta_pct']:+d}%` → `{tp['new_action']}`")
         return "\n".join(lines)
@@ -1559,11 +1727,18 @@ class AegisMindAdvisor:
             ipaddress.ip_address(ip_str)
         except ValueError:
             return f"`{ip_str}` is not a valid IP address."
+        mw = self.main_win
+        fw = getattr(mw, "fw_core", None) if mw else (getattr(self.engine, "fw_core", None) if self.engine else None)
+        ip_hist = getattr(mw, "ip_history", None) if mw else None
         hits = []
+        cluster_hits = []
         if self.engine:
             for e in self.engine.get_recent_events(limit=120):
                 if str(e.get("remote_ip") or "") == ip_str:
                     hits.append(f"`[{e.get('timestamp_str')}]` {e.get('signal_type')} — {e.get('action_taken')}")
+            for cl in self.engine.get_active_clusters(limit=30, min_score=0.0):
+                if ip_str in (cl.get("remote_ips_seen") or cl.get("remote_ips") or []):
+                    cluster_hits.append(f"`{cl.get('cluster_id')}` ({cl.get('root_name')})")
         lines = [f"**IP Investigation: `{ip_str}`**"]
         if is_non_routable_or_critical_ip(ip_str, include_private=True):
             lines.append("- Scope: **Private / Loopback / Critical** (protected from auto-blocking).")
@@ -1571,6 +1746,20 @@ class AegisMindAdvisor:
             lines.append("- Scope: **Protected Gaming Infrastructure** (protected from auto-blocking).")
         else:
             lines.append("- Scope: **Public WAN** (eligible for `/block` if hostile).")
+        if fw and hasattr(fw, "is_ip_blocked"):
+            try:
+                lines.append(f"- Firewall Status: **{'BLOCKED' if fw.is_ip_blocked(ip_str) else 'NOT BLOCKED'}**")
+            except Exception:
+                pass
+        if cluster_hits:
+            lines.append("- Active Clusters Contacting IP: " + ", ".join(cluster_hits[:5]))
+        if ip_hist and hasattr(ip_hist, "get_ip_summary"):
+            try:
+                h_sum = ip_hist.get_ip_summary(ip_str)
+                if h_sum:
+                    lines.append(f"- Historical Connections: {h_sum}")
+            except Exception:
+                pass
         if hits:
             lines.append(f"- Recent AegisMind hits (**{len(hits)}**):")
             for h in hits[:6]:

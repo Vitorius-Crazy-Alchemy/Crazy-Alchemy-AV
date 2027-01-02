@@ -721,6 +721,135 @@ def flush_dns_cache() -> Tuple[bool, str]:
     return False, (r.stderr or r.stdout or "Failed to flush DNS cache.").strip()
 
 
+def _normalize_ip_for_compare(ip_str: str) -> str:
+    clean = str(ip_str or "").strip().lower()
+    if not clean:
+        return ""
+    try:
+        return str(ipaddress.ip_address(clean))
+    except ValueError:
+        return clean
+
+
+def get_expected_dns_ips(cfg: Dict[str, Any]) -> Tuple[List[str], List[str]]:
+    """Returns validated (ipv4_list, ipv6_list) expected for a saved secure_dns_config dict."""
+    if not isinstance(cfg, dict):
+        return [], []
+    pid = str(cfg.get("provider_id") or "").strip()
+    enable_ipv6 = bool(cfg.get("enable_ipv6", True))
+    if pid == "custom":
+        ipv4 = _validate_ip_list(cfg.get("custom_ipv4") or [], 4)
+        ipv6 = _validate_ip_list(cfg.get("custom_ipv6") or [], 6) if enable_ipv6 else []
+        return ipv4, ipv6
+    prov = get_dns_provider(pid)
+    if not prov:
+        return [], []
+    ipv4 = _validate_ip_list(prov.get("ipv4") or [], 4)
+    ipv6 = _validate_ip_list(prov.get("ipv6") or [], 6) if enable_ipv6 else []
+    return ipv4, ipv6
+
+
+def _match_saved_adapter(adapters: Sequence[Dict[str, Any]], saved_name: str, saved_desc: str = "") -> Optional[Dict[str, Any]]:
+    """Matches a saved adapter by exact alias (case-insensitive), falling back to interface description."""
+    target_name = str(saved_name or "").strip().lower()
+    target_desc = str(saved_desc or "").strip().lower()
+    for a in adapters or ():
+        if str(a.get("name") or "").strip().lower() == target_name and target_name:
+            return a
+    if target_desc:
+        for a in adapters or ():
+            if str(a.get("description") or "").strip().lower() == target_desc:
+                return a
+    return None
+
+
+def _adapter_matches_expected_dns(adapter: Dict[str, Any], expected_v4: Sequence[str], expected_v6: Sequence[str]) -> bool:
+    """Checks whether the live adapter already has the saved DNS servers configured."""
+    cur_v4 = [_normalize_ip_for_compare(x) for x in (adapter.get("dns_ipv4") or []) if x]
+    exp_v4 = [_normalize_ip_for_compare(x) for x in (expected_v4 or []) if x]
+    if exp_v4 and cur_v4 != exp_v4:
+        return False
+    cur_v6 = [_normalize_ip_for_compare(x) for x in (adapter.get("dns_ipv6") or []) if x]
+    exp_v6 = [_normalize_ip_for_compare(x) for x in (expected_v6 or []) if x]
+    if exp_v6 and cur_v6 != exp_v6:
+        return False
+    return bool(exp_v4 or exp_v6)
+
+
+def restore_saved_secure_dns(
+    profiles_mgr: Any,
+    fw_logger: Any = None,
+    *,
+    force: bool = False,
+) -> Tuple[bool, str]:
+    """
+    Checks persisted `secure_dns_config` in `profiles_mgr` and re-applies it on startup/reboot
+    whenever Windows DHCP, Wi-Fi reconnect, or an update reset the adapter's DNS servers.
+    """
+    if sys.platform != "win32":
+        return False, "Supported on Windows only."
+    if profiles_mgr is None or not hasattr(profiles_mgr, "get_setting"):
+        return False, "Profile manager unavailable."
+
+    cfg = profiles_mgr.get_setting("secure_dns_config", None)
+    if not isinstance(cfg, dict) or not cfg.get("enabled") or not cfg.get("persist_on_reboot", True):
+        return False, "No persistent Secure DNS configuration enabled."
+
+    saved_name = str(cfg.get("adapter_name") or "").strip()
+    saved_desc = str(cfg.get("adapter_description") or "").strip()
+    pid = str(cfg.get("provider_id") or "").strip()
+    if not saved_name and not saved_desc:
+        return False, "Saved Secure DNS config is missing adapter identity."
+
+    try:
+        exp_v4, exp_v6 = get_expected_dns_ips(cfg)
+    except ValueError as exc:
+        return False, f"Invalid saved Secure DNS config: {exc}"
+    if not exp_v4 and not exp_v6:
+        return False, "Saved Secure DNS config has no valid DNS servers."
+
+    adapters = get_network_adapters()
+    matched = _match_saved_adapter(adapters, saved_name, saved_desc)
+    if matched is None:
+        msg = f"Saved DNS adapter '{saved_name or saved_desc}' not currently present; skipping restore."
+        logger.debug(msg)
+        return False, msg
+
+    eff_adapter = str(matched.get("name") or saved_name).strip()
+    if not force and _adapter_matches_expected_dns(matched, exp_v4, exp_v6):
+        return True, f"Saved Secure DNS already active on '{eff_adapter}'."
+
+    ok, msg = apply_secure_dns(
+        eff_adapter,
+        pid,
+        enable_doh=bool(cfg.get("enable_doh", True)),
+        enable_dot=bool(cfg.get("enable_dot", False)),
+        allow_udp_fallback=bool(cfg.get("allow_udp_fallback", True)),
+        enable_ipv6=bool(cfg.get("enable_ipv6", True)),
+        custom_ipv4=cfg.get("custom_ipv4") or [],
+        custom_ipv6=cfg.get("custom_ipv6") or [],
+        custom_doh_url=str(cfg.get("custom_doh_url") or ""),
+        custom_dot_host=str(cfg.get("custom_dot_host") or ""),
+    )
+    if ok:
+        restored_msg = f"Restored saved Secure DNS after reboot/drift: {msg}"
+        logger.info(restored_msg)
+        if fw_logger is not None and hasattr(fw_logger, "log_event"):
+            try:
+                fw_logger.log_event("device_dns_restored", "info", restored_msg)
+            except Exception:
+                pass
+        return True, restored_msg
+
+    logger.warning(f"Failed to restore saved Secure DNS on '{eff_adapter}': {msg}")
+    if fw_logger is not None and hasattr(fw_logger, "log_event"):
+        try:
+            fw_logger.log_event("device_dns_restore_failed", "warning", f"Could not restore saved DNS on '{eff_adapter}': {msg}")
+        except Exception:
+            pass
+    return False, msg
+
+
 def measure_dns_latency(provider: Dict[str, Any], timeout: float = 1.5) -> Dict[str, Any]:
     """Measures TCP connect latency (ms) to port 53, 853 (DoT), and 443 (DoH) for a DNS provider."""
     ips = provider.get("ipv4") or []
@@ -892,35 +1021,60 @@ def _iter_temp_category_targets() -> List[Dict[str, Any]]:
 
 
 def _scan_dir_size_and_files(root_dir: str, cancel_event: Optional[threading.Event] = None) -> Tuple[int, int]:
+    """Fast recursive directory size/count scanner using os.scandir() (avoids per-file lstat syscalls on NTFS)."""
     total_bytes = 0
     file_count = 0
     if not root_dir or not os.path.isdir(root_dir):
         return 0, 0
-    try:
-        for dirpath, dirnames, filenames in os.walk(root_dir):
-            if cancel_event and cancel_event.is_set():
-                break
-            dirnames[:] = [
-                d for d in dirnames
-                if not os.path.islink(os.path.join(dirpath, d))
-                and not (hasattr(os.path, "isjunction") and os.path.isjunction(os.path.join(dirpath, d)))
-            ]
-            for fn in filenames:
-                fp = os.path.join(dirpath, fn)
-                try:
-                    st = os.lstat(fp)
-                    total_bytes += int(st.st_size)
-                    file_count += 1
-                except OSError:
-                    continue
-    except OSError:
-        pass
+    stack = [root_dir]
+    while stack:
+        if cancel_event and cancel_event.is_set():
+            break
+        cur_dir = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if hasattr(os.path, "isjunction") and os.path.isjunction(entry.path):
+                                continue
+                            stack.append(entry.path)
+                        else:
+                            total_bytes += int(entry.stat(follow_symlinks=False).st_size)
+                            file_count += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
     return total_bytes, file_count
 
 
 def _get_recycle_bin_stats() -> Tuple[int, int]:
     if sys.platform != "win32":
         return 0, 0
+    # Native Shell32 SHQueryRecycleBinW (<1ms, zero PowerShell spawn)
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _SHQUERYRBINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("i64Size", ctypes.c_longlong),
+                ("i64NumItems", ctypes.c_longlong),
+            ]
+
+        info = _SHQUERYRBINFO()
+        info.cbSize = ctypes.sizeof(_SHQUERYRBINFO)
+        hr = ctypes.windll.shell32.SHQueryRecycleBinW(None, ctypes.byref(info))
+        if hr == 0:
+            return max(0, int(info.i64Size)), max(0, int(info.i64NumItems))
+    except Exception:
+        pass
     cmd = (
         "$sh = New-Object -ComObject Shell.Application; "
         "$rb = $sh.Namespace(10); "
@@ -1342,6 +1496,99 @@ def is_hibernation_enabled() -> Optional[bool]:
     if val is None:
         return None
     return bool(int(val))
+
+
+def restore_saved_win11_optimizations(
+    profiles_mgr: Any,
+    fw_logger: Any = None,
+    *,
+    include_hkcu: bool = True,
+    include_hklm: bool = True,
+) -> Dict[str, Any]:
+    """
+    Re-applies persisted `win11_optimizations_config` tweaks (enabled/reverted registry tweaks,
+    power plan, and hibernation) when Windows updates, OEM utilities, or reboot reset them.
+    Skips HKCU when running as SYSTEM service and skips HKLM/powercfg when non-elevated.
+    """
+    result: Dict[str, Any] = {"restored": [], "already_ok": 0, "failed": []}
+    if sys.platform != "win32":
+        return result
+    if profiles_mgr is None or not hasattr(profiles_mgr, "get_setting"):
+        return result
+
+    cfg = profiles_mgr.get_setting("win11_optimizations_config", None)
+    if not isinstance(cfg, dict) or not cfg.get("persist_on_reboot", True):
+        return result
+
+    opt_map = {o["id"]: o for o in WINDOWS11_OPTIMIZATIONS}
+    enabled_ids = [str(x) for x in (cfg.get("enabled_ids") or []) if str(x) in opt_map]
+    reverted_ids = [
+        str(x) for x in (cfg.get("reverted_ids") or [])
+        if str(x) in opt_map and str(x) not in enabled_ids
+    ]
+
+    def _sync_opt(oid: str, target_enable: bool) -> None:
+        opt = opt_map[oid]
+        is_hklm = (opt["hive"] == "HKLM")
+        if (is_hklm and not include_hklm) or (not is_hklm and not include_hkcu):
+            return
+        cur = _reg_read(opt["hive"], opt["subkey"], opt["value_name"])
+        desired = opt["opt_value"] if target_enable else opt["default_value"]
+        if cur is not None and str(cur) == str(desired):
+            result["already_ok"] += 1
+            return
+        if not target_enable and cur is None:
+            result["already_ok"] += 1
+            return
+        ok, msg = apply_optimization(oid, enable=target_enable)
+        (result["restored"] if ok else result["failed"]).append(msg)
+
+    for oid in enabled_ids:
+        _sync_opt(oid, True)
+    for oid in reverted_ids:
+        _sync_opt(oid, False)
+
+    if include_hklm:
+        saved_guid = str(cfg.get("power_plan_guid") or "").strip().lower()
+        if saved_guid and re.fullmatch(r"[0-9a-f\-]{36}", saved_guid):
+            plans = get_power_plans()
+            active_guid = next((str(p.get("guid") or "").lower() for p in plans if p.get("active")), "")
+            available_guids = {str(p.get("guid") or "").lower(): str(p.get("name") or "") for p in plans}
+            if active_guid == saved_guid:
+                result["already_ok"] += 1
+            elif saved_guid in available_guids:
+                ok, msg = set_power_plan(saved_guid)
+                p_lbl = available_guids.get(saved_guid) or str(cfg.get("power_plan_name") or saved_guid)
+                (result["restored"] if ok else result["failed"]).append(
+                    f"Power plan '{p_lbl}': {msg}"
+                )
+
+        saved_hib = cfg.get("hibernation_enabled", None)
+        if isinstance(saved_hib, bool):
+            cur_hib = is_hibernation_enabled()
+            if cur_hib is saved_hib:
+                result["already_ok"] += 1
+            else:
+                ok, msg = set_hibernation(saved_hib)
+                (result["restored"] if ok else result["failed"]).append(msg)
+
+    if result["restored"]:
+        summary = f"Restored {len(result['restored'])} saved Win11 optimization(s): " + "; ".join(result["restored"])
+        logger.info(summary)
+        if fw_logger is not None and hasattr(fw_logger, "log_event"):
+            try:
+                fw_logger.log_event("device_optimize_restored", "info", summary)
+            except Exception:
+                pass
+    if result["failed"]:
+        fail_msg = "Failed restoring Win11 optimization(s): " + "; ".join(result["failed"])
+        logger.warning(fail_msg)
+        if fw_logger is not None and hasattr(fw_logger, "log_event"):
+            try:
+                fw_logger.log_event("device_optimize_restore_failed", "warning", fail_msg)
+            except Exception:
+                pass
+    return result
 
 
 # ══════════════════════════════════════════════════════════════════════

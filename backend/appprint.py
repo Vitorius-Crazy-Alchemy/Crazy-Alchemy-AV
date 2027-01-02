@@ -325,18 +325,26 @@ class AppPrintEngine:
             if is_non_routable_or_critical_ip(r_ip, include_private=True):
                 continue
 
+            if c.pid == os.getpid():
+                continue
+
             cached_meta = pid_cache.get(c.pid)
             if cached_meta and (now_meta - cached_meta[0]) < 15.0:
-                app_name, exe_path = cached_meta[1], cached_meta[2]
+                app_name, exe_path, is_suite = cached_meta[1], cached_meta[2], cached_meta[3]
             else:
                 try:
                     p = psutil.Process(c.pid)
                     app_name, exe_path = p.name().lower(), (p.exe() or "")
+                    try:
+                        from backend.antivirus import is_antivirus_process
+                        is_suite = bool(is_antivirus_process(p))
+                    except Exception:
+                        is_suite = False
                 except Exception:
-                    app_name, exe_path = "unknown", ""
-                pid_cache[c.pid] = (now_meta, app_name, exe_path)
+                    app_name, exe_path, is_suite = "unknown", "", False
+                pid_cache[c.pid] = (now_meta, app_name, exe_path, is_suite)
 
-            if app_name in ("unknown", "system"):
+            if is_suite or app_name in ("unknown", "system"):
                 continue
 
             if app_name not in app_activity:
@@ -352,8 +360,14 @@ class AppPrintEngine:
             connections = data["conns"]
             exe_path = data["exe_path"]
             conn_count = len(connections)
+            try:
+                from backend.vpn_intel import is_recognized_vpn_process
+                is_vpn_app, _vpn_name = is_recognized_vpn_process(process_name=app_name, exe_path=exe_path)
+            except Exception:
+                is_vpn_app = False
             is_trusted_app = (
-                is_gaming_or_anticheat_process(app_name, exe_path)
+                is_vpn_app
+                or is_gaming_or_anticheat_process(app_name, exe_path)
                 or is_jit_or_dynamic_runtime_process(app_name, exe_path)
                 or (bool(exe_path) and is_trusted_signed_binary_cached(exe_path))
             )

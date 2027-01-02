@@ -218,9 +218,8 @@ class ChronoVaultEngine:
                 return False
 
             with open(file_path, "rb") as f:
-                header = f.read(4096)
-                f.seek(0)
                 data = f.read()
+            header = data[:4096]
 
             entropy = calculate_entropy(header)
             magic = header[:16]
@@ -262,7 +261,8 @@ class ChronoVaultEngine:
                     self._path_snapshots[path_key] = snapshot
 
                 self._current_buffer_bytes += len(data)
-                self._total_interceptions += 1
+                if pid > 0:
+                    self._total_interceptions += 1
 
             return True
         except Exception as e:

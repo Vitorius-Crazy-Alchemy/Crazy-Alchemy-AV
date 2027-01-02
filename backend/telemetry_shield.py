@@ -714,7 +714,7 @@ class TelemetryShieldEngine:
                     "updated_at": local_now_iso(timespec="seconds"),
                 }
             tmp = self.state_file.with_name(f".{self.state_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
             os.replace(tmp, self.state_file)
         except Exception as exc:
             logger.debug(f"Could not persist telemetry shield state: {exc}")
@@ -1117,7 +1117,13 @@ class TelemetryShieldEngine:
             return verdict
 
         # Resolve enforcement action state so Audit Enterprise recognizes Blocked vs Exposed!
-        if is_blocked or (self.fw_core and norm_ip and hasattr(self.fw_core, "is_ip_blocked") and self.fw_core.is_ip_blocked(norm_ip)):
+        _ip_blk_live = False
+        if not is_blocked and self.fw_core and norm_ip and hasattr(self.fw_core, "is_ip_blocked"):
+            try:
+                _ip_blk_live = bool(self.fw_core.is_ip_blocked(norm_ip, allow_stale=True))
+            except TypeError:
+                _ip_blk_live = bool(self.fw_core.is_ip_blocked(norm_ip))
+        if is_blocked or _ip_blk_live:
             verdict.action = "BLOCKED"
         elif self.is_enabled() and self.get_mode() != "monitor":
             verdict.action = "EXPOSED"
@@ -1435,7 +1441,7 @@ class TelemetryShieldEngine:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "CrazyAlchemy-TelemetryShield/4.3.3 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy27-TelemetryShield/1.0 (Windows 11 x64)",
                 "Accept": "text/plain, */*",
             },
         )
@@ -1512,13 +1518,32 @@ class TelemetryShieldEngine:
             custom_doms = set(self._custom_domains)
             custom_procs = set(self._custom_processes)
 
+        rule_idx = None
+        if self.fw_core and hasattr(self.fw_core, "get_cyber_map_rule_index") and hasattr(self.fw_core, "is_ip_in_rule_index"):
+            try:
+                rule_idx = self.fw_core.get_cyber_map_rule_index()
+            except Exception:
+                rule_idx = None
+
+        def _is_tel_ip_blocked(ip_val: str) -> bool:
+            if not self.fw_core:
+                return False
+            if rule_idx is not None:
+                return bool(self.fw_core.is_ip_in_rule_index(ip_val, rule_idx))
+            if hasattr(self.fw_core, "is_ip_blocked"):
+                try:
+                    return bool(self.fw_core.is_ip_blocked(ip_val, allow_stale=True))
+                except TypeError:
+                    return bool(self.fw_core.is_ip_blocked(ip_val))
+            return False
+
         if kind in ("all", "ip"):
             if include_builtin:
                 for ip, (cat, vendor, desc) in KNOWN_TELEMETRY_IPS.items():
                     if ip == "198.51.100.42" and ip not in custom_ips:
                         continue
                     if _matches(ip, cat, vendor, desc, "built-in"):
-                        is_blk = bool(self.fw_core and hasattr(self.fw_core, "is_ip_blocked") and self.fw_core.is_ip_blocked(ip))
+                        is_blk = _is_tel_ip_blocked(ip)
                         results.append({
                             "indicator": ip, "kind": "ip", "category": cat, "vendor": vendor,
                             "description": desc, "source": "Built-in", "blocked": is_blk,
@@ -1528,7 +1553,7 @@ class TelemetryShieldEngine:
                     if ip in KNOWN_TELEMETRY_IPS:
                         continue
                     if _matches(ip, cat, vendor, desc, "online"):
-                        is_blk = bool(self.fw_core and hasattr(self.fw_core, "is_ip_blocked") and self.fw_core.is_ip_blocked(ip))
+                        is_blk = _is_tel_ip_blocked(ip)
                         results.append({
                             "indicator": ip, "kind": "ip", "category": cat, "vendor": vendor,
                             "description": desc, "source": "Online Synced", "blocked": is_blk,
@@ -1536,7 +1561,7 @@ class TelemetryShieldEngine:
             if include_custom:
                 for ip in sorted(custom_ips):
                     if _matches(ip, "custom", "user"):
-                        is_blk = bool(self.fw_core and hasattr(self.fw_core, "is_ip_blocked") and self.fw_core.is_ip_blocked(ip))
+                        is_blk = _is_tel_ip_blocked(ip)
                         results.append({
                             "indicator": ip, "kind": "ip", "category": "custom_telemetry", "vendor": "Custom Rule",
                             "description": f"User custom telemetry IP {ip}", "source": "Custom", "blocked": is_blk,
@@ -1783,7 +1808,7 @@ class TelemetryShieldEngine:
     def audit_os_telemetry_posture(self, force: bool = False) -> Dict[str, Any]:
         """Reads Windows OS telemetry & advertising privacy registry/service settings (read-only, cached)."""
         now_m = time.monotonic()
-        if not force and self._os_posture_cache is not None and (now_m - self._os_posture_cache[0]) < 15.0:
+        if not force and self._os_posture_cache is not None and (now_m - self._os_posture_cache[0]) < 45.0:
             return dict(self._os_posture_cache[1])
         posture: Dict[str, Any] = {
             "platform": sys.platform,

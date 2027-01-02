@@ -566,8 +566,10 @@ class HoneyTokenManager:
         self.db_path = db_path
         self.alert_callback = alert_callback
         self._running = False
+        self._stop_event = threading.Event()
         self._watch_thread: Optional[threading.Thread] = None
         self._lock = threading.RLock()
+        self._canary_stat_cache: Dict[str, Tuple[int, int, float]] = {}  # path -> (mtime_ns, size, last_full_hash_ts)
 
         # Default bait directory
         from backend.paths import get_runtime_data_dir
@@ -780,49 +782,64 @@ class HoneyTokenManager:
         tripped = []
         with self._lock:
             tokens = self.get_canaries()
-            for tok in tokens:
-                if tok["status"] != "ACTIVE":
-                    continue
+        active_tokens = [t for t in tokens if t.get("status") == "ACTIVE"]
+        if not active_tokens:
+            return tripped
 
-                p = Path(tok["file_path"])
-                is_tripped = False
-                trip_reason = ""
+        now_m = time.monotonic()
+        for tok in active_tokens:
+            p = Path(tok["file_path"])
+            fp_str = str(p)
+            is_tripped = False
+            trip_reason = ""
 
-                if not p.exists():
-                    is_tripped = True
-                    trip_reason = "Canary bait file was deleted or moved by an unauthorized actor/ransomware!"
-                else:
-                    try:
-                        max_canary_bytes = 4 * 1024 * 1024
-                        file_size = p.stat().st_size
-                        if file_size > max_canary_bytes:
-                            is_tripped = True
-                            trip_reason = (
-                                f"Canary bait file size ({file_size} bytes) exceeds maximum integrity cap "
-                                f"(potential tampering or inflation attack)!"
-                            )
-                        else:
-                            hasher = hashlib.sha256()
-                            with open(p, "rb") as f_can:
-                                while True:
-                                    chunk = f_can.read(65536)
-                                    if not chunk:
-                                        break
-                                    hasher.update(chunk)
-                            cur_hash = hasher.hexdigest()
-                            if cur_hash != tok["sha256_hash"] or file_size != tok["file_size"]:
-                                is_tripped = True
-                                trip_reason = "Canary bait file content was modified or encrypted (potential ransomware attack)!"
-                    except Exception as e:
+            if not p.exists():
+                is_tripped = True
+                trip_reason = "Canary bait file was deleted or moved by an unauthorized actor/ransomware!"
+            else:
+                try:
+                    max_canary_bytes = 4 * 1024 * 1024
+                    st = p.stat()
+                    file_size = int(st.st_size)
+                    mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+                    if file_size > max_canary_bytes:
                         is_tripped = True
-                        trip_reason = f"Canary bait file access error (locked or quarantined): {e}"
+                        trip_reason = (
+                            f"Canary bait file size ({file_size} bytes) exceeds maximum integrity cap "
+                            f"(potential tampering or inflation attack)!"
+                        )
+                    elif file_size != tok["file_size"]:
+                        is_tripped = True
+                        trip_reason = "Canary bait file content was modified or encrypted (potential ransomware attack)!"
+                    else:
+                        # Skip full SHA-256 re-read when (mtime_ns, size) unchanged; force full hash every 60s
+                        prev_sc = self._canary_stat_cache.get(fp_str)
+                        if prev_sc and prev_sc[0] == mtime_ns and prev_sc[1] == file_size and (now_m - prev_sc[2]) < 60.0:
+                            continue
+                        hasher = hashlib.sha256()
+                        with open(p, "rb") as f_can:
+                            while True:
+                                chunk = f_can.read(65536)
+                                if not chunk:
+                                    break
+                                hasher.update(chunk)
+                        cur_hash = hasher.hexdigest()
+                        if cur_hash != tok["sha256_hash"]:
+                            is_tripped = True
+                            trip_reason = "Canary bait file content was modified or encrypted (potential ransomware attack)!"
+                        else:
+                            self._canary_stat_cache[fp_str] = (mtime_ns, file_size, now_m)
+                except Exception as e:
+                    is_tripped = True
+                    trip_reason = f"Canary bait file access error (locked or quarantined): {e}"
 
-                if is_tripped:
-                    tok["status"] = "TRIPPED"
-                    tok["tripped_at"] = time.time()
-                    tok["details"] = trip_reason
-                    tripped.append(tok)
-                    self._mark_tripped(tok["token_id"], trip_reason)
+            if is_tripped:
+                tok["status"] = "TRIPPED"
+                tok["tripped_at"] = time.time()
+                tok["details"] = trip_reason
+                tripped.append(tok)
+                self._canary_stat_cache.pop(fp_str, None)
+                self._mark_tripped(tok["token_id"], trip_reason)
 
         for tok in tripped:
             logger.critical(f"HONEYTOKEN CANARY TRIPPED! File: {tok['file_path']} Reason: {tok['details']}")
@@ -855,6 +872,7 @@ class HoneyTokenManager:
             if self._running:
                 return
             self._running = True
+            self._stop_event.clear()
 
         def _worker():
             while self._running:
@@ -862,7 +880,8 @@ class HoneyTokenManager:
                     self.check_canaries()
                 except Exception as e:
                     logger.debug(f"Canary check loop error: {e}")
-                time.sleep(3.0)
+                if self._stop_event.wait(3.0):
+                    break
 
         self._watch_thread = threading.Thread(target=_worker, daemon=True, name="honeytoken-watchdog")
         self._watch_thread.start()
@@ -870,6 +889,7 @@ class HoneyTokenManager:
     def stop_watchdog(self):
         with self._lock:
             self._running = False
+            self._stop_event.set()
 
 
 # ==============================================================================
@@ -1483,6 +1503,7 @@ class HoneypotManager:
     def _listener_worker(self, port: int, service_name: str, protocol: str = "raw", ready_event: Optional[threading.Event] = None):
         bind_addrs = self._get_bind_addresses()
         bound_socks: List[socket.socket] = []
+        should_abort = True
 
         try:
             for bind_ip in bind_addrs:
@@ -1542,6 +1563,10 @@ class HoneypotManager:
         with self._lock:
             still_armed = self._running and port in self._active_trapped_ports
         if not still_armed:
+            with self._lock:
+                self._active_trapped_ports.discard(port)
+                self._port_sockets.pop(port, None)
+                self._sockets = [sk for sk in self._sockets if sk not in bound_socks]
             for s in bound_socks:
                 try:
                     s.close()
@@ -1553,6 +1578,10 @@ class HoneypotManager:
             still_armed = self._running and port in self._active_trapped_ports
         if not still_armed:
             self._disarm_firewall_rule(port)
+            with self._lock:
+                self._active_trapped_ports.discard(port)
+                self._port_sockets.pop(port, None)
+                self._sockets = [sk for sk in self._sockets if sk not in bound_socks]
             for s in bound_socks:
                 try:
                     s.close()
@@ -1973,11 +2002,16 @@ class HoneypotManager:
         try:
             conn = _connect_honeypot_db(self.db_path)
             cur = conn.cursor()
-            total_traps = cur.execute("SELECT COUNT(*) FROM trap_events").fetchone()[0]
-            unique_ips = cur.execute("SELECT COUNT(DISTINCT source_ip) FROM trap_events WHERE source_ip != 'LOCAL_PROCESS_TRIPWIRE'").fetchone()[0]
             day_ago = time.time() - 86400
-            traps_24h = cur.execute("SELECT COUNT(*) FROM trap_events WHERE timestamp >= ?", (day_ago,)).fetchone()[0]
-            auto_blocked_count = cur.execute("SELECT COUNT(*) FROM trap_events WHERE auto_blocked = 1").fetchone()[0]
+            agg = cur.execute("""
+                SELECT
+                    COUNT(*),
+                    COUNT(DISTINCT CASE WHEN source_ip != 'LOCAL_PROCESS_TRIPWIRE' THEN source_ip END),
+                    COALESCE(SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN auto_blocked = 1 THEN 1 ELSE 0 END), 0)
+                FROM trap_events
+            """, (day_ago,)).fetchone()
+            total_traps, unique_ips, traps_24h, auto_blocked_count = (int(x or 0) for x in agg)
 
             port_breakdown = cur.execute("""
                 SELECT trap_port, MAX(trap_service), COUNT(*) as cnt
@@ -1992,8 +2026,13 @@ class HoneypotManager:
             canaries_deployed = 0
             canaries_tripped = 0
             try:
-                canaries_deployed = cur.execute("SELECT COUNT(*) FROM honey_tokens WHERE status = 'ACTIVE'").fetchone()[0]
-                canaries_tripped = cur.execute("SELECT COUNT(*) FROM honey_tokens WHERE status = 'TRIPPED'").fetchone()[0]
+                c_agg = cur.execute("""
+                    SELECT
+                        COALESCE(SUM(CASE WHEN status = 'ACTIVE' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN status = 'TRIPPED' THEN 1 ELSE 0 END), 0)
+                    FROM honey_tokens
+                """).fetchone()
+                canaries_deployed, canaries_tripped = int(c_agg[0] or 0), int(c_agg[1] or 0)
             except Exception:
                 pass
 

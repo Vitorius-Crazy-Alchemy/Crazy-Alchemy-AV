@@ -201,6 +201,8 @@ class FirewallLogger:
         self.log_file = Path(log_file) if log_file is not None else (LOG_DIR / "security_events.jsonl")
         self._events_cache_stat: Optional[tuple] = None
         self._events_cache_list: List[Dict[str, Any]] = []
+        self._max_cached_events = 2000
+        self._max_log_bytes = 10 * 1024 * 1024  # 10 MB log rotation
 
     def log_event(self, event_type: str, severity: str, message: str, details: Optional[dict] = None):
         entry = {
@@ -213,9 +215,26 @@ class FirewallLogger:
         try:
             with self._lock:
                 self.log_file.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    if self.log_file.exists() and self.log_file.stat().st_size >= self._max_log_bytes:
+                        bak = self.log_file.with_suffix(".jsonl.1")
+                        os.replace(self.log_file, bak)
+                        self._events_cache_stat = None
+                        self._events_cache_list = []
+                except OSError:
+                    pass
                 with open(self.log_file, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(entry) + "\n")
-                self._events_cache_stat = None
+                    f.write(json.dumps(entry, separators=(",", ":")) + "\n")
+                # Prepend in place when cache is warm instead of forcing a full-file re-read on every event
+                if self._events_cache_stat is not None:
+                    self._events_cache_list.insert(0, entry)
+                    if len(self._events_cache_list) > self._max_cached_events:
+                        del self._events_cache_list[self._max_cached_events:]
+                    try:
+                        st = self.log_file.stat()
+                        self._events_cache_stat = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        self._events_cache_stat = None
         except Exception as e:
             logger.error(f"Failed to append to log file: {e}")
 
@@ -230,19 +249,26 @@ class FirewallLogger:
             try:
                 st = self.log_file.stat()
                 stat_key = (st.st_mtime_ns, st.st_size)
-                if self._events_cache_stat == stat_key:
+                if self._events_cache_stat == stat_key and limit <= len(self._events_cache_list):
                     return list(self._events_cache_list[:limit])
 
-                events = []
-                with open(self.log_file, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line:
-                            try:
-                                events.append(json.loads(line))
-                            except json.JSONDecodeError:
-                                continue
-                newest_first = events[::-1]
+                read_cap = min(max(limit, 500), self._max_cached_events)
+                # Tail-read only the end of large log files instead of scanning unbounded history
+                tail_bytes = max(512 * 1024, read_cap * 1024)
+                events: List[Dict[str, Any]] = []
+                with open(self.log_file, "rb") as f:
+                    if st.st_size > tail_bytes:
+                        f.seek(st.st_size - tail_bytes)
+                        f.readline()  # discard partial leading line
+                    raw = f.read()
+                for line in raw.decode("utf-8", errors="ignore").splitlines():
+                    line = line.strip()
+                    if line:
+                        try:
+                            events.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            continue
+                newest_first = events[::-1][: self._max_cached_events]
                 self._events_cache_list = newest_first
                 self._events_cache_stat = stat_key
                 return list(newest_first[:limit])
@@ -639,8 +665,9 @@ class WindowsProfileManager:
     @staticmethod
     def _build_fallback_factory_config() -> Dict[str, Any]:
         return {
-            "version": "4.3.3 Symbiosis",
-            "app_name": "Crazy Alchemy v4.3.3 Symbiosis",
+            "version": "1.0.1",
+            "codename": "Brain Damage GEOS",
+            "app_name": "Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)",
             "active_profile": "Home",
             "profiles": json.loads(json.dumps(BUILTIN_FACTORY_PROFILES)),
             "settings": {
@@ -723,16 +750,17 @@ class WindowsProfileManager:
     def reset_all_to_factory_defaults(self, *, sync_autostart_registry: bool = True) -> bool:
         """Restores profiles, active profile, disabled rule overrides, and all settings to first-launch defaults."""
         cfg = self.get_factory_default_config()
-        self._config = cfg
-        profiles_dict = cfg.get("profiles") or {}
-        default_prof = str(cfg.get("active_profile") or "Home")
-        if default_prof not in profiles_dict:
-            default_prof = "Home" if "Home" in profiles_dict else next(iter(profiles_dict), "Home")
-        self._active_profile = default_prof
-        self._config["active_profile"] = self._active_profile
-        self._config.setdefault("settings", {})["disabled_firewall_rules"] = []
-        self._config.pop("disabled_rules", None)
-        self.save_config()
+        with self._lock:
+            self._config = cfg
+            profiles_dict = cfg.get("profiles") or {}
+            default_prof = str(cfg.get("active_profile") or "Home")
+            if default_prof not in profiles_dict:
+                default_prof = "Home" if "Home" in profiles_dict else next(iter(profiles_dict), "Home")
+            self._active_profile = default_prof
+            self._config["active_profile"] = self._active_profile
+            self._config.setdefault("settings", {})["disabled_firewall_rules"] = []
+            self._config.pop("disabled_rules", None)
+            self.save_config()
 
         if sync_autostart_registry:
             try:
@@ -753,7 +781,7 @@ class WindowsProfileManager:
             return False
         payload = {
             "format": "crazy_alchemy_profile",
-            "version": "4.3.3",
+            "version": "1.0.0",
             "exported_at": local_now_iso(),
             "profile_name": name,
             "profile_data": prof
@@ -882,6 +910,12 @@ class WindowsProfileManager:
             if val:
                 return val
 
+        # TTL cache (including negative "" result) so unset keys don't re-read 10 JSON files + registry every call
+        now_m = time.monotonic()
+        cached_k = getattr(self, "_api_key_probe_cache", None)
+        if cached_k is not None and (now_m - cached_k[0]) < 45.0:
+            return cached_k[1]
+
         is_default_cfg = False
         try:
             is_default_cfg = (Path(self.config_file).resolve() == Path(CONFIG_FILE).resolve())
@@ -904,6 +938,7 @@ class WindowsProfileManager:
                     for kf in key_fields:
                         val = self.normalize_api_key(s_dict.get(kf))
                         if val:
+                            self._api_key_probe_cache = (now_m, val)
                             self.update_settings({"malwarebazaar_api_key": val, "abuse_ch_api_key": val})
                             return val
                 except Exception:
@@ -922,6 +957,7 @@ class WindowsProfileManager:
                                         raw_v, _ = winreg.QueryValueEx(k, reg_val)
                                         val = self.normalize_api_key(raw_v)
                                         if val:
+                                            self._api_key_probe_cache = (now_m, val)
                                             self.update_settings({"malwarebazaar_api_key": val, "abuse_ch_api_key": val})
                                             return val
                                     except OSError:
@@ -931,6 +967,7 @@ class WindowsProfileManager:
             except Exception:
                 pass
 
+        self._api_key_probe_cache = (now_m, "")
         return ""
 
     def set_threat_feed_api_key(self, raw_key: Optional[str]) -> str:
@@ -998,10 +1035,11 @@ class WindowsProfileManager:
         return settings.get(key, default)
 
     def update_settings(self, updates: Dict[str, Any]):
-        if "settings" not in self._config:
-            self._config["settings"] = {}
-        self._config["settings"].update(updates)
-        self.save_config()
+        with self._lock:
+            if "settings" not in self._config:
+                self._config["settings"] = {}
+            self._config["settings"].update(updates)
+            self.save_config()
 
     def set_setting(self, key: str, value: Any) -> None:
         """Updates a single persisted application setting."""
@@ -1098,40 +1136,56 @@ def set_autostart_registry(enable: bool, start_minimized: bool = True) -> bool:
     except Exception as e:
         logger.debug(f"Autostart configuration notice: {e}")
 
+    # Invalidate cached autostart state after any mutation attempt
+    global _AUTOSTART_CACHE
+    _AUTOSTART_CACHE = (0.0, False)
     return success
 
 
+_AUTOSTART_CACHE: Tuple[float, bool] = (0.0, False)
+
+
 def is_autostart_registered() -> bool:
-    """Checks if autostart task exists in Task Scheduler or registry."""
+    """Checks if autostart task exists in Task Scheduler or registry (with timeout & 15s TTL cache)."""
+    global _AUTOSTART_CACHE
     if sys.platform != "win32":
         return False
+    now_m = time.monotonic()
+    if _AUTOSTART_CACHE[0] > 0.0 and (now_m - _AUTOSTART_CACHE[0]) < 15.0:
+        return _AUTOSTART_CACHE[1]
+    found = False
     try:
         import subprocess
         CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
         res = subprocess.run(["schtasks", "/query", "/tn", "CrazyAlchemyAutostart"],
-                             capture_output=True, creationflags=CREATE_NO_WINDOW)
+                             capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=5)
         if res.returncode == 0:
-            return True
+            found = True
     except Exception:
         pass
-    try:
-        import winreg
-        run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
-        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-            try:
-                with winreg.OpenKey(root, run_key, 0, winreg.KEY_READ) as k:
-                    for name in ["CrazyAlchemy", "VitoriusFirewallWin"]:
-                        try:
-                            val, _ = winreg.QueryValueEx(k, name)
-                            if val:
-                                return True
-                        except Exception:
-                            pass
-            except Exception:
-                continue
-    except Exception:
-        pass
-    return False
+    if not found:
+        try:
+            import winreg
+            run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
+            for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(root, run_key, 0, winreg.KEY_READ) as k:
+                        for name in ["CrazyAlchemy", "VitoriusFirewallWin"]:
+                            try:
+                                val, _ = winreg.QueryValueEx(k, name)
+                                if val:
+                                    found = True
+                                    break
+                            except Exception:
+                                pass
+                except Exception:
+                    continue
+                if found:
+                    break
+        except Exception:
+            pass
+    _AUTOSTART_CACHE = (now_m, found)
+    return found
 
 
 # Module-level aliases for backward compatibility

@@ -1,7 +1,7 @@
 """
-Vitorius Firewall Win - Browser Web Shield & Crazy-Style AdBlock Companion
+Crazy Alchemy 27 v1.0.1 - Browser Web Shield & Crazy-Style AdBlock Companion
 Provides real-time malware interception, Crazy-style ad and tracker blocking,
-and companion bridge integration for Firefox, Crazy, Chrome, Edge, and Opera.
+and companion bridge integration for Firefox, Brave, Chrome, Edge, and Opera.
 """
 
 import os
@@ -32,33 +32,60 @@ DEFAULT_COMPANION_PORT = 49211
 # ── Threat Intelligence & AdBlock Feeds ──────────────────────────────
 
 KNOWN_MALWARE_DOMAINS: Set[str] = {
+    # Infostealers, RATs, Loaders & Botnet C2
     "malware-traffic-analysis.net", "testmalware.com", "evil-payload.ru",
-    "stealer-c2.top", "discord-webhook-stealer.xyz", "phishing-bank-login.xyz",
-    "steamcommuniity.ru", "crypto-drainer.click", "fake-captcha-verify.top",
-    "free-robux-generator.xyz", "crack-keygen-download.top", "infostealer-gate.biz",
+    "stealer-c2.top", "discord-webhook-stealer.xyz", "infostealer-gate.biz",
     "lumma-c2-panel.xyz", "redline-stealer.top", "asyncrat-c2.net",
-    "metamask-security-update.xyz", "phantom-wallet-airdrop.top", "paypa1-account-verify.com"
+    "stealc-gate.click", "racoon-stealer.cc", "vidar-c2-server.top",
+    "aurora-stealer.biz", "remcos-panel.link", "quasar-c2.org",
+    "warzone-rat.biz", "netwire-c2.top", "cobaltstrike-beacon.online",
+    "amadey-panel.top", "arkei-stealer.xyz", "rhadamanthys-c2.top",
+    "meta-stealer-gate.biz", "darkgate-loader.xyz", "pikabot-c2.top",
+    # Phishing, Credential Harvesters & Fake Updates / ClickFix
+    "phishing-bank-login.xyz", "steamcommuniity.ru", "paypa1-account-verify.com",
+    "fake-captcha-verify.top", "free-robux-generator.xyz", "crack-keygen-download.top",
+    "fake-chrome-update.top", "browser-update-security.xyz", "cloudflare-verify-human.top",
+    "captcha-check-bot.xyz", "win-defender-alert.top", "support-microsoft-fix.xyz",
+    "docusign-invoice-view.xyz", "onedrive-shared-doc.top", "office365-reauth.xyz",
+    "appleid-unlock-alert.top", "telegram-web-verify.xyz",
+    # Crypto Drainers & Wallet Phishing
+    "crypto-drainer.click", "metamask-security-update.xyz", "phantom-wallet-airdrop.top",
+    "ledger-live-verify.xyz", "trezor-suite-update.top", "coinbase-security-check.xyz",
+    "binance-claim-airdrop.top",
 }
 
 KNOWN_AD_DOMAINS: Set[str] = {
-    # High-volume ad networks
+    # High-volume display, native & programmatic ad networks
     "doubleclick.net", "googlesyndication.com", "googleadservices.com",
-    "adservice.google.com", "adroll.com", "outbrain.com", "taboola.com",
-    "popads.net", "propellerads.com", "exoclick.com", "adnxs.com",
-    "rubiconproject.com", "criteo.com", "pubmatic.com", "amazon-adsystem.com",
-    "moatads.com", "buysellads.com", "infolinks.com", "revcontent.com",
-    "bidvertiser.com", "adblade.com", "exponential.com", "adpushup.com",
-    "media.net", "contextweb.com", "yieldmo.com", "sovrn.com"
+    "adservice.google.com", "adroll.com", "outbrain.com", "outbrainimg.com",
+    "taboola.com", "taboolasyndication.com", "adnxs.com", "rubiconproject.com",
+    "criteo.com", "pubmatic.com", "amazon-adsystem.com", "moatads.com",
+    "buysellads.com", "infolinks.com", "revcontent.com", "bidvertiser.com",
+    "adblade.com", "exponential.com", "adpushup.com", "media.net",
+    "contextweb.com", "yieldmo.com", "sovrn.com", "mgid.com", "zergnet.com",
+    "adform.net", "smartadserver.com", "openx.net", "casalemedia.com",
+    "3lift.com", "sharethrough.com", "indexww.com", "serving-sys.com",
+    "flashtalking.com", "innovid.com", "teads.tv", "spotxchange.com",
+    "gumgum.com", "a-ads.com", "lijit.com", "adentifi.com",
+    # Popunder, redirect & push-spam ad networks
+    "popads.net", "propellerads.com", "exoclick.com", "adsterra.com",
+    "highperformanceformat.com", "clickadu.com", "hilltopads.com",
+    "trafficjunky.com", "juicyads.com", "plugrush.com", "popcash.net",
+    "popmyads.com", "zeroredirect.com", "onclkds.com", "monetag.com",
 }
 
 KNOWN_TRACKER_DOMAINS: Set[str] = (
     {
-        # Core analytics and user tracking beacons
+        # Core analytics, fingerprinting, DMP & session-replay beacons
         "google-analytics.com", "hotjar.com", "scorecardresearch.com",
         "mc.yandex.ru", "metrika.yandex.ru", "mouseflow.com", "statcounter.com", "branch.io",
         "mixpanel.com", "segment.io", "connect.facebook.net", "pixel.facebook.com", "analytics.twitter.com",
         "clarity.ms", "crazyegg.com", "fullstory.com", "logentries.com",
         "amplitude.com", "onesignal.com", "smartlook.com", "inspectlet.com",
+        "fingerprintjs.com", "fpjs.io", "luckyorange.com", "clicktale.net",
+        "heapanalytics.com", "pendo.io", "chartbeat.com", "quantserve.com",
+        "bluekai.com", "demdex.net", "krxd.net", "rlcdn.com", "exelator.com",
+        "eyeota.net", "mathtag.com", "adsrvr.org", "tapad.com", "bidswitch.net",
     }
     | {
         dom
@@ -82,6 +109,18 @@ _SHARED_HOSTING_DOMAINS: Set[str] = {
     "cloudfront.net", "workers.dev", "pages.dev", "vercel.app", "netlify.app",
 }
 
+_CORRELATION_SAFE_DOMAINS: Set[str] = _SHARED_HOSTING_DOMAINS | {
+    "localhost", "127.0.0.1", "::1",
+    "google.com", "gmail.com", "mail.google.com", "googleapis.com", "googleusercontent.com",
+    "gstatic.com", "microsoft.com", "outlook.com", "outlook.live.com", "live.com",
+    "hotmail.com", "office.com", "office365.com", "microsoftonline.com", "sharepoint.com",
+    "windows.net", "bing.com", "apple.com", "icloud.com", "yahoo.com", "ymail.com",
+    "proton.me", "protonmail.com", "mozilla.org", "mozilla.com", "thunderbird.net",
+    "cloudflare.com", "discord.com", "discordapp.com", "w3.org", "schema.org",
+    "crazyalchemy.local", "phishtank.org", "antiphishing.org", "virustotal.com",
+    "ledger.com", "trezor.io", "coinbase.com", "binance.com", "docusign.com",
+}
+
 KNOWN_TRACKER_URL_PATHS: Tuple[str, ...] = tuple(dict.fromkeys((
     "yandex.ru/metrika",
     "facebook.com/tr",
@@ -91,19 +130,28 @@ KNOWN_TRACKER_URL_PATHS: Tuple[str, ...] = tuple(dict.fromkeys((
 KNOWN_MINER_DOMAINS: Set[str] = {
     # Cryptojacking in-browser miners
     "coinhive.com", "coin-hive.com", "cryptoloot.pro", "crypto-loot.com",
-    "webminepool.com", "jsecoin.com", "minr.pw", "monerominer.rocks",
-    "coin-have.com", "authedmine.com", "cloudcoins.co", "hashing.win"
+    "webminepool.com", "webminerpool.com", "jsecoin.com", "minr.pw",
+    "monerominer.rocks", "coin-have.com", "authedmine.com", "cloudcoins.co",
+    "hashing.win", "coinimp.com", "hostingcloud.racing", "webassembly.stream",
+    "cryptonoter.com", "mineralt.io", "ppoi.org", "projectpoi.com",
+    "papoto.com", "deepminer.net", "bmst.pw", "webmine.pro",
+    "crypto-webminer.com", "coinnebula.com", "minecrunch.co",
 }
 
 # Crazy-style element-hiding cosmetic rules
 CRAZY_STYLE_COSMETIC_CSS = """
 /* Crazy-Style Cosmetic Element Hiding Injected by Crazy Alchemy */
-.ad-container, .ad-banner, .advertisement, .adsbygoogle,
-[id*="google_ads"], [class*="google-ad"], [id*="taboola-"],
-[id*="outbrain_"], [class*="sponsored-post"], [class*="native-ad"],
+.ad-container, .ad-banner, .advertisement, .adsbygoogle, ins.adsbygoogle,
+[id*="google_ads"], [id*="div-gpt-ad"], [class*="google-ad"],
+[id*="taboola-"], [class*="taboola-"], [id*="outbrain_"], [class*="outbrain-"],
+[class*="sponsored-post"], [class*="sponsored-content"], [class*="native-ad"],
+[class*="mgid-"], [id*="mgid-"], [class*="revcontent"], [id*="zergnet-"],
+[class*="adsterra"], [data-ad-client], [data-adsbygoogle-status],
 iframe[src*="doubleclick"], iframe[src*="adroll"], iframe[src*="amazon-adsystem"],
+iframe[src*="adsterra"], iframe[src*="exoclick"], iframe[src*="propellerads"],
 div[data-ad-unit], div[data-ad-slot], div[class*="ad_wrapper"],
-div[class*="ad-slot"], div[id*="ad_banner"], div[id*="adv_box"] {
+div[class*="ad-slot"], div[id*="ad_banner"], div[id*="adv_box"],
+aside[class*="ad-"] {
     display: none !important;
     visibility: hidden !important;
     height: 0px !important;
@@ -113,7 +161,6 @@ div[class*="ad-slot"], div[id*="ad_banner"], div[id*="adv_box"] {
     opacity: 0 !important;
 }
 """.strip()
-BRAVE_STYLE_COSMETIC_CSS = CRAZY_STYLE_COSMETIC_CSS
 
 
 def extract_base_domain(url_or_domain: Any) -> str:
@@ -174,6 +221,12 @@ CORE_ABUSE_CH_MALWARE_DOMAINS: List[Tuple[str, str, str, str, int]] = [
     ("aurora-stealer.biz", "botnet_cc", "Aurora Stealer", "Abuse.ch.ThreatFox", 100),
     ("infostealer-gate.biz", "botnet_cc", "Infostealer", "Abuse.ch.ThreatFox", 100),
     ("discord-webhook-stealer.xyz", "payload_delivery", "Discord Token Stealer", "Abuse.ch.URLhaus", 100),
+    ("amadey-panel.top", "botnet_cc", "Amadey Bot", "Abuse.ch.ThreatFox", 100),
+    ("arkei-stealer.xyz", "botnet_cc", "Arkei Stealer", "Abuse.ch.ThreatFox", 100),
+    ("rhadamanthys-c2.top", "botnet_cc", "Rhadamanthys", "Abuse.ch.ThreatFox", 100),
+    ("meta-stealer-gate.biz", "botnet_cc", "MetaStealer", "Abuse.ch.ThreatFox", 100),
+    ("darkgate-loader.xyz", "payload_delivery", "DarkGate Loader", "Abuse.ch.ThreatFox", 100),
+    ("pikabot-c2.top", "botnet_cc", "Pikabot", "Abuse.ch.ThreatFox", 100),
     # AsyncRAT, Quasar, Remcos, Warzone RATs & Botnets
     ("asyncrat-c2.net", "botnet_cc", "AsyncRAT", "Abuse.ch.ThreatFox", 100),
     ("remcos-panel.link", "botnet_cc", "Remcos RAT", "Abuse.ch.ThreatFox", 100),
@@ -181,14 +234,29 @@ CORE_ABUSE_CH_MALWARE_DOMAINS: List[Tuple[str, str, str, str, int]] = [
     ("warzone-rat.biz", "botnet_cc", "Warzone RAT", "Abuse.ch.ThreatFox", 100),
     ("netwire-c2.top", "botnet_cc", "Netwire RAT", "Abuse.ch.ThreatFox", 100),
     ("cobaltstrike-beacon.online", "botnet_cc", "Cobalt Strike", "Abuse.ch.ThreatFox", 100),
-    # Phishing & Fake Logins / Crypto Drainers
+    # Phishing & Fake Logins / ClickFix / Crypto Drainers
     ("phishing-bank-login.xyz", "phishing", "Credential Harvester", "Abuse.ch.URLhaus", 100),
     ("steamcommuniity.ru", "phishing", "Steam Account Stealer", "Abuse.ch.URLhaus", 100),
     ("paypa1-account-verify.com", "phishing", "PayPal Phish", "Abuse.ch.URLhaus", 100),
     ("metamask-security-update.xyz", "phishing", "Crypto Drainer Phish", "Abuse.ch.URLhaus", 100),
     ("phantom-wallet-airdrop.top", "phishing", "Solana Drainer Phish", "Abuse.ch.URLhaus", 100),
+    ("ledger-live-verify.xyz", "phishing", "Ledger Wallet Phish", "Abuse.ch.URLhaus", 100),
+    ("trezor-suite-update.top", "phishing", "Trezor Wallet Phish", "Abuse.ch.URLhaus", 100),
+    ("coinbase-security-check.xyz", "phishing", "Coinbase Phish", "Abuse.ch.URLhaus", 100),
+    ("binance-claim-airdrop.top", "phishing", "Binance Drainer Phish", "Abuse.ch.URLhaus", 100),
+    ("docusign-invoice-view.xyz", "phishing", "DocuSign Credential Phish", "Abuse.ch.URLhaus", 100),
+    ("onedrive-shared-doc.top", "phishing", "OneDrive Credential Phish", "Abuse.ch.URLhaus", 100),
+    ("office365-reauth.xyz", "phishing", "Office365 Credential Phish", "Abuse.ch.URLhaus", 100),
+    ("appleid-unlock-alert.top", "phishing", "AppleID Phish", "Abuse.ch.URLhaus", 100),
+    ("telegram-web-verify.xyz", "phishing", "Telegram Session Phish", "Abuse.ch.URLhaus", 100),
     ("crypto-drainer.click", "payload_delivery", "Web3 Permit2 Drainer", "Abuse.ch.URLhaus", 100),
     ("fake-captcha-verify.top", "payload_delivery", "ClickFix Lumma Dropper", "Abuse.ch.URLhaus", 100),
+    ("fake-chrome-update.top", "payload_delivery", "Fake Browser Update Loader", "Abuse.ch.URLhaus", 100),
+    ("browser-update-security.xyz", "payload_delivery", "Fake Browser Update Loader", "Abuse.ch.URLhaus", 100),
+    ("cloudflare-verify-human.top", "payload_delivery", "ClickFix Fake CAPTCHA", "Abuse.ch.URLhaus", 100),
+    ("captcha-check-bot.xyz", "payload_delivery", "ClickFix Fake CAPTCHA", "Abuse.ch.URLhaus", 100),
+    ("win-defender-alert.top", "payload_delivery", "Tech Support Scareware", "Abuse.ch.URLhaus", 100),
+    ("support-microsoft-fix.xyz", "payload_delivery", "Tech Support Scareware", "Abuse.ch.URLhaus", 100),
     ("free-robux-generator.xyz", "payload_delivery", "Trojan Dropper", "Abuse.ch.URLhaus", 100),
     ("crack-keygen-download.top", "payload_delivery", "Malware Loader", "Abuse.ch.URLhaus", 100),
     ("evil-payload.ru", "payload_delivery", "Generic Malware Dropper", "Abuse.ch.URLhaus", 100),
@@ -219,10 +287,20 @@ class AbuseCHDomainManager:
         self._init_db()
         self.load_domains()
 
+    def _connect_db(self):
+        conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=10000")
+        except Exception:
+            pass
+        return conn
+
     def _init_db(self):
         try:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            with closing(sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)) as conn:
+            with closing(self._connect_db()) as conn:
                 with conn:
                     cur = conn.cursor()
                     cur.execute('''
@@ -259,27 +337,31 @@ class AbuseCHDomainManager:
             logger.warning(f"Error initializing Abuse.ch malware domain database: {e}")
 
     def load_domains(self):
-        with self._lock:
-            try:
-                if not self.db_path.exists():
-                    self._init_db()
-                with closing(sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)) as conn:
-                    cur = conn.cursor()
-                    cur.execute("SELECT domain, threat_type, malware_family, source, confidence FROM malware_domains")
-                    rows = cur.fetchall()
-                    self._domains = {r[0].lower() for r in rows if r[0]}
-                    self._domain_details = {
-                        r[0].lower(): {
-                            "threat_type": r[1] or "C2 Server",
-                            "malware_family": r[2] or "Malware",
-                            "source": r[3] or "Abuse.ch",
-                            "confidence": r[4] or 100
-                        }
-                        for r in rows if r[0]
-                    }
-                    logger.debug(f"Loaded {len(self._domains):,} Abuse.ch threat domains into memory cache.")
-            except Exception as e:
-                logger.warning(f"Failed to load Abuse.ch threat domains: {e}")
+        # Load SQLite and build sets outside self._lock so concurrent is_domain_blocked() checks never stall
+        try:
+            if not self.db_path.exists():
+                self._init_db()
+            with closing(self._connect_db()) as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT domain, threat_type, malware_family, source, confidence FROM malware_domains")
+                rows = cur.fetchall()
+            new_domains = {r[0].lower() for r in rows if r[0]}
+            new_details = {
+                r[0].lower(): {
+                    "threat_type": r[1] or "C2 Server",
+                    "malware_family": r[2] or "Malware",
+                    "source": r[3] or "Abuse.ch",
+                    "confidence": r[4] or 100
+                }
+                for r in rows if r[0]
+            }
+            with self._lock:
+                self._domains = new_domains
+                self._domain_details = new_details
+                self._domains_gen = int(getattr(self, "_domains_gen", 0)) + 1
+            logger.debug(f"Loaded {len(new_domains):,} Abuse.ch threat domains into memory cache.")
+        except Exception as e:
+            logger.warning(f"Failed to load Abuse.ch threat domains: {e}")
 
     def get_api_key(self) -> Optional[str]:
         with self._lock:
@@ -345,7 +427,7 @@ class AbuseCHDomainManager:
         try:
             req_data = json.dumps({"query": "get_iocs", "days": 7 if api_key else 3}).encode("utf-8")
             headers = {
-                "User-Agent": "CrazyAlchemy-AV/4.3.3 (Windows 11 x64)",
+                "User-Agent": "CrazyAlchemy27-AV/1.0 (Windows 11 x64)",
                 "Content-Type": "application/json"
             }
             if api_key:
@@ -382,7 +464,7 @@ class AbuseCHDomainManager:
         if api_key:
             try:
                 headers = {
-                    "User-Agent": "CrazyAlchemy-AV/4.3.3 (Windows 11 x64)",
+                    "User-Agent": "CrazyAlchemy27-AV/1.0 (Windows 11 x64)",
                     "Auth-Key": api_key
                 }
                 req = urllib.request.Request(URLHAUS_RECENT_API, headers=headers)
@@ -411,7 +493,7 @@ class AbuseCHDomainManager:
                 try:
                     req = urllib.request.Request(
                         mirror_url,
-                        headers={"User-Agent": "CrazyAlchemy-AV/4.3.3 (Windows 11 x64)"},
+                        headers={"User-Agent": "CrazyAlchemy27-AV/1.0 (Windows 11 x64)"},
                     )
                     with _urlopen_tls(req, timeout=timeout) as resp:
                         if resp.status in (200, 206):
@@ -905,9 +987,9 @@ class ExtensionDeployer:
         # 1. manifest.json
         manifest_data = {
             "manifest_version": 3,
-            "name": "Crazy Alchemy Web Shield & Crazy AdBlock",
-            "version": "4.3.3",
-            "description": "Real-time malware, phishing, and crypto-drainer defense powered by Crazy Alchemy Desktop Antivirus, with Crazy-style ultra-fast Ad & Tracker blocking.",
+            "name": "Crazy Alchemy 27 Web Shield & Crazy AdBlock",
+            "version": "1.0.1",
+            "description": "Real-time malware, phishing, and crypto-drainer defense powered by Crazy Alchemy 27 Desktop Antivirus, with ultra-fast Ad & Tracker blocking.",
             "permissions": [
                 "declarativeNetRequest",
                 "storage",
@@ -1033,10 +1115,14 @@ class ExtensionDeployer:
 
         # 3. background.js
         companion_token = cls.get_companion_token(ext_dir)
+        fallback_bad_json = json.dumps(sorted(KNOWN_MALWARE_DOMAINS))
         background_js = """
-// Crazy Alchemy Web Shield & Crazy AdBlock Service Worker
+// Crazy Alchemy 27 Web Shield & Crazy AdBlock Service Worker
 const COMPANION_URL = "http://127.0.0.1:49211";
 const COMPANION_TOKEN = __COMPANION_TOKEN__;
+const STATIC_MALWARE_DOMAINS = __STATIC_MALWARE_DOMAINS__;
+const COSMETIC_SYNC_INTERVAL_MS = 300000; // 5 min offline IOC cache refresh
+
 let settings = {
     malware_protection: true,
     adblock_enabled: true,
@@ -1047,8 +1133,52 @@ let stats = {
     threats_blocked: 0,
     ads_blocked: 0
 };
+let desktopStats = {
+    threats_blocked: 0,
+    ads_blocked: 0,
+    abuse_ch_domains: 0,
+    correlated_domains_count: 0,
+    email_threats_intercepted: 0,
+    email_attachments_scanned: 0,
+    email_phishing_links_blocked: 0,
+    email_shield_active: false
+};
+let correlatedDomains = [];
+let lastRulesSyncTs = 0;
+let lastCorrelatedCount = -1;
+const recentNavChecks = new Map();
 
-// Load stats & settings from storage (single hydration promise prevents MV3 SW wake races)
+function normalizeHost(host) {
+    return String(host || "").trim().replace(/\\.+$/, "").toLowerCase();
+}
+
+function isWhitelisted(domain) {
+    const clean = normalizeHost(domain);
+    if (!clean || !Array.isArray(settings.whitelist)) return false;
+    return settings.whitelist.some((entry) => {
+        const w = normalizeHost(entry).replace(/^\\*\\./, "");
+        return w && (clean === w || clean.endsWith("." + w));
+    });
+}
+
+function updateBadge() {
+    if (!chrome.action || !chrome.action.setBadgeText) return;
+    if (settings.malware_protection === false && settings.adblock_enabled === false && settings.miner_protection === false) {
+        chrome.action.setBadgeText({ text: "OFF" });
+        chrome.action.setBadgeBackgroundColor({ color: "#6e7681" });
+    } else if (settings.malware_protection === false) {
+        chrome.action.setBadgeText({ text: "PAU" });
+        chrome.action.setBadgeBackgroundColor({ color: "#d29922" });
+    } else if (companionOnline) {
+        chrome.action.setBadgeText({ text: "ON" });
+        chrome.action.setBadgeBackgroundColor({ color: "#2e7d32" });
+    } else {
+        chrome.action.setBadgeText({ text: "LOC" });
+        chrome.action.setBadgeBackgroundColor({ color: "#e65100" });
+    }
+}
+
+// Load stats, settings & cached correlated threat domains from storage
 let companionOnline = false;
 function syncRulesets() {
     if (typeof chrome !== "undefined" && chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateEnabledRulesets) {
@@ -1065,16 +1195,38 @@ function syncRulesets() {
 }
 
 const storageReady = new Promise((resolve) => {
-    chrome.storage.local.get(["settings", "stats"], (res) => {
+    chrome.storage.local.get(["settings", "stats", "desktopStats", "correlatedDomains"], (res) => {
         if (res && res.settings) Object.assign(settings, res.settings);
         if (res && res.stats) Object.assign(stats, res.stats);
+        if (res && res.desktopStats) Object.assign(desktopStats, res.desktopStats);
+        if (res && Array.isArray(res.correlatedDomains)) correlatedDomains = res.correlatedDomains;
         syncRulesets();
+        updateBadge();
         resolve();
     });
 });
 
 function authHeaders(extra = {}) {
     return Object.assign({ "X-CA-Token": COMPANION_TOKEN }, extra);
+}
+
+async function syncCorrelatedCache(force = false) {
+    const now = Date.now();
+    if (!force && (now - lastRulesSyncTs) < COSMETIC_SYNC_INTERVAL_MS && lastCorrelatedCount === desktopStats.correlated_domains_count) {
+        return;
+    }
+    try {
+        const r = await fetch(`${COMPANION_URL}/api/adblock_rules`, { headers: authHeaders() });
+        if (r.ok) {
+            const payload = await r.json();
+            if (payload && Array.isArray(payload.correlated_domains)) {
+                correlatedDomains = payload.correlated_domains.slice(0, 1500).map(normalizeHost).filter(Boolean);
+                lastRulesSyncTs = now;
+                lastCorrelatedCount = desktopStats.correlated_domains_count;
+                chrome.storage.local.set({ correlatedDomains });
+            }
+        }
+    } catch (e) {}
 }
 
 // Periodic heartbeat & config sync with Crazy Alchemy Desktop
@@ -1085,21 +1237,32 @@ async function pingCompanion() {
             headers: authHeaders()
         });
         if (resp.ok) {
-            let authenticated = true;
+            let statusData = {};
             try {
-                const statusData = await resp.json();
-                authenticated = statusData && statusData.authenticated !== false;
+                statusData = await resp.json();
             } catch (e) {}
 
+            const authenticated = statusData && statusData.authenticated !== false;
             if (!authenticated) {
                 companionOnline = false;
-                chrome.action.setBadgeText({ text: "LOC" });
-                chrome.action.setBadgeBackgroundColor({ color: "#e65100" });
+                updateBadge();
                 return;
             }
             companionOnline = true;
-            chrome.action.setBadgeText({ text: "ON" });
-            chrome.action.setBadgeBackgroundColor({ color: "#2e7d32" }); // Green
+            desktopStats = {
+                threats_blocked: Number(statusData.threats_blocked || 0),
+                ads_blocked: Number(statusData.ads_blocked || 0),
+                abuse_ch_domains: Number(statusData.abuse_ch_domains || 0),
+                correlated_domains_count: Number(statusData.correlated_domains_count || 0),
+                email_threats_intercepted: Number(statusData.email_threats_intercepted || 0),
+                email_attachments_scanned: Number(statusData.email_attachments_scanned || 0),
+                email_phishing_links_blocked: Number(statusData.email_phishing_links_blocked || 0),
+                email_shield_active: Boolean(statusData.email_shield_active)
+            };
+            chrome.storage.local.set({ desktopStats });
+            updateBadge();
+            syncCorrelatedCache(lastCorrelatedCount !== desktopStats.correlated_domains_count);
+
             try {
                 const cfgRes = await fetch(`${COMPANION_URL}/api/config`, { headers: authHeaders() });
                 if (cfgRes.ok) {
@@ -1123,16 +1286,17 @@ async function pingCompanion() {
                     if (changed) {
                         chrome.storage.local.set({ settings });
                         syncRulesets();
+                        updateBadge();
                     }
                 }
             } catch (e) {}
         } else {
-            chrome.action.setBadgeText({ text: "LOC" });
-            chrome.action.setBadgeBackgroundColor({ color: "#e65100" });
+            companionOnline = false;
+            updateBadge();
         }
     } catch (e) {
-        chrome.action.setBadgeText({ text: "LOC" });
-        chrome.action.setBadgeBackgroundColor({ color: "#e65100" }); // Orange (local mode)
+        companionOnline = false;
+        updateBadge();
     }
 }
 if (typeof chrome !== "undefined" && chrome.alarms) {
@@ -1145,92 +1309,106 @@ if (typeof chrome !== "undefined" && chrome.alarms) {
 }
 pingCompanion();
 
-// Intercept navigations for Malware / Phishing Defense
+function shouldSkipDuplicateNav(tabId, url) {
+    const now = Date.now();
+    const key = `${tabId}|${url}`;
+    const prev = recentNavChecks.get(key);
+    if (prev && (now - prev) < 5000) return true;
+    recentNavChecks.set(key, now);
+    if (recentNavChecks.size > 256) {
+        for (const [k, ts] of recentNavChecks.entries()) {
+            if ((now - ts) > 15000) recentNavChecks.delete(k);
+        }
+    }
+    return false;
+}
+
+// Intercept navigations (including SPA & redirect URL updates) for Malware / Phishing Defense
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-    if (changeInfo.status === "loading" && tab.url && tab.url.startsWith("http")) {
-        await storageReady;
-        if (!settings.malware_protection) return;
+    const candidateUrl = changeInfo.url || (changeInfo.status === "loading" ? tab.url : "");
+    if (!candidateUrl || !candidateUrl.startsWith("http")) return;
+    if (shouldSkipDuplicateNav(tabId, candidateUrl)) return;
+
+    await storageReady;
+    if (!settings.malware_protection) return;
+
+    try {
+        const origUrl = candidateUrl;
+        const urlObj = new URL(origUrl);
+        const domain = normalizeHost(urlObj.hostname);
+        if (!domain) return;
+
+        // Check normalized/subdomain whitelist
+        if (isWhitelisted(domain)) return;
+
+        let blocked = false;
+        let reason = "Malicious domain";
+        let category = "malware";
 
         try {
-            const origUrl = tab.url;
-            const urlObj = new URL(origUrl);
-            const domain = urlObj.hostname.replace(/\\.+$/, "").toLowerCase();
+            const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+            const tid = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+            const checkRes = await fetch(`${COMPANION_URL}/api/check_url`, {
+                method: "POST",
+                headers: authHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({ url: origUrl, domain: domain }),
+                signal: ctrl ? ctrl.signal : undefined
+            });
+            if (tid) clearTimeout(tid);
+            if (checkRes.ok) {
+                const data = await checkRes.json();
+                if (data && data.blocked && ["malware", "phishing", "cryptominer"].includes(data.category)) {
+                    blocked = true;
+                    reason = data.reason || reason;
+                    category = data.category || category;
+                }
+            } else {
+                throw new Error("companion_http_" + checkRes.status);
+            }
+        } catch (err) {
+            // Standalone local fallback (static threat list + cached EmailShield/app correlated IOCs)
+            const hitStatic = STATIC_MALWARE_DOMAINS.some((b) => domain === b || domain.endsWith("." + b));
+            const hitCorrelated = correlatedDomains.some((b) => domain === b || domain.endsWith("." + b));
+            if (hitStatic || hitCorrelated) {
+                blocked = true;
+                category = hitCorrelated ? "phishing" : "malware";
+                reason = hitCorrelated
+                    ? "Cached threat intelligence correlated from Email Shield / Crazy Alchemy Desktop."
+                    : "Blocked by local Crazy Alchemy Web Shield threat list.";
+            }
+        }
 
-            // Check if whitelisted
-            if (settings.whitelist.includes(domain)) return;
+        if (blocked) {
+            try {
+                const curTab = await chrome.tabs.get(tabId);
+                if (!curTab || !curTab.url || curTab.url !== origUrl) return;
+            } catch (e) {
+                return;
+            }
+            stats.threats_blocked++;
+            chrome.storage.local.set({ stats });
 
-            // Query Crazy Alchemy local engine
-            let blocked = false;
-            let reason = "Malicious domain";
-            let category = "malware";
+            const blockedUrl = chrome.runtime.getURL("blocked.html") +
+                `?url=${encodeURIComponent(origUrl)}&reason=${encodeURIComponent(reason)}&category=${encodeURIComponent(category)}`;
+            chrome.tabs.update(tabId, { url: blockedUrl });
 
             try {
-                const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-                const tid = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
-                const checkRes = await fetch(`${COMPANION_URL}/api/check_url`, {
+                fetch(`${COMPANION_URL}/api/report_threat`, {
                     method: "POST",
                     headers: authHeaders({ "Content-Type": "application/json" }),
-                    body: JSON.stringify({ url: origUrl, domain: domain }),
-                    signal: ctrl ? ctrl.signal : undefined
-                });
-                if (tid) clearTimeout(tid);
-                if (checkRes.ok) {
-                    const data = await checkRes.json();
-                    if (data.blocked) {
-                        blocked = true;
-                        reason = data.reason || reason;
-                        category = data.category || category;
-                    }
-                }
-            } catch (err) {
-                // Standalone local check fallback (exact or subdomain match only)
-                const knownBad = [
-                    "malware-traffic-analysis.net", "testmalware.com", "evil-payload.ru",
-                    "stealer-c2.top", "discord-webhook-stealer.xyz", "phishing-bank-login.xyz",
-                    "steamcommuniity.ru", "crypto-drainer.click", "fake-captcha-verify.top",
-                    "free-robux-generator.xyz", "crack-keygen-download.top", "infostealer-gate.biz",
-                    "lumma-c2-panel.xyz", "redline-stealer.top", "asyncrat-c2.net",
-                    "metamask-security-update.xyz", "phantom-wallet-airdrop.top", "paypa1-account-verify.com"
-                ];
-                if (knownBad.some(b => domain === b || domain.endsWith("." + b))) {
-                    blocked = true;
-                    category = "malware";
-                }
-            }
-
-            if (blocked) {
-                try {
-                    const curTab = await chrome.tabs.get(tabId);
-                    if (!curTab || !curTab.url || curTab.url !== origUrl) return;
-                } catch (e) {
-                    return;
-                }
-                stats.threats_blocked++;
-                chrome.storage.local.set({ stats });
-
-                // Redirect tab to built-in blocked warning page
-                const blockedUrl = chrome.runtime.getURL("blocked.html") +
-                    `?url=${encodeURIComponent(origUrl)}&reason=${encodeURIComponent(reason)}&category=${encodeURIComponent(category)}`;
-                chrome.tabs.update(tabId, { url: blockedUrl });
-
-                // Report threat to desktop companion
-                try {
-                    fetch(`${COMPANION_URL}/api/report_threat`, {
-                        method: "POST",
-                        headers: authHeaders({ "Content-Type": "application/json" }),
-                        body: JSON.stringify({ url: origUrl, domain, threat_type: category, reason })
-                    }).catch(() => {});
-                } catch(e) {}
-            }
-        } catch (e) {}
-    }
+                    body: JSON.stringify({ url: origUrl, domain, threat_type: category, reason })
+                }).catch(() => {});
+            } catch (e) {}
+        }
+    } catch (e) {}
 });
 
 // Listen for messages from content.js and popup.js
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || !msg.type) return false;
     storageReady.then(async () => {
         if (msg.type === "ADS_BLOCKED_REPORT") {
-            const count = Math.max(1, parseInt(msg.count, 10) || 1);
+            const count = Math.max(1, Math.min(1000, parseInt(msg.count, 10) || 1));
             stats.ads_blocked += count;
             chrome.storage.local.set({ stats });
             try {
@@ -1242,7 +1420,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             } catch (e) {}
             sendResponse({ success: true, total: stats.ads_blocked });
         } else if (msg.type === "GET_STATUS") {
-            sendResponse({ settings, stats, companion_online: companionOnline });
+            sendResponse({
+                settings,
+                stats,
+                desktop_stats: desktopStats,
+                companion_online: companionOnline,
+                correlated_count: Math.max(correlatedDomains.length, desktopStats.correlated_domains_count || 0)
+            });
         } else if (msg.type === "UPDATE_SETTINGS") {
             const prevSettings = Object.assign({}, settings);
             const nextPatch = msg.settings || {};
@@ -1252,36 +1436,71 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                     headers: authHeaders({ "Content-Type": "application/json" }),
                     body: JSON.stringify(nextPatch)
                 });
-                if (postRes.status === 403) {
-                    sendResponse({ success: false, error: "Administrator authorization required under Guest Lock", settings: prevSettings });
+                if (!postRes.ok) {
+                    const errMsg = postRes.status === 403
+                        ? "Administrator authorization required under Guest Lock"
+                        : `Companion rejected update (HTTP ${postRes.status})`;
+                    sendResponse({ success: false, error: errMsg, settings: prevSettings });
                     return;
                 }
             } catch (e) {
                 // Offline local mode allowed only when companion is unreachable
             }
             Object.assign(settings, nextPatch);
+            if (Array.isArray(nextPatch.whitelist)) {
+                settings.whitelist = nextPatch.whitelist.map(normalizeHost).filter(Boolean);
+            }
             chrome.storage.local.set({ settings });
             syncRulesets();
+            updateBadge();
             sendResponse({ success: true, settings });
         }
     });
     return true;
 });
-""".strip().replace("__COMPANION_TOKEN__", json.dumps(companion_token))
+""".strip().replace("__COMPANION_TOKEN__", json.dumps(companion_token)).replace("__STATIC_MALWARE_DOMAINS__", fallback_bad_json)
         with open(ext_dir / "background.js", "w", encoding="utf-8") as f:
             f.write(background_js)
 
         # 4. content.js (Crazy-Style Cosmetic Filter & CoinMiner Stopper)
         content_js = """
-// Crazy Alchemy Crazy-Style In-Page AdBlock & Miner Neutralizer
+// Crazy Alchemy 27 Crazy-Style In-Page AdBlock & Miner Neutralizer
 (function() {
     'use strict';
 
-    let reportedAds = 0;
+    const COSMETIC_STYLE_ID = 'crazy-alchemy-adblock-styles';
+    const AD_SELECTORS = [
+        '.ad-container', '.ad-banner', '.advertisement', '.adsbygoogle', 'ins.adsbygoogle',
+        '[id*="google_ads"]', '[id*="div-gpt-ad"]', '[class*="google-ad"]',
+        '[id*="taboola-"]', '[class*="taboola-"]', '[id*="outbrain_"]', '[class*="outbrain-"]',
+        '[class*="sponsored-post"]', '[class*="sponsored-content"]', '[class*="native-ad"]',
+        '[class*="mgid-"]', '[id*="mgid-"]', '[class*="revcontent"]', '[id*="zergnet-"]',
+        '[class*="adsterra"]', '[data-ad-client]', '[data-adsbygoogle-status]',
+        'iframe[src*="doubleclick"]', 'iframe[src*="adroll"]', 'iframe[src*="amazon-adsystem"]',
+        'iframe[src*="adsterra"]', 'iframe[src*="exoclick"]', 'iframe[src*="propellerads"]',
+        'div[data-ad-unit]', 'div[data-ad-slot]', 'div[class*="ad_wrapper"]',
+        'div[class*="ad-slot"]', 'div[id*="ad_banner"]', 'div[id*="adv_box"]',
+        'aside[class*="ad-"]'
+    ].join(', ');
+
+    const countedEls = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+    let reportedCount = 0;
     let pollTimer = null;
+    let scanTimer = null;
+    let observer = null;
+    let activeHostWhitelisted = false;
+
+    function isHostWhitelisted(whitelist) {
+        const host = (window.location && window.location.hostname ? window.location.hostname : '').trim().replace(/\\.+$/, '').toLowerCase();
+        if (!host || !Array.isArray(whitelist)) return false;
+        return whitelist.some((entry) => {
+            const w = String(entry || '').trim().replace(/^\\*\\./, '').replace(/\\.+$/, '').toLowerCase();
+            return w && (host === w || host.endsWith('.' + w));
+        });
+    }
 
     function applyCosmeticBlock() {
-        if (document.getElementById('crazy-alchemy-adblock-styles')) return;
+        if (document.getElementById(COSMETIC_STYLE_ID)) return;
         const mountTarget = document.head || document.documentElement;
         if (!mountTarget) {
             if (document.readyState === 'loading') {
@@ -1290,14 +1509,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return;
         }
         const style = document.createElement('style');
-        style.id = 'crazy-alchemy-adblock-styles';
+        style.id = COSMETIC_STYLE_ID;
         style.textContent = `
-            .ad-container, .ad-banner, .advertisement, .adsbygoogle,
-            [id*="google_ads"], [class*="google-ad"], [id*="taboola-"],
-            [id*="outbrain_"], [class*="sponsored-post"], [class*="native-ad"],
-            iframe[src*="doubleclick"], iframe[src*="adroll"], iframe[src*="amazon-adsystem"],
-            div[data-ad-unit], div[data-ad-slot], div[class*="ad_wrapper"],
-            div[class*="ad-slot"], div[id*="ad_banner"], div[id*="adv_box"] {
+            ${AD_SELECTORS} {
                 display: none !important;
                 visibility: hidden !important;
                 height: 0px !important;
@@ -1310,38 +1524,90 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         mountTarget.appendChild(style);
     }
 
+    function removeCosmeticBlock() {
+        const el = document.getElementById(COSMETIC_STYLE_ID);
+        if (el && el.parentNode) el.parentNode.removeChild(el);
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
+        if (observer) { observer.disconnect(); observer = null; }
+    }
+
     function scanAndCountAds() {
-        const adElements = document.querySelectorAll(
-            '.adsbygoogle, [id*="google_ads"], iframe[src*="doubleclick"], [class*="sponsored-post"]'
-        );
-        if (adElements.length > reportedAds) {
-            const delta = adElements.length - reportedAds;
-            reportedAds = adElements.length;
+        if (activeHostWhitelisted) return;
+        let nodes;
+        try {
+            nodes = document.querySelectorAll(AD_SELECTORS);
+        } catch (e) {
+            return;
+        }
+        let delta = 0;
+        if (countedEls) {
+            for (const el of nodes) {
+                if (!countedEls.has(el)) {
+                    countedEls.add(el);
+                    delta++;
+                }
+            }
+        } else if (nodes.length > reportedCount) {
+            delta = nodes.length - reportedCount;
+            reportedCount = nodes.length;
+        }
+        if (delta > 0 && typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
             chrome.runtime.sendMessage({ type: "ADS_BLOCKED_REPORT", count: delta }, () => {
                 if (chrome.runtime.lastError) {}
             });
         }
     }
 
+    function scheduleScan() {
+        if (scanTimer) return;
+        scanTimer = setTimeout(() => {
+            scanTimer = null;
+            scanAndCountAds();
+        }, 750);
+    }
+
+    function startAdObserver() {
+        applyCosmeticBlock();
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', scanAndCountAds, { once: true });
+        } else {
+            scanAndCountAds();
+        }
+        if (!observer && typeof MutationObserver !== 'undefined') {
+            const root = document.documentElement || document;
+            try {
+                observer = new MutationObserver(scheduleScan);
+                observer.observe(root, { childList: true, subtree: true });
+            } catch (e) {}
+        }
+        if (!pollTimer) pollTimer = setInterval(scanAndCountAds, 10000);
+    }
+
     function initWithSettings(s) {
-        const host = (window.location && window.location.hostname ? window.location.hostname : "").toLowerCase();
-        const whitelist = Array.isArray(s.whitelist) ? s.whitelist : [];
-        if (whitelist.includes(host)) return;
-
-        if (s.miner_protection !== false) {
-            if (window.CoinHive) window.CoinHive = undefined;
-            if (window.CryptoLoot) window.CryptoLoot = undefined;
+        activeHostWhitelisted = isHostWhitelisted(s && s.whitelist);
+        if (activeHostWhitelisted) {
+            removeCosmeticBlock();
+            return;
         }
-
-        if (s.adblock_enabled !== false) {
-            applyCosmeticBlock();
-            if (document.readyState === 'loading') {
-                document.addEventListener('DOMContentLoaded', scanAndCountAds);
-            } else {
-                scanAndCountAds();
+        if (!s || s.miner_protection !== false) {
+            for (const g of ['CoinHive', 'CryptoLoot', 'CoinImp', 'DeepMiner', 'JSEcoin']) {
+                try { if (window[g]) window[g] = undefined; } catch (e) {}
             }
-            if (!pollTimer) pollTimer = setInterval(scanAndCountAds, 4000);
         }
+        if (!s || s.adblock_enabled !== false) {
+            startAdObserver();
+        } else {
+            removeCosmeticBlock();
+        }
+    }
+
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged) {
+        chrome.storage.onChanged.addListener((changes, area) => {
+            if (area === 'local' && changes.settings && changes.settings.newValue) {
+                initWithSettings(changes.settings.newValue);
+            }
+        });
     }
 
     if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
@@ -1362,10 +1628,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         # 4b. miner_block.js (MAIN-world CoinMiner global neutralizer)
         miner_block_js = """
-// Crazy Alchemy MAIN-world Cryptominer Neutralizer
+// Crazy Alchemy 27 MAIN-world Cryptominer Neutralizer
 (function() {
     'use strict';
-    for (const name of ['CoinHive', 'CryptoLoot', 'JSEcoin', 'CRLT']) {
+    for (const name of [
+        'CoinHive', 'CryptoLoot', 'JSEcoin', 'CRLT',
+        'CoinImp', 'DeepMiner', 'WebMinePool', 'ProjectPoi',
+        'CryptoNoter', 'MoneroMiner', 'minero'
+    ]) {
         try {
             Object.defineProperty(window, name, {
                 get() { return undefined; },
@@ -1602,6 +1872,10 @@ document.addEventListener('DOMContentLoaded', () => {
             <div class="stat-lbl">Ads & Trackers</div>
         </div>
     </div>
+    <div style="display:flex;justify-content:space-between;font-size:11px;color:#8b949e;background:#1a222d;border:1px solid #30363d;border-radius:6px;padding:6px 10px;margin-bottom:12px;">
+        <span>🔗 Correlated IOCs: <strong id="stat-correlated" style="color:#58a6ff;">0</strong></span>
+        <span>📧 Email Shield: <strong id="stat-email" style="color:#81c784;">0</strong></span>
+    </div>
     <div class="row">
         <span>Malware & Phishing Defense</span>
         <label class="switch">
@@ -1624,7 +1898,7 @@ document.addEventListener('DOMContentLoaded', () => {
         </label>
     </div>
     <div class="footer">
-        Crazy Alchemy v4.3.3 Symbiosis Desktop Suite
+        Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) Desktop Suite
     </div>
     <script src="popup.js"></script>
 </body>
@@ -1638,16 +1912,42 @@ document.addEventListener('DOMContentLoaded', () => {
 document.addEventListener('DOMContentLoaded', () => {
     chrome.runtime.sendMessage({ type: "GET_STATUS" }, (resp) => {
         if (chrome.runtime.lastError || !resp) return;
-        document.getElementById('stat-threats').textContent = (resp.stats?.threats_blocked || 0).toLocaleString();
-        document.getElementById('stat-ads').textContent = (resp.stats?.ads_blocked || 0).toLocaleString();
+        const localThreats = Number(resp.stats?.threats_blocked || 0);
+        const desktopThreats = Number(resp.desktop_stats?.threats_blocked || 0);
+        const localAds = Number(resp.stats?.ads_blocked || 0);
+        const desktopAds = Number(resp.desktop_stats?.ads_blocked || 0);
+        document.getElementById('stat-threats').textContent = Math.max(localThreats, desktopThreats).toLocaleString();
+        document.getElementById('stat-ads').textContent = Math.max(localAds, desktopAds).toLocaleString();
 
-        const pill = document.getElementById('status-pill');
-        if (pill) {
-            pill.textContent = resp.companion_online ? 'Connected' : 'Local';
-            pill.style.backgroundColor = resp.companion_online ? '#238636' : '#e65100';
+        const corrEl = document.getElementById('stat-correlated');
+        if (corrEl) {
+            const corrCnt = Number(resp.correlated_count || resp.desktop_stats?.correlated_domains_count || 0);
+            corrEl.textContent = corrCnt.toLocaleString();
+        }
+        const emailEl = document.getElementById('stat-email');
+        if (emailEl) {
+            const emCnt = Number(resp.desktop_stats?.email_threats_intercepted || 0);
+            emailEl.textContent = emCnt.toLocaleString();
         }
 
+        const pill = document.getElementById('status-pill');
         const s = resp.settings || {};
+        if (pill) {
+            if (s.malware_protection === false && s.adblock_enabled === false && s.miner_protection === false) {
+                pill.textContent = 'Paused';
+                pill.style.backgroundColor = '#30363d';
+                pill.style.color = '#8b949e';
+            } else if (s.malware_protection === false) {
+                pill.textContent = 'Partial';
+                pill.style.backgroundColor = '#5c4100';
+                pill.style.color = '#e3b341';
+            } else {
+                pill.textContent = resp.companion_online ? 'Connected' : 'Local';
+                pill.style.backgroundColor = resp.companion_online ? '#238636' : '#e65100';
+                pill.style.color = '#ffffff';
+            }
+        }
+
         document.getElementById('chk-malware').checked = s.malware_protection !== false;
         document.getElementById('chk-adblock').checked = s.adblock_enabled !== false;
         document.getElementById('chk-miner').checked = s.miner_protection !== false;
@@ -1882,18 +2182,21 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
         if path == "/api/status":
             server = getattr(self.server, "app_server", None)
             if self._is_authorized():
+                corr_stats = server.get_correlation_stats() if server and hasattr(server, "get_correlation_stats") else {}
                 data = {
                     "status": "online",
-                    "version": "4.3.3 Symbiosis",
-                    "app": "Crazy Alchemy v4.3.3 Symbiosis",
+                    "version": "1.0.1",
+                    "codename": "Brain Damage GEOS",
+                    "app": "Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)",
                     "threats_blocked": server.threats_blocked if server else 0,
                     "ads_blocked": server.ads_blocked if server else 0,
                     "abuse_ch_domains": server.get_domain_count() if server else 0,
                     "abuse_ch_stats": server.get_abuse_ch_stats() if server else {},
-                    "active_profile": server.get_active_profile() if server else "Home"
+                    "active_profile": server.get_active_profile() if server else "Home",
+                    **corr_stats,
                 }
             else:
-                data = {"status": "online", "version": "4.3.3 Symbiosis", "authenticated": False}
+                data = {"status": "online", "version": "1.0.1", "authenticated": False}
             self._send_json(200, data)
         elif not self._is_authorized():
             self._notify_probe(f"unauthorized_get:{path}")
@@ -1907,14 +2210,24 @@ class BrowserCompanionHandler(BaseHTTPRequestHandler):
             self._send_json(200, browsers)
         elif path == "/api/adblock_rules":
             server = getattr(self.server, "app_server", None)
+            corr_domains = [
+                entry["domain"]
+                for entry in (server.get_correlated_domains(limit=1500) if server and hasattr(server, "get_correlated_domains") else [])
+                if entry.get("domain")
+            ]
             data = {
                 "cosmetic_css": CRAZY_STYLE_COSMETIC_CSS,
                 "ad_domains": list(KNOWN_AD_DOMAINS),
                 "tracker_domains": list(KNOWN_TRACKER_DOMAINS),
                 "miner_domains": list(KNOWN_MINER_DOMAINS),
-                "abuse_ch_domains": list(server.abuse_domain_mgr.get_domains()) if server else list(KNOWN_MALWARE_DOMAINS)
+                "abuse_ch_domains": list(server.abuse_domain_mgr.get_domains()) if server else list(KNOWN_MALWARE_DOMAINS),
+                "correlated_domains": corr_domains,
             }
             self._send_json(200, data)
+        elif path == "/api/correlated_domains":
+            server = getattr(self.server, "app_server", None)
+            entries = server.get_correlated_domains(limit=500) if server and hasattr(server, "get_correlated_domains") else []
+            self._send_json(200, {"count": len(entries), "domains": entries})
         elif path == "/api/sync_abuse_domains":
             server = getattr(self.server, "app_server", None)
             if server:
@@ -2032,26 +2345,200 @@ class BrowserCompanionServer:
         "telemetry_protection_enabled": "telemetry_protection_enabled",
     }
 
-    def __init__(self, port: int = DEFAULT_COMPANION_PORT, fw_logger=None, profiles=None, auth_token: Optional[str] = None, telemetry_shield=None, aegismind_callback=None):
+    def __init__(
+        self,
+        port: int = DEFAULT_COMPANION_PORT,
+        fw_logger=None,
+        profiles=None,
+        auth_token: Optional[str] = None,
+        telemetry_shield=None,
+        aegismind_callback=None,
+        aegismind_engine=None,
+        enterprise_audit=None,
+        fleet_manager=None,
+        email_shield=None,
+        on_threat_callback=None,
+        correlated_store_path: Optional[Path] = None,
+    ):
         self.port = port
         self.fw_logger = fw_logger
         self.profiles = profiles
         self.telemetry_shield = telemetry_shield
         self.aegismind_callback = aegismind_callback
+        self.aegismind_engine = aegismind_engine
+        self.enterprise_audit = enterprise_audit
+        self.fleet_manager = fleet_manager
+        self.email_shield = email_shield
+        self.on_threat_callback = on_threat_callback
         self.auth_token = auth_token or ExtensionDeployer.get_companion_token()
         self.threats_blocked = 0
         self.ads_blocked = 0
         self.is_running = False
         self._lock = threading.Lock()
+        self._sync_lock = threading.Lock()
         self._httpd: Optional[ThreadedHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._runtime_config: Dict[str, Any] = {}
+        self._recent_threats: List[Dict[str, Any]] = []
+        self._correlated_domains: Dict[str, Dict[str, Any]] = {}
 
         # Abuse.ch Live Threat Intelligence Domain Manager
         self.abuse_domain_mgr = AbuseCHDomainManager(
             fw_logger=self.fw_logger,
             profiles=self.profiles
         )
+        self._correlated_store_path: Path = (
+            Path(correlated_store_path)
+            if correlated_store_path is not None
+            else (self.abuse_domain_mgr.db_path.parent / "correlated_threat_domains.json")
+        )
+        self._load_correlated_domains()
+
+    def attach_correlations(
+        self,
+        *,
+        aegismind_engine=None,
+        enterprise_audit=None,
+        fleet_manager=None,
+        email_shield=None,
+        on_threat_callback=None,
+    ) -> None:
+        """Connects BrowserCompanionServer to peer security engines for unified correlation."""
+        with self._lock:
+            if aegismind_engine is not None:
+                self.aegismind_engine = aegismind_engine
+                if self.aegismind_callback is None and hasattr(aegismind_engine, "record_control_plane_probe"):
+                    self.aegismind_callback = aegismind_engine.record_control_plane_probe
+            if enterprise_audit is not None:
+                self.enterprise_audit = enterprise_audit
+            if fleet_manager is not None:
+                self.fleet_manager = fleet_manager
+            if email_shield is not None:
+                self.email_shield = email_shield
+            if on_threat_callback is not None:
+                self.on_threat_callback = on_threat_callback
+
+    def _load_correlated_domains(self) -> None:
+        try:
+            if not self._correlated_store_path.exists():
+                return
+            raw = json.loads(self._correlated_store_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                loaded: Dict[str, Dict[str, Any]] = {}
+                for dom, meta in list(raw.items())[:2000]:
+                    clean_dom = extract_base_domain(dom)
+                    if clean_dom and isinstance(meta, dict) and not match_domain_suffix(clean_dom, _CORRELATION_SAFE_DOMAINS):
+                        loaded[clean_dom] = meta
+                with self._lock:
+                    self._correlated_domains = loaded
+        except Exception as exc:
+            logger.debug(f"Could not load correlated threat domains: {exc}")
+
+    def _save_correlated_domains_locked(self) -> None:
+        try:
+            self._correlated_store_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self._correlated_store_path.with_name(f"{self._correlated_store_path.name}.tmp")
+            tmp_path.write_text(json.dumps(self._correlated_domains, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self._correlated_store_path)
+        except Exception as exc:
+            logger.debug(f"Could not persist correlated threat domains: {exc}")
+
+    def register_correlated_domain(
+        self,
+        domain: str,
+        *,
+        source: str = "EmailShield",
+        reason: str = "",
+        category: str = "phishing",
+        severity: str = "high",
+        sha256: str = "",
+        persist: bool = True,
+    ) -> bool:
+        """
+        Adds a suspicious/malicious domain discovered by EmailShield, AegisMind, or BrowserShield
+        into the live shared blocklist enforced by BrowserCompanionServer and pushed to the extension.
+        Refuses to block safe infrastructure / shared-hosting / major webmail domains.
+        """
+        clean_dom = extract_base_domain(domain)
+        if not clean_dom or "." not in clean_dom or len(clean_dom) < 4:
+            return False
+        if match_domain_suffix(clean_dom, _CORRELATION_SAFE_DOMAINS):
+            return False
+
+        now_ts = time.time()
+        with self._lock:
+            existing = self._correlated_domains.get(clean_dom)
+            if existing:
+                existing["last_seen"] = now_ts
+                existing["hits"] = int(existing.get("hits", 1) or 1) + 1
+                if reason:
+                    existing["reason"] = str(reason)[:300]
+                if sha256:
+                    existing["sha256"] = str(sha256).lower()[:64]
+            else:
+                if len(self._correlated_domains) >= 2000:
+                    oldest = min(self._correlated_domains.items(), key=lambda kv: float(kv[1].get("last_seen", 0.0)))[0]
+                    self._correlated_domains.pop(oldest, None)
+                self._correlated_domains[clean_dom] = {
+                    "domain": clean_dom,
+                    "source": str(source or "EmailShield")[:48],
+                    "category": str(category or "phishing").lower()[:32],
+                    "severity": str(severity or "high").lower()[:16],
+                    "reason": str(reason or f"Correlated threat domain from {source}")[:300],
+                    "sha256": str(sha256 or "").lower()[:64],
+                    "first_seen": now_ts,
+                    "last_seen": now_ts,
+                    "hits": 1,
+                }
+            if persist:
+                self._save_correlated_domains_locked()
+        return True
+
+    def _lookup_correlated_domain(self, domain: str) -> Optional[Dict[str, Any]]:
+        clean_dom = extract_base_domain(domain)
+        if not clean_dom:
+            return None
+        with self._lock:
+            if clean_dom in self._correlated_domains:
+                return dict(self._correlated_domains[clean_dom])
+            parts = clean_dom.split(".")
+            for i in range(1, len(parts) - 1):
+                parent = ".".join(parts[i:])
+                if parent in self._correlated_domains:
+                    return dict(self._correlated_domains[parent])
+        return None
+
+    def get_correlated_domains(self, limit: int = 200) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = list(self._correlated_domains.values())
+        items.sort(key=lambda x: float(x.get("last_seen", 0.0)), reverse=True)
+        return items[:max(1, int(limit or 200))]
+
+    def get_correlation_stats(self) -> Dict[str, Any]:
+        with self._lock:
+            corr_count = len(self._correlated_domains)
+            recent_cnt = len(self._recent_threats)
+        em_stats: Dict[str, Any] = {}
+        em = self.email_shield
+        if em is not None and hasattr(em, "get_stats"):
+            try:
+                em_stats = em.get_stats() or {}
+            except Exception:
+                em_stats = {}
+        return {
+            "correlated_domains_count": corr_count,
+            "recent_threats_count": recent_cnt,
+            "email_shield_active": bool(em_stats.get("is_running", False)),
+            "email_attachments_scanned": int(em_stats.get("attachments_scanned", 0) or 0),
+            "email_threats_intercepted": int(em_stats.get("threats_intercepted", 0) or 0),
+            "email_phishing_links_blocked": int(em_stats.get("phishing_links_blocked", 0) or 0),
+        }
+
+    def clear_correlated_domains(self, persist: bool = True) -> None:
+        with self._lock:
+            self._correlated_domains.clear()
+            if persist:
+                self._save_correlated_domains_locked()
 
     def start(self) -> bool:
         """Starts the companion server in a background daemon thread."""
@@ -2148,7 +2635,12 @@ class BrowserCompanionServer:
         self.abuse_domain_mgr.set_api_key(api_key)
 
     def sync_abuse_ch_domains(self, force: bool = False) -> Tuple[bool, str, int]:
-        return self.abuse_domain_mgr.sync_feeds(force=force)
+        if not self._sync_lock.acquire(blocking=False):
+            return True, "Threat intelligence sync already in progress.", self.get_domain_count()
+        try:
+            return self.abuse_domain_mgr.sync_feeds(force=force)
+        finally:
+            self._sync_lock.release()
 
     def get_abuse_ch_stats(self) -> Dict[str, Any]:
         return self.abuse_domain_mgr.get_stats()
@@ -2157,7 +2649,7 @@ class BrowserCompanionServer:
         return self.abuse_domain_mgr.get_count()
 
     def check_url_threat(self, url: str, domain: str) -> Dict[str, Any]:
-        """Audits both URL host and supplied domain for malware, phishing, and ad/tracker classification."""
+        """Audits both URL host and supplied domain across Abuse.ch, correlated Email/App IOCs, malware, miners, ads, and telemetry."""
         cand_domains = []
         for raw_d in (extract_base_domain(url), extract_base_domain(domain)):
             if raw_d and raw_d not in cand_domains:
@@ -2176,44 +2668,85 @@ class BrowserCompanionServer:
                     return {
                         "blocked": True,
                         "category": "malware",
+                        "source": src,
                         "reason": f"{src} Threat Intelligence: Blocked active {fam} ({threat}).",
                         "action": "block"
                     }
 
-        # 1. Check Malware & Phishing
+        # 0b. Check Cross-Engine Correlated Threat Domains (EmailShield, BrowserShield, AegisMind, Fleet)
         if cfg.get("browser_protection", True) and cfg.get("browser_malware_protection", True):
-            if match_domain_suffix(domain, KNOWN_MALWARE_DOMAINS):
-                return {
-                    "blocked": True,
-                    "category": "malware",
-                    "reason": "Threat intelligence flagged domain as active malware or phishing vector.",
-                    "action": "block"
-                }
+            for check_dom in cand_domains:
+                corr = self._lookup_correlated_domain(check_dom)
+                if corr:
+                    src = corr.get("source", "EmailShield")
+                    cat = corr.get("category", "phishing")
+                    rsn = corr.get("reason") or f"Domain flagged by {src}."
+                    return {
+                        "blocked": True,
+                        "category": cat if cat in ("malware", "phishing", "cryptominer") else "phishing",
+                        "source": src,
+                        "reason": f"Correlated from {src}: {rsn}",
+                        "action": "block"
+                    }
 
-            # Check suspicious brand-impersonation / infostealer label patterns (without substring-blocking
-            # benign security sites such as 'phishtank.org' or 'antiphishing.*')
-            if re.search(
-                r"(?:^|[.-])(stealer|drainer|metamask-update|paypa1|steamcommuniity|phishing-bank|login-verify|verify-wallet|fake-captcha)(?:[.-]|$)",
-                domain,
-            ):
-                return {
-                    "blocked": True,
-                    "category": "malware",
-                    "reason": "Heuristic brand impersonation or infostealer pattern detected.",
-                    "action": "block"
-                }
+        # 1. Check Malware, ClickFix, Crypto-Drainers & Phishing across ALL candidate domains
+        if cfg.get("browser_protection", True) and cfg.get("browser_malware_protection", True):
+            for check_dom in cand_domains:
+                if match_domain_suffix(check_dom, KNOWN_MALWARE_DOMAINS):
+                    return {
+                        "blocked": True,
+                        "category": "malware",
+                        "source": "WebShield",
+                        "reason": "Threat intelligence flagged domain as active malware or phishing vector.",
+                        "action": "block"
+                    }
 
-        # 2. Check Cryptojacking Miners (honoring miner_protection toggle)
+                # Check suspicious brand-impersonation / infostealer / ClickFix label patterns
+                # (without substring-blocking benign security sites such as 'phishtank.org' or 'antiphishing.*')
+                if re.search(
+                    r"(?:^|[.-])("
+                    r"stealer|drainer|metamask-update|paypa1|steamcommuniity|phishing-bank|"
+                    r"login-verify|verify-wallet|fake-captcha|fake-chrome-update|cloudflare-verify|"
+                    r"captcha-check|win-defender-alert|ledger-live-verify|trezor-suite-update|"
+                    r"office365-reauth|appleid-unlock|docusign-invoice|claim-airdrop|"
+                    r"wallet-connect-verify|telegram-web-verify"
+                    r")(?:[.-]|$)",
+                    check_dom,
+                ):
+                    return {
+                        "blocked": True,
+                        "category": "malware",
+                        "source": "WebShieldHeuristic",
+                        "reason": "Heuristic brand impersonation, ClickFix, or infostealer pattern detected.",
+                        "action": "block"
+                    }
+
+                # Punycode homograph brand impersonation check
+                if "xn--" in check_dom and re.search(
+                    r"(paypa|microsof|googl|amazn|metamask|coinbase|binance|steam|apple|ledger|trezor)",
+                    check_dom,
+                ):
+                    return {
+                        "blocked": True,
+                        "category": "phishing",
+                        "source": "WebShieldIDN",
+                        "reason": "Suspicious punycode homograph domain impersonating a protected brand.",
+                        "action": "block"
+                    }
+
+        # 2. Check Cryptojacking Miners across ALL candidate domains (honoring miner_protection toggle)
         if cfg.get("browser_protection", True) and cfg.get("miner_protection", True):
-            if match_domain_suffix(domain, KNOWN_MINER_DOMAINS):
-                return {
-                    "blocked": True,
-                    "category": "cryptominer",
-                    "reason": "In-browser WebAssembly cryptocurrency miner detected.",
-                    "action": "block"
-                }
+            for check_dom in cand_domains:
+                if match_domain_suffix(check_dom, KNOWN_MINER_DOMAINS):
+                    return {
+                        "blocked": True,
+                        "category": "cryptominer",
+                        "source": "WebShieldMiner",
+                        "reason": "In-browser WebAssembly cryptocurrency miner detected.",
+                        "action": "block"
+                    }
 
-        # 3. Check Ads & Trackers + Telemetry Shield recognition
+        # 3. Check Ads & Trackers + Telemetry Shield recognition across ALL candidate domains
         url_lower = (url or "").lower()
         tel_enabled = bool(cfg.get("telemetry_protection", True))
         adblock_enabled = bool(cfg.get("adblock_enabled", True))
@@ -2221,21 +2754,26 @@ class BrowserCompanionServer:
             self.telemetry_shield or get_telemetry_shield(profiles=self.profiles, fw_logger=self.fw_logger)
             if tel_enabled else None
         )
-        if adblock_enabled and match_domain_suffix(domain, KNOWN_AD_DOMAINS):
-            if t_shield is not None:
-                t_shield.evaluate_browser_request(url, domain)
-            return {
-                "blocked": True,
-                "category": "ad",
-                "reason": "Crazy-style ad serving network neutralized.",
-                "action": "block"
-            }
+        if adblock_enabled:
+            for check_dom in cand_domains:
+                if match_domain_suffix(check_dom, KNOWN_AD_DOMAINS):
+                    if t_shield is not None:
+                        t_shield.evaluate_browser_request(url, check_dom)
+                    return {
+                        "blocked": True,
+                        "category": "ad",
+                        "reason": "Crazy-style ad serving network neutralized.",
+                        "action": "block"
+                    }
 
         tel_res = t_shield.evaluate_browser_request(url, domain) if t_shield is not None else None
         if tel_enabled and tel_res is not None:
             return tel_res
 
-        if adblock_enabled and (match_domain_suffix(domain, KNOWN_TRACKER_DOMAINS) or any(p in url_lower for p in KNOWN_TRACKER_URL_PATHS)):
+        if adblock_enabled and (
+            any(match_domain_suffix(check_dom, KNOWN_TRACKER_DOMAINS) for check_dom in cand_domains)
+            or any(p in url_lower for p in KNOWN_TRACKER_URL_PATHS)
+        ):
             return {
                 "blocked": True,
                 "category": "tracker",
@@ -2246,23 +2784,93 @@ class BrowserCompanionServer:
         return {"blocked": False, "category": "clean", "action": "allow"}
 
     def record_threat_blocked(self, data: Dict[str, Any]):
-        """Increments threat count and logs structured security event."""
+        """Increments threat count, logs event, and correlates across Email/AegisMind/Audit/Fleet."""
         if not isinstance(data, dict):
             return
+        url = str(data.get("url", "") or "")
+        domain = extract_base_domain(url) or extract_base_domain(str(data.get("domain", "") or ""))
+        reason = str(data.get("reason", "Malware or phishing URL blocked by Web Shield") or "")
+        category = str(data.get("threat_type", "malware") or "malware").lower()
+        now_ts = time.time()
+
         with self._lock:
             self.threats_blocked += 1
-        url = str(data.get("url", "") or "")
-        domain = str(data.get("domain", "") or "")
-        reason = str(data.get("reason", "Malware or phishing URL blocked by Web Shield") or "")
-        category = str(data.get("threat_type", "malware") or "malware")
+            self._recent_threats.insert(0, {
+                "timestamp": now_ts,
+                "url": url,
+                "domain": domain,
+                "category": category,
+                "reason": reason,
+            })
+            if len(self._recent_threats) > 50:
+                self._recent_threats.pop()
+
+        if domain and category in ("malware", "phishing", "cryptominer"):
+            self.register_correlated_domain(
+                domain,
+                source="BrowserShield",
+                reason=reason,
+                category=category,
+                severity="critical" if category in ("malware", "phishing") else "high",
+            )
 
         if self.fw_logger and hasattr(self.fw_logger, "log_event"):
             self.fw_logger.log_event(
                 "browser_threat_blocked",
-                "critical",
+                "critical" if category in ("malware", "phishing") else "warning",
                 f"Web Shield intercepted {category.upper()} threat on: {domain or url}",
                 {"url": url, "domain": domain, "category": category, "reason": reason}
             )
+
+        # Fuse browser threat event into AegisMind brain
+        if self.aegismind_engine is not None and hasattr(self.aegismind_engine, "ingest_external_signal"):
+            try:
+                self.aegismind_engine.ingest_external_signal(
+                    source_engine="BrowserShield",
+                    signal_type="Web.BrowserThreatBlocked",
+                    phase="P1_RECON_PROBE",
+                    weight=0.76 if category in ("malware", "phishing") else 0.62,
+                    process_name="Browser Companion",
+                    details=f"Browser Shield intercepted {category.upper()} on {domain or url}: {reason}",
+                    confirmed_malicious=category in ("malware", "phishing"),
+                )
+            except Exception:
+                pass
+
+        # Record incident into Enterprise Audit console
+        if self.enterprise_audit is not None and hasattr(self.enterprise_audit, "record_external_incident"):
+            try:
+                dom_key = re.sub(r"[^a-z0-9.-]+", "_", (domain or "unknown").lower())[:64]
+                self.enterprise_audit.record_external_incident(
+                    incident_key=f"browser_threat:{category}:{dom_key}",
+                    incident_type="BROWSER_THREAT",
+                    severity="critical" if category in ("malware", "phishing") else "high",
+                    risk_score=86 if category in ("malware", "phishing") else 70,
+                    process_name="Browser Companion",
+                    telemetry_vendor="BrowserShield",
+                    summary=f"Web Shield blocked {category.upper()} threat on {domain or url}",
+                    details={"url": url, "domain": domain, "category": category, "reason": reason},
+                )
+            except Exception:
+                pass
+
+        # Share domain IOC with Fleet HerdPulse when available
+        if domain and category in ("malware", "phishing") and not match_domain_suffix(domain, _CORRELATION_SAFE_DOMAINS):
+            if self.fleet_manager is not None and hasattr(self.fleet_manager, "report_ioc"):
+                try:
+                    threading.Thread(
+                        target=self.fleet_manager.report_ioc,
+                        args=("domain", domain, f"BrowserShield:{category}:{reason[:120]}", "high", True),
+                        daemon=True,
+                    ).start()
+                except Exception:
+                    pass
+
+        if self.on_threat_callback:
+            try:
+                self.on_threat_callback(data)
+            except Exception:
+                pass
 
     def record_ad_blocked(self, count: Any = 1) -> bool:
         """Validates and increments ad and tracker neutralization count."""

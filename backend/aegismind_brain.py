@@ -131,8 +131,10 @@ def _is_benign_url_or_flag_span(text: str, start: int, end: int) -> bool:
     blob = text[start:end]
     if ":/" in blob or "://" in blob:
         return True
-    if blob.count("-") >= 3 and "+" not in blob and "=" not in blob:
-        return True
+    # URL-safe Base64 often contains mixed case + digits + '_' or '-' — only skip natural lowercase/short hyphenated slugs
+    if blob.count("-") >= 3 and "+" not in blob and "=" not in blob and "_" not in blob:
+        if not (any(c.isupper() for c in blob) and any(c.islower() for c in blob) and any(c.isdigit() for c in blob)):
+            return True
     return False
 
 # Reconstruct sensitive API/marker strings cleanly at import time
@@ -301,16 +303,94 @@ _MOTIF_TO_MITRE: Dict[str, Tuple[str, str]] = {
     "phantom_decoy_hit": ("T1046", "Discovery"),
     "integrity_tamper": ("T1565", "Impact"),
     "process_exploit": ("T1203", "Execution"),
+    "payload_mutation_loop": ("T1027.005", "Defense Evasion"),
+    "file_hash_malware": ("T1204.002", "Execution"),
+    "control_plane_probe": ("T1562.001", "Defense Evasion"),
 }
 
+_GENERIC_CONTEXT_MOTIFS: Set[str] = {
+    "staging_dir_exec",
+    "untrusted_unsigned",
+    "signed_non_staging",
+    "known_dev_tool",
+    "verified_browser",
+    "dev_test_runner",
+    "valid_signature_in_staging",
+    "remote_url_in_cli",
+    "hidden_window_flag",
+}
+
+_LINEAGE_CLASSES: Dict[str, str] = {
+    "winword.exe": "office",
+    "excel.exe": "office",
+    "powerpnt.exe": "office",
+    "outlook.exe": "office",
+    "onenote.exe": "office",
+    "msaccess.exe": "office",
+    "acrord32.exe": "pdf",
+    "acrobat.exe": "pdf",
+    "foxitreader.exe": "pdf",
+    "foxitpdfreader.exe": "pdf",
+    "7z.exe": "archive",
+    "7zfm.exe": "archive",
+    "winrar.exe": "archive",
+    "w3wp.exe": "webserver",
+    "httpd.exe": "webserver",
+    "nginx.exe": "webserver",
+    "thunderbird.exe": "mail",
+    "cmd.exe": "shell",
+    "powershell.exe": "shell",
+    "pwsh.exe": "shell",
+    "mshta.exe": "scripthost",
+    "wscript.exe": "scripthost",
+    "cscript.exe": "scripthost",
+    "rundll32.exe": "lolbin",
+    "regsvr32.exe": "lolbin",
+    "certutil.exe": "lolbin",
+    "bitsadmin.exe": "lolbin",
+    "msbuild.exe": "lolbin",
+}
+
+_CLASS_CHAIN_PRIORS: Dict[str, float] = {
+    "chain:class:office->class:shell": 2.15,
+    "chain:class:office->class:scripthost": 2.10,
+    "chain:class:office->class:lolbin": 1.95,
+    "chain:class:pdf->class:shell": 2.00,
+    "chain:class:pdf->class:scripthost": 1.95,
+    "chain:class:webserver->class:shell": 2.05,
+    "chain:class:webserver->class:lolbin": 1.90,
+    "chain:class:archive->class:scripthost": 1.55,
+    "chain:class:mail->class:shell": 1.85,
+    "chain:class:mail->class:scripthost": 1.80,
+}
+
+_EPHEMERAL_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
+_EPHEMERAL_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_EPHEMERAL_HEX_RE = re.compile(r"\b[0-9a-f]{12,64}\b", re.IGNORECASE)
+_MIN_FLAG_RE = re.compile(r"(?:^|\s)/min(?:\s|$)", re.IGNORECASE)
+_ENC_FLAG_RE = re.compile(r"(?:^|\s)[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc(?:ommand)?)(?:\s+['\"]?[A-Za-z0-9+/=]{12,}|$)", re.IGNORECASE)
+
+# Boundary-anchored CLI flag branch avoids matching benign flags like --enableAAModeSomething or -ErrorActionSilentlyContinue
 _B64_ARG_RE = re.compile(
-    r"(?:-(?:e|en|enc|enco|encodedcommand)|frombase64string\s*\(\s*['\"]?|b64decode\s*\(\s*b?['\"]?)\s*([A-Za-z0-9+/=]{16,4096})",
+    r"(?:(?:^|\s)[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc(?:ommand)?)\s+['\"]?"
+    r"|frombase64string\s*\(\s*['\"]?"
+    r"|b64decode\s*\(\s*b?['\"]?)([A-Za-z0-9+/=]{16,4096})",
     re.IGNORECASE,
 )
 
 
+def _canonicalize_token(tok: str) -> str:
+    if _EPHEMERAL_UUID_RE.fullmatch(tok):
+        return "<uuid>"
+    if _EPHEMERAL_IP_RE.fullmatch(tok):
+        return "<ip>"
+    if _EPHEMERAL_HEX_RE.fullmatch(tok):
+        return "<hex>"
+    return tok
+
+
 def _deobfuscate_command_line(cmd_str: str) -> Tuple[str, List[str], bool]:
-    """Bounded depth-2 command-line canonicalizer & Base64 payload decoder."""
+    """Bounded depth-2 command-line canonicalizer & Base64 payload decoder with strict plausibility checks."""
     raw = str(cmd_str or "")
     if not raw:
         return "", [], False
@@ -318,11 +398,11 @@ def _deobfuscate_command_line(cmd_str: str) -> Tuple[str, List[str], bool]:
     caret_cnt = raw.count("^")
     tick_cnt = raw.count("`")
     cleaned = raw
-    if caret_cnt >= 3:
+    if caret_cnt >= 2:
         cleaned = cleaned.replace("^", "")
         was_obf = True
-    if tick_cnt >= 3:
-        cleaned = re.sub(r"`([A-Za-z0-9_.\-])", r"\1", cleaned)
+    if tick_cnt >= 2:
+        cleaned = re.sub(r"`([A-Za-z0-9_.\-\s'\"])", r"\1", cleaned)
         was_obf = True
 
     decoded_chunks: List[str] = []
@@ -339,21 +419,26 @@ def _deobfuscate_command_line(cmd_str: str) -> Tuple[str, List[str], bool]:
                     raw_bytes = base64.b64decode(b64_tok[:4096], validate=False)
                 except Exception:
                     continue
-                if not raw_bytes:
+                if not raw_bytes or len(raw_bytes) < 6:
                     continue
                 dec_txt = ""
-                # PowerShell -EncodedCommand uses UTF-16LE (often has alternating NUL bytes)
-                if b"\x00" in raw_bytes[:64]:
+                # Only treat as UTF-16LE when odd-byte NUL parity actually matches UTF-16LE ASCII text
+                odd_nulls = raw_bytes[1::2].count(0)
+                if odd_nulls >= max(3, len(raw_bytes) // 4):
                     try:
                         dec_txt = raw_bytes.decode("utf-16le", errors="ignore")
                     except Exception:
                         dec_txt = ""
-                if not dec_txt or sum(1 for c in dec_txt if c.isprintable()) < max(4, len(dec_txt) // 3):
+                if not dec_txt:
                     try:
                         dec_txt = raw_bytes.decode("utf-8", errors="ignore")
                     except Exception:
                         dec_txt = ""
-                dec_txt = "".join(c for c in dec_txt if c.isprintable() or c in "\r\n\t").strip()
+                # Require high ASCII printable ratio to reject random English flag-word mojibake
+                ascii_ok = sum(1 for c in dec_txt if (32 <= ord(c) <= 126) or c in "\r\n\t")
+                if len(dec_txt) < 6 or (ascii_ok / float(max(1, len(dec_txt)))) < 0.75:
+                    continue
+                dec_txt = "".join(c for c in dec_txt if (32 <= ord(c) <= 126) or c in "\r\n\t").strip()
                 if len(dec_txt) >= 6 and dec_txt not in decoded_chunks:
                     decoded_chunks.append(dec_txt[:2048])
                     next_frontier.append(dec_txt[:2048])
@@ -392,7 +477,41 @@ def _sigmoid(x: float) -> float:
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
+    if not math.isfinite(val):
+        return lo
     return max(lo, min(hi, val))
+
+
+def _concept_log_odds(fk: str, rec: Dict[str, Any]) -> float:
+    """
+    Smooth, continuous Beta-Binomial log-odds scorer shared across live assessment,
+    UI explanations, and concept statistics (zero cliff discontinuities at sw=0/tw=0).
+    """
+    tw = float(rec.get("threat_w", 0.0))
+    sw = float(rec.get("safe_w", 0.0))
+    if fk == "net:standard_web":
+        # Common DNS/HTTP/HTTPS ports must never penalize benign traffic
+        return _clamp(math.log((tw + 1.0) / (sw + 1.0)), -1.0, 0.15)
+    if fk in _SEEDED_THREAT_PRIORS:
+        prior_lo = float(_SEEDED_THREAT_PRIORS[fk])
+        tw_extra = max(0.0, tw - prior_lo)
+        alpha0 = math.exp(min(prior_lo, 3.2))
+        lo = math.log((alpha0 + tw_extra) / (1.0 + sw))
+    elif fk in _CLASS_CHAIN_PRIORS:
+        prior_lo = float(_CLASS_CHAIN_PRIORS[fk])
+        tw_extra = max(0.0, tw - prior_lo)
+        alpha0 = math.exp(min(prior_lo, 3.0))
+        lo = math.log((alpha0 + tw_extra) / (1.0 + sw))
+    elif fk in _SEEDED_SAFE_PRIORS:
+        prior_abs = abs(float(_SEEDED_SAFE_PRIORS[fk]))
+        sw_extra = max(0.0, sw - prior_abs)
+        beta0 = math.exp(min(prior_abs, 3.0))
+        lo = math.log((1.0 + tw) / (beta0 + sw_extra))
+    else:
+        lo = math.log((tw + 1.0) / (sw + 1.0))
+    if fk in _GLOBAL_THREAT_FLOOR_MOTIFS:
+        lo = max(lo, 1.85)
+    return _clamp(lo, -2.5, 3.4)
 
 
 @dataclass
@@ -574,6 +693,8 @@ class AegisCognitiveBrain:
                 );
                 CREATE INDEX IF NOT EXISTS idx_ep_label_ts ON threat_episodes(label, created_at);
                 CREATE INDEX IF NOT EXISTS idx_ep_sha ON threat_episodes(file_sha256);
+                CREATE INDEX IF NOT EXISTS idx_ep_recall_ts ON threat_episodes(recall_count DESC, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_dna_last_seen ON entity_dna(last_seen DESC);
 
                 CREATE TABLE IF NOT EXISTS causal_transitions (
                     from_phase TEXT NOT NULL,
@@ -651,8 +772,10 @@ class AegisCognitiveBrain:
                 ).fetchall():
                     ep = self._row_to_episode(r)
                     self._episodes[ep["episode_id"]] = ep
-                    if ep["file_sha256"] and ep["label"] == "threat":
-                        self._hash_to_episode[ep["file_sha256"]] = ep["episode_id"]
+                    if ep["file_sha256"]:
+                        # Safe hash overrides stale threat hash identically to learn_from_episode
+                        if ep["label"] == "safe" or ep["file_sha256"] not in self._hash_to_episode:
+                            self._hash_to_episode[ep["file_sha256"]] = ep["episode_id"]
 
                 for r in conn.execute("SELECT * FROM causal_transitions").fetchall():
                     self._transitions[(str(r["from_phase"]), str(r["to_phase"]))] = [
@@ -1291,7 +1414,11 @@ class AegisCognitiveBrain:
                                 hit_count = MAX(threat_concepts.hit_count, excluded.hit_count),
                                 last_seen = MAX(threat_concepts.last_seen, excluded.last_seen),
                                 source = CASE
-                                    WHEN excluded.source IN ('learned', 'consolidated', 'feedback')
+                                    WHEN excluded.source IN (
+                                        'learned', 'consolidated', 'feedback', 'user_confirmed',
+                                        'user_trained_safe', 'av_confirmed', 'consolidated_pattern',
+                                        'auto_corroborated', 'contained'
+                                    )
                                          AND threat_concepts.source = 'prior' THEN excluded.source
                                     ELSE threat_concepts.source
                                 END
@@ -1565,7 +1692,13 @@ class AegisCognitiveBrain:
 
         try:
             with open(p, "rb") as fh:
-                raw = fh.read(131072)
+                if st.st_size > 131072:
+                    # Inspect head + tail slices so appended padding cannot hide trailing payloads
+                    raw = fh.read(65536)
+                    fh.seek(max(65536, st.st_size - 65536))
+                    raw += b"\n" + fh.read(65536)
+                else:
+                    raw = fh.read(131072)
             text = raw.decode("utf-8", errors="replace")
         except OSError:
             return None
@@ -1582,12 +1715,17 @@ class AegisCognitiveBrain:
                     motifs.append(motif_tag)
                 risk += weight
 
-        # Obfuscation heuristics: excessive backticks/carets, chr() joins, or giant encoded literals
+        # Obfuscation heuristics: excessive backticks/carets, chr()/map(chr)/[char] joins, or giant encoded literals
         obf_chars = text.count("^") + text.count("`")
         if len(text) > 120 and (obf_chars / float(len(text))) >= 0.035 and obf_chars >= 12:
             motifs.append("obfuscated_script")
             risk += 0.55
-        if text_low.count("chr(") >= 8 or text_low.count("fromcharcode") >= 3:
+        if (
+            text_low.count("chr(") >= 8
+            or "map(chr" in text_low
+            or len(re.findall(r"\[char\]\s*\d{2,3}", text_low)) >= 4
+            or text_low.count("fromcharcode") >= 3
+        ):
             if "obfuscated_script" not in motifs:
                 motifs.append("obfuscated_script")
             risk += 0.55
@@ -1739,13 +1877,21 @@ class AegisCognitiveBrain:
 
         if par_low and p_low and par_low != p_low:
             _add_feat(f"chain:{par_low}->{p_low}")
+            p_cls = _LINEAGE_CLASSES.get(par_low)
+            c_cls = _LINEAGE_CLASSES.get(p_low)
+            if p_cls and c_cls and p_cls != c_cls:
+                _add_feat(f"chain:class:{p_cls}->class:{c_cls}")
         if r_low and p_low and r_low != p_low:
             _add_feat(f"chain:{r_low}->{p_low}")
+            r_cls = _LINEAGE_CLASSES.get(r_low)
+            c_cls = _LINEAGE_CLASSES.get(p_low)
+            if r_cls and c_cls and r_cls != c_cls:
+                _add_feat(f"chain:class:{r_cls}->class:{c_cls}")
 
         # 2. Structural command-line motifs & token/bigram features
-        if any(f in cmd_low for f in (" -enc ", " -encodedcommand", " /enc ")):
+        if _ENC_FLAG_RE.search(cmd_str):
             _add_motif("encoded_cli_flag")
-        if any(f in cmd_low for f in (" -w hidden", "-windowstyle hidden", "/min", "create_no_window")):
+        if any(f in cmd_low for f in (" -w hidden", "-windowstyle hidden", "create_no_window")) or _MIN_FLAG_RE.search(cmd_low):
             _add_motif("hidden_window_flag")
         if _URL_RE.search(effective_cmd):
             _add_motif("remote_url_in_cli")
@@ -1753,13 +1899,18 @@ class AegisCognitiveBrain:
             _add_motif("hex_encoded_payload")
         if was_cli_obf or (len(cmd_str) > 60 and (cmd_str.count("^") + cmd_str.count("`")) >= 6):
             _add_motif("obfuscated_script")
+        # Scan _SCRIPT_THREAT_RULES on plaintext/deobfuscated CLI as well as decoded Base64 chunks
+        if not is_browser and cmd_low:
+            for needle, motif, _rw in _SCRIPT_THREAT_RULES:
+                if needle in cmd_low:
+                    _add_motif(motif)
         if decoded_cli_chunks:
             _add_motif("base64_decode_exec")
             dec_low = " ".join(decoded_cli_chunks).lower()
             for needle, motif, _rw in _SCRIPT_THREAT_RULES:
                 if needle in dec_low:
                     _add_motif(motif)
-        if any(t in cmd_low for t in (" -m pytest", " -m unittest", " -m ruff", " -m mypy")):
+        if any(t in cmd_low for t in (" -m pytest", " -m unittest", " -m ruff", " -m mypy")) and " -c " not in cmd_low:
             _add_motif("dev_test_runner")
 
         if not is_browser:
@@ -1772,7 +1923,8 @@ class AegisCognitiveBrain:
                     break
 
         raw_words = [
-            w for w in _WORD_TOKEN_RE.findall(cmd_low)
+            _canonicalize_token(w)
+            for w in _WORD_TOKEN_RE.findall(cmd_low)
             if w not in _BOILERPLATE_STOPWORDS and 3 <= len(w) <= 44
         ]
         # Deduplicate while preserving order, then rank informativeness so late payload tokens aren't dropped
@@ -1867,9 +2019,9 @@ class AegisCognitiveBrain:
                 _add_motif("ransom_entropy_spike")
             elif "beacon" in st_low:
                 _add_motif("periodic_c2_beacon")
-            elif "macrololbin" in st_low or "office" in st_low:
+            elif "macrololbin" in st_low or "office." in st_low:
                 _add_motif("office_spawns_shell")
-            elif "av." in st_low or "malware" in st_low or "yara" in st_low:
+            elif st_low.startswith("av.") or "malware" in st_low or "yara" in st_low:
                 _add_motif("file_hash_malware")
             elif "exploit." in st_low or "hollowing" in st_low or "injection" in st_low:
                 _add_motif("process_exploit")
@@ -1881,11 +2033,12 @@ class AegisCognitiveBrain:
         for extra_m in motifs_extra:
             _add_motif(str(extra_m))
 
-        if len(motifs) >= 2:
-            ms_sorted = sorted(set(motifs))
-            for i in range(len(ms_sorted)):
-                for j in range(i + 1, min(len(ms_sorted), i + 6)):
-                    _add_feat(f"mpair:{ms_sorted[i]}|{ms_sorted[j]}")
+        # Only form compound mpair: features from non-generic behavioral motifs (prevents staging+unsigned poisoning)
+        distinct_ms = sorted({m for m in motifs if m not in _GENERIC_CONTEXT_MOTIFS})[:10]
+        if len(distinct_ms) >= 2:
+            for i in range(len(distinct_ms)):
+                for j in range(i + 1, len(distinct_ms)):
+                    _add_feat(f"mpair:{distinct_ms[i]}|{distinct_ms[j]}")
 
         for i in range(len(seen_phases) - 1):
             if seen_phases[i] != seen_phases[i + 1]:
@@ -2054,8 +2207,9 @@ class AegisCognitiveBrain:
                     prof["sample_count"] = cnt + 1
                     prof["clean_streak"] = int(prof["clean_streak"]) + 1
                     for tn in tools:
-                        if tn:
-                            prof["tools"][tn] = int(prof["tools"].get(tn, 0)) + 1
+                        tl = str(tn or "").strip().lower()
+                        if tl:
+                            prof["tools"][tl] = int(prof["tools"].get(tl, 0)) + 1
                     for pt in ports:
                         ps = str(pt)
                         prof["ports"][ps] = int(prof["ports"].get(ps, 0)) + 1
@@ -2089,10 +2243,11 @@ class AegisCognitiveBrain:
         process_chain: str = "",
         file_sha256: str = "",
         min_similarity: float = 0.48,
+        record_recall: bool = True,
     ) -> Tuple[Optional[Dict[str, Any]], float]:
         """
         Finds the closest stored historical Threat or Safe episode by SHA-256 or
-        multi-modal behavioral similarity.
+        multi-modal behavioral similarity (read-only when record_recall=False).
         """
         q_motifs = set(motifs)
         q_sigs = set(signals)
@@ -2104,11 +2259,12 @@ class AegisCognitiveBrain:
             if file_sha256 and file_sha256 in self._hash_to_episode:
                 ep = self._episodes.get(self._hash_to_episode[file_sha256])
                 if ep is not None:
-                    ep["recall_count"] = int(ep["recall_count"]) + 1
-                    ep["last_recalled_at"] = time.time()
-                    self._total_recalls += 1
-                    self._dirty_episodes.add(ep["episode_id"])
-                    self._stats_dirty = True
+                    if record_recall:
+                        ep["recall_count"] = int(ep["recall_count"]) + 1
+                        ep["last_recalled_at"] = time.time()
+                        self._total_recalls += 1
+                        self._dirty_episodes.add(ep["episode_id"])
+                        self._stats_dirty = True
                     return dict(ep), 0.99
 
             best_ep: Optional[Dict[str, Any]] = None
@@ -2119,8 +2275,6 @@ class AegisCognitiveBrain:
                     return 0.0
                 return len(a & b) / float(len(a | b))
 
-            generic_motifs = {"staging_dir_exec", "untrusted_unsigned", "signed_non_staging", "known_dev_tool"}
-
             def _motif_sim(a: Set[str], b: Set[str]) -> Tuple[float, bool]:
                 if not a or not b:
                     return 0.0, False
@@ -2130,13 +2284,17 @@ class AegisCognitiveBrain:
                 den = 0.0
                 has_distinctive = False
                 for m in union:
-                    w = 0.30 if m in generic_motifs else 1.0
+                    w = 0.30 if m in _GENERIC_CONTEXT_MOTIFS else 1.0
                     den += w
                     if m in inter:
                         num += w
-                        if m not in generic_motifs:
+                        if m not in _GENERIC_CONTEXT_MOTIFS:
                             has_distinctive = True
-                return (num / den if den > 0 else 0.0), has_distinctive
+                raw_sim = (num / den if den > 0 else 0.0)
+                # Prevent generic-only motif cancellation (0.60 / 0.60 = 1.0 false match!)
+                if not has_distinctive:
+                    raw_sim = min(0.35, raw_sim)
+                return raw_sim, has_distinctive
 
             for ep in self._episodes.values():
                 m_sim, has_distinct_m = _motif_sim(q_motifs, ep["motifs"])
@@ -2145,8 +2303,11 @@ class AegisCognitiveBrain:
                 p_sim = _jaccard(q_phases, ep["phases"]) if q_phases else 0.0
                 c_sim = 1.0 if (q_chain and ep["process_chain"] and q_chain == ep["process_chain"].lower()) else 0.0
 
-                # Require at least one distinctive motif, token overlap, or signal overlap
-                if not has_distinct_m and len(q_toks & ep["tokens"]) == 0 and len(q_sigs & ep["signals"]) == 0:
+                non_soft_sig_overlap = any(
+                    not s.startswith(("Staging.", "Recon.")) for s in (q_sigs & ep["signals"])
+                )
+                # Require distinctive motif, >=2 overlapping tokens, or a non-soft signal overlap
+                if not has_distinct_m and len(q_toks & ep["tokens"]) < 2 and not non_soft_sig_overlap:
                     continue
 
                 w_sum = 0.0
@@ -2179,11 +2340,12 @@ class AegisCognitiveBrain:
                     best_ep = ep
 
             if best_ep is not None and best_sim >= min_similarity:
-                best_ep["recall_count"] = int(best_ep["recall_count"]) + 1
-                best_ep["last_recalled_at"] = time.time()
-                self._total_recalls += 1
-                self._dirty_episodes.add(best_ep["episode_id"])
-                self._stats_dirty = True
+                if record_recall:
+                    best_ep["recall_count"] = int(best_ep["recall_count"]) + 1
+                    best_ep["last_recalled_at"] = time.time()
+                    self._total_recalls += 1
+                    self._dirty_episodes.add(best_ep["episode_id"])
+                    self._stats_dirty = True
                 return dict(best_ep), round(best_sim, 3)
 
         return None, 0.0
@@ -2202,10 +2364,10 @@ class AegisCognitiveBrain:
 
         with self._lock:
             candidates: List[Tuple[str, float, float]] = []
-            tot_from_cur = 0.0
+            tot_unvisited = 0.0
             for (fp, tp), counts in self._transitions.items():
-                if fp == cur_phase:
-                    tot_from_cur += float(counts[0])
+                if fp == cur_phase and tp not in active_set:
+                    tot_unvisited += max(0.0, float(counts[0]))
 
             for (fp, tp), counts in self._transitions.items():
                 if fp != cur_phase or tp in active_set:
@@ -2213,21 +2375,23 @@ class AegisCognitiveBrain:
                 tot_c, thr_c = float(counts[0]), float(counts[1])
                 if tot_c <= 0:
                     continue
-                trans_p = tot_c / max(1.0, tot_from_cur)
-                sev_p = thr_c / max(1.0, tot_c)
+                # Renormalize strictly over unvisited candidate transitions & clamp severity ratio in [0, 1]
+                trans_p = tot_c / max(1e-6, tot_unvisited)
+                sev_p = _clamp(thr_c / max(1e-6, tot_c), 0.0, 1.0)
                 candidates.append((tp, trans_p, sev_p))
 
         if not candidates:
-            # Fallback progression if unseen phase
             order = {p: i for i, p in enumerate(ALL_PHASES_BRAIN)}
             idx = order.get(cur_phase, 0)
             nxt = ALL_PHASES_BRAIN[min(len(ALL_PHASES_BRAIN) - 1, idx + 1)]
-            return (nxt if nxt not in active_set else ""), 0.35, min(0.95, 0.25 * len(active_set))
+            if nxt in active_set:
+                return "", 0.0, min(0.95, 0.20 * len(active_set))
+            return nxt, 0.30, min(0.95, 0.22 * len(active_set))
 
         candidates.sort(key=lambda item: -(item[1] * (0.6 + 0.4 * item[2])))
         best_next, best_prob, best_sev = candidates[0]
         esc_risk = _clamp(
-            0.35 * len(active_set) / 4.0 + 0.45 * best_prob + 0.25 * best_sev,
+            0.40 * min(1.0, len(active_set) / 4.0) + 0.35 * best_prob + 0.25 * best_sev,
             0.05,
             0.99,
         )
@@ -2457,7 +2621,7 @@ class AegisCognitiveBrain:
             is_browser=is_browser,
         )
 
-        # Evaluate Episodic Similarity Recall
+        # Evaluate Episodic Similarity Recall (read-only when record_metric=False so explain_assessment never mutates state)
         proc_chain = f"{root_name}->{process_name}" if root_name else process_name
         recalled_ep, recalled_sim = self.recall_similar_episodes(
             motifs=motifs,
@@ -2466,6 +2630,7 @@ class AegisCognitiveBrain:
             tokens=tokens,
             process_chain=proc_chain,
             file_sha256=file_sha256,
+            record_recall=record_metric,
         )
 
         # Causal Sequence Prediction
@@ -2475,6 +2640,7 @@ class AegisCognitiveBrain:
         base_prior_logit = -1.15  # Slight benign prior at rest
         family_contribs: Dict[str, List[Tuple[float, str]]] = {
             "motif": [],
+            "mpair": [],
             "tok": [],
             "ng2": [],
             "chain": [],
@@ -2488,31 +2654,14 @@ class AegisCognitiveBrain:
             for fk in features:
                 rec = self._concepts.get(fk)
                 if not rec:
-                    continue
+                    if fk in _CLASS_CHAIN_PRIORS:
+                        rec = {"threat_w": _CLASS_CHAIN_PRIORS[fk], "safe_w": 0.0, "source": "prior"}
+                    else:
+                        continue
                 tw = float(rec.get("threat_w", 0.0))
                 sw = float(rec.get("safe_w", 0.0))
                 src = str(rec.get("source", "learned"))
-                if fk in _SEEDED_THREAT_PRIORS:
-                    prior_lo = float(_SEEDED_THREAT_PRIORS[fk])
-                    tw_extra = max(0.0, tw - prior_lo)
-                    if sw == 0.0:
-                        lo = prior_lo + math.log(1.0 + tw_extra * 0.45)
-                    else:
-                        alpha0 = max(1.0, math.exp(min(prior_lo, 2.2)) * 0.5)
-                        lo = math.log((alpha0 + tw_extra) / (1.0 + sw))
-                elif src == "prior" and tw == 0.0 and sw > 0.0:
-                    lo = -sw
-                else:
-                    raw_lo = math.log((tw + 1.0) / (sw + 1.0))
-                    if tw > 0.0 and sw == 0.0:
-                        lo = max(raw_lo, min(3.4, tw * 0.75))
-                    elif sw > 0.0 and tw == 0.0:
-                        lo = min(raw_lo, -min(2.5, sw * 0.75))
-                    else:
-                        lo = raw_lo
-                if fk in _GLOBAL_THREAT_FLOOR_MOTIFS:
-                    lo = max(lo, 1.85)
-                lo = _clamp(lo, -2.5, 3.4)
+                lo = _concept_log_odds(fk, rec)
                 fam = fk.split(":", 1)[0]
                 family_contribs.setdefault(fam, []).append((lo, fk))
                 feature_details.append({
@@ -2543,6 +2692,7 @@ class AegisCognitiveBrain:
         top_contributors: List[Tuple[float, str]] = []
         family_caps = {
             "motif": 6.5,
+            "mpair": 1.4,
             "sig": 4.0,
             "chain": 2.2,
             "seq": 2.5,
@@ -2706,13 +2856,6 @@ class AegisCognitiveBrain:
             has_cross_engine=has_cross_engine,
             recalled_threat=recalled_threat_flag,
         )
-        policy_bias = 0.0
-        with self._lock:
-            sus_rec = self._action_outcomes.get((ctx_key, ACTION_SUSPEND_THREAT))
-            if sus_rec and int(sus_rec["total_count"]) >= 2:
-                policy_bias = _clamp(float(sus_rec["avg_reward"]) * 0.08, -0.14, 0.14)
-        eff_prob = _clamp(threat_prob + policy_bias, 0.0, 0.999)
-
         # Choose graduated action using Policy Learner + Safety Guardrails
         rec_action, act_conf = self._select_graduated_action(
             threat_prob=threat_prob,
@@ -2735,6 +2878,14 @@ class AegisCognitiveBrain:
             has_deception=("motif:phantom_decoy_hit" in features or "motif:honeytoken_hit" in features),
             can_quarantine_file=can_quarantine_file,
         )
+
+        # Look up RL outcome bias for the actual chosen action (no blind ACTION_SUSPEND_THREAT mismatch)
+        policy_bias = 0.0
+        with self._lock:
+            act_rec = self._action_outcomes.get((ctx_key, rec_action))
+            if act_rec and int(act_rec["total_count"]) >= 2:
+                policy_bias = _clamp(float(act_rec["avg_reward"]) * 0.08, -0.14, 0.14)
+        eff_prob = _clamp(threat_prob + policy_bias, 0.0, 0.999)
 
         if record_metric:
             with self._lock:
@@ -2970,12 +3121,17 @@ class AegisCognitiveBrain:
                 unique_phases.append(ph)
 
         with self._lock:
-            # 1. Update concept weights
+            # 1. Update deduplicated concept weights (prevents repeated features in one episode double-counting)
+            seen_fks: Set[str] = set()
             for fk in feature_keys:
-                if not fk:
+                if not fk or fk in seen_fks:
                     continue
+                seen_fks.add(fk)
                 # Never teach generic high-severity threat motifs as benign globally
                 if lbl == "safe" and fk in _GLOBAL_THREAT_FLOOR_MOTIFS:
+                    continue
+                # Never let standard DNS/HTTP/HTTPS ports accumulate threat bias
+                if lbl == "threat" and fk == "net:standard_web":
                     continue
                 rec = self._concepts.get(fk)
                 if rec is None:
@@ -2992,6 +3148,7 @@ class AegisCognitiveBrain:
                 fam = fk.split(":", 1)[0]
                 fam_scale = {
                     "motif": 1.0,
+                    "mpair": 0.45,
                     "sig": 0.85,
                     "chain": 0.85,
                     "seq": 0.75,
@@ -3011,14 +3168,14 @@ class AegisCognitiveBrain:
                     rec["source"] = outcome or ("user_confirmed" if lbl == "threat" else "user_trained_safe")
                 self._dirty_concepts.add(fk)
 
-            # 2. Update causal phase transitions
+            # 2. Update causal phase transitions symmetrically so severity_ratio always stays in [0, 1]
             for i in range(len(unique_phases) - 1):
                 fp, tp = unique_phases[i], unique_phases[i + 1]
                 if fp == tp:
                     continue
                 pair = (fp, tp)
                 counts = self._transitions.setdefault(pair, [0.0, 0.0])
-                counts[0] += 1.0
+                counts[0] += lr
                 if lbl == "threat":
                     counts[1] += lr
                 self._dirty_transitions.add(pair)
@@ -3060,14 +3217,14 @@ class AegisCognitiveBrain:
                 if lbl == "threat":
                     self._hash_to_episode[file_sha256] = episode_id
                 else:
-                    # "Train Safe" must override prior threat episode hash recall
-                    self._hash_to_episode.pop(file_sha256, None)
+                    # "Train Safe" overrides prior threat episode hash recall AND indexes the safe hash
                     stale_ids = [
                         eid for eid, e in self._episodes.items()
                         if e.get("file_sha256") == file_sha256 and e.get("label") == "threat"
                     ]
                     for sid in stale_ids:
                         self._episodes.pop(sid, None)
+                    self._hash_to_episode[file_sha256] = episode_id
 
             if lbl == "threat":
                 self._total_threat_learns += 1
@@ -3145,6 +3302,8 @@ class AegisCognitiveBrain:
                 if (sha and ep_sha == sha) or (exe_norm and ep_exe == exe_norm) or (pname_low and ep_name == pname_low):
                     self._episodes.pop(eid, None)
                     self._dirty_episodes.discard(eid)
+                    if ep_sha and self._hash_to_episode.get(ep_sha) == eid:
+                        self._hash_to_episode.pop(ep_sha, None)
                     removed_ids.append(eid)
             for ek, prof in self._dna_profiles.items():
                 if (pname_low and str(prof.get("display_name") or "").strip().lower() == pname_low) or (exe_norm and exe_norm in ek.lower()):
@@ -3206,12 +3365,13 @@ class AegisCognitiveBrain:
                     "last_updated": now,
                 }
                 self._action_outcomes[pair] = rec
-            if was_override or reward < 0:
+            eff_reward = _clamp(float(reward), -1.0, 1.0)
+            if was_override or eff_reward < 0:
                 rec["overrides"] = float(rec["overrides"]) + 1.0
             else:
                 rec["successes"] = float(rec["successes"]) + 1.0
             rec["total_count"] = int(rec["total_count"]) + 1
-            rec["avg_reward"] = round(float(rec["avg_reward"]) * 0.72 + float(reward) * 0.28, 4)
+            rec["avg_reward"] = round(float(rec["avg_reward"]) * 0.72 + eff_reward * 0.28, 4)
             rec["last_updated"] = now
             self._dirty_actions.add(pair)
             self._total_feedback_rewards += 1
@@ -3236,26 +3396,30 @@ class AegisCognitiveBrain:
                 if rec.get("source") == "prior":
                     continue
                 if fk.startswith(("tok:", "ng2:")) and float(rec.get("last_seen", 0.0)) < stale_cutoff:
-                    tw = float(rec.get("threat_w", 0.0))
-                    sw = float(rec.get("safe_w", 0.0))
-                    if tw < 0.8 and sw < 0.8:
+                    # Gently decay unreinforced transient tokens so stale noise fades & concept drift recovers
+                    tw = float(rec.get("threat_w", 0.0)) * 0.92
+                    sw = float(rec.get("safe_w", 0.0)) * 0.92
+                    rec["threat_w"] = tw
+                    rec["safe_w"] = sw
+                    self._dirty_concepts.add(fk)
+                    if tw < 0.15 and sw < 0.15:
                         to_prune.append(fk)
-            for fk in to_prune[:120]:
+            for fk in to_prune[:500]:
                 self._concepts.pop(fk, None)
                 pruned += 1
 
-            # Synthesize motif pairs seen across multiple threat episodes
-            pair_counts: Counter[Tuple[str, str]] = Counter()
+            # Synthesize non-generic motif pairs only when threat rate strictly exceeds safe rate
+            pair_threat: Counter[Tuple[str, str]] = Counter()
+            pair_safe: Counter[Tuple[str, str]] = Counter()
             for ep in self._episodes.values():
-                if ep["label"] != "threat":
-                    continue
-                ms = sorted(ep["motifs"])
+                ms = sorted(m for m in ep["motifs"] if m not in _GENERIC_CONTEXT_MOTIFS)[:10]
+                target = pair_threat if ep["label"] == "threat" else pair_safe
                 for i in range(len(ms)):
-                    for j in range(i + 1, min(len(ms), i + 6)):
-                        pair_counts[(ms[i], ms[j])] += 1
+                    for j in range(i + 1, len(ms)):
+                        target[(ms[i], ms[j])] += 1
 
-            for (m1, m2), cnt in pair_counts.most_common(12):
-                if cnt < 2:
+            for (m1, m2), cnt in pair_threat.most_common(12):
+                if cnt < 2 or cnt <= pair_safe.get((m1, m2), 0):
                     continue
                 comp_key = f"mpair:{m1}|{m2}"
                 if comp_key not in self._concepts:
@@ -3271,20 +3435,29 @@ class AegisCognitiveBrain:
 
             self._last_consolidation_ts = now
 
-        if pruned > 0:
-            conn: Optional[sqlite3.Connection] = None
-            try:
-                conn = self._connect()
-                with conn:
-                    conn.executemany("DELETE FROM threat_concepts WHERE feature_key = ?", [(k,) for k in to_prune[:120]])
-            except Exception:
-                pass
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+        conn_p: Optional[sqlite3.Connection] = None
+        try:
+            conn_p = self._connect()
+            with conn_p:
+                if pruned > 0:
+                    conn_p.executemany("DELETE FROM threat_concepts WHERE feature_key = ?", [(k,) for k in to_prune[:500]])
+                # Bound persistent entity_dna & threat_episodes tables so startup scans stay fast
+                conn_p.execute(
+                    "DELETE FROM entity_dna WHERE entity_key NOT IN "
+                    "(SELECT entity_key FROM entity_dna ORDER BY last_seen DESC LIMIT 3000)"
+                )
+                conn_p.execute(
+                    "DELETE FROM threat_episodes WHERE episode_id NOT IN "
+                    "(SELECT episode_id FROM threat_episodes ORDER BY recall_count DESC, created_at DESC LIMIT 2000)"
+                )
+        except Exception:
+            pass
+        finally:
+            if conn_p is not None:
+                try:
+                    conn_p.close()
+                except Exception:
+                    pass
 
         self.flush(force=True)
         return {
@@ -3300,11 +3473,10 @@ class AegisCognitiveBrain:
             threat_concepts = 0
             safe_concepts = 0
             for fk, rec in self._concepts.items():
-                tw = float(rec.get("threat_w", 0.0))
-                sw = float(rec.get("safe_w", 0.0))
-                if tw > sw:
+                lo = _concept_log_odds(fk, rec)
+                if lo > 0.05:
                     threat_concepts += 1
-                elif sw > tw:
+                elif lo < -0.05:
                     safe_concepts += 1
 
             threat_eps = sum(1 for e in self._episodes.values() if e["label"] == "threat")
@@ -3340,12 +3512,7 @@ class AegisCognitiveBrain:
             for fk, rec in self._concepts.items():
                 tw = float(rec.get("threat_w", 0.0))
                 sw = float(rec.get("safe_w", 0.0))
-                if rec.get("source") == "prior" and sw == 0.0 and tw > 0.0:
-                    lo = tw
-                elif rec.get("source") == "prior" and tw == 0.0 and sw > 0.0:
-                    lo = -sw
-                else:
-                    lo = math.log((tw + 1.0) / (sw + 1.0))
+                lo = _concept_log_odds(fk, rec)
                 out.append(
                     {
                         "feature_key": fk,
@@ -3420,8 +3587,8 @@ class AegisCognitiveBrain:
         for (fp, tp), (tot_c, thr_c) in raw_edges:
             if tot_c <= 0:
                 continue
-            trans_p = tot_c / max(1.0, out_totals.get(fp, 1.0))
-            sev_p = thr_c / max(1.0, tot_c)
+            trans_p = _clamp(tot_c / max(1.0, out_totals.get(fp, 1.0)), 0.0, 1.0)
+            sev_p = _clamp(thr_c / max(1.0, tot_c), 0.0, 1.0)
             prior_pair = _SEEDED_CAUSAL_PRIORS.get((fp, tp))
             is_prior_only = bool(prior_pair and abs(tot_c - prior_pair[0]) < 1e-4 and abs(thr_c - prior_pair[1]) < 1e-4)
             edges.append({
@@ -3443,7 +3610,7 @@ class AegisCognitiveBrain:
                 "index": idx,
                 "out_total": round(out_totals.get(ph, 0.0), 1),
                 "in_total": round(inc, 1),
-                "in_severity_avg": round(threat_sums.get(ph, 0.0) / max(1.0, inc), 3) if inc > 0 else 0.0,
+                "in_severity_avg": round(_clamp(threat_sums.get(ph, 0.0) / max(1.0, inc), 0.0, 1.0), 3) if inc > 0 else 0.0,
             })
 
         return {

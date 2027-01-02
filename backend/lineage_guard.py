@@ -136,7 +136,7 @@ class LineageGuardEngine:
         2. Unbacked injected shellcode executing sockets inside legitimate binaries.
         Returns (is_blocked: bool, reason: str).
         """
-        if not self._is_enabled or pid <= 4:
+        if not self._is_enabled or pid <= 4 or pid == os.getpid():
             return False, "Allowed (System or Disabled)"
 
         from backend.network_safeguards import (
@@ -150,7 +150,10 @@ class LineageGuardEngine:
         with self._lock:
             self._inspected_connections_count += 1
 
-        import psutil
+        try:
+            import psutil
+        except ImportError:
+            return False, "Allowed (psutil unavailable)"
         ancestry: List[str] = []
         parent_name = "Unknown"
         parent_pid = 0
@@ -167,6 +170,12 @@ class LineageGuardEngine:
                 proc_exe = ""
             if is_gaming_or_anticheat_process(proc_name, proc_exe):
                 return False, "Allowed (Trusted Gaming/Anti-Cheat Process)"
+            try:
+                from backend.antivirus import is_antivirus_process
+                if is_antivirus_process(p):
+                    return False, "Allowed (Crazy Alchemy Suite Process)"
+            except Exception:
+                pass
             ancestry.append(proc_name)
 
             # Traverse process tree upward to boot parent (with cycle protection)
@@ -198,7 +207,7 @@ class LineageGuardEngine:
             with self._lock:
                 auto_blk = self._auto_block
             if self._is_recent_violation(pid, remote_ip, "macro_lolbin"):
-                return bool(auto_blk), reason
+                return False, reason
             was_blocked = self._record_violation(pid, proc_name, parent_pid, parent_name, ancestry, remote_ip, formatted_target, "macro_lolbin", reason)
             return was_blocked, reason
 
@@ -296,7 +305,10 @@ class LineageGuardEngine:
             return False, ""
 
         try:
-            import psutil
+            try:
+                import psutil
+            except ImportError:
+                return False, ""
             p = psutil.Process(pid)
             # Skip Windows hosts actively running .NET CLR, WebView2, JIT engines, or game/overlay hooks
             if has_dynamic_jit_or_game_module(p):

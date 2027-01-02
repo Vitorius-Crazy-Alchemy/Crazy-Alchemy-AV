@@ -182,7 +182,7 @@ class BeaconEntropyShaper:
         """
         with self._lock:
             enabled = self._is_enabled
-        if not enabled or not remote_ip:
+        if not enabled or not remote_ip or (pid and pid == os.getpid()):
             return False, None
 
         # Only evaluate TCP outbound sessions; games/voice/QUIC/STUN constantly cycle ephemeral UDP sockets
@@ -197,6 +197,20 @@ class BeaconEntropyShaper:
 
         proc_clean = (process_name or "").lower()
         exe_norm = (exe_path or "").lower().replace("/", "\\")
+        try:
+            from backend.antivirus import is_antivirus_process, is_antivirus_program_file
+            if exe_path and is_antivirus_program_file(exe_path):
+                return False, None
+            if pid and pid > 4 and proc_clean in {
+                "crazy alchemy.exe", "crazyalchemy.exe", "crazy_alchemy.exe",
+                "crazyalchemyservice.exe", "vitorius_service.exe", "vitoriusfirewallwin.exe",
+                "python.exe", "pythonw.exe", "python3.exe", "py.exe", "pyw.exe",
+            }:
+                import psutil
+                if is_antivirus_process(psutil.Process(pid)):
+                    return False, None
+        except Exception:
+            pass
         if proc_clean == "svchost.exe":
             win_root = os.environ.get("SystemRoot", r"C:\Windows").lower().replace("/", "\\").rstrip("\\")
             if exe_norm.startswith(f"{win_root}\\system32\\") or exe_norm.startswith(f"{win_root}\\syswow64\\"):
@@ -206,6 +220,16 @@ class BeaconEntropyShaper:
 
         if exe_path and is_trusted_signed_binary_cached(exe_path):
             return False, None
+
+        try:
+            from backend.vpn_intel import is_active_vpn_gateway_ip, is_recognized_vpn_process
+            if is_active_vpn_gateway_ip(remote_ip):
+                return False, None
+            is_vpn, _vpn_name = is_recognized_vpn_process(pid=pid, process_name=proc_clean, exe_path=exe_path)
+            if is_vpn:
+                return False, None
+        except Exception:
+            pass
 
         endpoint_key = f"[{remote_ip}]:{remote_port}" if ":" in remote_ip else f"{remote_ip}:{remote_port}"
         target_key = f"{proc_clean or 'unknown'}|{endpoint_key}"
@@ -256,9 +280,12 @@ class BeaconEntropyShaper:
             std_dev = math.sqrt(variance)
             cv = std_dev / mean_int if mean_int > 0 else 1.0
             target.coefficient_of_variation = cv
+            ts_snapshot = list(target.connection_timestamps)
 
-            # Coherent Periodicity / Discrete Fourier Analysis over connection arrival times
-            peak_power, dom_freq = self._compute_spectral_peak(target.connection_timestamps)
+        # Compute DFT spectral peak outside self._lock so high-connection bursts never block readers
+        peak_power, dom_freq = self._compute_spectral_peak(ts_snapshot)
+
+        with self._lock:
             target.spectral_peak_power = peak_power
             target.dominant_frequency_hz = dom_freq
 

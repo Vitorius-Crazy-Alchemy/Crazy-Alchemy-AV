@@ -621,14 +621,21 @@ class WindowsNetworkMonitor:
         return items
 
     def get_inbound_stats(self) -> Dict[str, int]:
-        recent = self.get_recent_inbound(max_age_sec=90.0)
+        cutoff = time.time() - 90.0
+        with self._inbound_lock:
+            recent_cnt = 0
+            dropped = 0
+            for rec in self._recent_inbound.values():
+                if rec.get("last_seen", 0.0) >= cutoff:
+                    recent_cnt += 1
+                    if rec.get("action") == "DROP":
+                        dropped += 1
         with self._lock:
             live_in = sum(1 for c in self._connections if getattr(c, "direction", "") == "INBOUND")
             listening = sum(1 for c in self._connections if getattr(c, "direction", "") == "LISTEN")
-        dropped = sum(1 for r in recent if r.get("action") == "DROP")
         return {
             "live_inbound": live_in,
-            "recent_inbound": len(recent),
+            "recent_inbound": recent_cnt,
             "dropped_inbound": dropped,
             "listening": listening,
         }
@@ -670,6 +677,9 @@ class WindowsNetworkMonitor:
             self._probe_sockets.extend(sb for sb, _ in sockets_bound)
 
         def _probe_loop(sock: socket.socket):
+            cached_nic_src: Any = None
+            nic_bytes_set: Set[bytes] = set()
+            local_fallback_bytes: Set[bytes] = {socket.inet_aton(ip) for ip in local_ips if "." in ip}
             try:
                 while not self._probe_stop.is_set() and self._running:
                     try:
@@ -680,53 +690,68 @@ class WindowsNetworkMonitor:
                         break
                     if not raw or len(raw) < 20 or (raw[0] >> 4) != 4:
                         continue
+                    # Fast byte-level L4/header reject BEFORE any string formatting or lock acquisition
+                    proto_num = raw[9]
+                    if proto_num not in (1, 6, 17):
+                        continue
+                    dst_b = raw[16:20]
+                    if dst_b[0] >= 224 or dst_b[3] == 255:
+                        continue
+                    src_b = raw[12:16]
+                    if src_b[0] == 127 or src_b == b"\x00\x00\x00\x00":
+                        continue
                     ihl = (raw[0] & 0x0F) * 4
                     if ihl < 20 or len(raw) < ihl + 4:
                         continue
-                    proto_num = raw[9]
-                    src_ip = socket.inet_ntoa(raw[12:16])
-                    dst_ip = socket.inet_ntoa(raw[16:20])
+                    l4 = raw[ihl:]
+                    if proto_num == 6:
+                        if len(l4) < 14 or (l4[13] & 0x12) != 0x02:  # SYN without ACK only
+                            continue
+                    elif proto_num == 1:
+                        if l4[0] != 8:  # Echo Request only
+                            continue
+                    elif len(l4) < 8:
+                        continue
 
                     with self._inbound_lock:
                         nic_set = self._local_nic_ips or local_ips
                         lports = self._listen_ports_all
+                    if nic_set is not cached_nic_src:
+                        cached_nic_src = nic_set
+                        nic_bytes_set = {
+                            socket.inet_aton(ip) for ip in nic_set if "." in ip
+                        } or local_fallback_bytes
 
-                    if dst_ip not in nic_set or src_ip in nic_set or is_loopback_or_unspecified_ip(src_ip):
-                        continue
-                    # Ignore multicast / broadcast destinations
-                    first_oct = int(dst_ip.split(".", 1)[0])
-                    if first_oct >= 224 or dst_ip.endswith(".255"):
+                    if dst_b not in nic_bytes_set or src_b in nic_bytes_set:
                         continue
 
-                    l4 = raw[ihl:]
+                    # Rate-limit bursts using existing _probe_rate_window so floods cannot stall capture thread
+                    now_m = time.monotonic()
+                    if len(self._probe_rate_window) == self._probe_rate_window.maxlen and (now_m - self._probe_rate_window[0]) < 1.0:
+                        continue
+                    self._probe_rate_window.append(now_m)
+
+                    src_ip = socket.inet_ntoa(src_b)
+                    dst_ip = socket.inet_ntoa(dst_b)
                     sport = 0
                     dport = 0
                     proto_str = ""
                     state_str = "INBOUND"
                     action_str = "ALLOW"
 
-                    if proto_num == 6 and len(l4) >= 14:
+                    if proto_num == 6:
                         sport, dport = struct.unpack("!HH", l4[:4])
-                        flags = l4[13]
-                        is_syn = bool(flags & 0x02) and not bool(flags & 0x10)
-                        if not is_syn:
-                            continue
                         proto_str = "TCP"
                         state_str = "SYN PROBE"
-                    elif proto_num == 17 and len(l4) >= 8:
+                    elif proto_num == 17:
                         sport, dport = struct.unpack("!HH", l4[:4])
                         if dport not in lports and dport not in WELL_KNOWN_SERVER_PORTS and dport >= 49152:
                             continue
                         proto_str = "UDP"
                         state_str = "UDP IN"
-                    elif proto_num == 1 and len(l4) >= 4:
-                        itype = l4[0]
-                        if itype != 8:  # Echo Request
-                            continue
+                    else:
                         proto_str = "ICMP"
                         state_str = "PING IN"
-                    else:
-                        continue
 
                     is_ip_blk = False
                     if self.fw_core and hasattr(self.fw_core, "is_ip_blocked"):
@@ -782,7 +807,7 @@ class WindowsNetworkMonitor:
             return f"PID {pid}", ""
         now = time.time()
         cached = self._pid_name_cache.get(pid)
-        if cached and isinstance(cached, tuple) and (now - cached[1]) < 10.0:
+        if cached and isinstance(cached, tuple) and (now - cached[1]) < 35.0:
             return cached[0], self._pid_exe_cache.get(pid, "")
         try:
             p = psutil.Process(pid)
@@ -794,7 +819,7 @@ class WindowsNetworkMonitor:
             if len(self._pid_name_cache) > 1024:
                 self._pid_name_cache = {
                     k: v for k, v in self._pid_name_cache.items()
-                    if isinstance(v, tuple) and (now - v[1]) < 15.0
+                    if isinstance(v, tuple) and (now - v[1]) < 45.0
                 }
                 self._pid_exe_cache = {k: self._pid_exe_cache[k] for k in self._pid_name_cache if k in self._pid_exe_cache}
             self._pid_name_cache[pid] = (name, now)
@@ -808,7 +833,7 @@ class WindowsNetworkMonitor:
     def _resolve_process_name(self, pid: Optional[int]) -> str:
         return self._resolve_process_meta(pid)[0]
 
-    def _query_raw_sockets(self, max_conn_age_sec: float = 0.4) -> List[Tuple[str, str, int, str, int, str, int]]:
+    def _query_raw_sockets(self, max_conn_age_sec: float = 0.8) -> List[Tuple[str, str, int, str, int, str, int]]:
         raw_rows: List[Tuple[str, str, int, str, int, str, int]] = []
         if HAS_PSUTIL:
             conns = None
@@ -917,7 +942,8 @@ class WindowsNetworkMonitor:
             new_conn_tuples.add(conn_tuple)
 
             if (
-                r_ip
+                is_new_socket
+                and r_ip
                 and direction in ("INBOUND", "OUTBOUND")
                 and not is_loopback_or_unspecified_ip(r_ip)
             ):
@@ -933,7 +959,7 @@ class WindowsNetworkMonitor:
                         pid=pid,
                         state=state,
                         source="socket",
-                        increment=is_new_socket,
+                        increment=True,
                     )
                 except Exception:
                     pass
@@ -1026,7 +1052,7 @@ class WindowsNetworkMonitor:
 
     def refresh_now(self, force: bool = False) -> List[ConnectionInfo]:
         """Synchronously refreshes connection and bandwidth snapshots."""
-        max_age = 0.05 if force else 0.4
+        max_age = 0.05 if force else 0.8
         with self._collect_lock:
             conns = self._collect_connections(max_conn_age_sec=max_age)
             self._bandwidth.update()
@@ -1041,7 +1067,7 @@ class WindowsNetworkMonitor:
                 self.refresh_now()
             except Exception as e:
                 logger.debug(f"Monitor loop error: {e}")
-            time.sleep(self._refresh_interval)
+            self._probe_stop.wait(self._refresh_interval)
 
     def get_connections(self) -> List[ConnectionInfo]:
         with self._lock:

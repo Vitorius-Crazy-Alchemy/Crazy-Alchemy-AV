@@ -104,6 +104,7 @@ a = Analysis(
         'backend.aegismind_agent',
         'backend.symbiosis',
         'backend.device_options',
+        'backend.vpn_intel',
         'service.vitorius_service',
         'ui.pages',
         'ui.pages.aegismind',
@@ -141,7 +142,7 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon='../data/icons/crazyalchemy.ico',
-    uac_admin=True  # Requests Windows Administrator elevation on launch
+    uac_admin=False  # Match launcher.manifest asInvoker for Guest Lock & zero-UAC bypass
 )
 
 coll = COLLECT(

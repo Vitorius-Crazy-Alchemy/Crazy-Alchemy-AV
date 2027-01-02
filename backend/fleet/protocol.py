@@ -238,6 +238,8 @@ def is_allowed_lan_peer_ip(ip_str: str, extra_cidrs: Optional[List[str]] = None)
         return False
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
+    if addr.is_unspecified or addr.is_multicast:
+        return False
     if addr.is_loopback or addr.is_private or addr.is_link_local:
         return True
     if isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.ip_network("100.64.0.0/10"):

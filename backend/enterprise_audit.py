@@ -804,6 +804,58 @@ class EnterpriseAuditEngine:
                             json.dumps({"hostname": hostname, "category": category, "port": port}),
                         ))
 
+    def record_external_incident(
+        self,
+        *,
+        incident_key: str,
+        incident_type: str,
+        severity: str = "high",
+        risk_score: int = 80,
+        pid: int = 0,
+        process_name: str = "",
+        exe_path: str = "",
+        remote_ip: str = "",
+        file_path: str = "",
+        telemetry_vendor: str = "",
+        summary: str = "",
+        details: Optional[Dict[str, Any]] = None,
+        now: Optional[float] = None,
+    ) -> None:
+        """Records a correlated security incident from EmailShield, BrowserShield, or peer engines."""
+        if not incident_key or not incident_type or not summary:
+            return
+        ts = float(now if now is not None else time.time())
+        sev_clean = str(severity or "high").lower()
+        score_clean = max(0, min(100, int(risk_score or 80)))
+        with self._lock:
+            self._db_write_gen += 1
+            self._summary_cache = None
+            with closing(self._connect()) as conn:
+                with conn:
+                    conn.execute("""
+                        INSERT INTO audit_incidents (
+                            incident_key, first_seen, last_seen, incident_type, severity, risk_score,
+                            pid, process_name, exe_path, remote_ip, file_path, telemetry_vendor,
+                            summary, status, details_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)
+                        ON CONFLICT(incident_key) DO UPDATE SET
+                            last_seen = excluded.last_seen,
+                            severity = excluded.severity,
+                            risk_score = MAX(audit_incidents.risk_score, excluded.risk_score),
+                            summary = excluded.summary,
+                            details_json = excluded.details_json,
+                            status = CASE
+                                WHEN audit_incidents.status IN ('ACKNOWLEDGED', 'CONTAINED', 'RESOLVED')
+                                THEN audit_incidents.status ELSE 'OPEN'
+                            END
+                    """, (
+                        str(incident_key)[:240], ts, ts, str(incident_type)[:64], sev_clean, score_clean,
+                        int(pid or 0), str(process_name or "")[:120], str(exe_path or "")[:260],
+                        str(remote_ip or "")[:80], str(file_path or "")[:360],
+                        str(telemetry_vendor or "")[:80], str(summary)[:500],
+                        json.dumps(details or {}, default=str)[:4000],
+                    ))
+
     # ── Sensitive File Access Tracking & Exfil-DNA Correlation ────────
 
     def record_file_access(
@@ -978,6 +1030,8 @@ class EnterpriseAuditEngine:
         if not HAS_PSUTIL:
             return 0
         if self.profiles and hasattr(self.profiles, "get_setting"):
+            if not self.profiles.get_setting("audit_enterprise_enabled", True):
+                return 0
             if not self.profiles.get_setting("audit_sample_open_files", True):
                 return 0
 
@@ -992,6 +1046,12 @@ class EnterpriseAuditEngine:
         now = time.time()
         self_pid = os.getpid()
         with self._lock:
+            if len(self._pid_sample_ts) > 512:
+                active_keys = set(self._active_pid_ips.keys())
+                self._pid_sample_ts = {
+                    p: ts for p, ts in self._pid_sample_ts.items()
+                    if p in active_keys or (now - ts) < 60.0
+                }
             candidates = [
                 (pid, self._active_pid_meta.get(pid, ("", "")), list(ips))
                 for pid, ips in self._active_pid_ips.items()
@@ -1559,7 +1619,8 @@ class EnterpriseAuditEngine:
 
         dossier = {
             "generated_at": local_now_iso(timespec="seconds"),
-            "app": "Crazy Alchemy Audit Enterprise v4.3.3 Symbiosis",
+            "app": "Crazy Alchemy 27 Audit Enterprise v1.0.1 (Brain Damage GEOS)",
+            "codename": "Brain Damage GEOS",
             "summary": summary,
             "telemetry_posture": self.telemetry_shield.get_privacy_posture(include_os_audit=False),
             "baseline_drift": drift,

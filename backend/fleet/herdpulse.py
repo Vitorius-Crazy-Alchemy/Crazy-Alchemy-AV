@@ -35,7 +35,14 @@ def validate_ioc_candidate(ioc_type: str, ioc_value: str) -> Tuple[bool, str]:
         import ipaddress
         try:
             addr = ipaddress.ip_address(v)
-            if addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_multicast:
+            if (
+                addr.is_loopback
+                or addr.is_private
+                or addr.is_link_local
+                or addr.is_multicast
+                or addr.is_unspecified
+                or (isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.ip_network("100.64.0.0/10"))
+            ):
                 return False, "Refusing to create fleet block IOC for protected/LAN IP"
             return True, "ok"
         except ValueError:
@@ -93,10 +100,13 @@ class HerdPulseCorrelator:
         )
         if should_auto and self.on_inoculate is not None:
             try:
-                self.on_inoculate(rec)
-                self.db.set_herdpulse_status(rec["ioc_id"], "inoculated")
-                rec["status"] = "inoculated"
-                inoculated = True
+                res = self.on_inoculate(rec)
+                if isinstance(res, dict) and res.get("action") in ("noop", "skipped", "error"):
+                    pass
+                else:
+                    self.db.set_herdpulse_status(rec["ioc_id"], "inoculated")
+                    rec["status"] = "inoculated"
+                    inoculated = True
             except Exception as exc:
                 logger.warning(f"HerdPulse auto-inoculate error: {exc}")
 
@@ -109,6 +119,8 @@ class HerdPulseCorrelator:
         rec = matches[0]
         if self.on_inoculate is None:
             return False, "Inoculation handler not configured"
-        self.on_inoculate(rec)
+        res = self.on_inoculate(rec)
+        if isinstance(res, dict) and res.get("action") in ("noop", "skipped", "error"):
+            return False, f"Inoculation skipped ({res.get('reason') or res.get('action')})"
         self.db.set_herdpulse_status(ioc_id, "inoculated")
         return True, f"Inoculated fleet against {rec['ioc_type']}:{rec['ioc_value'][:24]}"

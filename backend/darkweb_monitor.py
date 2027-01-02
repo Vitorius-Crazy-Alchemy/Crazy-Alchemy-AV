@@ -326,7 +326,7 @@ class DarkWebMonitor:
         try:
             req = urllib.request.Request(
                 XPOSEDORNOT_BREACHES_API,
-                headers={"User-Agent": "Crazy-Alchemy-Enterprise/4.3.3"}
+                headers={"User-Agent": "CrazyAlchemy27/1.0"}
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
@@ -394,7 +394,7 @@ class DarkWebMonitor:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Crazy-Alchemy-Enterprise/4.3.3",
+                "User-Agent": "CrazyAlchemy27/1.0",
                 "Accept": "application/json"
             }
         )
@@ -482,12 +482,15 @@ class DarkWebMonitor:
                     # Already recorded breach
                     pass
 
-            is_comp = 1 if len(discovered_breaches) > 0 else 0
+            actual_breach_count = cur.execute(
+                "SELECT COUNT(*) FROM breach_records WHERE email = ?", (clean_email,)
+            ).fetchone()[0]
+            is_comp = 1 if actual_breach_count > 0 else 0
             cur.execute("""
                 UPDATE monitored_emails
                 SET last_checked = ?, breach_count = ?, is_compromised = ?
                 WHERE email = ?
-            """, (now_iso, len(discovered_breaches), is_comp, clean_email))
+            """, (now_iso, actual_breach_count, is_comp, clean_email))
 
             conn.commit()
             conn.close()
@@ -501,7 +504,10 @@ class DarkWebMonitor:
                     details={"email": clean_email, "breaches": [b["breach_name"] for b in discovered_breaches]}
                 )
                 if self.alert_callback:
-                    self.alert_callback(clean_email, discovered_breaches)
+                    try:
+                        self.alert_callback(clean_email, discovered_breaches)
+                    except Exception as cb_err:
+                        logger.debug(f"DarkWeb alert callback failed: {cb_err}")
 
         except Exception as e:
             logger.error(f"Error persisting breach results for {clean_email}: {e}")
@@ -518,6 +524,14 @@ class DarkWebMonitor:
                 self._sync_in_progress = True
             try:
                 emails = self.get_monitored_emails()
+                if not emails:
+                    logger.debug("DarkWeb live sync skipped: no monitored email accounts configured.")
+                    return {
+                        "emails_checked": 0,
+                        "total_breaches": 0,
+                        "failed_lookups": 0,
+                        "synced_at": local_now_iso(),
+                    }
                 logger.info(f"Performing DarkWeb live sync across {len(emails)} monitored accounts...")
 
                 # Update breach catalog first
@@ -554,6 +568,9 @@ class DarkWebMonitor:
             if self._running:
                 return
             self._running = True
+            if not hasattr(self, "_stop_event"):
+                self._stop_event = threading.Event()
+            self._stop_event.clear()
             self._thread = threading.Thread(target=self._monitor_loop, daemon=True, name="darkweb-monitor-loop")
             self._thread.start()
         logger.info("DarkWeb Identity Shield & Breach Monitor activated.")
@@ -562,18 +579,19 @@ class DarkWebMonitor:
         """Stops background dark web synchronization thread."""
         with self._lock:
             self._running = False
+            ev = getattr(self, "_stop_event", None)
+            if ev is not None:
+                ev.set()
         if self._thread:
             self._thread.join(timeout=3)
         logger.info("DarkWeb Identity Shield stopped.")
 
     def _monitor_loop(self):
         """Continuous background thread periodically querying updated threat feeds."""
+        ev = getattr(self, "_stop_event", None) or threading.Event()
         # Stagger initial remote sync slightly so app startup & UI painting finish smoothly first.
-        for _ in range(5):
-            with self._lock:
-                if not self._running:
-                    return
-            time.sleep(2)
+        if ev.wait(10.0):
+            return
         while True:
             with self._lock:
                 if not self._running:
@@ -584,10 +602,5 @@ class DarkWebMonitor:
             except Exception as e:
                 logger.error(f"Error during scheduled DarkWeb feed sync: {e}")
 
-            # Sleep until next interval (checking running flag periodically)
-            steps = int(self.check_interval_sec / 5)
-            for _ in range(steps):
-                with self._lock:
-                    if not self._running:
-                        return
-                time.sleep(5)
+            if ev.wait(max(5.0, float(self.check_interval_sec))):
+                return

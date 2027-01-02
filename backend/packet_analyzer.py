@@ -1923,8 +1923,8 @@ class PacketCaptureSession:
                 pass
 
         with self._lock:
-            if new_table:
-                self._proc_cache = (now, new_table)
+            # Always update snapshot timestamp (even if empty/error) so packet thread never thrashes net_connections per packet
+            self._proc_cache = (now, new_table)
             if res[0]:
                 self._sticky_proc_cache[key] = (now, res[0], res[1])
                 if len(self._sticky_proc_cache) > 512:
@@ -2028,6 +2028,7 @@ class PacketCaptureSession:
                             rc = wpcap.lib.pcap_next_ex(h, ctypes.byref(hdr_ptr), ctypes.byref(data_ptr))
                             if rc == 1 and hdr_ptr and data_ptr:
                                 if self._paused:
+                                    self._stop_event.wait(0.08)
                                     continue
                                 hdr = hdr_ptr.contents
                                 cap_n = min(int(hdr.caplen), 65535)
@@ -2165,12 +2166,18 @@ class PacketCaptureSession:
         self.protocol_counts[rec.protocol] = self.protocol_counts.get(rec.protocol, 0) + 1
         if rec.domain:
             self.domain_counts[rec.domain] = self.domain_counts.get(rec.domain, 0) + 1
+            if len(self.domain_counts) > 2048:
+                self.domain_counts = dict(sorted(self.domain_counts.items(), key=lambda kv: -kv[1])[:1024])
         if rec.process_name:
             app_lbl = f"{rec.process_name} ({rec.pid})" if rec.pid else rec.process_name
             self.app_counts[app_lbl] = self.app_counts.get(app_lbl, 0) + 1
+            if len(self.app_counts) > 1024:
+                self.app_counts = dict(sorted(self.app_counts.items(), key=lambda kv: -kv[1])[:512])
         if rec.ja3_hash:
             jkey = f"{rec.ja3_hash[:12]} ({rec.ja3_stack})" if rec.ja3_stack else rec.ja3_hash[:12]
             self.ja3_counts[jkey] = self.ja3_counts.get(jkey, 0) + 1
+            if len(self.ja3_counts) > 1024:
+                self.ja3_counts = dict(sorted(self.ja3_counts.items(), key=lambda kv: -kv[1])[:512])
         self._rate_window.append((rec.timestamp, rec.direction, rec.length))
 
         for code, sev, summary in rec.anomalies:
@@ -2194,7 +2201,7 @@ class PacketCaptureSession:
             sk = rec.stream_key
             if rec.payload_bytes:
                 stream = self._streams.setdefault(sk, [])
-                if len(stream) < 400:
+                if len(stream) < 128:
                     stream.append((rec.direction, rec.timestamp, rec.payload_bytes))
                 if len(self._streams) > 128:
                     oldest_key = next(iter(self._streams))
@@ -2392,6 +2399,19 @@ class PacketCaptureSession:
                 return []
             if last_index <= 0:
                 return list(self._packets)
+            newest_idx = self._packets[-1].index
+            if newest_idx <= last_index:
+                return []
+            oldest_idx = self._packets[0].index
+            if last_index < oldest_idx:
+                return list(self._packets)
+            # O(delta) slice from tail when indices are contiguous
+            delta = newest_idx - last_index
+            n_pkts = len(self._packets)
+            if delta <= n_pkts:
+                tail = [self._packets[i] for i in range(n_pkts - delta, n_pkts) if self._packets[i].index > last_index]
+                if tail and tail[0].index <= last_index + 1:
+                    return tail
             return [p for p in self._packets if p.index > last_index]
 
     def get_all_packets(self) -> List[PacketRecord]:
@@ -2400,6 +2420,15 @@ class PacketCaptureSession:
 
     def get_packet_by_index(self, index: int) -> Optional[PacketRecord]:
         with self._lock:
+            if not self._packets:
+                return None
+            oldest_idx = self._packets[0].index
+            newest_idx = self._packets[-1].index
+            if index < oldest_idx or index > newest_idx:
+                return None
+            guess = index - oldest_idx
+            if 0 <= guess < len(self._packets) and self._packets[guess].index == index:
+                return self._packets[guess]
             for p in self._packets:
                 if p.index == index:
                     return p

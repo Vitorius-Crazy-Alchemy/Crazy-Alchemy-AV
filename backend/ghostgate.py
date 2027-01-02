@@ -56,7 +56,6 @@ CORE_SYSTEM_PROCESSES: Set[str] = {
     "system", "registry", "smss.exe", "csrss.exe", "wininit.exe",
     "services.exe", "lsass.exe", "svchost.exe", "fontdrvhost.exe",
     "dwm.exe", "memory compression", "antigravity.exe",
-    "crazy alchemy.exe", "crazyalchemy.exe", "crazyalchemyservice.exe", "vitorius_service.exe"
 }
 
 JIT_RUNTIME_PROCESSES: Set[str] = set(JIT_AND_DYNAMIC_CODE_PROCESSES)
@@ -173,6 +172,12 @@ class GhostGateEngine:
                     or is_gaming_or_anticheat_process(name, p_exe)
                 ):
                     continue
+                try:
+                    from backend.antivirus import is_antivirus_process
+                    if is_antivirus_process(p):
+                        continue
+                except Exception:
+                    pass
                 if target_pids is not None and pid not in target_pids:
                     continue
                 procs.append((pid, name, p_exe))
@@ -217,6 +222,12 @@ class GhostGateEngine:
             import psutil
             p = psutil.Process(pid)
             resolved_exe = exe_path or (p.exe() or "")
+            try:
+                from backend.antivirus import is_antivirus_process
+                if is_antivirus_process(p):
+                    return []
+            except Exception:
+                pass
             if (
                 is_jit_or_dynamic_runtime_process(process_name, resolved_exe)
                 or is_gaming_or_anticheat_process(process_name, resolved_exe)
@@ -298,13 +309,13 @@ class GhostGateEngine:
             is_wow64 = wintypes.BOOL(True)
 
         cur_tid = kernel32.GetCurrentThreadId()
+        threads_audited_local = 0
         try:
             for t_info in threads[:64]:
                 tid = t_info.id
                 if tid == cur_tid:
                     continue
-                with self._lock:
-                    self._audited_threads_count += 1
+                threads_audited_local += 1
 
                 h_thread = kernel32.OpenThread(THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, False, tid)
                 if not h_thread:
@@ -376,6 +387,9 @@ class GhostGateEngine:
                 finally:
                     kernel32.CloseHandle(h_thread)
         finally:
+            if threads_audited_local:
+                with self._lock:
+                    self._audited_threads_count += threads_audited_local
             kernel32.CloseHandle(h_proc)
 
         return findings

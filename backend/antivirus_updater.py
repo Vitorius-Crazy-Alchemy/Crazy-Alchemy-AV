@@ -54,7 +54,7 @@ COMMUNITY_SHA256_FEED_PART2_URL = "https://raw.githubusercontent.com/romainmarco
 GITHUB_MALICIOUS_HASH_TREE_API = "https://api.github.com/repos/romainmarcoux/malicious-hash/git/trees/main?recursive=1"
 GITHUB_MALICIOUS_HASH_RAW_BASE = "https://raw.githubusercontent.com/romainmarcoux/malicious-hash/main/"
 
-_USER_AGENT = "CrazyAlchemy-AV/4.3.3 (Windows 11 x64)"
+_USER_AGENT = "CrazyAlchemy27-AV/1.0 (Windows 11 x64)"
 _HEX_CHARS = frozenset("0123456789abcdef")
 _GENERIC_FAMILIES = frozenset({"", "Trojan.Generic", "Malware", "Malware.Payload", "Generic", "Generic.Malware", "Malware.Generic"})
 _RETRYABLE_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -713,7 +713,7 @@ class SignatureUpdater:
             "last_sync": "Never",
             "full_sync": None,
             "mb_full_sync": None,
-            "version": "4.3.3",
+            "version": "1.0.1",
             "auto_update_enabled": self._running,
             "interval_hours": self.interval_hours,
             "allowed_intervals": list(ALLOWED_UPDATE_INTERVALS),
@@ -770,8 +770,12 @@ class SignatureUpdater:
             stats["mb_full_sync"] = meta.get("mb_full_sync")
 
             cached_cnt = meta.get("total_signatures_cached")
-            if cached_cnt and str(cached_cnt).isdigit() and not self._sync_lock.locked():
+            if cached_cnt and str(cached_cnt).isdigit():
                 stats["total_signatures"] = int(cached_cnt)
+            elif self._sync_lock.locked():
+                # Avoid competing full-table SELECT COUNT(*) while bulk sync is actively writing
+                if cached:
+                    stats["total_signatures"] = cached[1].get("total_signatures", 0)
             else:
                 try:
                     cur.execute("SELECT COUNT(*) FROM signatures")
@@ -1043,9 +1047,20 @@ class SignatureUpdater:
     def _clean_cell(val: str) -> str:
         return (val or "").strip().strip('"\' \t\r\n')
 
-    @staticmethod
-    def _is_hex_hash(val: str, expected_len: int) -> bool:
-        return len(val) == expected_len and all(c in _HEX_CHARS for c in val)
+    _HEX_RES = {
+        32: re.compile(r"^[0-9a-f]{32}$"),
+        40: re.compile(r"^[0-9a-f]{40}$"),
+        64: re.compile(r"^[0-9a-f]{64}$"),
+    }
+
+    @classmethod
+    def _is_hex_hash(cls, val: str, expected_len: int) -> bool:
+        if len(val) != expected_len:
+            return False
+        rx = cls._HEX_RES.get(expected_len)
+        if rx is not None:
+            return rx.match(val) is not None
+        return all(c in _HEX_CHARS for c in val)
 
     def _record_source_error(self, label: str, detail: str) -> None:
         with self._lock:
@@ -1235,7 +1250,11 @@ class SignatureUpdater:
 
             archive_ready = False
             range_reset_done = False
+            range_unsupported = False
+            force_identity = False
             resumes_used = 0
+            subranges_used = 0
+            max_subranges = max(128, max_resumes * 4)
             no_progress_errors = 0
 
             # If a previous run finished downloading the exact full archive before parsing, validate & reuse it
@@ -1268,22 +1287,18 @@ class SignatureUpdater:
                 want_range = (
                     downloaded > 0
                     and can_resume_encoding
-                    and (
-                        (accepts_ranges and bool(if_range_tok))
-                        if is_full_export
-                        else True
-                    )
+                    and not range_unsupported
+                    and bool(if_range_tok)
                 )
                 req_headers = {
                     "User-Agent": _USER_AGENT,
-                    "Accept-Encoding": "identity" if (is_zip or want_range) else "gzip, deflate",
+                    "Accept-Encoding": "identity" if (is_zip or want_range or force_identity) else "gzip, deflate",
                 }
                 if headers:
                     req_headers.update(headers)
                 if want_range:
                     req_headers["Range"] = f"bytes={downloaded}-"
-                    if if_range_tok:
-                        req_headers["If-Range"] = if_range_tok
+                    req_headers["If-Range"] = if_range_tok
                     resumed_this_attempt = True
                     if progress_cb:
                         progress_cb(downloaded, expected_total, True)
@@ -1309,12 +1324,17 @@ class SignatureUpdater:
                         if status == 200:
                             if downloaded > 0:
                                 # Server ignored Range or If-Range detected that the hourly dump changed
+                                if resumed_this_attempt and range_reset_done:
+                                    # Server repeatedly ignored Range; stop attempting Range resumes
+                                    range_unsupported = True
                                 tmp_file.seek(0)
                                 tmp_file.truncate(0)
                                 downloaded = 0
                                 expected_total = None
                                 etag = ""
                                 last_modified = ""
+                                is_zip = url.lower().endswith(".zip")
+                                is_gzip = url.lower().endswith(".gz")
                                 range_reset_done = True
                                 resumed_this_attempt = False
                                 if meta_path is not None:
@@ -1323,13 +1343,19 @@ class SignatureUpdater:
                                     except OSError:
                                         pass
                             last_content_enc = content_enc
-                            accepts_ranges = ("bytes" in hdr_ar)
+                            if "bytes" in hdr_ar:
+                                accepts_ranges = True
+                            elif hdr_ar == "none":
+                                accepts_ranges = False
+                                range_unsupported = True
+                            else:
+                                accepts_ranges = False
                             if resp_etag:
                                 etag = resp_etag
                             if resp_lm:
                                 last_modified = resp_lm
-                            if cl_hdr and cl_hdr.isdigit():
-                                expected_total = int(cl_hdr)
+                            if cl_hdr and cl_hdr.strip().isdigit():
+                                expected_total = int(cl_hdr.strip())
                                 chunk_expected_end = expected_total
                         elif status == 206:
                             parsed_cr = _parse_content_range(cr_hdr)
@@ -1348,6 +1374,8 @@ class SignatureUpdater:
                                 expected_total = None
                                 etag = ""
                                 last_modified = ""
+                                is_zip = url.lower().endswith(".zip")
+                                is_gzip = url.lower().endswith(".gz")
                                 if meta_path is not None:
                                     try:
                                         meta_path.unlink(missing_ok=True)
@@ -1434,6 +1462,26 @@ class SignatureUpdater:
                         if chunk_expected_end is not None and downloaded < chunk_expected_end:
                             raise IOError(f"Truncated transfer ({downloaded}/{expected_total or chunk_expected_end} bytes)")
 
+                    # A bounded HTTP 206 sub-range that completed cleanly is NOT a truncated transfer;
+                    # continue fetching the next byte range without recording an error or burning resumes.
+                    if (
+                        status == 206
+                        and chunk_expected_end is not None
+                        and downloaded == chunk_expected_end
+                        and expected_total is not None
+                        and downloaded < expected_total
+                    ):
+                        if bytes_this_attempt <= 0 or subranges_used >= max_subranges:
+                            raise IOError(f"Truncated transfer ({downloaded}/{expected_total} bytes)")
+                        subranges_used += 1
+                        no_progress_errors = 0
+                        tmp_file.flush()
+                        if is_full_export and meta_path is not None and accepts_ranges and _select_if_range_token(etag, last_modified):
+                            self._save_partial_meta(
+                                meta_path, url_hash, etag, last_modified, expected_total, downloaded, accepts_ranges
+                            )
+                        continue
+
                     if expected_total is not None and downloaded < expected_total:
                         raise IOError(f"Truncated transfer ({downloaded}/{expected_total} bytes)")
 
@@ -1486,6 +1534,8 @@ class SignatureUpdater:
                         with zipfile.ZipFile(tmp_file) as zf_chk:
                             if not zf_chk.namelist():
                                 raise zipfile.BadZipFile("ZIP archive is empty")
+                    with self._lock:
+                        self._last_source_errors.pop(label, None)
                     archive_ready = True
                     break
 
@@ -1506,6 +1556,8 @@ class SignatureUpdater:
                         etag = ""
                         last_modified = ""
                         last_content_enc = ""
+                        is_zip = url.lower().endswith(".zip")
+                        is_gzip = url.lower().endswith(".gz")
                         self._cleanup_partial_files(part_path, meta_path)
                         if part_path is not None:
                             tmp_file.close()
@@ -1583,6 +1635,9 @@ class SignatureUpdater:
                         etag = ""
                         last_modified = ""
                         last_content_enc = ""
+                        is_zip = url.lower().endswith(".zip")
+                        is_gzip = url.lower().endswith(".gz")
+                        force_identity = True
                         no_progress_errors += 1
                         if no_progress_errors < 3:
                             delay = 3 * no_progress_errors
@@ -1592,16 +1647,17 @@ class SignatureUpdater:
                         logger.warning(f"{label} fetch error: {err_msg}")
                         return
 
+                    if last_content_enc not in ("", "identity"):
+                        # Avoid gzip/deflate Content-Length mismatches and enable clean Range resume on retry
+                        force_identity = True
+
                     resumable_now = (
                         downloaded > 0
                         and last_content_enc in ("", "identity")
-                        and (
-                            (accepts_ranges and bool(_select_if_range_token(etag, last_modified)))
-                            if is_full_export
-                            else True
-                        )
+                        and not range_unsupported
+                        and bool(_select_if_range_token(etag, last_modified))
                     )
-                    if is_full_export and resumable_now:
+                    if is_full_export and resumable_now and accepts_ranges:
                         tmp_file.flush()
                         self._save_partial_meta(
                             meta_path, url_hash, etag, last_modified, expected_total, downloaded, accepts_ranges
@@ -1619,9 +1675,20 @@ class SignatureUpdater:
                         time.sleep(delay)
                         continue
 
-                    no_progress_limit = 2 if (is_full_export and resumable_now) else (1 if is_full_export else 3)
+                    no_progress_limit = 2 if is_full_export else 3
                     no_progress_errors += 1
-                    if no_progress_errors < no_progress_limit and (not is_full_export or resumable_now):
+                    if no_progress_errors < no_progress_limit:
+                        if not resumable_now:
+                            tmp_file.seek(0)
+                            tmp_file.truncate(0)
+                            downloaded = 0
+                            expected_total = None
+                            etag = ""
+                            last_modified = ""
+                            last_content_enc = ""
+                            is_zip = url.lower().endswith(".zip")
+                            is_gzip = url.lower().endswith(".gz")
+                            keep_partial_on_exit = False
                         delay = 3 * no_progress_errors
                         logger.info(
                             f"{label} interrupted ({e}); retrying in {delay}s ({no_progress_errors}/{no_progress_limit})..."
@@ -1689,22 +1756,22 @@ class SignatureUpdater:
             if not row:
                 continue
             first_cell = row[0].lstrip("\ufeff ")
-            cols = [c.strip().strip('#"\'\ufeff ').lower() for c in row]
-            cand_sha = self._clean_cell(row[sha_idx]).lower() if len(row) > sha_idx else ""
-            if first_cell.startswith("#") or (
-                not seen_data_row and "sha256_hash" in cols and not self._is_hex_hash(cand_sha, 64)
-            ):
-                if "sha256_hash" in cols:
-                    sha_idx = cols.index("sha256_hash")
-                    if "md5_hash" in cols:
-                        md5_idx = cols.index("md5_hash")
-                    if "sha1_hash" in cols:
-                        sha1_idx = cols.index("sha1_hash")
-                    if "signature" in cols:
-                        sig_idx = cols.index("signature")
-                    if "file_type_guess" in cols:
-                        type_idx = cols.index("file_type_guess")
-                continue
+            if first_cell.startswith("#") or not seen_data_row:
+                cand_sha = self._clean_cell(row[sha_idx]).lower() if len(row) > sha_idx else ""
+                if first_cell.startswith("#") or not self._is_hex_hash(cand_sha, 64):
+                    cols = [c.strip().strip('#"\'\ufeff ').lower() for c in row]
+                    if first_cell.startswith("#") or "sha256_hash" in cols:
+                        if "sha256_hash" in cols:
+                            sha_idx = cols.index("sha256_hash")
+                            if "md5_hash" in cols:
+                                md5_idx = cols.index("md5_hash")
+                            if "sha1_hash" in cols:
+                                sha1_idx = cols.index("sha1_hash")
+                            if "signature" in cols:
+                                sig_idx = cols.index("signature")
+                            if "file_type_guess" in cols:
+                                type_idx = cols.index("file_type_guess")
+                        continue
 
             if len(row) <= sha_idx:
                 continue
@@ -1741,25 +1808,24 @@ class SignatureUpdater:
             if not row:
                 continue
             first_cell = row[0].lstrip("\ufeff ")
-            cols = [c.strip().strip('#"\'\ufeff ').lower() for c in row]
-            cand_ioc = self._clean_cell(row[ioc_idx]).lower() if len(row) > ioc_idx else ""
-            if first_cell.startswith("#") or (
-                not seen_data_row
-                and "ioc_type" in cols
-                and not self._is_hex_hash(cand_ioc, 64)
-                and not self._is_hex_hash(cand_ioc, 32)
-            ):
-                if "ioc_value" in cols:
-                    ioc_idx = cols.index("ioc_value")
-                elif "ioc" in cols:
-                    ioc_idx = cols.index("ioc")
-                if "ioc_type" in cols:
-                    type_idx = cols.index("ioc_type")
-                if "malware_printable" in cols:
-                    fam_idx = cols.index("malware_printable")
-                if "threat_type" in cols:
-                    threat_idx = cols.index("threat_type")
-                continue
+            if first_cell.startswith("#") or not seen_data_row:
+                cand_ioc = self._clean_cell(row[ioc_idx]).lower() if len(row) > ioc_idx else ""
+                if first_cell.startswith("#") or (
+                    not self._is_hex_hash(cand_ioc, 64) and not self._is_hex_hash(cand_ioc, 32)
+                ):
+                    cols = [c.strip().strip('#"\'\ufeff ').lower() for c in row]
+                    if first_cell.startswith("#") or "ioc_type" in cols:
+                        if "ioc_value" in cols:
+                            ioc_idx = cols.index("ioc_value")
+                        elif "ioc" in cols:
+                            ioc_idx = cols.index("ioc")
+                        if "ioc_type" in cols:
+                            type_idx = cols.index("ioc_type")
+                        if "malware_printable" in cols:
+                            fam_idx = cols.index("malware_printable")
+                        if "threat_type" in cols:
+                            threat_idx = cols.index("threat_type")
+                        continue
 
             if len(row) <= max(ioc_idx, type_idx):
                 continue
@@ -1996,10 +2062,15 @@ class SignatureUpdater:
         # Fallback to full public URLhaus SHA-256 hash mirror (streaming, never 2MB-truncated)
         status, _, lines_iter = self._open_remote_hash_stream(URLHAUS_MIRROR_URL, timeout=timeout)
         if status in (200, 206) and lines_iter is not None:
-            for line in lines_iter:
-                h = line.strip().lower()
-                if self._is_hex_hash(h, 64):
-                    entries.append((h, "", "Malware.Payload", "Payload Delivery", "high", "URLhaus.Mirror"))
+            try:
+                for line in lines_iter:
+                    h = line.strip().lower()
+                    if self._is_hex_hash(h, 64):
+                        entries.append((h, "", "Malware.Payload", "Payload Delivery", "high", "URLhaus.Mirror"))
+            except Exception as e:
+                err_msg = self._format_source_error(URLHAUS_MIRROR_URL, e)
+                self._record_source_error("URLhaus Mirror", err_msg)
+                logger.warning(f"URLhaus mirror stream interrupted: {err_msg}")
             if entries:
                 logger.info(f"Retrieved {len(entries):,} payload hashes from URLhaus mirror feed.")
 
@@ -2138,7 +2209,8 @@ class SignatureUpdater:
         url: str,
         timeout: int = 30,
         if_none_match: Optional[str] = None,
-        max_bytes: Optional[int] = None
+        max_bytes: Optional[int] = None,
+        force_identity: bool = False,
     ) -> Tuple[int, Optional[str], Optional[Iterator[str]]]:
         """
         Opens a remote text hash feed stream with transparent gzip/deflate decompression
@@ -2148,7 +2220,7 @@ class SignatureUpdater:
         """
         headers = {
             "User-Agent": _USER_AGENT,
-            "Accept-Encoding": "gzip, deflate",
+            "Accept-Encoding": "identity" if force_identity else "gzip, deflate",
         }
         if if_none_match:
             headers["If-None-Match"] = if_none_match
@@ -2169,6 +2241,12 @@ class SignatureUpdater:
         status = getattr(resp, "status", 200) or 200
         etag = resp.headers.get("ETag")
         content_enc = (resp.headers.get("Content-Encoding") or "").lower().strip()
+        cl_hdr = resp.headers.get("Content-Length")
+        expected_len = (
+            int(cl_hdr.strip())
+            if (cl_hdr and cl_hdr.strip().isdigit() and max_bytes is None and content_enc in ("", "identity"))
+            else None
+        )
 
         def _line_gen() -> Iterator[str]:
             decomp = None
@@ -2178,11 +2256,13 @@ class SignatureUpdater:
                 decomp = zlib.decompressobj()
             utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="ignore")
             carry = ""
+            raw_bytes_read = 0
             try:
                 while True:
                     chunk = resp.read(262144)
                     if not chunk:
                         break
+                    raw_bytes_read += len(chunk)
                     if decomp is not None:
                         try:
                             chunk = decomp.decompress(chunk)
@@ -2209,6 +2289,9 @@ class SignatureUpdater:
                         carry = ""
                     for line in lines:
                         yield line
+
+                if expected_len is not None and raw_bytes_read < expected_len:
+                    raise IOError(f"Truncated transfer ({raw_bytes_read}/{expected_len} bytes)")
 
                 if decomp is not None:
                     tail = decomp.flush()
@@ -2283,7 +2366,11 @@ class SignatureUpdater:
             h_type = str(f.get("hash_type") or "sha256")
             status, _, lines_iter = self._open_remote_hash_stream(url, timeout=timeout, max_bytes=max_bytes)
             if status in (200, 206) and lines_iter is not None:
-                entries.extend(self._iter_feed_tuples(lines_iter, src_name, h_type))
+                try:
+                    entries.extend(self._iter_feed_tuples(lines_iter, src_name, h_type))
+                except Exception as stream_err:
+                    logger.warning(f"Community mirror stream interrupted for {src_name}: {stream_err}")
+                    self._record_source_error(src_name, str(stream_err))
             elif status == 404 and f.get("is_probe") and p_group:
                 stopped_probe_groups.add(str(p_group))
 
@@ -2366,7 +2453,8 @@ class SignatureUpdater:
                     url,
                     timeout=max(timeout, 35),
                     if_none_match=etag_hdr,
-                    max_bytes=None
+                    max_bytes=None,
+                    force_identity=(shard_try > 1),
                 )
                 last_status = status
 
@@ -2408,6 +2496,8 @@ class SignatureUpdater:
                         commit_per_batch=True,
                         on_batch_cb=_on_batch
                     )
+                    with self._lock:
+                        self._last_source_errors.pop(src_name, None)
                     stream_completed = True
                     break
                 except Exception as stream_err:
@@ -2542,6 +2632,10 @@ class SignatureUpdater:
                     total_count = int(row[0]) if row else 0
                     cur.execute("INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES ('total_signatures_cached', ?, ?)", (str(total_count), now_iso))
                     conn.commit()
+                    try:
+                        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    except Exception:
+                        pass
                     self._invalidate_stats_cache()
                     self._notify_av_engine_updated()
                 finally:

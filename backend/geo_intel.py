@@ -20,9 +20,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from backend.net_intel import (
@@ -36,32 +38,36 @@ from backend.network_safeguards import PUBLIC_DNS_RESOLVERS, get_active_dns_serv
 
 logger = logging.getLogger("crazyalchemy.geo_intel")
 
-_USER_AGENT = "VitoriusCrazyAlchemy/4.3.3 (Gibson3D-GeoIntel; Windows)"
+_USER_AGENT = "CrazyAlchemy27/1.0 (Gibson3D-GeoIntel; Windows)"
 _GEO_CACHE_TTL_SEC = 1800.0
 _GEO_CACHE_MAX = 1024
 _CIDR_CACHE_TTL_SEC = 3600.0
+_CIDR_CACHE_MAX = 64
+_GEO_ATTACK_MAX_MEM = 4096
 
 _geo_cache_lock = threading.Lock()
-_geo_cache: Dict[str, Tuple[float, "GeoIpResult"]] = {}
+_geo_cache: "OrderedDict[str, Tuple[float, GeoIpResult]]" = OrderedDict()
 
 _manual_geo_lock = threading.Lock()
 _manual_geo_overrides: Dict[str, str] = {}  # normalized_ip -> ISO country code
 
 _cidr_cache_lock = threading.Lock()
-_cidr_cache: Dict[str, Tuple[float, Tuple[List[str], List[str], str]]] = {}
+_cidr_cache: "OrderedDict[str, Tuple[float, Tuple[List[str], List[str], str]]]" = OrderedDict()
+_collapsed_cidr_cache: "OrderedDict[Tuple[Any, ...], List[str]]" = OrderedDict()
 
 _attack_report_lock = threading.Lock()
 _last_attack_report: Optional["AttackOriginReport"] = None
 _known_geo_attack_ips: Dict[str, Dict[str, Any]] = {}
 _geo_attack_cache_loaded: bool = False
 _geo_attack_gen: int = 0
-_geo_attack_snapshot_cache: Optional[Tuple[int, Dict[str, Dict[str, Any]]]] = None
+_geo_attack_snapshot_cache: Optional[Tuple[Any, Dict[str, Dict[str, Any]]]] = None
+_feed_country_rollup_cache: Optional[Tuple[Any, Tuple[Dict[str, int], Dict[str, int], Dict[str, Set[str]], Dict[str, List[str]]]]] = None
 _GEO_ATTACK_CACHE_TTL_SEC = 48.0 * 3600.0
 
 
 def _geo_attack_cache_path() -> Path:
     """Returns persistent disk path for cached Geo-Attack database IPs."""
-    env_dir = os.environ.get("VITORIUS_DATA_DIR") or ""
+    env_dir = os.environ.get("CRAZYALCHEMY_DATA_DIR") or os.environ.get("VITORIUS_DATA_DIR") or ""
     if env_dir.strip():
         return Path(env_dir.strip()) / "geo_attack_db_cache.json"
     try:
@@ -577,9 +583,10 @@ def clear_manual_geo_override(raw_ip: str) -> None:
 
 def _store_geo_cache(ip_str: str, res: GeoIpResult) -> None:
     with _geo_cache_lock:
-        if len(_geo_cache) >= _GEO_CACHE_MAX:
-            oldest = min(_geo_cache.items(), key=lambda kv: kv[1][0])[0]
-            _geo_cache.pop(oldest, None)
+        if ip_str in _geo_cache:
+            _geo_cache.move_to_end(ip_str)
+        elif len(_geo_cache) >= _GEO_CACHE_MAX:
+            _geo_cache.popitem(last=False)
         _geo_cache[ip_str] = (time.monotonic(), res)
 
 
@@ -1057,45 +1064,77 @@ def build_ranked_geolocations(
     # 3. Correlate Attack-Origin Checker report + persisted/synced Geo-Attack DB cache
     global_hits_by_cc: Dict[str, int] = {}
     global_ips_by_cc: Dict[str, int] = {}
-    seen_global_ips_by_cc: Dict[str, Set[str]] = {}
-    if report is not None:
-        for row in report.countries:
-            cc = row.country_code
-            global_hits_by_cc[cc] = row.total_attacks
-            global_ips_by_cc[cc] = row.unique_attacker_ips
-            seen_set = seen_global_ips_by_cc.setdefault(cc, set())
-            t_seen = threat_ips_seen.setdefault(cc, set())
-            t_list = threat_ips_by_cc.setdefault(cc, [])
-            for t_ip in row.top_ips:
-                ip_s = str(t_ip.get("ip") or "").strip()
-                if ip_s:
-                    seen_set.add(ip_s)
-                    if ip_s not in t_seen:
-                        t_seen.add(ip_s)
-                        t_list.append(ip_s)
+    global _feed_country_rollup_cache
+    with _attack_report_lock:
+        _load_geo_attack_cache_unlocked()
+        rollup_key = (_geo_attack_gen, id(report), id(_last_attack_report), len(_known_geo_attack_ips))
+        cached_rollup = _feed_country_rollup_cache
+    if cached_rollup is not None and cached_rollup[0] == rollup_key:
+        g_hits_base, g_ips_base, seen_base, t_base = cached_rollup[1]
+        global_hits_by_cc = dict(g_hits_base)
+        global_ips_by_cc = dict(g_ips_base)
+        for cc_k, ip_list in t_base.items():
+            t_seen = threat_ips_seen.setdefault(cc_k, set())
+            t_out = threat_ips_by_cc.setdefault(cc_k, [])
+            for ip_s in ip_list:
+                if ip_s not in t_seen:
+                    t_seen.add(ip_s)
+                    t_out.append(ip_s)
+    else:
+        g_hits_base: Dict[str, int] = {}
+        g_ips_base: Dict[str, int] = {}
+        seen_base: Dict[str, Set[str]] = {}
+        t_seen_base: Dict[str, Set[str]] = {}
+        t_base: Dict[str, List[str]] = {}
+        if report is not None:
+            for row in report.countries:
+                cc = row.country_code
+                g_hits_base[cc] = row.total_attacks
+                g_ips_base[cc] = row.unique_attacker_ips
+                seen_set = seen_base.setdefault(cc, set())
+                t_seen = t_seen_base.setdefault(cc, set())
+                t_list = t_base.setdefault(cc, [])
+                for t_ip in row.top_ips:
+                    ip_s = str(t_ip.get("ip") or "").strip()
+                    if ip_s:
+                        seen_set.add(ip_s)
+                        if ip_s not in t_seen:
+                            t_seen.add(ip_s)
+                            t_list.append(ip_s)
 
-    known_feed_ips = get_known_geo_attack_ips()
-    for ip_s, rec in known_feed_ips.items():
-        if not ip_s or not isinstance(rec, dict):
-            continue
-        cc = str(rec.get("country_code") or "").strip().upper()
-        if cc == "UK":
-            cc = "GB"
-        if not cc or cc not in COUNTRY_CATALOG:
-            cg = get_cached_geo(ip_s)
-            if cg and cg.success and cg.country_code in COUNTRY_CATALOG:
-                cc = cg.country_code
-            else:
+        known_feed_ips = get_known_geo_attack_ips()
+        for ip_s, rec in known_feed_ips.items():
+            if not ip_s or not isinstance(rec, dict):
                 continue
-        t_seen = threat_ips_seen.setdefault(cc, set())
-        if ip_s not in t_seen:
-            t_seen.add(ip_s)
-            threat_ips_by_cc.setdefault(cc, []).append(ip_s)
-        seen_set = seen_global_ips_by_cc.setdefault(cc, set())
-        if not rec.get("is_local") and ip_s not in seen_set:
-            seen_set.add(ip_s)
-            global_ips_by_cc[cc] = global_ips_by_cc.get(cc, 0) + 1
-            global_hits_by_cc[cc] = global_hits_by_cc.get(cc, 0) + max(1, int(rec.get("attacks", 1) or 1))
+            cc = str(rec.get("country_code") or "").strip().upper()
+            if cc == "UK":
+                cc = "GB"
+            if not cc or cc not in COUNTRY_CATALOG:
+                cg = get_cached_geo(ip_s)
+                if cg and cg.success and cg.country_code in COUNTRY_CATALOG:
+                    cc = cg.country_code
+                else:
+                    continue
+            t_seen = t_seen_base.setdefault(cc, set())
+            if ip_s not in t_seen:
+                t_seen.add(ip_s)
+                t_base.setdefault(cc, []).append(ip_s)
+            seen_set = seen_base.setdefault(cc, set())
+            if not rec.get("is_local") and ip_s not in seen_set:
+                seen_set.add(ip_s)
+                g_ips_base[cc] = g_ips_base.get(cc, 0) + 1
+                g_hits_base[cc] = g_hits_base.get(cc, 0) + max(1, int(rec.get("attacks", 1) or 1))
+        with _attack_report_lock:
+            _feed_country_rollup_cache = (rollup_key, (g_hits_base, g_ips_base, seen_base, t_base))
+        global_hits_by_cc = dict(g_hits_base)
+        global_ips_by_cc = dict(g_ips_base)
+        for cc_k, ip_list in t_base.items():
+            t_seen = threat_ips_seen.setdefault(cc_k, set())
+            t_out = threat_ips_by_cc.setdefault(cc_k, [])
+            for ip_s in ip_list:
+                if ip_s not in t_seen:
+                    t_seen.add(ip_s)
+                    t_out.append(ip_s)
 
     rows: List[GeolocationRiskRow] = []
     for cc, prof in COUNTRY_CATALOG.items():
@@ -1246,16 +1285,32 @@ def fetch_country_cidrs(
         return False, [], f"Invalid ISO country code: {country_code!r}"
 
     now_mono = time.monotonic()
+    excl_key = frozenset(str(x).strip() for x in (exclude_ips or ())) if exclude_ips else frozenset()
+    try:
+        dns_key = frozenset(get_active_dns_server_ips())
+    except Exception:
+        dns_key = frozenset()
+    collapse_key = (cc, bool(include_ipv6), excl_key, dns_key)
     with _cidr_cache_lock:
         cached = _cidr_cache.get(cc)
         if cached and (now_mono - cached[0]) < _CIDR_CACHE_TTL_SEC:
+            _cidr_cache.move_to_end(cc)
+            c_ready = _collapsed_cidr_cache.get(collapse_key)
+            if c_ready is not None:
+                _collapsed_cidr_cache.move_to_end(collapse_key)
+                return True, list(c_ready), f"{cached[1][2]} (cached)"
             v4_raw, v6_raw, src = cached[1]
             collapsed = collapse_country_cidrs(
                 v4_raw + (v6_raw if include_ipv6 else []),
                 exclude_ips=exclude_ips,
                 include_ipv6=include_ipv6,
             )
+            while len(_collapsed_cidr_cache) >= _CIDR_CACHE_MAX:
+                _collapsed_cidr_cache.popitem(last=False)
+            _collapsed_cidr_cache[collapse_key] = list(collapsed)
             return True, collapsed, f"{src} (cached)"
+        elif cached:
+            _cidr_cache.pop(cc, None)
 
     url = f"https://stat.ripe.net/data/country-resource-list/data.json?resource={cc.lower()}&v4_format=prefix"
     req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT, "Accept": "application/json"})
@@ -1267,13 +1322,21 @@ def fetch_country_cidrs(
         v6_list = [str(x) for x in (resources.get("ipv6") or []) if x]
         if not v4_list and not v6_list:
             return False, [], f"RIPEstat returned zero IP allocations for {cc}."
-        with _cidr_cache_lock:
-            _cidr_cache[cc] = (now_mono, (v4_list, v6_list, "RIPEstat RIR Allocations"))
         collapsed = collapse_country_cidrs(
             v4_list + (v6_list if include_ipv6 else []),
             exclude_ips=exclude_ips,
             include_ipv6=include_ipv6,
         )
+        with _cidr_cache_lock:
+            stale_keys = [k for k, v in _cidr_cache.items() if (now_mono - v[0]) >= _CIDR_CACHE_TTL_SEC]
+            for sk in stale_keys:
+                _cidr_cache.pop(sk, None)
+            while len(_cidr_cache) >= _CIDR_CACHE_MAX:
+                _cidr_cache.popitem(last=False)
+            _cidr_cache[cc] = (now_mono, (v4_list, v6_list, "RIPEstat RIR Allocations"))
+            for ck in [k for k in _collapsed_cidr_cache if k[0] == cc]:
+                _collapsed_cidr_cache.pop(ck, None)
+            _collapsed_cidr_cache[collapse_key] = list(collapsed)
         return True, collapsed, "RIPEstat RIR Allocations"
     except Exception as exc:
         return False, [], f"RIPEstat query failed for {cc}: {exc}"
@@ -1537,9 +1600,25 @@ def _load_geo_attack_cache_unlocked() -> None:
         pass
 
 
+def _trim_known_geo_attack_ips_unlocked() -> None:
+    """Caps _known_geo_attack_ips in memory to _GEO_ATTACK_MAX_MEM highest-priority entries."""
+    if len(_known_geo_attack_ips) <= _GEO_ATTACK_MAX_MEM:
+        return
+    keep = sorted(
+        _known_geo_attack_ips.items(),
+        key=lambda kv: (
+            -int(bool(kv[1].get("is_local"))),
+            -int(kv[1].get("attacks", 0) or 0),
+            -float(kv[1].get("updated_at", 0.0) or 0.0),
+        ),
+    )[:_GEO_ATTACK_MAX_MEM]
+    _known_geo_attack_ips.clear()
+    _known_geo_attack_ips.update(keep)
+
+
 def register_geo_attack_ips(entries: Iterable[Dict[str, Any]], persist: bool = False) -> int:
     """Registers Geo-Attack IP entries into the fast thread-safe lookup index."""
-    global _geo_attack_gen
+    global _geo_attack_gen, _geo_attack_snapshot_cache, _feed_country_rollup_cache
     added_or_updated = 0
     now_ts = time.time()
     with _attack_report_lock:
@@ -1553,8 +1632,10 @@ def register_geo_attack_ips(entries: Iterable[Dict[str, Any]], persist: bool = F
             _record_geo_attack_entry(_known_geo_attack_ips, ip_val, item, now_ts=now_ts)
             added_or_updated += 1
         if added_or_updated > 0:
+            _trim_known_geo_attack_ips_unlocked()
             _geo_attack_gen += 1
             _geo_attack_snapshot_cache = None
+            _feed_country_rollup_cache = None
         if persist:
             _save_geo_attack_cache_unlocked()
     return added_or_updated
@@ -1562,13 +1643,14 @@ def register_geo_attack_ips(entries: Iterable[Dict[str, Any]], persist: bool = F
 
 def clear_geo_attack_db_cache(remove_disk_cache: bool = True) -> None:
     """Clears in-memory (and optionally disk) Geo-Attack DB cache and report."""
-    global _last_attack_report, _geo_attack_cache_loaded, _geo_attack_gen, _geo_attack_snapshot_cache
+    global _last_attack_report, _geo_attack_cache_loaded, _geo_attack_gen, _geo_attack_snapshot_cache, _feed_country_rollup_cache
     with _attack_report_lock:
         _last_attack_report = None
         _known_geo_attack_ips.clear()
         _geo_attack_cache_loaded = True
         _geo_attack_gen += 1
         _geo_attack_snapshot_cache = None
+        _feed_country_rollup_cache = None
 
 
     if remove_disk_cache:
@@ -1696,7 +1778,7 @@ def sync_geo_attack_feed_db(timeout: float = 5.5) -> Tuple[int, List[str], List[
 def _fetch_sans_dshield_attackers(timeout: float = 6.5) -> Tuple[str, List[Dict[str, Any]], str]:
     """Queries SANS ISC DShield global sensor attack telemetry."""
     headers = {
-        "User-Agent": "CrazyAlchemyGibson3D/4.3.3 (SecurityTelemetry; contact=security@vitorius.local)",
+        "User-Agent": "CrazyAlchemy27Gibson3D/1.0 (SecurityTelemetry; contact=security@vitorius.local)",
         "Accept": "application/json",
     }
     urls = (

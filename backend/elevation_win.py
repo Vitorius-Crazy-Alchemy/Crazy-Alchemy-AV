@@ -581,7 +581,8 @@ def dispatch_elevated_bypass_task(
         q_res = subprocess.run(query_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
         if q_res.returncode != 0:
             return False
-        if norm_expected and norm_expected.lower() not in (q_res.stdout or "").lower():
+        norm_low = norm_expected.lower().rstrip("\\")
+        if norm_low and (norm_low + "\\") not in (q_res.stdout or "").lower() and (f'"{norm_low}"') not in (q_res.stdout or "").lower():
             return False
 
         run_cmd = ["schtasks", "/run", "/tn", task_name]

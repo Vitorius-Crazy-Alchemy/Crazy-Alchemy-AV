@@ -78,6 +78,14 @@ WHITELISTED_CHAINS = {
 }
 
 
+def _is_suite_process(proc) -> bool:
+    try:
+        from backend.antivirus import is_antivirus_process
+        return bool(is_antivirus_process(proc))
+    except Exception:
+        return False
+
+
 class ChainGuardEngine:
     """
     Monitors all network-communicating processes and validates their parentage trees.
@@ -309,7 +317,7 @@ class ChainGuardEngine:
         try:
             proc = psutil.Process(pid)
             p_name = proc.name().lower()
-            if p_name in ("crazy alchemy.exe", "crazyalchemy.exe", "crazyalchemyservice.exe", "vitorius_service.exe"):
+            if _is_suite_process(proc):
                 return None
 
             try:
@@ -368,7 +376,7 @@ class ChainGuardEngine:
         try:
             proc = psutil.Process(pid)
             p_name = proc.name().lower()
-            if p_name in ("crazy alchemy.exe", "crazyalchemy.exe", "crazyalchemyservice.exe", "vitorius_service.exe"):
+            if _is_suite_process(proc):
                 return None
             return self._build_chain_for_proc(proc, p_name, endpoints or [], None)
         except (psutil.NoSuchProcess, psutil.AccessDenied):

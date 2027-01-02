@@ -657,14 +657,24 @@ class FleetServerDB:
     def list_jobs(self, limit: int = 50) -> List[Dict[str, Any]]:
         with self._state_lock, closing(self._connect(self.state_db)) as conn:
             rows = conn.execute("SELECT * FROM jobs ORDER BY created_epoch DESC LIMIT ?", (int(limit),)).fetchall()
+            if not rows:
+                return []
+            # Single batched lookup avoids N+1 SELECT queries per job
+            job_ids = [r["job_id"] for r in rows]
+            targets_by_job: Dict[str, List[Dict[str, Any]]] = {jid: [] for jid in job_ids}
+            ph = ",".join("?" for _ in job_ids)
+            t_rows = conn.execute(
+                f"SELECT job_id, node_id, ring, status, updated_at FROM job_targets WHERE job_id IN ({ph})",
+                job_ids,
+            ).fetchall()
+            for tr in t_rows:
+                td = dict(tr)
+                jid = td.pop("job_id")
+                targets_by_job.setdefault(jid, []).append(td)
             out = []
             for r in rows:
                 d = dict(r)
-                t_rows = conn.execute(
-                    "SELECT node_id, ring, status, updated_at FROM job_targets WHERE job_id = ?",
-                    (r["job_id"],),
-                ).fetchall()
-                d["targets"] = [dict(tr) for tr in t_rows]
+                d["targets"] = targets_by_job.get(r["job_id"], [])
                 out.append(d)
             return out
 
@@ -840,78 +850,80 @@ class FleetServerDB:
         tamper_reason = ""
         now_iso = local_now_iso()
 
-        with self._state_lock, closing(self._connect(self.state_db)) as sconn:
-            nrow = sconn.execute("SELECT last_log_seq, last_log_hash FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
-            last_seq = int(nrow["last_log_seq"] or 0) if nrow else 0
-            last_hash = str(nrow["last_log_hash"] or GENESIS_LOG_HASH) if nrow else GENESIS_LOG_HASH
+        with self._state_lock:
+            with closing(self._connect(self.state_db)) as sconn:
+                nrow = sconn.execute("SELECT last_log_seq, last_log_hash FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
+                last_seq = int(nrow["last_log_seq"] or 0) if nrow else 0
+                last_hash = str(nrow["last_log_hash"] or GENESIS_LOG_HASH) if nrow else GENESIS_LOG_HASH
 
-        with self._logs_lock, closing(self._connect(self.logs_db)) as lconn:
-            for item in sorted(events, key=lambda e: int(e.get("seq", 0))):
-                try:
-                    seq = int(item.get("seq", 0))
-                    prev_hash = str(item.get("prev_hash") or "")
-                    rec_hash = str(item.get("record_hash") or "")
-                    entry = item.get("entry") or {}
-                    if seq <= 0 or not isinstance(entry, dict):
-                        continue
-                    if seq <= last_seq:
-                        # Duplicate idempotent resend — ignore cleanly
-                        continue
-                    if seq != last_seq + 1:
-                        tamper_detected = True
-                        tamper_reason = f"Sequence gap: expected {last_seq + 1}, got {seq}"
-                        break
-                    elif prev_hash != last_hash:
-                        tamper_detected = True
-                        tamper_reason = f"Chain break at seq {seq}: prev_hash mismatch"
-                        break
-                    expected_rec_hash = compute_log_chain_hash(prev_hash, entry)
-                    if rec_hash != expected_rec_hash:
-                        tamper_detected = True
-                        tamper_reason = f"Digest mismatch at seq {seq}"
-                        break
+            with self._logs_lock, closing(self._connect(self.logs_db)) as lconn:
+                for item in sorted(events, key=lambda e: int(e.get("seq", 0))):
+                    try:
+                        seq = int(item.get("seq", 0))
+                        prev_hash = str(item.get("prev_hash") or "")
+                        rec_hash = str(item.get("record_hash") or "")
+                        entry = item.get("entry") or {}
+                        if seq <= 0 or not isinstance(entry, dict):
+                            continue
+                        if seq <= last_seq:
+                            # Duplicate idempotent resend — ignore cleanly
+                            continue
+                        if seq != last_seq + 1:
+                            tamper_detected = True
+                            tamper_reason = f"Sequence gap: expected {last_seq + 1}, got {seq}"
+                            break
+                        elif prev_hash != last_hash:
+                            tamper_detected = True
+                            tamper_reason = f"Chain break at seq {seq}: prev_hash mismatch"
+                            break
+                        expected_rec_hash = compute_log_chain_hash(prev_hash, entry)
+                        if rec_hash != expected_rec_hash:
+                            tamper_detected = True
+                            tamper_reason = f"Digest mismatch at seq {seq}"
+                            break
 
-                    cur = lconn.execute(
-                        """INSERT OR IGNORE INTO fleet_events
-                           (node_id, node_name, seq, record_hash, prev_hash, timestamp,
-                            severity, event_type, source_engine, message, details_json, ingested_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            node_id,
-                            node_name,
-                            seq,
-                            rec_hash,
-                            prev_hash,
-                            str(entry.get("timestamp") or now_iso),
-                            str(entry.get("severity") or "info").lower(),
-                            str(entry.get("event_type") or "event"),
-                            str(entry.get("source_engine") or "firewall"),
-                            str(entry.get("message") or ""),
-                            json.dumps(entry.get("details") or {}),
-                            now_iso,
-                        ),
+                        cur = lconn.execute(
+                            """INSERT OR IGNORE INTO fleet_events
+                               (node_id, node_name, seq, record_hash, prev_hash, timestamp,
+                                severity, event_type, source_engine, message, details_json, ingested_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                node_id,
+                                node_name,
+                                seq,
+                                rec_hash,
+                                prev_hash,
+                                str(entry.get("timestamp") or now_iso),
+                                str(entry.get("severity") or "info").lower(),
+                                str(entry.get("event_type") or "event"),
+                                str(entry.get("source_engine") or "firewall"),
+                                str(entry.get("message") or ""),
+                                json.dumps(entry.get("details") or {}),
+                                now_iso,
+                            ),
+                        )
+                        if cur.rowcount > 0:
+                            ingested += 1
+                        last_seq = seq
+                        last_hash = rec_hash
+                    except Exception:
+                        tamper_detected = True
+                        tamper_reason = "Malformed event envelope"
+                        break
+                lconn.commit()
+
+            with closing(self._connect(self.state_db)) as sconn:
+                if tamper_detected:
+                    sconn.execute(
+                        "UPDATE nodes SET last_log_seq = ?, last_log_hash = ?, log_tamper_flag = 1 WHERE node_id = ?",
+                        (last_seq, last_hash, node_id),
                     )
-                    if cur.rowcount > 0:
-                        ingested += 1
-                    last_seq = seq
-                    last_hash = rec_hash
-                except Exception:
-                    tamper_detected = True
-                    tamper_reason = "Malformed event envelope"
-            lconn.commit()
-
-        with self._state_lock, closing(self._connect(self.state_db)) as sconn:
-            if tamper_detected:
-                sconn.execute(
-                    "UPDATE nodes SET last_log_seq = ?, last_log_hash = ?, log_tamper_flag = 1 WHERE node_id = ?",
-                    (last_seq, last_hash, node_id),
-                )
-            else:
-                sconn.execute(
-                    "UPDATE nodes SET last_log_seq = ?, last_log_hash = ? WHERE node_id = ?",
-                    (last_seq, last_hash, node_id),
-                )
-            sconn.commit()
+                else:
+                    sconn.execute(
+                        "UPDATE nodes SET last_log_seq = ?, last_log_hash = ? WHERE node_id = ?",
+                        (last_seq, last_hash, node_id),
+                    )
+                sconn.commit()
 
         return {
             "ingested": ingested,

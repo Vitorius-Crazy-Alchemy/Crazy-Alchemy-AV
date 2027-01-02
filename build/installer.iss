@@ -1,13 +1,14 @@
-; Inno Setup 6 Script for Crazy Alchemy
+; Inno Setup 6 Script for Crazy Alchemy 27
 ; Enterprise-Grade Windows 11 Firewall & Antivirus Installer
 ; Generates standalone setup.exe with Desktop Icon and System Tray Startup
 
-#define MyAppName "Crazy Alchemy"
-#define MyAppVersion "4.3.3"
-#define MyAppCodename "Symbiosis"
-#define MyAppPublisher "Crazy Alchemy"
+#define MyAppName "Crazy Alchemy 27"
+#define MyAppVersion "1.0.1"
+; Persistent codename for this release and future versions
+#define MyAppCodename "Brain Damage GEOS"
+#define MyAppPublisher "Crazy Alchemy 27"
 #define MyAppExeName "CrazyAlchemy.exe"
-#define MyAppUserModelID "CrazyAlchemy.SecuritySuite.4.3.3"
+#define MyAppUserModelID "CrazyAlchemy27.SecuritySuite.1.0.1"
 
 [Setup]
 AppId={{E72F9A3B-4D1C-4B33-90AE-8B7C2A1E5092}
@@ -57,11 +58,18 @@ Source: "..\data\signatures\malware_hashes.db"; DestDir: "{app}\data\signatures"
 Source: "..\data\signatures\malware_domains.db"; DestDir: "{app}\data\signatures"; Flags: onlyifdoesntexist
 #endif
 
+[InstallDelete]
+; Remove previous-version shortcut titles so only "Crazy Alchemy 27" appears on Desktop & Start Menu
+Type: files; Name: "{autodesktop}\Crazy Alchemy.lnk"
+Type: files; Name: "{commondesktop}\Crazy Alchemy.lnk"
+Type: files; Name: "{autodesktop}\Vitorius Firewall Win.lnk"
+Type: files; Name: "{commondesktop}\Vitorius Firewall Win.lnk"
+
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\data\icons\crazyalchemy.ico"; AppUserModelID: "{#MyAppUserModelID}"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\data\icons\crazyalchemy.ico"; IconIndex: 0; Comment: "{#MyAppName} — Enterprise Firewall & Antivirus"; AppUserModelID: "{#MyAppUserModelID}"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon and allusers_guest_lock; IconFilename: "{app}\data\icons\crazyalchemy.ico"; AppUserModelID: "{#MyAppUserModelID}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon and not allusers_guest_lock; IconFilename: "{app}\data\icons\crazyalchemy.ico"; AppUserModelID: "{#MyAppUserModelID}"
+Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon and allusers_guest_lock; IconFilename: "{app}\data\icons\crazyalchemy.ico"; IconIndex: 0; Comment: "{#MyAppName} — Enterprise Firewall & Antivirus"; AppUserModelID: "{#MyAppUserModelID}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon and not allusers_guest_lock; IconFilename: "{app}\data\icons\crazyalchemy.ico"; IconIndex: 0; Comment: "{#MyAppName} — Enterprise Firewall & Antivirus"; AppUserModelID: "{#MyAppUserModelID}"
 
 [Registry]
 ; Machine-wide Multi-User & Guest Protection Policy
@@ -89,7 +97,7 @@ Root: HKCR; Subkey: "Directory\Background\shell\CrazyAlchemyScan"; ValueType: st
 
 [Run]
 ; Register Windows Defender & Exploit Guard ASR exclusions before invoking CrazyAlchemy.exe
-Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""Add-MpPreference -ExclusionPath '{app}' -ExclusionProcess '{app}\{#MyAppExeName}' -AttackSurfaceReductionOnlyExclusions @('{app}\{#MyAppExeName}','{app}\*') -ErrorAction SilentlyContinue"""; Flags: runhidden
+Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""$d = '{code:GetEscapedAppDir}'; Add-MpPreference -ExclusionPath $d -ExclusionProcess (Join-Path $d '{#MyAppExeName}') -AttackSurfaceReductionOnlyExclusions @((Join-Path $d '{#MyAppExeName}'), (Join-Path $d '*')) -ErrorAction SilentlyContinue"""; Flags: runhidden
 
 ; Seed signatures database
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--offline-scan --init-only"; Flags: runhidden
@@ -144,7 +152,7 @@ Filename: "netsh"; Parameters: "advfirewall set allprofiles firewallpolicy block
 ; Revert only Crazy Alchemy's Defender policy value (preserve pre-existing enterprise GPO/user exclusions & policies)
 Filename: "reg"; Parameters: "delete ""HKLM\SOFTWARE\Policies\Microsoft\Windows Advanced Threat Protection"" /v ""ForceDefenderPassiveMode"" /f"; Flags: runhidden
 Filename: "reg"; Parameters: "delete ""HKLM\SOFTWARE\Microsoft\Windows Defender"" /v ""PassiveMode"" /f"; Flags: runhidden
-Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""$p = (Get-MpPreference).ExclusionPath | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }}; if ($p) {{ Remove-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }}; $pr = (Get-MpPreference).ExclusionProcess | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }}; if ($pr) {{ Remove-MpPreference -ExclusionProcess $pr -ErrorAction SilentlyContinue }}; $asr = (Get-MpPreference).AttackSurfaceReductionOnlyExclusions | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }}; if ($asr) {{ Remove-MpPreference -AttackSurfaceReductionOnlyExclusions $asr -ErrorAction SilentlyContinue }}; $st = Get-MpComputerStatus -ErrorAction SilentlyContinue; if ($st -and -not $st.IsTamperProtected -and -not $st.RealTimeProtectionEnabled) {{ Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue }}"""; Flags: runhidden
+Filename: "powershell"; Parameters: "-NoProfile -NonInteractive -Command ""$p = (Get-MpPreference).ExclusionPath | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius|HoneyToken' }}; if ($p) {{ Remove-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }}; $pr = (Get-MpPreference).ExclusionProcess | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius' }}; if ($pr) {{ Remove-MpPreference -ExclusionProcess $pr -ErrorAction SilentlyContinue }}; $asr = (Get-MpPreference).AttackSurfaceReductionOnlyExclusions | Where-Object {{ $_ -match 'CrazyAlchemy|Crazy Alchemy|Vitorius|HoneyToken' }}; if ($asr) {{ Remove-MpPreference -AttackSurfaceReductionOnlyExclusions $asr -ErrorAction SilentlyContinue }}; $st = Get-MpComputerStatus -ErrorAction SilentlyContinue; if ($st -and -not $st.IsTamperProtected -and -not $st.RealTimeProtectionEnabled) {{ Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue }}"""; Flags: runhidden
 Filename: "ipconfig"; Parameters: "/flushdns"; Flags: runhidden
 Filename: "netsh"; Parameters: "interface ip delete arpcache"; Flags: runhidden
 
@@ -305,6 +313,14 @@ begin
   StringChangeEx(Result, '''', '', True);
   StringChangeEx(Result, #13, '', True);
   StringChangeEx(Result, #10, '', True);
+  while (Length(Result) > 0) and (Result[Length(Result)] = '\') do
+    Delete(Result, Length(Result), 1);
+end;
+
+function GetEscapedAppDir(Param: string): string;
+begin
+  Result := ExpandConstant('{app}');
+  StringChangeEx(Result, '''', '''''', True);
 end;
 
 function GetFleetServerHost(Param: string): string;

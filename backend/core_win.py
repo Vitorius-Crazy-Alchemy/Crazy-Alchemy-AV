@@ -212,6 +212,7 @@ def _run_cmd_elevated(cmd_str: str, timeout: int = 30) -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=4096)
 def _normalize_ip_or_cidr(raw: str) -> str:
     """
     Normalizes an IPv4/IPv6 address or CIDR string (stripping brackets, port, %zone,
@@ -673,6 +674,21 @@ PROTECTED_DEV_PROCESSES: Set[str] = {
 }
 
 
+_PROTECTED_V6_NETS: Tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+)
+_PROTECTED_V4_NETS: Tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("255.255.255.255/32"),
+)
+
+
 def is_protected_ip(ip_str: str) -> bool:
     """Checks if an IP or CIDR is protected (loopback, link-local, multicast, unspecified, or supernet) and must never be blocked."""
     if not ip_str:
@@ -695,20 +711,9 @@ def is_protected_ip(ip_str: str) -> bool:
                 v4_prefix = ip_obj.prefixlen - 96
                 v4_net = ipaddress.ip_network(f"{addr.ipv4_mapped}/{v4_prefix}", strict=False)
                 return is_protected_ip(str(v4_net))
-            protected_nets = (
-                ipaddress.ip_network("::1/128"),
-                ipaddress.ip_network("::/128"),
-                ipaddress.ip_network("fe80::/10"),
-                ipaddress.ip_network("ff00::/8"),
-            )
+            protected_nets = _PROTECTED_V6_NETS
         else:
-            protected_nets = (
-                ipaddress.ip_network("127.0.0.0/8"),
-                ipaddress.ip_network("0.0.0.0/8"),
-                ipaddress.ip_network("169.254.0.0/16"),
-                ipaddress.ip_network("224.0.0.0/4"),
-                ipaddress.ip_network("255.255.255.255/32"),
-            )
+            protected_nets = _PROTECTED_V4_NETS
         return (
             ip_obj.is_loopback
             or ip_obj.is_link_local
@@ -1029,23 +1034,40 @@ class WindowsFirewallCore:
             logger.debug(f"COM serialized execution notice: {exc}")
             return None
 
-    def _com_delete_rule(self, rule_name: str) -> bool:
-        """Deletes all Windows Firewall rules matching rule_name via COM. Returns True if at least one was removed."""
+    def _com_delete_rules_batch(self, rule_names: Iterable[str]) -> int:
+        """Deletes all Windows Firewall rules matching any name in rule_names in a SINGLE COM enumeration."""
+        targets = {str(n) for n in rule_names if n}
+        if not targets:
+            return 0
+
         def _op(_policy, rules_col):
-            matches = 0
+            counts: Dict[str, int] = {}
             for r in rules_col:
                 try:
-                    if str(getattr(r, "Name", "") or "") == rule_name:
-                        matches += 1
+                    nm = str(getattr(r, "Name", "") or "")
+                    if nm in targets:
+                        counts[nm] = counts.get(nm, 0) + 1
                 except Exception:
                     continue
-            if matches == 0:
-                return False
-            for _ in range(matches):
-                rules_col.Remove(rule_name)
-            return True
+            removed_cnt = 0
+            for nm, cnt in counts.items():
+                removed_ok = False
+                for _ in range(cnt):
+                    try:
+                        rules_col.Remove(nm)
+                        removed_ok = True
+                    except Exception:
+                        break
+                if removed_ok:
+                    removed_cnt += 1
+            return removed_cnt
 
-        return bool(self._with_fw_policy(_op))
+        res = self._with_fw_policy(_op)
+        return int(res) if isinstance(res, int) else 0
+
+    def _com_delete_rule(self, rule_name: str) -> bool:
+        """Deletes all Windows Firewall rules matching rule_name via COM. Returns True if at least one was removed."""
+        return self._com_delete_rules_batch((rule_name,)) > 0
 
     def _com_update_rule_remote_ip(self, rule_name: str, remote_spec: str) -> bool:
         """Updates RemoteAddresses on existing firewall rule(s) via COM."""
@@ -1917,13 +1939,17 @@ class WindowsFirewallCore:
                     if not matches:
                         return None
                     changed = False
+                    failed = False
                     for r in matches:
                         try:
                             if bool(getattr(r, "Enabled", not target_state)) != target_state:
                                 r.Enabled = target_state
                                 changed = True
                         except Exception:
+                            failed = True
                             continue
+                    if failed and not changed:
+                        return None
                     return changed
 
                 com_res = self._with_fw_policy(_op)
@@ -2519,14 +2545,23 @@ class WindowsFirewallCore:
                 rn for rn in idx.get("block_ip_names", set())
                 if not rn.startswith(f"{RULE_PREFIX}Block_Tel_")
             )
-            for rn in rule_names:
-                if self.delete_rule_by_name(rn):
-                    removed += 1
-            for tracked_ip in list(self.ip_history.get_tracked_blocked_ips(active_only=True)):
-                try:
-                    self._sync_ip_unblocked_state(tracked_ip)
-                except Exception:
-                    pass
+            if rule_names:
+                removed = self._com_delete_rules_batch(rule_names)
+                if removed == 0:
+                    for rn in rule_names:
+                        if self.delete_rule_by_name(rn):
+                            removed += 1
+            tracked_ips = list(self.ip_history.get_tracked_blocked_ips(active_only=True))
+            if tracked_ips:
+                for tracked_ip in tracked_ips:
+                    try:
+                        self.ip_history.mark_ip_unblocked(tracked_ip, save=False)
+                    except TypeError:
+                        self._sync_ip_unblocked_state(tracked_ip)
+                    except Exception:
+                        pass
+                if hasattr(self.ip_history, "flush"):
+                    self.ip_history.flush(force=True)
             self.invalidate_cache()
         except Exception as e:
             logger.error(f"Failed to clear blocked IPs: {e}")
@@ -2907,11 +2942,24 @@ class WindowsFirewallCore:
                 return
             for ip_s in single_geo_ips:
                 try:
-                    self.ip_history.mark_ip_blocked(
-                        ip_s,
-                        reason=f"Geo/Threat Block ({cc})",
-                        extra_observations=pre_geo_obs.get(ip_s),
-                    )
+                    try:
+                        self.ip_history.mark_ip_blocked(
+                            ip_s,
+                            reason=f"Geo/Threat Block ({cc})",
+                            extra_observations=pre_geo_obs.get(ip_s),
+                            save=False,
+                        )
+                    except TypeError:
+                        self.ip_history.mark_ip_blocked(
+                            ip_s,
+                            reason=f"Geo/Threat Block ({cc})",
+                            extra_observations=pre_geo_obs.get(ip_s),
+                        )
+                except Exception:
+                    pass
+            if hasattr(self.ip_history, "flush"):
+                try:
+                    self.ip_history.flush(force=True)
                 except Exception:
                     pass
 
@@ -2990,9 +3038,16 @@ class WindowsFirewallCore:
     def _sync_tracked_after_geo_unblock(self) -> None:
         try:
             idx = self._get_rule_index()
+            unblocked_any = False
             for tracked_ip in self.ip_history.get_tracked_blocked_ips(active_only=True):
                 if not self.is_ip_in_rule_index(tracked_ip, idx):
-                    self._sync_ip_unblocked_state(tracked_ip)
+                    try:
+                        self.ip_history.mark_ip_unblocked(tracked_ip, save=False)
+                        unblocked_any = True
+                    except TypeError:
+                        self._sync_ip_unblocked_state(tracked_ip)
+            if unblocked_any and hasattr(self.ip_history, "flush"):
+                self.ip_history.flush(force=True)
         except Exception:
             pass
 
@@ -3911,9 +3966,10 @@ class WindowsFirewallCore:
                 elif meta.get("duplicate") or existing_sig != spec["sig"]:
                     to_delete.append(r_name)
                 else:
-                    handled.add(r_name)
                     if bool(meta.get("enabled", True)) != bool(spec["enabled"]):
                         to_toggle[r_name] = bool(spec["enabled"])
+                    else:
+                        handled.add(r_name)
 
             # Toggle existing kept rules cleanly only when state actually differs
             if to_toggle:
@@ -3927,8 +3983,10 @@ class WindowsFirewallCore:
                         continue
                 for r_obj, want_en in toggle_objs:
                     try:
+                        rn = str(r_obj.Name or "")
                         if bool(getattr(r_obj, "Enabled", not want_en)) != want_en:
                             r_obj.Enabled = want_en
+                        handled.add(rn)
                     except Exception:
                         continue
 

@@ -51,42 +51,70 @@ def _quarantine_db_path(data_dir: Path) -> Path:
     return Path(data_dir) / "quarantine" / "quarantine_index.db"
 
 
+_SIG_COUNTS_CACHE: Dict[str, Tuple[tuple, Dict[str, Any]]] = {}
+
+
 def get_signature_counts(data_dir: Path) -> Dict[str, Any]:
-    """Reads hash count, domain count, and YARA bundle digest safely without locking writers."""
+    """Reads hash count, domain count, and YARA bundle digest safely with stat-keyed caching."""
+    data_dir = Path(data_dir)
+    h_db = _hash_db_path(data_dir)
+    d_db = _domain_db_path(data_dir)
+    r_dir = _rules_dir(data_dir)
+
+    def _fstat(p: Path) -> Tuple[int, int]:
+        try:
+            st = p.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (0, 0)
+
+    yar_files = (
+        sorted(list(r_dir.glob("*.yar")) + list(r_dir.glob("*.yara")), key=lambda p: p.name.lower())
+        if r_dir.is_dir() else []
+    )
+    yar_sig = tuple((yf.name, _fstat(yf)) for yf in yar_files)
+    stat_key = (_fstat(h_db), _fstat(Path(str(h_db) + "-wal")), _fstat(d_db), _fstat(Path(str(d_db) + "-wal")), yar_sig)
+    cache_k = str(data_dir)
+    cached = _SIG_COUNTS_CACHE.get(cache_k)
+    if cached is not None and cached[0] == stat_key:
+        return dict(cached[1])
+
     h_cnt = 0
     d_cnt = 0
-    h_db = _hash_db_path(data_dir)
     if h_db.is_file():
         try:
             with closing(sqlite3.connect(str(h_db), timeout=5.0)) as conn:
-                h_cnt = int(conn.execute("SELECT COUNT(*) FROM signatures").fetchone()[0])
+                row = conn.execute("SELECT value FROM sync_meta WHERE key = 'total_signatures_cached'").fetchone()
+                if row and str(row[0]).isdigit():
+                    h_cnt = int(row[0])
+                else:
+                    h_cnt = int(conn.execute("SELECT COUNT(*) FROM signatures").fetchone()[0])
         except Exception:
             pass
-    d_db = _domain_db_path(data_dir)
     if d_db.is_file():
         try:
             with closing(sqlite3.connect(str(d_db), timeout=5.0)) as conn:
                 d_cnt = int(conn.execute("SELECT COUNT(*) FROM malware_domains").fetchone()[0])
         except Exception:
             pass
-    r_dir = _rules_dir(data_dir)
     y_hash = hashlib.sha256()
     y_count = 0
-    if r_dir.is_dir():
-        for yar in sorted(list(r_dir.glob("*.yar")) + list(r_dir.glob("*.yara")), key=lambda p: p.name.lower()):
-            try:
-                y_hash.update(yar.name.encode("utf-8"))
-                y_hash.update(b"\x00")
-                y_hash.update(yar.read_bytes())
-                y_count += 1
-            except OSError:
-                continue
-    return {
+    for yar in yar_files:
+        try:
+            y_hash.update(yar.name.encode("utf-8"))
+            y_hash.update(b"\x00")
+            y_hash.update(yar.read_bytes())
+            y_count += 1
+        except OSError:
+            continue
+    res = {
         "hash_count": h_cnt,
         "domain_count": d_cnt,
         "yara_count": y_count,
         "yara_digest": y_hash.hexdigest()[:32] if y_count else "",
     }
+    _SIG_COUNTS_CACHE[cache_k] = (stat_key, res)
+    return dict(res)
 
 
 def upsert_hash_records(data_dir: Path, records: List[Dict[str, Any]]) -> Tuple[int, int]:
@@ -202,9 +230,19 @@ def export_hashes_bundle(data_dir: Path, extra_custom: Optional[List[Dict[str, A
         return gzip.compress(snap.read_bytes(), compresslevel=6)
 
 
+def _safe_gunzip(gz_bytes: bytes, max_bytes: int = 64 * 1024 * 1024) -> bytes:
+    """Decompresses gzip payload with a strict output size cap to block zip-bomb DoS."""
+    import zlib as _zlib
+    dec = _zlib.decompressobj(16 + _zlib.MAX_WBITS)
+    out = dec.decompress(gz_bytes, max_bytes + 1)
+    if len(out) > max_bytes or not dec.eof:
+        raise ValueError("Compressed bundle exceeds maximum allowed size")
+    return out
+
+
 def apply_hashes_bundle(data_dir: Path, gz_bytes: bytes, av_engine=None) -> int:
     """Safely merges a verified gzip SQLite hash snapshot into local malware_hashes.db."""
-    raw = gzip.decompress(gz_bytes)
+    raw = _safe_gunzip(gz_bytes, max_bytes=128 * 1024 * 1024)
     dst = _hash_db_path(data_dir)
     dst.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
@@ -262,7 +300,7 @@ def export_domains_bundle(data_dir: Path) -> bytes:
 
 
 def apply_domains_bundle(data_dir: Path, gz_bytes: bytes) -> Tuple[int, int]:
-    obj = json.loads(gzip.decompress(gz_bytes).decode("utf-8"))
+    obj = json.loads(_safe_gunzip(gz_bytes, max_bytes=64 * 1024 * 1024).decode("utf-8"))
     db = _domain_db_path(data_dir)
     db.parent.mkdir(parents=True, exist_ok=True)
     inserted = 0
@@ -322,7 +360,7 @@ def export_yara_bundle(data_dir: Path) -> bytes:
 
 
 def apply_yara_bundle(data_dir: Path, gz_bytes: bytes, av_engine: Any = None) -> Tuple[int, List[str]]:
-    obj = json.loads(gzip.decompress(gz_bytes).decode("utf-8"))
+    obj = json.loads(_safe_gunzip(gz_bytes, max_bytes=32 * 1024 * 1024).decode("utf-8"))
     r_dir = _rules_dir(data_dir)
     r_dir.mkdir(parents=True, exist_ok=True)
     applied = 0

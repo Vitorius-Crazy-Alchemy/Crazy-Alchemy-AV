@@ -99,7 +99,7 @@ TRUSTED_GAMING_AND_VOICE_PROCESSES: Set[str] = {
     "punkbuster.exe", "pnkbstra.exe", "pnkbstrb.exe",
     "xigncode3.exe", "wellbia.exe", "nprotect.exe",
     "sguard64.exe", "sguardsvc64.exe", "gamemon.des", "gamemon64.des",
-    "javaw.exe", "java.exe", "minecraft.exe", "minecraftlauncher.exe",
+    "minecraft.exe", "minecraftlauncher.exe",
     "robloxplayerbeta.exe", "robloxstudiobeta.exe",
     # Popular Game Executables
     "cod.exe", "cs2.exe", "dota2.exe", "hl2.exe", "valorant.exe", "valorant-win64-shipping.exe",
@@ -457,6 +457,25 @@ def _normalize_ip_token(ip_str: str) -> str:
     return clean
 
 
+_BASE_PROT_V4_NETS: Tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("224.0.0.0/4"),
+)
+_BASE_PROT_V6_NETS: Tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+)
+_PUBLIC_DNS_NETS: Tuple[Any, ...] = tuple(
+    ipaddress.ip_network(_normalize_ip_token(_tok), strict=False)
+    for _tok in PUBLIC_DNS_RESOLVERS
+    if _tok
+)
+
+
 def is_non_routable_or_critical_ip(ip_str: str, include_private: bool = True) -> bool:
     """Returns True for loopback, LAN, CGNAT, multicast, broadcast, unspecified, supernets, or active DNS IPs."""
     clean = _normalize_ip_token(ip_str)
@@ -471,8 +490,11 @@ def is_non_routable_or_critical_ip(ip_str: str, include_private: bool = True) ->
             if getattr(addr, "ipv4_mapped", None) is not None and net.prefixlen >= 96:
                 v4_net = ipaddress.ip_network(f"{addr.ipv4_mapped}/{net.prefixlen - 96}", strict=False)
                 return is_non_routable_or_critical_ip(str(v4_net), include_private=include_private)
-        # Normalize DNS resolver tokens with ipaddress so /32 and expanded IPv6 match reliably
-        for dns_tok in PUBLIC_DNS_RESOLVERS | get_active_dns_server_ips():
+        # Check precompiled public DNS resolver networks + dynamic active DNS IPs
+        for dns_net in _PUBLIC_DNS_NETS:
+            if type(dns_net) is type(net) and net.overlaps(dns_net):
+                return True
+        for dns_tok in get_active_dns_server_ips():
             try:
                 dns_net = ipaddress.ip_network(_normalize_ip_token(dns_tok), strict=False)
                 if type(dns_net) is type(net) and net.overlaps(dns_net):
@@ -484,22 +506,12 @@ def is_non_routable_or_critical_ip(ip_str: str, include_private: bool = True) ->
         if isinstance(net, ipaddress.IPv4Network):
             if net.overlaps(_CGNAT_NET):
                 return True
-            if any(net.overlaps(pn) for pn in (
-                ipaddress.ip_network("127.0.0.0/8"),
-                ipaddress.ip_network("0.0.0.0/8"),
-                ipaddress.ip_network("169.254.0.0/16"),
-                ipaddress.ip_network("224.0.0.0/4"),
-            )):
+            if any(net.overlaps(pn) for pn in _BASE_PROT_V4_NETS):
                 return True
             if include_private and any(net.overlaps(p_net) for p_net in _RFC1918_NETS):
                 return True
         elif isinstance(net, ipaddress.IPv6Network):
-            if any(net.overlaps(pn) for pn in (
-                ipaddress.ip_network("::1/128"),
-                ipaddress.ip_network("::/128"),
-                ipaddress.ip_network("fe80::/10"),
-                ipaddress.ip_network("ff00::/8"),
-            )):
+            if any(net.overlaps(pn) for pn in _BASE_PROT_V6_NETS):
                 return True
             if include_private and net.overlaps(_IPV6_ULA_NET):
                 return True

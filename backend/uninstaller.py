@@ -1,5 +1,5 @@
 """
-Crazy Alchemy v4.3.3 Symbiosis - Standalone Windows Uninstaller Engine
+Crazy Alchemy 27 v1.0.1 - Standalone Windows Uninstaller Engine
 Enterprise-Grade Windows 11 Endpoint Security Suite Uninstaller
 
 Handles comprehensive, clean, and complete uninstallation:
@@ -39,12 +39,13 @@ logger = logging.getLogger("crazyalchemy.uninstaller")
 if not logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
-APP_NAME = "Crazy Alchemy"
-APP_VERSION = "4.3.3"
-APP_CODENAME = "Symbiosis"
-PUBLISHER = "Crazy Alchemy"
+APP_NAME = "Crazy Alchemy 27"
+APP_VERSION = "1.0.1"
+# Persistent codename for this release and future versions
+APP_CODENAME = "Brain Damage GEOS"
+PUBLISHER = "Crazy Alchemy 27"
 EXE_NAME = "CrazyAlchemy.exe"
-APP_USER_MODEL_ID = "CrazyAlchemy.SecuritySuite.4.3.3"
+APP_USER_MODEL_ID = "CrazyAlchemy27.SecuritySuite.1.0.1"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / APP_NAME
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -56,6 +57,7 @@ _APP_NAME_TOKENS = (
 )
 
 _LNK_TARGET_MARKERS = (
+    "crazyalchemy27.securitysuite.",
     "crazyalchemy.securitysuite.",
     "crazyalchemy.securitysuite.4.3.3",
     "crazyalchemy.securitysuite.4.3.2",
@@ -827,12 +829,12 @@ def terminate_running_instances():
                 cmdline = " ".join(cmdline_parts).lower()
 
                 if "python" in name:
-                    if any(s in cmdline for s in ["main_win.py", "vitorius_service.py"]):
-                        script_idx = next(
-                            (i for i, a in enumerate(cmdline_parts) if a.lower().endswith(("main_win.py", "vitorius_service.py"))),
-                            -1,
-                        )
-                        script_args = [a.lower() for a in cmdline_parts[script_idx + 1:]] if script_idx >= 0 else []
+                    script_idx = next(
+                        (i for i, a in enumerate(cmdline_parts) if a.lower().endswith(("main_win.py", "vitorius_service.py"))),
+                        -1,
+                    )
+                    if script_idx >= 0:
+                        script_args = [a.lower() for a in cmdline_parts[script_idx + 1:]]
                         if "--uninstall" not in script_args and "-u" not in script_args:
                             p.kill()
             except Exception:

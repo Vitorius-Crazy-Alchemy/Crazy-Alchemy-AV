@@ -18,6 +18,7 @@ logger = logging.getLogger("vitorius.win.gui_ipc")
 
 _NON_GUI_FLAGS = frozenset({
     "-h", "--help", "-v", "--version",
+    "-m", "--minimized", "--tray",
     "--uninstall", "-u", "--update", "--fleet-init", "--traces-only", "--unpin-taskbar",
     "--offline-scan",
     "--panic", "--enable-panic", "--unpanic", "--disable-panic",
@@ -530,7 +531,7 @@ class GuiIpcServer:
                     break
                 chunks.append(part)
                 total += len(part)
-                if b"\n" in part or len(part) < 16384:
+                if b"\n" in part:
                     break
             raw = b"".join(chunks)
             if raw:
@@ -558,6 +559,12 @@ class GuiIpcServer:
             self._sock = None
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.5)
+        if self._stop_event is not None:
+            try:
+                win32file.CloseHandle(self._stop_event)
+            except Exception:
+                pass
+            self._stop_event = None
         try:
             if self.state_path.exists():
                 data = json.loads(self.state_path.read_text(encoding="utf-8"))

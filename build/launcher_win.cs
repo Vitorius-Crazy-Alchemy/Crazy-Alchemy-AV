@@ -1,4 +1,4 @@
-// Crazy Alchemy v4.3.3 Symbiosis - Native Windows Launcher
+// Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) - Native Windows Launcher
 // Enables direct taskbar drag-and-drop, right-click "Pin to taskbar",
 // embedded crazyalchemy.ico application icon, and zero-console Python launch.
 
@@ -12,19 +12,19 @@ using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Crazy Alchemy")]
-[assembly: AssemblyDescription("Crazy Alchemy v4.3.3 Symbiosis - Enterprise Firewall & Antivirus")]
-[assembly: AssemblyProduct("Crazy Alchemy")]
+[assembly: AssemblyTitle("Crazy Alchemy 27")]
+[assembly: AssemblyDescription("Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) - Enterprise Firewall & Antivirus")]
+[assembly: AssemblyProduct("Crazy Alchemy 27")]
 [assembly: AssemblyCompany("Vitorius")]
-[assembly: AssemblyCopyright("MIT License - Vitorius")]
-[assembly: AssemblyVersion("4.3.3.0")]
-[assembly: AssemblyFileVersion("4.3.3.0")]
+[assembly: AssemblyCopyright("Apache License, Version 2.0 - Vitorius")]
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
 
 namespace CrazyAlchemyLauncher
 {
     internal static class Program
     {
-        private const string AppUserModelId = "CrazyAlchemy.SecuritySuite.4.3.3";
+        private const string AppUserModelId = "CrazyAlchemy27.SecuritySuite.1.0.1";
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
@@ -371,8 +371,16 @@ namespace CrazyAlchemyLauncher
                 try
                 {
                     string[] dirs = Directory.GetDirectories(root, "Python3*");
-                    Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
-                    Array.Reverse(dirs);
+                    Array.Sort(dirs, (a, b) =>
+                    {
+                        string sa = Path.GetFileName(a).Substring(6);
+                        string sb = Path.GetFileName(b).Substring(6);
+                        int va = 0, vb = 0;
+                        int.TryParse(sa.Split('-')[0], out va);
+                        int.TryParse(sb.Split('-')[0], out vb);
+                        int cmp = vb.CompareTo(va);
+                        return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(b, a);
+                    });
                     foreach (string d in dirs)
                     {
                         string p1 = Path.Combine(d, exePrimary);

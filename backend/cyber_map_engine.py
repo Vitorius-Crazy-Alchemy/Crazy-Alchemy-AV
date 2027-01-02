@@ -503,6 +503,8 @@ class CyberMapTelemetryEngine:
         self._exe_trust_cache: Dict[str, Tuple[float, bool, bool]] = {}
         self._browser_detect_cache: Tuple[float, Dict[str, Any]] = (0.0, {})
         self._ea_cache: Tuple[float, List[Dict[str, Any]], int] = (0.0, [], 0)
+        self._fleet_cache: Tuple[float, List[Dict[str, Any]], Dict[str, Dict[str, Any]]] = (0.0, [], {})
+        self._local_ip_cache: Tuple[float, str] = (0.0, "")
         self._last_snapshot: Optional[CyberCitySnapshot] = None
         self._deep_proc_cache: Dict[int, Tuple[float, Dict[str, Any]]] = {}
         self._sha256_cache: Dict[str, Tuple[float, int, str]] = {}
@@ -576,22 +578,37 @@ class CyberMapTelemetryEngine:
             self._exe_trust_cache[norm] = (now, in_staging, is_signed)
         return in_staging, is_signed
 
-    def _get_process_meta(self, pid: int) -> Tuple[str, str, int, str]:
+    def _get_process_meta(self, pid: int, snap_proc_cache: Optional[Dict[int, Tuple[float, str]]] = None) -> Tuple[str, str, int, str]:
         """Returns (proc_name, exe_path, ppid, parent_name) validated against process create_time."""
         if not HAS_PSUTIL or not pid or pid <= 4:
             return ("System", "", 0, "")
         now = time.time()
-        live_ct = 0.0
-        proc = None
-        try:
-            proc = psutil.Process(pid)
-            live_ct = round(float(proc.create_time()), 1)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            proc = None
         with self._lock:
             cached = self._pid_meta_cache.get(pid)
-        if cached and (now - cached[0]) < 10.0 and (live_ct == 0.0 or abs(cached[1] - live_ct) < 0.5):
+        # Fast-path TTL trust: skip expensive OpenProcess/create_time syscall for freshly cached PIDs
+        if cached and (now - cached[0]) < 3.0:
             return cached[2], cached[3], cached[4], cached[5]
+        live_ct = 0.0
+        proc = None
+        if snap_proc_cache is not None and pid in snap_proc_cache:
+            live_ct, _ = snap_proc_cache[pid]
+        if cached and (now - cached[0]) < 10.0:
+            if live_ct == 0.0:
+                try:
+                    proc = psutil.Process(pid)
+                    live_ct = round(float(proc.create_time()), 1)
+                    if snap_proc_cache is not None:
+                        snap_proc_cache[pid] = (live_ct, cached[2])
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    proc = None
+            if live_ct == 0.0 or abs(cached[1] - live_ct) < 0.5:
+                return cached[2], cached[3], cached[4], cached[5]
+        if proc is None:
+            try:
+                proc = psutil.Process(pid)
+                live_ct = round(float(proc.create_time()), 1)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                proc = None
 
         name = "Unknown"
         exe_path = ""
@@ -600,6 +617,8 @@ class CyberMapTelemetryEngine:
         if proc is not None:
             try:
                 name = proc.name() or "Unknown"
+                if snap_proc_cache is not None:
+                    snap_proc_cache[pid] = (live_ct, name)
                 try:
                     exe_path = proc.exe() or ""
                 except Exception:
@@ -877,6 +896,23 @@ class CyberMapTelemetryEngine:
                 mirage_attackers = honeypot_mgr.miragenet.get_deanonymized_attackers(limit=20)
                 mirage_sessions = honeypot_mgr.miragenet.get_shell_sessions(limit=20)
 
+        # Per-snapshot PID info cache to avoid redundant psutil.Process syscalls across modules
+        snap_proc_cache: Dict[int, Tuple[float, str]] = {}
+
+        def _snap_pid_info(p_i: int) -> Optional[Tuple[float, str]]:
+            if p_i in snap_proc_cache:
+                return snap_proc_cache[p_i]
+            if not HAS_PSUTIL or p_i <= 4:
+                return None
+            try:
+                pr = psutil.Process(p_i)
+                info = (round(float(pr.create_time()), 1), pr.name() or "")
+                snap_proc_cache[p_i] = info
+                return info
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                snap_proc_cache[p_i] = (-1.0, "")
+                return None
+
         # ChainGuard & LineageGuard (newest-first lists: use setdefault + PID>4 + recency TTL)
         def _alert_matches_pid(pid_val: Any, proc_hint: str = "", ts_val: Any = 0.0, max_age: float = 1800.0) -> bool:
             try:
@@ -893,11 +929,11 @@ class CyberMapTelemetryEngine:
                 except (TypeError, ValueError):
                     pass
             if proc_hint and HAS_PSUTIL:
-                try:
-                    live_n = (psutil.Process(p_i).name() or "").strip().lower()
-                    if live_n and live_n != proc_hint.strip().lower():
-                        return False
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pinfo = _snap_pid_info(p_i)
+                if pinfo is None or pinfo[0] < 0:
+                    return False
+                live_n = pinfo[1].strip().lower()
+                if live_n and live_n != proc_hint.strip().lower():
                     return False
             return True
 
@@ -944,17 +980,16 @@ class CyberMapTelemetryEngine:
                         apid = int(ag.get("pid") or 0)
                         actime = float(ag.get("create_time") or 0.0)
                         if apid > 4 and HAS_PSUTIL:
-                            try:
-                                live_ct = float(psutil.Process(apid).create_time())
-                                if actime > 0 and abs(live_ct - actime) > 2.0:
-                                    continue
-                            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            pinfo = _snap_pid_info(apid)
+                            if pinfo is None or pinfo[0] < 0:
+                                continue
+                            if actime > 0 and abs(pinfo[0] - actime) > 2.0:
                                 continue
                             sym_agent_by_pid[apid] = ag
                 if hasattr(symbiosis_hub, "list_missions"):
                     sym_missions = [
                         m for m in (symbiosis_hub.list_missions(limit=30) or [])
-                        if str(m.get("status") or "").upper() in ("QUEUED", "CLAIMED", "IN_PROGRESS", "ACTIVE")
+                        if str(m.get("status") or "").upper() in ("PENDING", "QUEUED", "CLAIMED", "IN_PROGRESS", "ACTIVE")
                     ]
             except Exception:
                 pass
@@ -992,23 +1027,30 @@ class CyberMapTelemetryEngine:
             if iip:
                 exfil_by_ip.setdefault(iip, []).append(inc)
 
-        # AlchemyMesh™ Fleet Constellation & HerdPulse™ IOCs
+        # AlchemyMesh™ Fleet Constellation & HerdPulse™ IOCs (4s TTL cache avoids per-second SQLite churn)
         fleet_mgr = self._get("fleet_manager")
         fleet_nodes: List[Dict[str, Any]] = []
         herdpulse_ip_iocs: Dict[str, Dict[str, Any]] = {}
         if fleet_mgr is not None:
-            try:
-                if hasattr(fleet_mgr, "get_constellation_snapshot"):
-                    fleet_nodes = list(fleet_mgr.get_constellation_snapshot() or [])
-                fdb = getattr(fleet_mgr, "db", None)
-                if fdb is not None and hasattr(fdb, "list_herdpulse_iocs"):
-                    for ioc in (fdb.list_herdpulse_iocs(limit=100) or []):
-                        if str(ioc.get("ioc_type") or "").lower() == "ip":
-                            ival = _normalize_ip(str(ioc.get("ioc_value") or ""))
-                            if ival and str(ioc.get("status") or "").lower() != "dismissed":
-                                herdpulse_ip_iocs[ival] = ioc
-            except Exception:
-                pass
+            with self._lock:
+                fl_ts, fl_nodes_cached, fl_iocs_cached = self._fleet_cache
+            if (now - fl_ts) < 4.0:
+                fleet_nodes, herdpulse_ip_iocs = fl_nodes_cached, fl_iocs_cached
+            else:
+                try:
+                    if hasattr(fleet_mgr, "get_constellation_snapshot"):
+                        fleet_nodes = list(fleet_mgr.get_constellation_snapshot() or [])
+                    fdb = getattr(fleet_mgr, "db", None)
+                    if fdb is not None and hasattr(fdb, "list_herdpulse_iocs"):
+                        for ioc in (fdb.list_herdpulse_iocs() or ())[:100]:
+                            if str(ioc.get("ioc_type") or "").lower() == "ip":
+                                ival = _normalize_ip(str(ioc.get("ioc_value") or ""))
+                                if ival and str(ioc.get("status") or "").lower() != "dismissed":
+                                    herdpulse_ip_iocs[ival] = ioc
+                except Exception:
+                    pass
+                with self._lock:
+                    self._fleet_cache = (now, fleet_nodes, herdpulse_ip_iocs)
 
         # BeaconEntropyShaper
         beacon_shaper = getattr(fw_core, "beacon_shaper", None) if fw_core else None
@@ -1120,13 +1162,20 @@ class CyberMapTelemetryEngine:
             "",
         )
         if not citadel_local_ip:
-            try:
-                import socket
-                cand_ip = socket.gethostbyname(socket.gethostname())
-                if cand_ip and not cand_ip.startswith("127."):
-                    citadel_local_ip = cand_ip
-            except Exception:
-                pass
+            with self._lock:
+                lip_ts, lip_val = self._local_ip_cache
+            if (now - lip_ts) < 30.0:
+                citadel_local_ip = lip_val
+            else:
+                try:
+                    import socket
+                    cand_ip = socket.gethostbyname(socket.gethostname())
+                    if cand_ip and not cand_ip.startswith("127."):
+                        citadel_local_ip = cand_ip
+                except Exception:
+                    pass
+                with self._lock:
+                    self._local_ip_cache = (now, citadel_local_ip)
         nodes["core:citadel"] = CyberNode(
             node_id="core:citadel",
             kind="citadel",
@@ -1455,11 +1504,13 @@ class CyberMapTelemetryEngine:
                     "outbound": 0,
                     "internal": 0,
                 }
+        active_prog_names = {b["program"].lower() for b in proc_buckets.values() if b.get("program")}
         for itm in scanned_items:
             if not getattr(itm, "is_enabled", True):
                 p_low = (itm.exec_name or itm.name or "").lower()
                 p_key = f"proc:blocked:{p_low}"
-                if not any(b["program"].lower() == p_low for b in proc_buckets.values()):
+                if p_low not in active_prog_names:
+                    active_prog_names.add(p_low)
                     proc_buckets[p_key] = {
                         "pid": (itm.pids[0] if getattr(itm, "pids", None) else 0),
                         "program": itm.exec_name or itm.name,
@@ -1479,18 +1530,19 @@ class CyberMapTelemetryEngine:
             pid = bucket["pid"]
             prog = bucket["program"]
             p_low = prog.lower()
-            meta_name, exe_path, ppid, parent_name = self._get_process_meta(pid)
+            meta_name, exe_path, ppid, parent_name = self._get_process_meta(pid, snap_proc_cache=snap_proc_cache)
             if meta_name and meta_name != "Unknown" and prog in ("Unknown", ""):
                 prog = meta_name
                 p_low = prog.lower()
             exe_path = exe_path or bucket.get("exe_path", "")
+            norm_exe = os.path.normcase(os.path.normpath(exe_path)) if exe_path else ""
 
             sc_item = bucket.get("scanner_item") or (
-                scanner_by_exec.get(os.path.normcase(os.path.normpath(exe_path))) if exe_path else None
+                scanner_by_exec.get(norm_exe) if norm_exe else None
             ) or scanner_by_name.get(p_low)
 
             is_blocked_app = (
-                (exe_path and os.path.normcase(os.path.normpath(exe_path)) in blocked_app_paths)
+                (norm_exe and norm_exe in blocked_app_paths)
                 or (p_low in blocked_app_names)
                 or (sc_item is not None and not getattr(sc_item, "is_enabled", True))
             )
@@ -1503,9 +1555,7 @@ class CyberMapTelemetryEngine:
             ex_f = ex_by_pid.get(pid)
             am_cl = am_by_pid.get(pid)
             proc_beacons = beacon_by_proc.get(p_low, [])
-            matched_quarantine = bool(
-                exe_path and os.path.normcase(os.path.normpath(exe_path)) in quarantined_paths
-            )
+            matched_quarantine = bool(norm_exe and norm_exe in quarantined_paths)
 
             infection_reasons: List[str] = []
             if cg_chain:
@@ -1918,6 +1968,9 @@ class CyberMapTelemetryEngine:
         # Aggregate socket flows cleanly so multiple tabs/sockets to same IP:port merge nicely
         edge_agg: Dict[Tuple[str, str, str, str, int, int], Dict[str, Any]] = {}
         active_inbound_keys: Set[Tuple[str, str, int]] = set()
+        # Batch scan history appends outside the socket loop to eliminate per-socket lock churn
+        scan_in_batch: List[Tuple[float, str, int]] = []
+        scan_out_batch: List[Tuple[float, int, str, int, bool]] = []
         local_nic_ips: Set[str] = set()
         if monitor is not None and hasattr(monitor, "_gather_local_nic_ips"):
             try:
@@ -2023,8 +2076,7 @@ class CyberMapTelemetryEngine:
                 if (not r_info["is_lan"]) and lport in _RISKY_WAN_PORTS:
                     r_info["risky_ports"].add(lport)
                 if lport:
-                    with self._lock:
-                        self._scan_in_history.append((now, rip, lport))
+                    scan_in_batch.append((now, rip, lport))
                 proc_buckets[p_key]["inbound"] += 1
                 direction = "INBOUND"
                 src_id = f"ext:{rip}"
@@ -2036,8 +2088,7 @@ class CyberMapTelemetryEngine:
                 if (not r_info["is_lan"]) and rport in _RISKY_WAN_PORTS:
                     r_info["risky_ports"].add(rport)
                 if rport:
-                    with self._lock:
-                        self._scan_out_history.append((now, pid, rip, rport, bool(r_info["is_lan"])))
+                    scan_out_batch.append((now, pid, rip, rport, bool(r_info["is_lan"])))
                 proc_buckets[p_key]["outbound"] += 1
                 direction = "OUTBOUND"
                 src_id = p_key
@@ -2159,8 +2210,7 @@ class CyberMapTelemetryEngine:
                 r_info["ports"].add(lport)
                 if (not r_info["is_lan"]) and lport in _RISKY_WAN_PORTS:
                     r_info["risky_ports"].add(lport)
-                with self._lock:
-                    self._scan_in_history.append((now, sip, lport))
+                scan_in_batch.append((now, sip, lport))
             if act == "DROP" and live_blk:
                 r_info["fw_dropped_in"] = True
             if dst_id in proc_buckets:
@@ -2381,15 +2431,21 @@ class CyberMapTelemetryEngine:
         out_lan_admin_by_pid: Dict[int, Set[str]] = {}
         in_ports_by_ip: Dict[str, Set[int]] = {}
         with self._lock:
-            for _ts, _pid, _rip, _rport, _is_lan in self._scan_out_history:
-                if _pid > 4 and _rport:
-                    out_ports_by_pid_ip.setdefault((_pid, _rip), set()).add(_rport)
-                    out_hosts_by_pid_port.setdefault((_pid, _rport), set()).add(_rip)
-                    if _is_lan and _rport in _LATERAL_ADMIN_PORTS:
-                        out_lan_admin_by_pid.setdefault(_pid, set()).add(_rip)
-            for _ts, _sip, _lport in self._scan_in_history:
-                if _sip and _lport:
-                    in_ports_by_ip.setdefault(_sip, set()).add(_lport)
+            if scan_out_batch:
+                self._scan_out_history.extend(scan_out_batch)
+            if scan_in_batch:
+                self._scan_in_history.extend(scan_in_batch)
+            scan_out_snap = list(self._scan_out_history)
+            scan_in_snap = list(self._scan_in_history)
+        for _ts, _pid, _rip, _rport, _is_lan in scan_out_snap:
+            if _pid > 4 and _rport:
+                out_ports_by_pid_ip.setdefault((_pid, _rip), set()).add(_rport)
+                out_hosts_by_pid_port.setdefault((_pid, _rport), set()).add(_rip)
+                if _is_lan and _rport in _LATERAL_ADMIN_PORTS:
+                    out_lan_admin_by_pid.setdefault(_pid, set()).add(_rip)
+        for _ts, _sip, _lport in scan_in_snap:
+            if _sip and _lport:
+                in_ports_by_ip.setdefault(_sip, set()).add(_lport)
         port_scan_in_ips = {sip for sip, pset in in_ports_by_ip.items() if len(pset) >= 10}
         port_scan_out_ips = {rip for (_pid, rip), pset in out_ports_by_pid_ip.items() if len(pset) >= 10}
         lateral_move_pids = {pid for pid, hset in out_lan_admin_by_pid.items() if len(hset) >= 3}
