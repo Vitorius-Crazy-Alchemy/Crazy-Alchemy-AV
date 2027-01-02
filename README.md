@@ -1,4 +1,4 @@
-# ⚡ Crazy Alchemy 27 v1.0.1 — Brain Damage GEOS
+# ⚡ Crazy Alchemy 27 v1.0.2 — Brain Damage GEOS
 ### Next-Generation Windows 11 Firewall, Threat Defense & Active Cyber Deception Suite
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20Windows%2010%20(x64)-0078D4?style=flat&logo=windows)](https://microsoft.com/windows)
@@ -11,13 +11,22 @@
 
 ## 🌟 Executive Summary
 
-**Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, LAN fleet management (**AlchemyMesh™**), PC maintenance & DNS hardening (**Device Options**), VPN correlation intelligence, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Email Client Shield**, **Cross-Browser Web Shield & AdBlock**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, and behavioral **Process Lineage Verification**.
+**Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS)** (architected by **Vitorius**) is an enterprise-grade endpoint security, firewall orchestration, LAN fleet management (**AlchemyMesh™**), PC maintenance & DNS hardening (**Device Options**), VPN correlation intelligence, and proactive deception defense suite engineered specifically for modern Windows 64-bit platforms (Windows 11 & Windows 10). Designed to overcome the opacity, telemetry bloat, and operational limitations of default operating system defenses, Crazy Alchemy combines the granular packet and rule controls of enterprise firewalls with **AegisMind™ AI Command Deck & Super-Learning Exploit Defense**, a **Versioned Plugin Architecture**, a multi-layered **Tri-Engine Antivirus**, **Email Client Shield**, **Cross-Browser Web Shield & AdBlock**, **Audit Enterprise Telemetry & File-Correlation Center**, **ALCHEMAP™ Gibson 3D Cyber-City Map**, **167 Forensics Live Packet & Wire Sonar Engine**, **TrapNet Active Deception Honeypots**, **HoneyToken Ransomware Canaries**, and behavioral **Process Lineage Verification**.
 
 Whether deployed in a zero-trust enterprise environment, an untrusted public Wi-Fi hotspot, a developer workstation with local agentic AI tools, or an esports gaming station or older dual-core workstation requiring responsive low-overhead protection, Crazy Alchemy delivers complete situational awareness and autonomous threat neutralization without stalling the desktop UI.
 
 ---
 
-## 🚀 What's New in Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)
+## 🚀 What's New in Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS)
+
+- ⚡ **Multi-Threaded Abuse.ch Full Export Downloader & Truncation Fix ([`backend/antivirus_updater.py`](backend/antivirus_updater.py)):**
+  - Replaced single-stream full export downloads with an adaptive segmented HTTP `Range` downloader (default **`32` max threads**, starting at `16` and ramping up automatically; override via `CRAZYALCHEMY_DOWNLOAD_THREADS`, `1..64`) using persistent per-thread keep-alive TLS sockets, safe cross-host `Auth-Key` stripping, and system proxy fallback.
+  - Added a zero-body-byte `HEAD` check (ignoring cross-host `403`/`405`/`501` for GET-only presigned URLs), `64 KB` `Range` probe with zero wasted bytes, and instant abort/cooldown handling on daily-quota `429` responses to respect Abuse.ch's 4× file-size/UTC-day byte limit.
+  - Added interval-based `completed_ranges` resume metadata (automatically migrating legacy `downloaded` `.part.meta.json` files), retries for `408`/`425`/`500`/`502`/`503`/`504` on full exports, higher `no_progress_limit` (`5`), `IncompleteRead.partial` preservation, and safe corrupt-archive cleanup during ZIP/gzip extraction.
+  - Parallelized community threat feed downloads (`_sync_community_feeds_to_db`, up to **`24` threads**) feeding the single SQLite WAL writer thread, and added live `MB/s` + thread-count telemetry for both MalwareBazaar Full and ThreatFox Full exports.
+- 🧹 **Release Cleanup & Version Alignment (`v1.0.2` — `Brain Damage GEOS`):** Cleared caches, temp, and log files, bumped app metadata, launcher source/manifest, installer/uninstaller, browser extension, signature DB metadata, and docs to **`1.0.2`**.
+
+### Previous History (v1.0.1 — Brain Damage GEOS)
 
 - 🪟 **Windows Defender Coexistence, Auto-Apply & Event Log Correlation ([`backend/defender_manager.py`](backend/defender_manager.py), [`ui/pages/settings.py`](ui/pages/settings.py), [`backend/aegismind_advisor.py`](backend/aegismind_advisor.py), [`main_win.py`](main_win.py), [`ui/app_win.py`](ui/app_win.py)):**
   - Separates desired coexistence mode from live OS state (`AMRunningMode`, `RealTimeProtectionEnabled`, `BehaviorMonitorEnabled`, `TamperProtection`, `sync_state`, and actionable guidance), replacing silent `-ErrorAction SilentlyContinue` checks with explicit `try/catch` error reporting and `Get-MpPreference` exclusion verification.
@@ -786,7 +795,7 @@ Instead of merely defending against attacks, Crazy Alchemy actively deceives and
 ## 📁 Project Structure
 
 ```text
-CrazyAlchemy_27_1_0_1/
+CrazyAlchemy27_1_0_2/
 ├── CrazyAlchemy.exe             # Native taskbar-pinnable launcher (embedded crazyalchemy.ico)
 ├── main_win.py                  # GUI launcher, elevation bypass & CLI flags
 ├── CrazyAlchemy.bat             # Silent elevated batch launcher fallback
@@ -808,7 +817,7 @@ CrazyAlchemy_27_1_0_1/
 ## 📥 Installation & Quick Start
 
 ### Quick 1-Click Setup (Recommended)
-1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy_27_1_0_1`).
+1. Extract or place the suite folder on your local drive (for example, `D:\Vitorius\CrazyAlchemy27_1_0_2`).
 2. *(Optional — For Offline/Air-gapped Setups)* Run `download_prerequisites.bat` to download the Python 3.12 installer, all binary wheels, and optional Npcap installer into `prerequisites\`.
 3. Double-click `setup.bat` to install dependencies, shortcuts, and context menus, or launch directly with `CrazyAlchemy.exe` / `CrazyAlchemy.bat`.
 4. To upgrade an older installation in-place without losing settings, profiles, quarantine vaults, or signature databases, double-click `update.bat` or run `python main_win.py --update`.
@@ -816,7 +825,7 @@ CrazyAlchemy_27_1_0_1/
 ### Manual Setup via Command Prompt
 ```powershell
 # 1. Enter the application folder
-cd D:\Vitorius\CrazyAlchemy_27_1_0_1
+cd D:\Vitorius\CrazyAlchemy27_1_0_2
 
 # 2. Install runtime dependencies
 pip install -r requirements.txt
@@ -824,7 +833,7 @@ pip install -r requirements.txt
 # 3. Seed baseline malware signatures (if not pre-populated)
 python data\signatures\seed_hashes.py
 
-# 4. Launch Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)
+# 4. Launch Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS)
 python main_win.py
 ```
 
@@ -854,6 +863,6 @@ python main_win.py
 ## 📄 License & Credits
 
 - **Author & Architect:** Vitorius
-- **Edition:** Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)
+- **Edition:** Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS)
 - **Codename:** Brain Damage GEOS (persistent across future releases)
 - **License:** Released under the [Apache License, Version 2.0](LICENSE) (January 2004, http://www.apache.org/licenses/).

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) - Main Executable Entry Point
+Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS) - Main Executable Entry Point
 Enterprise-Grade Windows 11 Firewall & Antivirus Security Suite
 Created by Vitorius
 License: Apache License, Version 2.0
@@ -13,13 +13,13 @@ from pathlib import Path
 from typing import Any, Dict
 import logging
 
-__version__ = '1.0.1'
+__version__ = '1.0.2'
 # Persistent codename for this release and future versions
 __codename__ = 'Brain Damage GEOS'
 __author__ = 'Vitorius'
 __license__ = 'Apache-2.0'
 __title__ = 'Crazy Alchemy 27'
-__full_title__ = 'Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)'
+__full_title__ = 'Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS)'
 
 if not getattr(sys, "frozen", False):
     _entry_root = str(Path(__file__).resolve().parent)

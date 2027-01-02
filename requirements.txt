@@ -1,4 +1,4 @@
-# Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) - Core Python Dependencies
+# Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS) - Core Python Dependencies
 # Required for running the application, GUI, active shields, and threat intelligence:
 PyQt6>=6.5.0
 psutil>=5.9.0

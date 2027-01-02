@@ -449,7 +449,7 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
                 logger.debug(f"GUI IPC server startup notice: {e}")
 
         # Startup log
-        self.fw_logger.log_event("app_startup", "info", "Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) started successfully")
+        self.fw_logger.log_event("app_startup", "info", "Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS) started successfully")
 
     def _init_ui(self):
         if not HAS_PYQT6:
@@ -908,10 +908,10 @@ class VitoriusFirewallMainWindow(QMainWindow if HAS_PYQT6 else object):
         QMessageBox.about(
             self,
             "About Crazy Alchemy 27",
-            "<h2>Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS)</h2>"
+            "<h2>Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS)</h2>"
             "<p><b>Enterprise-Grade Windows 11 Firewall & Tri-Engine Antivirus Suite</b></p>"
             "<p>Featuring AegisMind™ AI Guard, Versioned Plugins, ALCHEMAP™ Gibson 3D Map, 167 Forensics, Audit Enterprise, Telemetry Shield, TrapNet Deception, ChainGuard Ancestry, AppPrint DNA, VPN Correlation, and Device Options Suite.</p>"
-            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 1.0.1<br><b>Codename:</b> Brain Damage GEOS<br><b>License:</b> Apache License, Version 2.0, January 2004<br>"
+            "<p><b>Author:</b> Vitorius<br><b>Version:</b> 1.0.2<br><b>Codename:</b> Brain Damage GEOS<br><b>License:</b> Apache License, Version 2.0, January 2004<br>"
             "<a href='http://www.apache.org/licenses/'>http://www.apache.org/licenses/</a><br>"
             "<b>Target:</b> Windows 11</p>"
         )

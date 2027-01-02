@@ -4,7 +4,7 @@ title Crazy Alchemy 27 - Local Uninstaller
 color 0C
 
 echo ===============================================================================
-echo   Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) - Local Uninstaller
+echo   Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS) - Local Uninstaller
 echo   Cleanly Remove Windows Service, Firewall Rules, Taskbar Pins, and Traces
 echo ===============================================================================
 echo.

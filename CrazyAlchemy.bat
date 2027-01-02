@@ -1,6 +1,6 @@
 @echo off
 rem ===============================================================================
-rem Crazy Alchemy 27 v1.0.1 (Brain Damage GEOS) - 1-Click Silent Elevated Launcher (Zero UAC Prompt)
+rem Crazy Alchemy 27 v1.0.2 (Brain Damage GEOS) - 1-Click Silent Elevated Launcher (Zero UAC Prompt)
 rem ===============================================================================
 
 set "SCRIPT_DIR=%~dp0"
